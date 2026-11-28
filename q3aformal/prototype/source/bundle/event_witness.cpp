@@ -44,7 +44,7 @@ const lowering::TIRProperty& find_property(const lowering::EventMaskModel& model
     const auto& properties = model.transition.properties;
     const auto found = std::find_if(properties.begin(), properties.end(),
         [&](const auto& property) { return property.name == name; });
-    if (model.transition.semantic_profile != lowering::kFreeEventMaskProfile ||
+    if (!lowering::is_event_mask_profile(model.transition.semantic_profile) ||
         found == properties.end() || model.property_domains.count(name) != 1 ||
         (found->kind != "assert" && found->kind != "cover")) {
         throw std::invalid_argument("event witness requires a source-bound assertion or cover");
@@ -61,11 +61,25 @@ void check_replay(const lowering::EventMaskModel& model, const lowering::TIRProp
 }
 
 void write_bindings(std::ostream& output, const lowering::EventMaskModel& model) {
-    for (const auto& [clock, signal] : model.edge_inputs) {
+    if (model.transition.semantic_profile == frontend::kEventMaskSynthesisProfile) {
+        output << "profile " << model.transition.semantic_profile << '\n';
+    }
+    for (const auto& [clock, signal] : model.edge_signals) {
         output << "domain " << std::quoted(clock) << ' ' << std::quoted(signal) << '\n';
+    }
+    for (const auto& [clock, history] : model.clock_history) {
+        output << "clock_level " << std::quoted(clock) << ' ' << std::quoted(history) << '\n';
+    }
+    for (const auto& range : model.undriven_packed) {
+        output << "undriven_packed " << std::quoted(range.signal) << ' ' << range.offset
+               << ' ' << range.width << ' ' << std::quoted(range.input) << '\n';
     }
     for (const auto& [signal, clock] : model.state_domains) {
         output << "state " << std::quoted(signal) << ' ' << std::quoted(clock) << '\n';
+    }
+    for (const auto& [signal, reset] : model.async_resets) {
+        output << "reset " << std::quoted(signal) << ' ' << std::quoted(reset.signal)
+               << (reset.active_high ? " posedge\n" : " negedge\n");
     }
     for (const auto& [property, clock] : model.property_domains) {
         output << "check " << std::quoted(property) << ' ' << std::quoted(clock) << '\n';
@@ -94,17 +108,17 @@ EventWitnessLocation write_schedule(std::ostream& output, const lowering::EventM
            << "\nproperty " << std::quoted(property.name) << "\nkind " << property.kind
            << "\nframes " << std::to_string(frames.size()) << "\ncandidate " << std::to_string(candidate) << '\n';
     write_bindings(output, model);
-    if (samples) for (const auto& domain : model.edge_inputs) samples->try_emplace(domain.first);
-    std::vector<std::uint64_t> next_sample(model.edge_inputs.size());
+    if (samples) for (const auto& domain : model.edge_signals) samples->try_emplace(domain.first);
+    std::vector<std::uint64_t> next_sample(model.edge_signals.size());
     bool sampled_candidate = false;
     for (std::size_t step = 0; step < frames.size(); ++step) {
         memory.check();
         const auto& values = frames[step];
         output << "step " << std::to_string(step);
         std::size_t i = 0;
-        for (const auto& [domain, signal] : model.edge_inputs) {
+        for (const auto& [domain, signal] : model.edge_signals) {
             const auto edge = values.at(signal);
-            if (edge > 1) throw std::invalid_argument("event mask value is outside the Boolean model");
+            if (!edge.fits(1)) throw std::invalid_argument("event mask value is outside the Boolean model");
             if (edge == 1) {
                 const auto sample = next_sample[i]++;
                 if (samples) samples->at(domain).push_back(step);

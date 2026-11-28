@@ -47,7 +47,13 @@ jobs:
             python3 install.py --prefix "$RUNNER_TEMP/q3aformal"
           )
           file "$RUNNER_TEMP/q3aformal/prototype/bin/q3aformal-sourcecheck" | grep -F "${{ matrix.architecture }}"
+          python3 q3aformal/prototype/tests/qualify_rtl_package.py "$RUNNER_TEMP/q3aformal" rtl-compatibility
           python3 q3aformal/prototype/tests/test_linux_cli.py "$RUNNER_TEMP/q3aformal/prototype/bin/q3aformal-sourcecheck" "$RUNNER_TEMP/q3aformal/prototype/bin/q3aformal-proofcheck"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: rtl-compatibility-macos-${{ matrix.package_architecture }}
+          path: rtl-compatibility/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: q3aformal-macos-${{ matrix.package_architecture }}

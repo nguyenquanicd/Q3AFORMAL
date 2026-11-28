@@ -11,6 +11,19 @@
 #include <string>
 
 namespace q3a::checker {
+
+CheckerLimits artifact_checker_limits(std::string_view query_kind) {
+    CheckerLimits limits;
+    if (query_kind == "four-state-sampled-exact" || query_kind == "four-state-sampled-sva" ||
+        query_kind == "four-state-sampled-cover") {
+        // Each sampled four-state bit uses two rails and unfolds across frames.
+        limits.maximum_variables = 2000000;
+        limits.maximum_cnf_clauses = 4000000;
+        limits.maximum_cnf_literals = 12000000;
+    }
+    return limits;
+}
+
 namespace {
 
 bool valid_digest(const std::string& text) {

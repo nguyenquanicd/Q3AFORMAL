@@ -138,7 +138,8 @@ private:
                peek() == '_') {
             advance();
         }
-        if (peek() == '\'') {
+        if (peek() == '\'' && peek(1) != '(' && peek(1) != '/' &&
+            std::isspace(static_cast<unsigned char>(peek(1))) == 0) {
             advance();
             if (peek() == 's' || peek() == 'S') {
                 advance();
@@ -151,6 +152,13 @@ private:
     Token scan_unbased_literal() {
         const auto start = location();
         advance();
+        if (peek() == '(' || peek() == '/' || std::isspace(static_cast<unsigned char>(peek())) != 0) {
+            return make(TokenKind::Symbol, start);
+        }
+        if (peek() == '{') {
+            advance();
+            return make(TokenKind::Symbol, start);
+        }
         if (peek() == '0' || peek() == '1' || peek() == 'x' || peek() == 'X' ||
             peek() == 'z' || peek() == 'Z') {
             advance();
@@ -179,6 +187,7 @@ private:
             }
             if (peek() == '\\') {
                 advance();
+                if (peek() == '\r' && peek(1) == '\n') advance();
                 if (!at_end()) {
                     advance();
                 }
@@ -208,7 +217,7 @@ private:
         static constexpr std::string_view operators[] = {
             "|->", "|=>", "<<<", ">>>", "===", "!==", "==?", "!=?", "~^", "^~", "~&", "~|",
             "&&", "||", "==", "!=", "<=", ">=", "<<", ">>", "##",
-            "[*", "->", "+:", "-:", "::", "**", "``"};
+            "[*", "->", "+:", "-:", "::", "**", "++", "--", "+=", "-=", "&=", "|=", "^=", "``"};
         const auto start = location();
         const std::string_view remaining(source_.data() + offset_,
                                          source_.size() - offset_);

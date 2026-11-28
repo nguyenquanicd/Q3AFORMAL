@@ -45,16 +45,10 @@ void line(HDC dc, int x0, int y0, int x1, int y1) {
     LineTo(dc, x1, y1);
 }
 
-std::wstring format_value(std::uint64_t value, unsigned width, unsigned radix) {
-    if (radix == 10) return std::to_wstring(value);
-    if (radix == 2) {
-        std::wstring binary(width, L'0');
-        for (unsigned i = 0; i < width; ++i) if ((value >> i) & 1) binary[width - 1 - i] = L'1';
-        return L"0b" + binary;
-    }
-    std::wostringstream text;
-    text << L"0x" << std::hex << value;
-    return text.str();
+std::wstring format_value(const lowering::PackedValue& value, unsigned width, unsigned radix) {
+    const auto text = radix == 10 ? value.decimal() :
+        radix == 2 ? "0b" + value.binary(width) : "0x" + value.hex();
+    return {text.begin(), text.end()};
 }
 
 void draw_text(HDC dc, const std::wstring& text, RECT box) {
@@ -62,7 +56,7 @@ void draw_text(HDC dc, const std::wstring& text, RECT box) {
 }
 
 void validate_signal(const WaveSignal& signal, const WaveViewport& view) {
-    if (signal.width == 0 || signal.width > 64 || signal.changes.empty() ||
+    if (signal.width == 0 || signal.width > lowering::PackedValue::max_width || signal.changes.empty() ||
         signal.changes.front().frame != view.first) {
         throw std::invalid_argument("waveform lane lacks its checkpoint sample or width");
     }
@@ -70,7 +64,7 @@ void validate_signal(const WaveSignal& signal, const WaveViewport& view) {
     for (std::size_t i = 0; i < signal.changes.size(); ++i) {
         const auto& change = signal.changes[i];
         if ((i != 0 && change.frame <= previous) || change.frame > view.last ||
-            (signal.width < 64 && change.value >> signal.width)) {
+            !change.value.fits(signal.width)) {
             throw std::invalid_argument("invalid waveform lane change");
         }
         previous = change.frame;
@@ -172,7 +166,9 @@ void paint_waveform(HDC context, const RECT& bounds, const WaveViewport& view) {
                                      : bounds.right;
             SetDCPenColor(context, waveform_color);
             if (signal.width == 1) {
-                const auto level = [row, high_offset, low_offset](std::uint64_t value) { return row + (value ? high_offset : low_offset); };
+                const auto level = [row, high_offset, low_offset](const lowering::PackedValue& value) {
+                    return row + (value.any() ? high_offset : low_offset);
+                };
                 const auto y = level(change.value);
                 line(context, x0, y, x1, y);
                 if (has_next) line(context, x1, y, x1, level(signal.changes[i + 1].value));

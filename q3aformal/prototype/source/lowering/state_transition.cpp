@@ -91,7 +91,7 @@ TIRProperty access_property(const TIRModule& model, std::string name, const std:
 
 TIREquation sampled_assignment(const TIRSignal& target, TypedExpression enable,
                                 TypedExpression value, frontend::SourceLocation location) {
-    if (target.name.empty() || target.width == 0 || target.width > 64 || enable.width != 1 ||
+    if (target.name.empty() || target.width == 0 || target.width > PackedValue::max_width || enable.width != 1 ||
         value.width != target.width || value.is_signed != target.is_signed ||
         (target.role != "state" && target.role != "history_data" && target.role != "history_valid")) {
         throw LoweringError(location, "sampled assignment requires typed state, a one-bit enable and a matching update");

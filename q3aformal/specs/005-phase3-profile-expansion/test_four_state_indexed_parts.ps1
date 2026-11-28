@@ -164,7 +164,7 @@ if (!$replay.witness_revalidated -or $replay.witness_sha256 -cne $hit.witness_sh
 }
 foreach ($name in 'width-zero','width-variable') {
     $null = Run $name REJECTED 2 (@('dev-eval-four-state',"$root/$name.q3a",'--input','base','0000') + $inputs)
-    if ((Get-Content "$root/$name.stderr.txt" -Raw) -notmatch 'width must be 1..64|bounds must be supported constant expressions') {
+    if ((Get-Content "$root/$name.stderr.txt" -Raw) -notmatch 'width must be 1\.\.4096|bounds must be supported constant expressions') {
         throw "Incorrect invalid slice-width diagnostic for $name."
     }
 }

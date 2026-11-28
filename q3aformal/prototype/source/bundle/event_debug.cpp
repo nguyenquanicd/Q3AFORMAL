@@ -31,7 +31,7 @@ VerifiedDebugSession open_event_debug_session(const std::filesystem::path& direc
     view.run = {{"Bundle", identity}, {"Obligation", property.kind}, {"Property", name},
         {"Result", location.open_assumption ? "Witness pending assumption" :
             property.kind == "cover" ? "Covered" : "Counterexample"},
-        {"Profile", lowering::kFreeEventMaskProfile}, {"Trace", "witness.q3t"},
+        {"Profile", model.transition.semantic_profile}, {"Trace", "witness.q3t"},
         {"Witness sample", location.domain + " " + std::to_string(location.domain_sample)}};
     view.assertion = property.location;
     view.signals = model.transition.signals;
@@ -48,10 +48,18 @@ VerifiedDebugSession open_event_debug_session(const std::filesystem::path& direc
             view.selected.push_back(signal);
         }
     };
-    for (const auto& [domain, signal] : model.edge_inputs) {
+    for (const auto& [domain, signal] : model.edge_signals) {
         view.clocks.push_back(domain);
         view.groups["Clock edges"].push_back(signal);
         select(signal);
+    }
+    for (const auto& [clock, history] : model.clock_history) {
+        view.groups["Clock levels"].push_back(clock);
+        view.groups["Clock levels"].push_back(history);
+        select(clock);
+    }
+    for (const auto& range : model.undriven_packed) {
+        view.groups["Undriven packed bits"].push_back(range.input);
     }
     for (const auto* signal : trace::select_capture_signals(model.transition, property, {})) {
         view.groups["Default capture"].push_back(signal->name);

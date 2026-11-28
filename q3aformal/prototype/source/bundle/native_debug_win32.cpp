@@ -727,7 +727,7 @@ int capture_native_workload(const bundle::VerifiedDebugSession& session, const N
                 [&](const auto& sample) { return sample.frame <= state.viewport.cursor; });
             if (active == samples.rend()) throw std::runtime_error("viewport lacks the cursor sample");
             if (i != 0) output << ',';
-            output << "\"0x" << std::hex << active->value << std::dec << '"';
+            output << "\"0x" << active->value.hex() << '"';
         }
         output << "]}";
     };

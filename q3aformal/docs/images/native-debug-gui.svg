@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="890" viewBox="0 0 1440 890" role="img" aria-labelledby="title desc">
+  <title id="title">Q3AFORMAL native Windows debug viewer layout</title>
+  <desc id="desc">Illustrative native debug window with run details and signal groups on the left, waveform controls and traces at the upper right, and the selected RTL source below.</desc>
+  <defs>
+    <style>
+      .ui { font-family: "Segoe UI", Arial, sans-serif; fill: #17212b; }
+      .mono { font-family: Consolas, "Courier New", monospace; fill: #17212b; }
+      .panel { fill: #fff; stroke: #87929d; stroke-width: 1.5; }
+      .button { fill: #f7f8fa; stroke: #87929d; stroke-width: 1.2; }
+      .muted { fill: #526171; }
+      .grid { stroke: #dbe1e7; stroke-width: 1; }
+    </style>
+  </defs>
+  <rect width="1440" height="890" fill="#eef1f4"/>
+  <rect x="28" y="24" width="1384" height="850" rx="8" fill="#fff" stroke="#4d5965" stroke-width="2"/>
+  <path d="M36 24h1368a8 8 0 0 1 8 8v42H28V32a8 8 0 0 1 8-8z" fill="#f4f6f8"/>
+  <circle cx="51" cy="48" r="7" fill="#627181"/>
+  <text x="70" y="54" class="ui" font-size="18" font-weight="600">Q3AFormal Debug</text>
+  <text x="1376" y="54" class="ui muted" font-size="15" text-anchor="end">Native Windows viewer · illustrative layout</text>
+
+  <!-- Left: run details and signal selection -->
+  <rect x="48" y="90" width="268" height="300" rx="4" class="panel"/>
+  <text x="64" y="120" class="ui" font-size="18" font-weight="600">Run and property</text>
+  <text x="64" y="153" class="ui muted" font-size="15">Result</text>
+  <text x="292" y="153" class="ui" font-size="15" text-anchor="end" font-weight="600">COVERED</text>
+  <text x="64" y="182" class="ui muted" font-size="15">Property</text>
+  <text x="64" y="204" class="mono" font-size="14">p_hit</text>
+  <text x="64" y="236" class="ui muted" font-size="15">Candidate frame</text>
+  <text x="292" y="236" class="mono" font-size="14" text-anchor="end">12</text>
+  <text x="64" y="274" class="ui muted" font-size="15">Assumptions</text>
+  <text x="64" y="298" class="mono" font-size="13">rst_n == 1'b1</text>
+  <text x="64" y="320" class="mono" font-size="13">valid |-&gt; ready</text>
+  <line x1="48" y1="338" x2="316" y2="338" class="grid"/>
+  <text x="64" y="367" class="ui muted" font-size="14">Verified source-backed witness</text>
+
+  <rect x="48" y="404" width="268" height="38" rx="4" fill="#fff" stroke="#87929d"/>
+  <text x="64" y="429" class="ui muted" font-size="15">Search signals</text>
+  <rect x="48" y="450" width="268" height="214" rx="4" class="panel"/>
+  <text x="64" y="480" class="ui" font-size="16" font-weight="600">Signals</text>
+  <rect x="57" y="491" width="250" height="32" rx="3" fill="#eaf2fb"/>
+  <text x="70" y="513" class="mono" font-size="14">dut.req_valid</text>
+  <text x="70" y="549" class="mono" font-size="14">dut.req_ready</text>
+  <text x="70" y="581" class="mono" font-size="14">dut.state[2:0]</text>
+  <text x="70" y="613" class="mono" font-size="14">dut.rsp_valid</text>
+  <rect x="48" y="677" width="268" height="38" rx="4" fill="#fff" stroke="#87929d"/>
+  <text x="64" y="702" class="ui muted" font-size="14">Signal group name</text>
+  <rect x="48" y="725" width="127" height="38" rx="4" class="button"/>
+  <text x="111" y="750" class="ui" font-size="14" text-anchor="middle">Save group</text>
+  <rect x="188" y="725" width="128" height="38" rx="4" class="button"/>
+  <text x="252" y="750" class="ui" font-size="14" text-anchor="middle">Use group</text>
+
+  <!-- Right: native controls -->
+  <g class="ui" font-size="12" text-anchor="middle">
+    <rect x="338" y="90" width="82" height="30" rx="4" class="button"/><text x="379" y="109">Previous</text>
+    <rect x="424" y="90" width="82" height="30" rx="4" class="button"/><text x="465" y="109">Next</text>
+    <rect x="510" y="90" width="82" height="30" rx="4" class="button"/><text x="551" y="109">Witness</text>
+    <rect x="596" y="90" width="82" height="30" rx="4" class="button"/><text x="637" y="109">Zoom in</text>
+    <rect x="338" y="124" width="82" height="30" rx="4" class="button"/><text x="379" y="143">Zoom out</text>
+    <rect x="424" y="124" width="82" height="30" rx="4" class="button"/><text x="465" y="143">Open</text>
+    <rect x="510" y="124" width="82" height="30" rx="4" class="button"/><text x="551" y="143">Save</text>
+    <rect x="596" y="124" width="82" height="30" rx="4" class="button"/><text x="637" y="143">Show signal</text>
+    <rect x="338" y="158" width="82" height="30" rx="4" class="button"/><text x="379" y="177">Prev change</text>
+    <rect x="424" y="158" width="82" height="30" rx="4" class="button"/><text x="465" y="177">Next change</text>
+    <rect x="510" y="158" width="82" height="30" rx="4" class="button"/><text x="551" y="177">Radix</text>
+    <rect x="596" y="158" width="82" height="30" rx="4" class="button"/><text x="637" y="177">Mark/clear</text>
+    <rect x="338" y="192" width="82" height="30" rx="4" class="button"/><text x="379" y="211">Next marker</text>
+  </g>
+
+  <!-- Waveform viewport -->
+  <g transform="translate(0,51)">
+  <rect x="338" y="181" width="1057" height="379" rx="4" class="panel"/>
+  <text x="356" y="210" class="ui muted" font-size="14">Sample</text>
+  <text x="466" y="210" class="ui muted" font-size="14">0</text>
+  <text x="1378" y="210" class="ui muted" font-size="14" text-anchor="end">32</text>
+  <line x1="452" y1="221" x2="452" y2="545" class="grid"/>
+  <line x1="338" y1="222" x2="1395" y2="222" class="grid"/>
+  <g class="grid">
+    <line x1="338" y1="300" x2="1395" y2="300"/>
+    <line x1="338" y1="378" x2="1395" y2="378"/>
+    <line x1="338" y1="456" x2="1395" y2="456"/>
+    <line x1="584" y1="222" x2="584" y2="545"/>
+    <line x1="716" y1="222" x2="716" y2="545"/>
+    <line x1="848" y1="222" x2="848" y2="545"/>
+    <line x1="980" y1="222" x2="980" y2="545"/>
+    <line x1="1112" y1="222" x2="1112" y2="545"/>
+    <line x1="1244" y1="222" x2="1244" y2="545"/>
+  </g>
+  <g class="mono" font-size="13">
+    <text x="356" y="261">req_valid  1</text>
+    <text x="356" y="339">req_ready  1</text>
+    <text x="356" y="417">state[2:0]  3</text>
+    <text x="356" y="495">rsp_valid  0</text>
+  </g>
+  <g fill="none" stroke="#1a5582" stroke-width="3" stroke-linejoin="round">
+    <path d="M452 276 H650 V240 H980 V276 H1112 V240 H1394"/>
+    <path d="M452 354 H716 V318 H980 V354 H1244 V318 H1394"/>
+    <path d="M452 432 H584 V394 H716 V432 H980 V394 H1112 V432 H1394"/>
+    <path d="M452 510 H848 V474 H980 V510 H1394"/>
+  </g>
+  <line x1="980" y1="221" x2="980" y2="545" stroke="#ac4127" stroke-width="2.5" stroke-dasharray="7 5"/>
+  <line x1="1112" y1="221" x2="1112" y2="545" stroke="#5b3294" stroke-width="2.5" stroke-dasharray="7 5"/>
+  <g class="ui" font-size="13">
+    <line x1="1080" y1="536" x2="1100" y2="536" stroke="#ac4127" stroke-width="2.5" stroke-dasharray="5 3"/><text x="1107" y="541">witness</text>
+    <line x1="1190" y1="536" x2="1210" y2="536" stroke="#5b3294" stroke-width="2.5" stroke-dasharray="5 3"/><text x="1217" y="541">cursor</text>
+  </g>
+
+  <!-- Source mapping and RTL -->
+  <rect x="338" y="573" width="1057" height="34" rx="3" fill="#f4f6f8" stroke="#87929d"/>
+  <text x="352" y="595" class="mono" font-size="14">rtl/axi_master.sv : 184  ·  selected signal maps to this source location</text>
+  <rect x="338" y="617" width="1057" height="195" rx="4" class="panel"/>
+  <g class="mono" font-size="14">
+    <text x="358" y="647" class="muted">181</text><text x="400" y="647">always_ff @(posedge clk) begin</text>
+    <text x="358" y="675" class="muted">182</text><text x="400" y="675">  if (!rst_n) begin</text>
+    <text x="358" y="703" class="muted">183</text><text x="400" y="703">    req_valid &lt;= 1'b0;</text>
+    <rect x="390" y="715" width="970" height="27" fill="#eaf2fb"/>
+    <text x="358" y="735" class="muted">184</text><text x="400" y="735">  end else if (req_valid &amp;&amp; req_ready) begin</text>
+    <text x="358" y="763" class="muted">185</text><text x="400" y="763">    state_q &lt;= ST_WAIT;</text>
+    <text x="358" y="791" class="muted">186</text><text x="400" y="791">  end</text>
+  </g>
+  <text x="720" y="817" class="ui muted" font-size="14" text-anchor="middle">Illustrative layout only — actual signals, source and trace depend on the verified bundle.</text>
+  </g>
+</svg>

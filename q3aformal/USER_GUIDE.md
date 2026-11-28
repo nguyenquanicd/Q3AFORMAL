@@ -1,10 +1,14 @@
-# Q3AFORMAL R17 Preview User Guide
+# Q3AFORMAL R17 Preview User Guide / Hướng dẫn sử dụng
 
 ## 1. Mục đích và trạng thái hiện tại
 
-Q3AFORMAL R17 Preview có gói cho Ubuntu 24.04 x86-64 và Windows x64. Gói Windows là bản R16 đã nghiệm thu Phase 0 đến Phase 3 theo phạm vi Windows. Gói Linux đã qua hồi quy dòng lệnh và 15 lượt benchmark Phase 2 trên máy ảo Ubuntu 24.04 ngoài Windows Subsystem for Linux (WSL). [Release R17 Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview) · [Nghiệm thu Linux](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46002227798) · [Nghiệm thu Windows R16](evidence/r16/release-acceptance.json)
+Q3AFORMAL R17 Preview có gói cho Ubuntu 24.04 x86-64 và Windows x64. Gói Windows là bản R16 đã nghiệm thu Phase 0 đến Phase 3 theo phạm vi Windows. Gói Linux đã qua hồi quy dòng lệnh và 15 lượt benchmark Phase 2 trên máy ảo Ubuntu 24.04 ngoài Windows Subsystem for Linux (WSL). Các gói CLI macOS 15 cho Apple silicon và Intel được cung cấp dưới dạng development artifacts trong GitHub Actions. [Release R17 Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview) · [Nghiệm thu Linux](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46002227798) · [Nghiệm thu Windows R16](evidence/r16/release-acceptance.json) · [Gói macOS](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46013581165#artifacts)
+
+**English.** Q3AFORMAL R17 Preview provides Ubuntu 24.04 x86-64 and Windows x64 packages. The Windows payload is the R16 build qualified through Phases 0–3 for the Windows scope. The Linux package passed command-line regression and 15 Phase 2 benchmark runs on an Ubuntu 24.04 virtual machine outside Windows Subsystem for Linux (WSL). macOS 15 command-line builds for Apple silicon and Intel are available as GitHub Actions development artifacts.
 
 Bắt đầu tại [Cài đặt](#3-cài-đặt-và-build) và [Chạy thử và xem waveform](#chạy-thử-và-xem-waveform). Các ví dụ chuyên sâu dùng cú pháp PowerShell. Trên Linux, dùng `./prototype/bin/q3aformal-sourcecheck` với các lệnh dòng lệnh tương ứng.
+
+**English.** Start with [installation](../README.md) and the cross-platform quick start in the repository [README](../README.md). The detailed command reference in this guide is Vietnamese; updated package-resource and native-GUI sections include English translations.
 
 Q3AFormal đọc mã RTL SystemVerilog và thuộc tính SystemVerilog Assertions (SVA) trong phạm vi một clock cạnh lên và dữ liệu hai giá trị. Ba chế độ kiểm chứng gồm Bounded Model Checking (BMC), k-induction và Property Directed Reachability (PDR). Công cụ phát lại phản ví dụ và cover witness trước khi công bố. Chứng minh k-induction và PDR đi kèm bằng chứng Deletion Resolution Asymmetric Tautology (DRAT). Các giới hạn ngữ nghĩa và giới hạn riêng từng engine nằm trong hồ sơ Phase 1. [Phạm vi Phase 1](specs/003-phase1-block-mvp/plan.md#supported-phase-1-language-profile)
 
@@ -267,7 +271,33 @@ Các lệnh `trace window`, `trace import-vcd` và `trace view-vcd` hỗ trợ �
 
 ### Mở giao diện debug bốn khung
 
+**English: Open the four-panel debug GUI.**
+
 Trên Windows, chạy `q3aformal-sourcecheck.exe gui <bundle-directory>` để mở cửa sổ waveform từ bundle có witness. Công cụ xác minh lại witness và tái tạo mô hình từ mã nguồn lưu trong bundle trước khi hiển thị. Dùng các nút điều hướng để đổi vùng xem hoặc trở về mẫu witness. Chọn tín hiệu để mở dòng RTL tương ứng, hoặc chọn một dòng RTL và bấm **Show signal**. **Save** và **Open** lưu và mở trạng thái JSON cho cùng bundle và trace. **Prev change** và **Next change** chuyển tới mẫu đổi giá trị của tín hiệu đang chọn. **Radix** lần lượt hiển thị giá trị ở hệ thập lục phân, nhị phân và thập phân không dấu. Dùng **Mark/clear** và **Next marker** để đánh dấu và duyệt các mẫu. Nhập tên nhóm rồi bấm **Save group** để lưu bộ tín hiệu đang hiển thị. **Use group** áp dụng nhóm đã lưu. Phiên JSON giữ viewport, marker và nhóm của cùng bundle.
+
+![Sơ đồ bố cục giao diện debug native trên Windows](docs/images/native-debug-gui.svg)
+
+*Hình minh họa các vùng chức năng; đây không phải ảnh chụp ứng dụng. Cửa sổ thật sử dụng dữ liệu và kích thước trace của bundle đang mở.*
+
+*English: The figure illustrates the functional panels; it is not an application screenshot. The actual window displays the signals, source and trace from the opened bundle.*
+
+Hiện tại, GUI cần đường dẫn bundle ngay khi khởi chạy; chưa có chế độ mở cửa sổ rỗng rồi nạp bundle sau. Nếu bundle `cover-witness` đã tồn tại trong thư mục cài đặt, đây là lệnh mở ngắn nhất:
+
+~~~powershell
+Set-Location "$env:LOCALAPPDATA\Q3AFORMAL"
+.\prototype\bin\q3aformal-sourcecheck.exe gui .\cover-witness
+~~~
+
+Nếu bạn đã cài bằng `--prefix`, hãy đổi thư mục ở dòng đầu thành prefix đó. Nếu chưa có bundle, chạy ví dụ cover trong phần [Chạy thử và xem waveform](#chạy-thử-và-xem-waveform) trước để tạo bundle.
+
+**English.** The GUI currently requires a bundle path at launch; it cannot yet open as an empty window and load a bundle later. If `cover-witness` already exists in the installation directory, the shortest launch command is:
+
+~~~powershell
+Set-Location "$env:LOCALAPPDATA\Q3AFORMAL"
+.\prototype\bin\q3aformal-sourcecheck.exe gui .\cover-witness
+~~~
+
+If you installed with `--prefix`, change the first line to that directory. If no bundle exists yet, follow the [repository README quick start](../README.md) to create one. The current **Open** and **Save** buttons load and save debug-session JSON for the already opened bundle; they do not load a different bundle.
 
 Với witness của k-induction, dùng `gui <bundle-directory> --obligation base` hoặc `gui <bundle-directory> --obligation step` để chọn phần bằng chứng cần xem. Có thể truyền `--group LABEL SIGNAL` nhiều lần để tạo nhóm tín hiệu khi mở cửa sổ. Dùng `--reset SIGNAL high|low` để tô các khoảng reset đang có hiệu lực, kể cả khi tín hiệu reset không nằm trong nhóm đang hiển thị.
 
@@ -283,12 +313,33 @@ Dùng hai nút mũi tên để dịch cửa sổ hiển thị và giữ nguyên 
 
 ## 2. Yêu cầu môi trường
 
-| Hệ điều hành | Môi trường chạy bản đóng gói | Xem waveform |
+**English: System requirements.**
+
+| Hệ điều hành / OS | Môi trường chạy / Runtime | Xem waveform / Waveform viewer |
 | --- | --- | --- |
 | Windows x64 | PowerShell và Python 3 nếu dùng trình cài đặt | Cửa sổ native bằng `gui` hoặc HTML ngoại tuyến |
 | Ubuntu 24.04 x86-64 | Thư viện hệ thống GNU C/C++ và Python 3 nếu dùng trình cài đặt | HTML ngoại tuyến trong trình duyệt |
+| macOS 15 (Apple silicon hoặc Intel) | Python 3 nếu dùng gói cài; dùng đúng artifact cho kiến trúc máy | HTML ngoại tuyến trong trình duyệt |
 
 Gói phát hành tích hợp bộ giải Boolean satisfiability (SAT). Tùy chọn build từ mã nguồn cần trình biên dịch C++17. Trên Linux, hỗ trợ đã được xác minh cho Ubuntu 24.04 x86-64.
+
+**English.** Release packages include the Boolean satisfiability (SAT) solver. Building from source requires a C++17 compiler. Linux support has been qualified on Ubuntu 24.04 x86-64. The native debug GUI is currently available only on Windows; Linux and macOS use the offline HTML waveform viewer.
+
+### Dung lượng và RAM / Package size and RAM
+
+| Gói / Package | Tải về / Download | Sau cài / Expanded | Tải về + cài / Both kept | RAM tham khảo / RAM reference |
+| --- | ---: | ---: | ---: | --- |
+| Windows x64, gói R16 dùng cho R17 Preview | 2.92 MiB | 9.87 MiB | Khoảng 12.79 MiB, chưa tính output | Working set đỉnh 2.62 MiB ở ví dụ proof lớn hơn trong hai project mẫu; qualification R16 ghi nhận đỉnh 55.62 MiB trong các lượt chạy đã lưu. |
+| Ubuntu 24.04 x86-64 | 1.31 MiB | 3.43 MiB | Khoảng 4.74 MiB, chưa tính output | Resident memory tối đa được lấy mẫu là 8.0 MiB qua 15 lượt benchmark Phase 2 trên GitHub Actions. |
+| macOS 15 | Thay đổi theo kiến trúc và artifact | Thay đổi theo artifact | Chưa đo | Chưa có số đo tương đương được công bố trong repo. |
+
+Các số đo Windows được lấy từ gói cài trên Windows x64 vào ngày 2026-11-29; số đo Linux là kết quả qualification R17 trên máy ảo Ubuntu 24.04 x86-64. Tổng tải về + cài đặt là mức sàn khi giữ lại cả archive lẫn thư mục cài; chưa gồm source snapshot, chứng chỉ, bundle và waveform. Chưa có một mức RAM tối thiểu áp dụng cho mọi RTL. Nhu cầu thay đổi theo số trạng thái, độ rộng tín hiệu, thuộc tính, độ sâu và quá trình tìm chứng minh. Qualification Secure Ibex từng cấu hình ngân sách tìm kiếm 4 GiB cho mỗi thuộc tính; đây là giới hạn của lượt chạy, không phải mức RAM tiêu thụ đo được. Với proof lớn, nên chạy ít thuộc tính đồng thời và để đủ RAM trống cho mô hình cùng quá trình tìm kiếm.
+
+Riêng tool chiếm khoảng 9.87 MiB sau cài đặt trên Windows và 3.43 MiB sau giải nén trên Linux. Nên chừa thêm dung lượng cho thư mục làm việc và kết quả. Gói tải về chiếm 2.92 MiB trên Windows và 1.31 MiB trên Linux.
+
+**English.** The archive-plus-install figure is the minimum storage footprint when keeping both the download and installed files; it excludes proof evidence, source snapshots, witness bundles and waveforms. There is no single RAM minimum for every RTL design. Memory use varies with state size, signal widths, properties, proof depth and solver search. Secure Ibex qualification used a 4 GiB per-property search budget; this is a configured limit, not measured memory consumption. For large proofs, run fewer properties concurrently and leave enough free memory for the model and proof search. The tool reports a resource-limited status when a configured budget is reached.
+
+**English.** The installed tool occupies about 9.87 MiB on Windows and 3.43 MiB after extracting the Linux archive. Keep additional disk space for work products. The downloads are 2.92 MiB for Windows and 1.31 MiB for Linux. The small-run memory readings above are examples, not a universal RAM minimum or ceiling.
 
 ## 3. Cài đặt và build
 
@@ -297,6 +348,10 @@ Gói phát hành tích hợp bộ giải Boolean satisfiability (SAT). Tùy ch�
 1. Tải [install.py](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/install.py) và [INSTALL_SHA256SUMS](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/INSTALL_SHA256SUMS) từ [R17 Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview).
 2. Tải [ZIP Windows x64](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/q3aformal-windows-x64-development-preview-r16.zip) hoặc [gói Ubuntu 24.04 x86-64](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/q3aformal-linux-x64.tar.gz) vào cùng thư mục với hai tệp trên. Tên ZIP Windows có hậu tố `r16` vì R17 Preview sử dụng đúng gói Windows R16 đã nghiệm thu.
 3. Mở terminal tại thư mục tải về và chạy lệnh phù hợp. Trình cài đặt nhận diện hệ điều hành và kiến trúc, kiểm tra mã băm SHA‑256 rồi giải nén.
+
+Trên macOS, tải artifact phù hợp với Apple silicon (arm64) hoặc Intel (x86-64) từ [workflow macOS](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46013581165#artifacts) rồi làm theo [hướng dẫn cài đặt macOS](docs/macos.md). GUI native hiện chỉ có trên Windows.
+
+**English.** On macOS, download the matching Apple silicon (arm64) or Intel (x86-64) artifact from the [macOS workflow](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46013581165#artifacts) and follow the [macOS installation guide](docs/macos.md). The native GUI is Windows-only.
 
 **Windows PowerShell**
 

@@ -29,7 +29,8 @@ public:
     EncodedBit logical_binary(Binary operation, const EncodedWord& left, const EncodedWord& right);
     EncodedWord bitwise(Binary operation, const EncodedWord& left, const EncodedWord& right);
     EncodedWord indexed_read(const EncodedWord& value, const EncodedWord& index, bool signed_index,
-                             std::int64_t left, std::int64_t right, unsigned width, bool upward);
+                             std::int64_t left, std::int64_t right, unsigned width, bool upward,
+                             unsigned element_width = 1);
     EncodedWord shift(const EncodedWord& value, const EncodedWord& distance, Shift direction);
     EncodedWord add_subtract(const EncodedWord& left, const EncodedWord& right, bool subtract);
     EncodedWord multiply(const EncodedWord& left, const EncodedWord& right);

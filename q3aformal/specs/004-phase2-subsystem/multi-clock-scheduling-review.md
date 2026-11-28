@@ -105,6 +105,28 @@ Unbounded safety and unreachability use the same source profile and the Property
 & $exe dev-verify-event-proof project.q3a --property p_safe --evidence-dir event-proof
 ```
 
+## Asynchronous reset in the event model
+
+Development event commands accept one positive clock edge and one assertion edge on a separate one-bit reset input per procedural block. Use `posedge` with an active-high outer reset guard, or `negedge` with a matching active-low guard.
+
+A global transition records the previous reset input level and compares it with the current level. The process runs on either the clock edge or the reset assertion edge. When both occur in one step, the process commits once and its reset branch has priority. A deassertion without a clock edge holds the RTL state. At frame zero the previous reset level and the RTL state are unconstrained. Properties continue to sample at their clock edges, with the same pre-state convention as other event-mask properties.
+
+The witness schedule records each affected register and its reset polarity. The indexed trace contains the reset input and its previous level so replay can check reset-only transitions. This profile models digital events across module instances. Each clock must connect directly to a one-bit input at every instance boundary. A reset signal can pass through direct one-bit wire aliases when it resolves to a top-level input. Standalone properties, `bind`, and generate blocks remain outside this profile. [Source-to-proof CLI test](../../prototype/tests/test_linux_cli.py)
+
+## Unpacked memory in the event model
+
+The event model packs a single-dimensional array into a bounded state word. It applies each nonblocking element write on the owning process event and reads the pre-state even when a read and a write occur in the same global step. It supports ascending or descending nonnegative constant index bounds, one writer process, and a maximum of 64 cells and 4096 bits per array.
+
+An out-of-range write holds the memory. An out-of-range read uses an unconstrained input at its source site in the two-state model. Memory elements can drive child input ports. The witness records the packed array and the generated inputs used for out-of-range values.
+
+## Synthesis projection of nonblocking assignment delays
+
+To check synthesizable behavior in legacy RTL with assignment delay annotations, set `option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT` in a version 2 manifest. The development event commands accept a nonnegative integral constant after `#` in an edge-triggered nonblocking assignment. They use the corresponding undelayed logical transition. Physical time and simulator scheduling are outside the proof model.
+
+The synthesis profile also accepts explicit combinational sensitivity lists. The lowerer checks that the list covers every read bit referenced by the final combinational equations, including constant packed slices and unpacked memory elements. Sized `casex` patterns use X, Z, and ? as wildcards over a two-state selector and preserve source order for overlapping arms.
+
+The selected profile is part of the elaborated model hash, proof configuration and witness schedule. Use the same profile to reopen the proof or trace.
+
 ## Native Windows event trace viewer
 
 Open a bounded or unbounded witness with the same project manifest and property that produced it.
@@ -138,3 +160,6 @@ The viewer replays the indexed trace and checks the schedule against the elabora
 | SVA | SystemVerilog Assertions. |
 | T-IR | Transition Intermediate Representation. |
 
+## Level-derived synthesis schedule
+
+When source expressions observe clock levels, the synthesis profile derives each positive edge from its current input level and one global-step history bit. A clocked process may read its own pin in the active region. Source concurrent assertions and their sampled history instead use the previous clock levels and reevaluate clock-dependent combinational cones with those levels. The scheduler keeps the common register pre-state and records both pin-level bindings and derived edge samples in witness evidence. The abstract event profile continues to reject clock-as-data.

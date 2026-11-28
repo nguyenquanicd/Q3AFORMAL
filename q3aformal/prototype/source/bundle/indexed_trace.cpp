@@ -13,7 +13,11 @@ namespace {
 
 constexpr std::array<char, 8> kMagic{'Q', '3', 'A', 'T', 'R', 'C', '1', '\n'};
 constexpr std::uint64_t kBlockFrames = 256;
-constexpr std::uint64_t kRecordBytes = 12;
+constexpr std::array<char, 8> kWideMagic{'Q', '3', 'A', 'T', 'R', 'C', '2', '\n'};
+using lowering::PackedValue;
+
+std::size_t limb_count(std::uint64_t width) { return (width + 63) / 64; }
+std::size_t record_bytes(std::uint64_t width) { return 4 + 8 * limb_count(width); }
 constexpr std::uint64_t kMaximumFrames = 10001;
 constexpr std::uint64_t kMaximumSignals = 100000;
 constexpr std::size_t kMaximumName = 4096;
@@ -69,10 +73,6 @@ std::string read_name(std::istream& input, std::size_t& dictionary_bytes) {
     return name;
 }
 
-bool fits(std::uint64_t value, std::uint64_t width) {
-    return width == 64 || (value >> width) == 0;
-}
-
 class IndexedReader {
 public:
     explicit IndexedReader(std::istream& input) : input_(input) {
@@ -82,7 +82,10 @@ public:
         const auto size = static_cast<std::uint64_t>(end);
         seek(0);
         std::array<char, kMagic.size()> magic{};
-        if (!input_.read(magic.data(), magic.size()) || magic != kMagic) invalid("unsupported format");
+        if (!input_.read(magic.data(), magic.size()) || (magic != kMagic && magic != kWideMagic)) {
+            invalid("unsupported format");
+        }
+        const auto maximum_width = magic == kMagic ? 64 : PackedValue::max_width;
         frame_count = read_number(input_);
         candidate = read_number(input_);
         const auto signal_count = read_number(input_, 4);
@@ -94,9 +97,11 @@ public:
         for (std::uint64_t i = 0; i < signal_count; ++i) {
             auto name = read_name(input_, dictionary_bytes);
             const auto width = read_number(input_, 4);
-            if (width == 0 || width > 64 || (!signals.empty() && signals.back().name >= name)) {
+            if (width == 0 || width > maximum_width || (!signals.empty() && signals.back().name >= name)) {
                 invalid("invalid width or unordered signal dictionary");
             }
+            word_offsets.push_back(words_per_frame);
+            words_per_frame += limb_count(width);
             signals.push_back({std::move(name), width});
         }
         const auto dictionary_end = input_.tellg();
@@ -110,7 +115,7 @@ public:
         seek(index_start);
         for (std::uint64_t i = 0; i <= block_count; ++i) {
             const auto offset = read_number(input_);
-            const auto minimum_block = series_index_bytes() + signal_count * kRecordBytes;
+            const auto minimum_block = series_index_bytes() + signal_count * 4 + words_per_frame * 8;
             if (offset > index_start ||
                 (i == 0 && offset != static_cast<std::uint64_t>(dictionary_end)) ||
                 (i != 0 && (offset < blocks_.back() || offset - blocks_.back() < minimum_block))) {
@@ -124,13 +129,13 @@ public:
     void write_changes(std::ostream& output, std::size_t signal_id,
                        std::uint64_t first, std::uint64_t last) {
         bool first_change = true;
-        std::uint64_t last_value = 0;
+        PackedValue last_value;
         for (auto block = first / kBlockFrames; block <= last / kBlockFrames; ++block) {
             const auto base_frame = block * kBlockFrames;
-            std::uint64_t value = 0;
+            PackedValue value;
             const auto window_first = std::max(first, base_frame);
             bool emitted_start = false;
-            read_series(block, signal_id, [&](std::uint64_t frame, std::uint64_t next) {
+            read_series(block, signal_id, [&](std::uint64_t frame, const PackedValue& next) {
                 const auto absolute = base_frame + frame;
                 if (absolute > window_first && !emitted_start) {
                     emit(output, window_first, value, first_change, last_value);
@@ -167,15 +172,20 @@ public:
         const auto block_frames = samples_in(block);
         for (std::size_t id = 0; id < signals.size(); ++id) {
             const auto length = validate_series(block, id, offsets[id], offsets[id + 1]);
-            const auto base = values.begin() + id * block_frames;
             std::uint64_t previous_frame = 0;
-            std::uint64_t previous_value = 0;
-            read_records(block, id, length, [&](std::uint64_t frame, std::uint64_t value) {
-                std::fill(base + previous_frame, base + frame, previous_value);
+            PackedValue previous_value;
+            const auto fill = [&](std::uint64_t until) {
+                for (std::size_t word = 0; word < limb_count(signals[id].width); ++word) {
+                    const auto base = values.begin() + (word_offsets[id] + word) * block_frames;
+                    std::fill(base + previous_frame, base + until, previous_value.limb(word));
+                }
+            };
+            read_records(block, id, length, [&](std::uint64_t frame, const PackedValue& value) {
+                fill(frame);
                 previous_frame = frame;
                 previous_value = value;
             });
-            std::fill(base + previous_frame, base + block_frames, previous_value);
+            fill(block_frames);
         }
     }
 
@@ -187,14 +197,16 @@ public:
     std::uint64_t candidate = 0;
     std::string property;
     std::vector<Signal> signals;
+    std::vector<std::size_t> word_offsets;
+    std::size_t words_per_frame = 0;
 
 private:
     std::uint64_t validate_series(std::uint64_t block, std::size_t id,
                                   std::uint64_t begin, std::uint64_t end) const {
         const auto limit = blocks_[block + 1] - blocks_[block] - series_index_bytes();
         const auto length = end >= begin ? end - begin : 0;
-        if (end > limit || length == 0 || length % kRecordBytes != 0 ||
-            length / kRecordBytes > samples_in(block) ||
+        if (end > limit || length == 0 || length % record_bytes(signals[id].width) != 0 ||
+            length / record_bytes(signals[id].width) > samples_in(block) ||
             (id == 0 && begin != 0) || (id + 1 == signals.size() && end != limit)) {
             invalid("invalid signal record offsets");
         }
@@ -204,11 +216,12 @@ private:
     template <typename Visit>
     void read_records(std::uint64_t block, std::size_t id, std::uint64_t length, Visit visit) {
         std::uint64_t previous_frame = 0;
-        for (std::uint64_t record = 0; record < length / kRecordBytes; ++record) {
+        for (std::uint64_t record = 0; record < length / record_bytes(signals[id].width); ++record) {
             const auto frame = read_number(input_, 4);
-            const auto value = read_number(input_);
+            const auto value = PackedValue::from_limbs(signals[id].width,
+                [&](std::size_t) { return read_number(input_); });
             if (frame >= samples_in(block) || (record == 0 && frame != 0) ||
-                (record != 0 && frame <= previous_frame) || !fits(value, signals[id].width)) {
+                (record != 0 && frame <= previous_frame)) {
                 invalid("invalid signal change record");
             }
             previous_frame = frame;
@@ -216,11 +229,11 @@ private:
         }
     }
 
-    static void emit(std::ostream& output, std::uint64_t frame, std::uint64_t value,
-                     bool& first_change, std::uint64_t& last_value) {
+    static void emit(std::ostream& output, std::uint64_t frame, const PackedValue& value,
+                     bool& first_change, PackedValue& last_value) {
         if (!first_change && value == last_value) return;
         if (!first_change) output << ',';
-        output << '[' << frame << ",\"0x" << std::hex << value << std::dec << "\"]";
+        output << '[' << frame << ",\"0x" << value.hex() << "\"]";
         first_change = false;
         last_value = value;
     }
@@ -247,7 +260,7 @@ void write_indexed_trace(std::ostream& output, const lowering::TIRModule& model,
     std::vector<Signal> signals;
     std::size_t dictionary_bytes = property.size();
     for (const auto& signal : model.signals) {
-        if (!valid_name(signal.name) || signal.width == 0 || signal.width > 64 ||
+        if (!valid_name(signal.name) || signal.width == 0 || signal.width > PackedValue::max_width ||
             signal.name.size() > kMaximumDictionaryBytes - dictionary_bytes) {
             invalid("unsupported witness signal identity or width");
         }
@@ -258,7 +271,11 @@ void write_indexed_trace(std::ostream& output, const lowering::TIRModule& model,
     for (std::size_t i = 1; i < signals.size(); ++i) {
         if (signals[i - 1].name == signals[i].name) invalid("duplicate witness signal");
     }
-    output.write(kMagic.data(), kMagic.size());
+    const auto wide = std::any_of(signals.begin(), signals.end(), [](const auto& signal) {
+        return signal.width > 64;
+    });
+    const auto& magic = wide ? kWideMagic : kMagic;
+    output.write(magic.data(), magic.size());
     write_number(output, frames.size());
     write_number(output, candidate);
     write_number(output, signals.size(), 4);
@@ -278,14 +295,16 @@ void write_indexed_trace(std::ostream& output, const lowering::TIRModule& model,
         const auto end = std::min<std::size_t>(frames.size(), start + kBlockFrames);
         for (const auto& signal : signals) {
             offsets.push_back(bytes);
-            std::uint64_t previous = 0;
+            PackedValue previous;
             for (auto frame = start; frame < end; ++frame) {
                 const auto value = frames[frame].at(signal.name);
-                if (!fits(value, signal.width)) invalid("witness value exceeds signal width");
+                if (!value.fits(signal.width)) invalid("witness value exceeds signal width");
                 if (frame == start || value != previous) {
                     write_number(output, frame - start, 4);
-                    write_number(output, value);
-                    bytes += kRecordBytes;
+                    for (std::size_t word = 0; word < limb_count(signal.width); ++word) {
+                        write_number(output, value.limb(word));
+                    }
+                    bytes += record_bytes(signal.width);
                 }
                 previous = value;
             }
@@ -343,10 +362,11 @@ std::optional<std::uint64_t> find_indexed_transition(std::istream& input, const 
     const auto id = static_cast<std::size_t>(found - reader.signals.begin());
     auto block = cursor / kBlockFrames;
     if (forward) {
-        std::optional<std::uint64_t> value, next;
+        std::optional<PackedValue> value;
+        std::optional<std::uint64_t> next;
         const auto last_block = (reader.frame_count - 1) / kBlockFrames;
         for (; block <= last_block && !next; ++block) {
-            reader.read_series(block, id, [&](std::uint64_t frame, std::uint64_t sample) {
+            reader.read_series(block, id, [&](std::uint64_t frame, const PackedValue& sample) {
                 const auto absolute = block * kBlockFrames + frame;
                 if (!next && value && *value != sample && absolute > cursor) next = absolute;
                 value = sample;
@@ -357,16 +377,16 @@ std::optional<std::uint64_t> find_indexed_transition(std::istream& input, const 
 
     for (;;) {
         const auto base = block * kBlockFrames;
-        std::uint64_t first_value{};
+        PackedValue first_value;
         std::optional<std::uint64_t> previous;
-        reader.read_series(block, id, [&](std::uint64_t frame, std::uint64_t sample) {
+        reader.read_series(block, id, [&](std::uint64_t frame, const PackedValue& sample) {
             if (frame == 0) first_value = sample;
             else if (base + frame < cursor) previous = base + frame;
         });
         if (previous || block == 0) return previous;
         if (base < cursor) {
-            std::uint64_t last_previous{};
-            reader.read_series(block - 1, id, [&](std::uint64_t, std::uint64_t sample) {
+            PackedValue last_previous;
+            reader.read_series(block - 1, id, [&](std::uint64_t, const PackedValue& sample) {
                 last_previous = sample;
             });
             if (last_previous != first_value) return base;
@@ -402,7 +422,7 @@ void visit_indexed_witness(
     };
     std::array<Block, 2> blocks;
     std::array<Sample, 2> samples;
-    check_memory(signal_count * 256);
+    check_memory(signal_count * 256 + reader.words_per_frame * 16);
     for (auto& sample : samples) {
         for (const auto& signal : reader.signals) sample.values.emplace(signal.name, 0);
     }
@@ -413,17 +433,23 @@ void visit_indexed_witness(
         const auto block_id = frame / kBlockFrames;
         auto& block = blocks[block_id % blocks.size()];
         if (block.id != block_id) {
-            const auto count = signal_count * reader.samples_in(block_id);
+            const auto count = reader.words_per_frame * reader.samples_in(block_id);
             const auto additional = count > block.values.capacity() ? count : 0;
             check_memory((additional + signal_count + 1) * sizeof(std::uint64_t));
             block.values.resize(static_cast<std::size_t>(count));
             reader.read_block(block_id, block.values);
             block.id = block_id;
         }
-        const auto block_frames = block.values.size() / signal_count;
+        const auto block_frames = reader.samples_in(block_id);
         const auto offset = frame % kBlockFrames;
         std::size_t id = 0;
-        for (auto& entry : sample.values) entry.second = block.values[id++ * block_frames + offset];
+        for (auto& entry : sample.values) {
+            const auto first_word = reader.word_offsets.at(id);
+            entry.second = PackedValue::from_limbs(reader.signals.at(id).width, [&](std::size_t word) {
+                return block.values[(first_word + word) * block_frames + offset];
+            });
+            ++id;
+        }
         sample.index = frame;
         return sample.values;
     });

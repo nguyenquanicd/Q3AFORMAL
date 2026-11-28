@@ -118,11 +118,31 @@ void boundaries() {
     check(equal(Word::parse("x1"), Word::parse("x0")) == Logic::Zero, "definite mismatch controls equality");
     rejects([] { Word::parse(""); });
     rejects([] { Word::parse("00?"); });
-    rejects([&] { z.resized(65, false); });
+    rejects([&] { z.resized(Word::max_width + 1, false); });
     rejects([&] { wide.slice(64, 1); });
-    rejects([&] { concatenate(wide, z); });
+    rejects([&] { concatenate(wide.resized(Word::max_width, true), z); });
     rejects([&] { bit_and(wide, z); });
-    std::cout << "boundary_and_rejection_checks=14\n";
+    constexpr unsigned width = 129;
+    const Word zero(width, 0, 0), one(width, 0, 1), two(width, 0, 2);
+    const auto highest = Word::parse("1" + std::string(width - 1, '0'));
+    const auto marked = Word::parse("xz" + std::string(width - 2, '0'));
+    check(marked.slice(width - 2, 2).bits() == "xz", "wide high rails slice");
+    check(z.resized(width, true).bits() == std::string(width, 'z'), "wide Z sign extension");
+    check(concatenate(z, wide).bits() == std::string(65, 'z'), "concatenation across the word boundary");
+    check(shift(marked, highest, Shift::Left).bits() == zero.bits(), "wide overshift");
+    check(shift(marked, highest, Shift::ArithmeticRight).bits() == std::string(width, 'x'),
+          "wide arithmetic overshift with an X sign");
+    check(case_match(add_subtract(highest, one, true), Word::parse("0" + std::string(width - 1, '1'))),
+          "borrow across word boundary");
+    check(case_match(multiply(Word::parse("01" + std::string(width - 2, '0')), two), highest),
+          "wide multiplication");
+    check(case_match(divide(add_subtract(highest, Word(width, 0, 8), false), two, false, false),
+          Word::parse("01" + std::string(width - 5, '0') + "100")), "wide unsigned quotient");
+    check(case_match(divide(add_subtract(highest, one, false), two, true, true),
+          Word::parse(std::string(width, '1'))), "wide signed remainder");
+    check(!packed_index(highest, false) && packed_index(Word::parse(std::string(width, '1')), true) == -1,
+          "wide index host representability");
+    std::cout << "4-state width, arithmetic and rejection boundaries passed\n";
 }
 
 } // namespace

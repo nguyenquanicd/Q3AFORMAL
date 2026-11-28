@@ -528,18 +528,16 @@ lowering::TIRModule parse_tir_model(const std::string& content) {
     return module;
 }
 
-std::uint64_t parse_trace_value(const std::string& text) {
+lowering::PackedValue parse_trace_value(const std::string& text) {
     if (text.size() < 3 || text[0] != '0' ||
         (text[1] != 'x' && text[1] != 'X')) {
         throw std::runtime_error("bundle BMC trace contains a non-hex signal value");
     }
-    std::uint64_t value = 0;
-    const auto parsed = std::from_chars(text.data() + 2,
-        text.data() + text.size(), value, 16);
-    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) {
-        throw std::runtime_error("bundle BMC trace contains an invalid signal value");
+    const auto digits = std::string_view(text).substr(2);
+    if (digits.size() > lowering::PackedValue::max_width / 4) {
+        throw std::runtime_error("bundle BMC trace value exceeds the packed width limit");
     }
-    return value;
+    return lowering::PackedValue::parse_unsigned(digits.size() * 4, digits, 16);
 }
 
 struct ParsedBmcTrace {
@@ -790,7 +788,9 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
         q3a::ProjectInput source_project;
         source_project.profile_id = manifest.at("profile").at("id").string();
         const auto syntax_profile = frontend::project_syntax_profile(source_project.profile_id);
-        if (!syntax_profile) throw std::runtime_error("unsupported source bundle profile");
+        if (!syntax_profile || *syntax_profile == frontend::SyntaxProfile::EventMaskSynthesisDevelopment) {
+            throw std::runtime_error("unsupported source bundle profile");
+        }
         source_project.top_module = project.at("top_module").string();
         source_project.manifest_version = project.at("manifest_schema").string() == "Q3AFORMAL_PROJECT_2" ? 2 : 1;
         if ((header_field != project.object().end() || include_field != project.object().end()) &&
@@ -859,9 +859,10 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
             throw std::runtime_error("bundle resolved RTL source-set identity does not match");
         }
         std::vector<frontend::SyntaxUnit> units;
+        frontend::PackageTypeContext package_types;
         if (!source_project.preprocessed_units.empty()) {
             for (auto& tokens : source_project.preprocessed_units) {
-                units.push_back(frontend::parse_source(std::move(tokens), source_project.manifest_version == 2, *syntax_profile));
+                units.push_back(frontend::parse_source(std::move(tokens), source_project.manifest_version == 2, *syntax_profile, &package_types));
             }
         } else {
             frontend::Preprocessor preprocessor(source_project.macros);
@@ -869,7 +870,7 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
                 const std::string text(source.contents.begin(), source.contents.end());
                 auto tokens = source_project.manifest_version == 2 ? preprocessor.tokenize_unit(text, source.relative_path)
                     : frontend::tokenize(text, source.relative_path);
-                units.push_back(frontend::parse_source(std::move(tokens), source_project.manifest_version == 2, *syntax_profile));
+                units.push_back(frontend::parse_source(std::move(tokens), source_project.manifest_version == 2, *syntax_profile, &package_types));
             }
         }
         const auto elaborated = elaboration::elaborate_top(

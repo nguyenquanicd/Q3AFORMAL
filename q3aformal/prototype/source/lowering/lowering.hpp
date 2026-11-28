@@ -18,10 +18,19 @@ struct TypedExpression {
     bool is_signed = false;
     frontend::SourceLocation location;
     std::vector<TypedExpression> operands;
+    std::optional<std::string> enum_type = std::nullopt;
 };
 
 // Stable recursive key used to compare typed expression structures in T-IR.
 std::string expression_semantic_key(const TypedExpression& expression);
+
+struct UnpackedMemoryShape {
+    std::uint64_t first;
+    std::uint64_t last;
+    std::uint64_t element_width;
+    bool element_signed;
+    bool descending = false;
+};
 
 struct TIRSignal {
     std::string name;
@@ -31,6 +40,12 @@ struct TIRSignal {
     frontend::SourceLocation location;
     std::optional<std::int64_t> packed_left_index;
     std::optional<std::int64_t> packed_right_index;
+    // Source-only member metadata. Expressions are serialized as normalized slices.
+    elaboration::PackedMembers packed_members = {};
+    std::optional<UnpackedMemoryShape> unpacked_memory = std::nullopt;
+    std::vector<frontend::PackedDimension> packed_dimensions{};
+    bool unpacked_array = false;
+    std::optional<std::string> enum_type = std::nullopt;
 
     TIRSignal() = default;
     TIRSignal(std::string signal_name,
@@ -39,11 +54,17 @@ struct TIRSignal {
               std::string signal_role,
               frontend::SourceLocation signal_location,
               std::optional<std::int64_t> packed_left = std::nullopt,
-              std::optional<std::int64_t> packed_right = std::nullopt)
+              std::optional<std::int64_t> packed_right = std::nullopt,
+              elaboration::PackedMembers members = {},
+              std::vector<frontend::PackedDimension> dimensions = {},
+              bool unpacked = false,
+              std::optional<std::string> enum_id = std::nullopt)
         : name(std::move(signal_name)), width(signal_width),
           is_signed(signal_is_signed), role(std::move(signal_role)),
           location(std::move(signal_location)),
-          packed_left_index(packed_left), packed_right_index(packed_right) {}
+          packed_left_index(packed_left), packed_right_index(packed_right),
+          packed_members(std::move(members)), packed_dimensions(std::move(dimensions)), unpacked_array(unpacked),
+          enum_type(std::move(enum_id)) {}
 };
 
 struct TIRConstant {
@@ -54,6 +75,12 @@ struct TIRConstant {
     bool is_signed = false;
     frontend::SourceLocation location;
     std::optional<frontend::PackedBounds> packed_bounds = std::nullopt;
+    std::optional<PackedValue> wide_value = std::nullopt;
+    std::shared_ptr<const elaboration::PackedMembers> packed_members = {};
+    std::vector<frontend::PackedDimension> packed_dimensions{};
+    bool unpacked_array = false;
+    std::optional<std::string> enum_type = std::nullopt;
+    elaboration::ConstantArrayElements array_elements{};
 };
 
 struct TIREquation {
@@ -131,6 +158,7 @@ struct TIRProperty {
     TIRSequence antecedent;
     std::optional<TIRSequence> consequent;
     frontend::SourceLocation location;
+    std::optional<TypedExpression> disable_iff = std::nullopt;
 };
 
 inline bool is_eventual_response(const TIRProperty& property) {
@@ -169,7 +197,20 @@ struct TIRModule {
     std::vector<TIRProperty> properties;
     std::vector<TIREquation> combinational_equations;
     std::vector<TIREquation> next_state_equations;
+    std::string cnf_encoding;
+    std::map<std::string, bool> four_state_async_resets;
 };
+
+inline std::string four_state_reset_marker(const std::string& reset) {
+    return "__q3a_async_reset_between_" + reset;
+}
+
+inline bool four_state_binary_input(const TIRModule& model, const std::string& name) {
+    for (const auto& [reset, active_high] : model.four_state_async_resets) {
+        if (name == reset || name == four_state_reset_marker(reset)) return true;
+    }
+    return false;
+}
 
 class LoweringError : public std::runtime_error {
 public:

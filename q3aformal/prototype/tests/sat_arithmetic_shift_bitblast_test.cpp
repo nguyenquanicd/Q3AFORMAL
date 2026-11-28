@@ -38,9 +38,10 @@ void check_vector_relation(
     const TypedExpression& expression,
     const std::vector<std::string>& signal_names,
     const std::vector<std::uint64_t>& signal_widths,
-    const std::function<std::uint64_t(const std::vector<std::uint64_t>&)>& oracle) {
+    const std::function<std::uint64_t(const std::vector<std::uint64_t>&)>& oracle,
+    bool runtime_logical_shifts = false) {
     Solver solver;
-    q3a::sat::TirBitBlaster bit_blaster(solver);
+    q3a::sat::TirBitBlaster bit_blaster(solver, false, runtime_logical_shifts);
     const auto output = bit_blaster.encode_bits(expression);
     std::vector<std::vector<Literal>> inputs;
     for (const auto& name : signal_names) {
@@ -258,6 +259,33 @@ void check_shift_width_boundaries() {
     }
 }
 
+void check_variable_shifts() {
+    const SourceLocation location{"variable_shift.sv", 1, 1, 0};
+    const auto count = signal("count", 4, true);
+    for (const auto width : {1U, 3U, 4U}) {
+        for (const bool is_signed : {false, true}) {
+            const auto word = signal("word", width, is_signed);
+            for (const std::string op : {"<<", ">>", ">>>"}) {
+                const TypedExpression expression{"binary", op, width, is_signed, location, {word, count}};
+                check_vector_relation(expression, {"word", "count"}, {width, 4},
+                    [=](const std::vector<std::uint64_t>& inputs) {
+                        std::uint64_t expected = 0;
+                        for (unsigned bit = 0; bit < width; ++bit) {
+                            const auto source = op == "<<"
+                                ? static_cast<int>(bit) - static_cast<int>(inputs[1])
+                                : static_cast<int>(bit + inputs[1]);
+                            const auto value = source >= 0 && source < static_cast<int>(width)
+                                ? ((inputs[0] >> source) & 1U)
+                                : (op == ">>>" && is_signed ? ((inputs[0] >> (width - 1)) & 1U) : 0U);
+                            expected |= value << bit;
+                        }
+                        return expected;
+                    }, true);
+            }
+        }
+    }
+}
+
 void check_static_selects() {
     const SourceLocation location{"arithmetic_shift_vectors.sv", 6, 1, 90};
     const auto source = signal("source", 8);
@@ -306,6 +334,54 @@ void check_conditional_branch_extension() {
     }
 }
 
+void check_wide_bit_patterns() {
+    const SourceLocation location{"wide_vectors.sv", 1, 1, 0};
+    const auto verify = [&](const TypedExpression& expression,
+                            const std::function<bool(std::size_t)>& expected,
+                            const std::optional<std::uint64_t>& input_pattern = std::nullopt) {
+        Solver solver;
+        q3a::sat::TirBitBlaster blaster(solver);
+        const auto output = blaster.encode_bits(expression);
+        if (output.size() != expression.width) throw std::runtime_error("wide result width mismatch");
+        std::vector<Literal> assumptions;
+        if (input_pattern) {
+            const auto& bits = blaster.signal_variables().at("wide_input");
+            for (std::size_t bit = 0; bit < bits.size(); ++bit) {
+                const bool one = bit < 64 && ((*input_pattern >> bit) & 1U) != 0;
+                assumptions.push_back(one ? bits[bit] : -bits[bit]);
+            }
+        }
+        auto complete = assumptions;
+        for (std::size_t bit = 0; bit < output.size(); ++bit) {
+            complete.push_back(expected(bit) ? output[bit] : -output[bit]);
+        }
+        if (solver.solve({}, complete).status != Status::Satisfiable) {
+            throw std::runtime_error("expected wide bit pattern was not SAT");
+        }
+        for (std::size_t bit = 0; bit < output.size(); ++bit) {
+            auto opposite = assumptions;
+            opposite.push_back(expected(bit) ? -output[bit] : output[bit]);
+            if (solver.solve({}, opposite).status != Status::Unsatisfiable) {
+                throw std::runtime_error("incorrect wide bit remained SAT at " + std::to_string(bit));
+            }
+        }
+    };
+    for (const std::uint64_t width : {63, 64, 65, 128}) {
+        verify({"literal", "'1", width, false, location, {}}, [](auto) { return true; });
+    }
+    verify({"literal", "65'd18446744073709551616", 65, false, location, {}},
+        [](auto bit) { return bit == 64; });
+    verify({"literal", "128'h8000_0000_0000_0001_8000_0000_0000_0001", 128, false, location, {}},
+        [](auto bit) { return bit == 0 || bit == 63 || bit == 64 || bit == 127; });
+    verify({"assignment_resize", "assignment", 128, true, location,
+               {{"literal", "65'sh1_0000_0000_0000_0000", 65, true, location, {}}}},
+        [](auto bit) { return bit >= 64; });
+    verify({"binary", "+", 65, false, location, {
+               {"signal", "wide_input", 65, false, location, {}},
+               {"literal", "65'd1", 65, false, location, {}}}},
+        [](auto bit) { return bit == 64; }, ~std::uint64_t{0});
+}
+
 void check_rejected_dynamic_and_negative_shifts() {
     const SourceLocation location{"arithmetic_shift_vectors.sv", 5, 1, 75};
     const auto lhs = signal("lhs", 4);
@@ -334,11 +410,13 @@ int main() {
         check_unary_minus();
         check_constant_shifts();
         check_arithmetic_right_shifts();
+        check_variable_shifts();
         check_shift_width_boundaries();
         check_static_selects();
         check_conditional_branch_extension();
         check_rejected_dynamic_and_negative_shifts();
-        std::cout << "PASS: exhaustive arithmetic, constant-shift, and normalized-select bit-blasting matches independent vector oracles.\n";
+        check_wide_bit_patterns();
+        std::cout << "PASS: arithmetic, shifts, normalized selects, and cross-word bit-blasting match independent vector oracles.\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

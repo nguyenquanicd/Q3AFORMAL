@@ -34,7 +34,7 @@ q3a::debug::WaveViewport read_native_wave_viewport(const VerifiedDebugSession& s
         if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), before, title.data(), length) != length)
             throw std::runtime_error("cannot decode trace signal name");
         const auto width = signal.at("width").number();
-        if (width == 0 || width > 64) throw std::runtime_error("invalid trace signal width");
+        if (width == 0 || width > lowering::PackedValue::max_width) throw std::runtime_error("invalid trace signal width");
         q3a::debug::WaveSignal lane{std::move(title), static_cast<unsigned>(width), {}};
         for (const auto& entry : signal.at("changes").array()) {
             const auto& change = entry.array();
@@ -42,11 +42,8 @@ q3a::debug::WaveViewport read_native_wave_viewport(const VerifiedDebugSession& s
             const auto& encoded = change[1].string();
             if (encoded.size() < 3 || encoded.compare(0, 2, "0x") != 0)
                 throw std::runtime_error("invalid trace value");
-            std::uint64_t value{};
-            const auto end = encoded.data() + encoded.size();
-            const auto converted = std::from_chars(encoded.data() + 2, end, value, 16);
-            if (converted.ec != std::errc{} || converted.ptr != end)
-                throw std::runtime_error("invalid trace value");
+            const auto value = lowering::PackedValue::parse_unsigned(width,
+                std::string_view(encoded).substr(2), 16);
             lane.changes.push_back({change[0].number(), value});
         }
         const auto reset = session.view.resets.find(name);

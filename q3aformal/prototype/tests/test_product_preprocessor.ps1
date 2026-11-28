@@ -226,7 +226,8 @@ endmodule
         }
     }
     foreach ($case in @(
-        @{ First = "$($tick)timescale 1ns/1ps"; Code = 2; Status = 'UNSUPPORTED'; Message = 'timescale' },
+        @{ First = "$($tick)timescale 1ns/10ns"; Code = 2; Status = 'SETUP_ERROR'; Message = 'invalid timescale' },
+        @{ First = "$($tick)timescale 5ns/1ps"; Code = 2; Status = 'SETUP_ERROR'; Message = 'invalid timescale' },
         @{ First = "$($tick)define FUN(x,x) x"; Code = 2; Status = 'SETUP_ERROR'; Message = 'duplicate macro formal' },
         @{ First = "$($tick)include " + '"missing.svh"'; Code = 2; Status = 'SETUP_ERROR'; Message = 'include file not found' },
         @{ First = "$($tick)ifdef FLAG"; Code = 2; Status = 'SETUP_ERROR'; Message = 'unterminated conditional' },

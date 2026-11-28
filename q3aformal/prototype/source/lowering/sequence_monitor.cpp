@@ -9,6 +9,29 @@
 namespace q3a::lowering {
 namespace {
 constexpr std::size_t kMaxMonitorSignals = 8192;
+constexpr std::uint64_t kMaximumCompactCoverOffset = 1024;
+
+struct CoverWindow {
+    std::uint64_t minimum;
+    std::uint64_t maximum;
+};
+
+std::optional<CoverWindow> cover_window(const TIRProperty& property) {
+    const auto& sequence = property.antecedent;
+    if (property.kind != "cover" || property.consequent || sequence.terms.size() != 3 ||
+        sequence_paths(sequence).size() != 1) return std::nullopt;
+    const auto& first = sequence.terms[0];
+    const auto& gap = sequence.terms[1];
+    const auto& last = sequence.terms[2];
+    const auto scalar = [](const TIRSequenceTerm& term) {
+        return term.delay_from_previous == 0 && term.repeat_min == 1 && term.repeat_max == 1;
+    };
+    if (!scalar(first) || !scalar(last) || gap.repeat_min != 1 || gap.repeat_max <= 1 ||
+        gap.predicate.kind != "literal" || gap.predicate.value != "1'b1" ||
+        gap.delay_from_previous > kMaximumCompactCoverOffset ||
+        gap.repeat_max - 1 > kMaximumCompactCoverOffset - gap.delay_from_previous) return std::nullopt;
+    return CoverWindow{gap.delay_from_previous, gap.delay_from_previous + gap.repeat_max - 1};
+}
 
 std::optional<std::uint64_t> fixed_sequence_horizon(const lowering::TIRSequence& sequence) {
     const auto horizon = lowering::bounded_scalar_sequence_horizon(sequence);
@@ -74,6 +97,55 @@ public:
         }
     }
 
+    void lower_cover_window(CoverWindow window) {
+        const auto& location = property_.location;
+        auto trigger = binary("&&", guard(lowering::antecedent_history_guard(property_)),
+                              property_.antecedent.terms.front().predicate);
+        const auto immediate = trigger;
+        if (window.minimum > 1) trigger = delay(std::move(trigger), window.minimum - 1, true);
+
+        // For existential cover, the latest eligible trigger dominates every
+        // earlier one. Store its remaining number of eligible samples.
+        const auto lifetime = window.maximum - (window.minimum ? window.minimum - 1 : 0);
+        std::uint64_t width = 0;
+        for (auto value = lifetime; value; value >>= 1) ++width;
+        std::vector<std::string> names;
+        std::vector<TypedExpression> bits;
+        for (std::uint64_t bit = 0; bit < width; ++bit) {
+            names.push_back(new_signal("history_valid"));
+            bits.push_back(guard(names.back()));
+            model_.history_guards.push_back({property_.clock, 1, names.back(), {names.back()}});
+        }
+        const auto remaining = share({"concatenation", "{}", width, false, location, std::move(bits)});
+        const auto constant = [&](std::uint64_t value) {
+            return TypedExpression{"constant", std::to_string(value), width, false, location, {}};
+        };
+        const auto active = binary("!=", remaining, constant(0));
+        const auto sample = guard(std::string(sample_enable_));
+        const auto next = share({"conditional", "if", width, false, location,
+            {trigger, constant(lifetime), {"conditional", "if", width, false, location,
+                {active, {"binary", "-", width, false, location, {remaining, constant(1)}}, constant(0)}}}});
+        for (std::uint64_t position = 0; position < width; ++position) {
+            const auto& name = names[static_cast<std::size_t>(position)];
+            TIRSignal bit{name, 1, false, "history_valid", location};
+            TypedExpression value{"select", "bit", 1, false, location,
+                {next, {"constant", std::to_string(width - position - 1), 32, false, location, {}}}};
+            model_.next_state_equations.push_back(sampled_assignment(bit, sample, std::move(value), location));
+        }
+
+        if (boundary_pending_) {
+            // The last eligible sample remains pending until a clock event
+            // actually consumes it. Earlier opportunities remain pending
+            // regardless of the current event or the closing predicate.
+            TypedExpression no_sample{"unary", "!", 1, false, location, {sample}};
+            pending_terms_.push_back(binary("&&", sample, trigger));
+            pending_terms_.push_back(binary(">", remaining, constant(1)));
+            pending_terms_.push_back(binary("&&", std::move(no_sample), active));
+        }
+        auto start_available = window.minimum == 0 ? binary("||", immediate, active) : active;
+        replace_property(binary("&&", std::move(start_available), property_.antecedent.terms.back().predicate));
+    }
+
 private:
     void replace_property(TypedExpression match) {
         if (boundary_pending_ && !pending_terms_.empty()) {
@@ -123,7 +195,7 @@ private:
         return binary("||", std::move(inactive), std::move(match));
     }
 
-    std::string new_signal(const char* role) {
+    std::string new_signal(const char* role, std::uint64_t width = 1) {
         if (generated_++ >= kMaxMonitorSignals) {
             throw MemoryBudgetExceeded("PDR monitor signal limit reached");
         }
@@ -131,14 +203,15 @@ private:
         do {
             name = "__q3a_pdr_monitor_" + std::to_string(next_name_++);
         } while (!names_.insert(name).second);
-        model_.signals.emplace_back(name, 1, false, role, property_.location);
+        model_.signals.emplace_back(name, width, false, role, property_.location);
         return name;
     }
 
     TypedExpression share(TypedExpression value) {
-        const auto name = new_signal("internal");
-        model_.combinational_equations.push_back({name, 1, std::move(value), property_.location});
-        return guard(name);
+        const auto width = value.width;
+        const auto name = new_signal("internal", width);
+        model_.combinational_equations.push_back({name, width, std::move(value), property_.location});
+        return {"signal", name, width, false, property_.location, {}};
     }
 
     TypedExpression delay(TypedExpression value, std::uint64_t cycles, bool track = false) {
@@ -231,7 +304,8 @@ private:
 } // namespace
 
 std::uint64_t lower_sequence_monitor(TIRModule& model, TIRProperty& property,
-    std::size_t& generated_signals, std::uint64_t maximum_offset, std::string_view sample_enable, std::string* boundary_pending) {
+    std::size_t& generated_signals, std::uint64_t maximum_offset, std::string_view sample_enable,
+    std::string* boundary_pending, bool compact_cover_windows) {
     const auto antecedent = lowering::bounded_scalar_sequence_horizon(property.antecedent);
     const auto consequent = property.consequent
         ? lowering::bounded_scalar_sequence_horizon(*property.consequent) : std::optional<std::uint64_t>(0);
@@ -239,17 +313,21 @@ std::uint64_t lower_sequence_monitor(TIRModule& model, TIRProperty& property,
     const bool valid_implication = property.consequent
         ? property.implication == "overlapped" || property.implication == "nonoverlapped"
         : property.implication.empty() || property.implication == "sequence";
+    const auto window = compact_cover_windows ? cover_window(property) : std::nullopt;
+    const auto offset_limit = window ? std::max(maximum_offset, kMaximumCompactCoverOffset) : maximum_offset;
     if (!antecedent || !consequent || !valid_implication ||
-        *antecedent + *consequent + delta > maximum_offset ||
+        *antecedent + *consequent + delta > offset_limit ||
         (!property.split_history_guards && !property.history_guard_signal.empty())) {
         throw lowering::LoweringError(property.location,
             "PDR requires a finite sequence goal or assumption with a final sample offset of at most " +
-                std::to_string(maximum_offset) + ": " + property.name,
+                std::to_string(offset_limit) + ": " + property.name,
             frontend::InputDiagnosticKind::Unsupported);
     }
     SequenceMonitor monitor(model, property, generated_signals, sample_enable, boundary_pending);
     const bool cover_with_trigger = boundary_pending && property.kind == "cover" && property.consequent;
-    if (!cover_with_trigger && fixed_sequence_horizon(property.antecedent) &&
+    if (window) {
+        monitor.lower_cover_window(*window);
+    } else if (!cover_with_trigger && fixed_sequence_horizon(property.antecedent) &&
         (!property.consequent || fixed_sequence_horizon(*property.consequent))) {
         monitor.lower(*antecedent, *consequent);
     } else {

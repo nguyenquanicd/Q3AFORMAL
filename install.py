@@ -22,7 +22,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_ASSETS = SCRIPT_DIR if (SCRIPT_DIR / "INSTALL_SHA256SUMS").is_file() else SCRIPT_DIR / "q3aformal/dist"
 
 
-def select_archive(system, machine):
+def select_archive(system, machine, assets):
     machine = machine.lower()
     if system == "Darwin":
         if machine in {"arm64", "aarch64"}:
@@ -31,6 +31,8 @@ def select_archive(system, machine):
             return "q3aformal-macos-x64.tar.gz"
     if system not in ASSETS or machine not in {"amd64", "x86_64"}:
         raise ValueError(f"No qualified package is available for {system} {machine}")
+    if system == "Windows" and (assets / "q3aformal-windows-x64.zip").exists():
+        return "q3aformal-windows-x64.zip"
     return ASSETS[system]
 
 
@@ -127,7 +129,7 @@ def main():
     args = parser.parse_args()
     system = platform.system()
     try:
-        filename = select_archive(system, platform.machine())
+        filename = select_archive(system, platform.machine(), args.assets_dir)
         if system == "Windows":
             default = Path(os.getenv("LOCALAPPDATA") or Path.home() / "AppData/Local") / "Q3AFORMAL"
         else:

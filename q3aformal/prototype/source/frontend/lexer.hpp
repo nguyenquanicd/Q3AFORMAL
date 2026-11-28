@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -26,11 +28,23 @@ struct SourceLocation {
     std::size_t byte_offset = 0;
 };
 
+struct PackedCastType {
+    std::string width_constant;
+    std::optional<std::string> enum_type;
+    bool is_signed = false;
+};
+
+struct AssignmentPatternSyntax;
+
 struct Token {
     TokenKind kind = TokenKind::End;
     std::string text;
     SourceLocation location;
     std::size_t leading_space = 0;
+    std::shared_ptr<const PackedCastType> packed_cast = {};
+    std::shared_ptr<const AssignmentPatternSyntax> assignment_pattern = {};
+    // Number of tokens in a size cast's constant prefix, excluding the apostrophe.
+    std::size_t size_cast_prefix = 0;
 };
 
 class LexError : public std::runtime_error {

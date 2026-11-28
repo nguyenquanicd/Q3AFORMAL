@@ -32,6 +32,7 @@ struct Result {
     std::size_t full_signal_bits = 0;
     std::size_t initial_zero_rejections = 0;
     std::optional<std::size_t> feasible_prefix_bound = std::nullopt;
+    const char* limit_reason = nullptr;
 };
 
 // Violation of the derived assertion is exactly activation of the source
@@ -56,10 +57,16 @@ struct CheckedCertificate {
     std::string run_configuration_sha256;
 };
 
+struct CertificateLimit {
+    const char* reason = nullptr;
+    const char* obligation = nullptr;
+};
+
 // A certificate identity is returned only after all checks and publication succeed.
 std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, const std::string& property,
              const Invariant& invariant, const std::filesystem::path& directory,
-             const MemoryBudget& memory, std::string_view run_configuration = {});
+             const MemoryBudget& memory, std::string_view run_configuration = {},
+             CertificateLimit* limit = nullptr);
 
 struct CertificateGroupEntry {
     std::string property;

@@ -380,6 +380,12 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
             }
             if (key == "profile" && frontend::project_syntax_profile(value)) {
                 project.profile_id = value;
+            } else if (key == "undriven_packed" && value == "unconstrained") {
+                project.allow_undriven_packed = true;
+            } else if (key == "event_cnf" && (value == "compact-v1" || value == "compact-v2" ||
+                       value == "compact-v3" || value == "compact-v4" || value == "compact-v5" ||
+                       value == "compact-v6")) {
+                project.event_cnf_encoding = value;
             } else if (key == "engine" && (value == "bmc" || value == "induction" || value == "pdr")) {
                 project.default_engine = value;
             } else if (key == "property" && std::all_of(value.begin(), value.end(), [](unsigned char ch) {
@@ -498,6 +504,14 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
     if (project.sources.empty()) {
         throw std::runtime_error(canonical_manifest.filename().u8string() +
                                  ": project must list at least one source");
+    }
+    if (project.allow_undriven_packed && project.profile_id != frontend::kEventMaskSynthesisProfile) {
+        throw std::runtime_error(canonical_manifest.filename().u8string() +
+            ": option undriven_packed unconstrained requires the event-mask synthesis profile");
+    }
+    if (!project.event_cnf_encoding.empty() && project.profile_id != frontend::kEventMaskSynthesisProfile) {
+        throw std::runtime_error(canonical_manifest.filename().u8string() +
+            ": option event_cnf " + project.event_cnf_encoding + " requires the event-mask synthesis profile");
     }
 
     preprocess_project_includes(project, [&](const std::string& path)

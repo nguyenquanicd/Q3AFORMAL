@@ -11,6 +11,6 @@ namespace q3a::lowering {
 // progress and property decisions independently of global steps.
 std::uint64_t lower_sequence_monitor(TIRModule& model, TIRProperty& property,
     std::size_t& generated_signals, std::uint64_t maximum_offset, std::string_view sample_enable = {},
-    std::string* boundary_pending = nullptr);
+    std::string* boundary_pending = nullptr, bool compact_cover_windows = false);
 
 } // namespace q3a::lowering

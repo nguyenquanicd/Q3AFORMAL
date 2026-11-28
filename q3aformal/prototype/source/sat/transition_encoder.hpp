@@ -30,8 +30,10 @@ public:
 
     TransitionCnfEncoder(Solver& solver, const lowering::TIRModule& module);
 
-    void encode(std::uint64_t transition_count,
-                bool initialize_history_validity = true);
+    // Bounded witnesses may use literal aliases and discard frame caches.
+    // Proof obligations retain their canonical variable and clause order.
+    void encode(std::uint64_t transition_count, bool initialize_history_validity = true,
+                bool compact_bounded_frames = false);
     void constrain_assumptions();
     // Induction limits temporal assumptions to complete obligations inside
     // its proof window; the BMC overload retains boundary-incomplete checks.

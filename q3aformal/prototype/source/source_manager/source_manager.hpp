@@ -37,6 +37,8 @@ struct ProjectInput {
     std::string default_engine;
     std::string default_property;
     std::optional<std::uint64_t> default_depth;
+    bool allow_undriven_packed = false;
+    std::string event_cnf_encoding;
 };
 
 // Hash the resolved project identity in manifest source order.

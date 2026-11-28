@@ -67,4 +67,34 @@ int main() {
         rejected = true;
     }
     assert(rejected);
+
+    q3a::lowering::TIRModule wide_model;
+    wide_model.signals.emplace_back("data", 128, false, "input", q3a::frontend::SourceLocation{});
+    wide_model.signals.emplace_back("valid", 1, false, "input", q3a::frontend::SourceLocation{});
+    std::vector<q3a::replay::Frame> wide_frames(520);
+    q3a::lowering::PackedValue before(128, 5), after(128, 5);
+    before.set_bit(127);
+    after.set_bit(64);
+    for (std::size_t frame = 0; frame < wide_frames.size(); ++frame) {
+        wide_frames[frame]["data"] = frame < 256 ? before : after;
+        wide_frames[frame]["valid"] = frame >= 256 ? 1 : 0;
+    }
+    std::ostringstream wide_output;
+    q3a::trace::write_indexed_trace(wide_output, wide_model, wide_frames, "p_wide", 256);
+    const auto wide_bytes = wide_output.str();
+    assert(wide_bytes.compare(0, 8, "Q3ATRC2\n") == 0);
+    std::istringstream wide_input(wide_bytes);
+    std::ostringstream wide_window;
+    q3a::trace::write_indexed_window(wide_input, wide_window, 255, 257, {"data"});
+    assert(wide_window.str().find("[255,\"0x80000000000000000000000000000005\"],"
+                                 "[256,\"0x10000000000000005\"]") != std::string::npos);
+
+    std::istringstream wide_full(wide_bytes);
+    q3a::trace::visit_indexed_witness(wide_full, wide_model, "p_wide", wide_frames.size(),
+        [](std::uint64_t) {}, [&](const q3a::replay::FrameView& view, std::size_t candidate) {
+            assert(candidate == 256);
+            for (const auto frame : {0, 255, 256, 511, 512, 519, 255}) {
+                assert(view[frame] == wide_frames[frame]);
+            }
+        });
 }

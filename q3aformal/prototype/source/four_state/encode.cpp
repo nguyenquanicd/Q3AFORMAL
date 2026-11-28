@@ -1,5 +1,6 @@
 #include "encode.hpp"
 
+#include <limits>
 #include <map>
 #include <stdexcept>
 
@@ -7,9 +8,10 @@ namespace q3a::four_state {
 namespace {
 
 using sat::Literal;
+using lowering::PackedValue;
 
 void require_width(std::size_t width) {
-    if (width == 0 || width > 64) throw std::invalid_argument("encoded four-state width must be 1..64");
+    if (width == 0 || width > Word::max_width) throw std::invalid_argument("encoded four-state width is outside the packed profile");
 }
 
 void require_equal(const EncodedWord& a, const EncodedWord& b) {
@@ -39,12 +41,34 @@ Literal Encoder::conjunction(Literal a, Literal b) {
 Literal Encoder::disjunction(Literal a, Literal b) { return -conjunction(-a, -b); }
 
 Literal Encoder::exclusive_or(Literal a, Literal b) {
-    return disjunction(conjunction(a, -b), conjunction(-a, b));
+    if (a == b) return -true_;
+    if (a == -b) return true_;
+    if (a == true_) return -b;
+    if (a == -true_) return b;
+    if (b == true_) return -a;
+    if (b == -true_) return a;
+    const auto value = variable();
+    solver_.add_clause({a, b, -value});
+    solver_.add_clause({-a, -b, -value});
+    solver_.add_clause({a, -b, value});
+    solver_.add_clause({-a, b, value});
+    return value;
 }
 
 Literal Encoder::choose(Literal control, Literal on, Literal off) {
     if (on == off) return on;
-    return disjunction(conjunction(control, on), conjunction(-control, off));
+    if (control == true_) return on;
+    if (control == -true_) return off;
+    if (on == true_) return disjunction(control, off);
+    if (on == -true_) return conjunction(-control, off);
+    if (off == true_) return disjunction(-control, on);
+    if (off == -true_) return conjunction(control, on);
+    const auto value = variable();
+    solver_.add_clause({-control, -on, value});
+    solver_.add_clause({-control, on, -value});
+    solver_.add_clause({control, -off, value});
+    solver_.add_clause({control, off, -value});
+    return value;
 }
 
 Literal Encoder::known_one(EncodedBit bit) { return conjunction(-bit.meta, bit.data); }
@@ -62,9 +86,8 @@ EncodedWord Encoder::constant(Word value) {
     EncodedWord result;
     result.reserve(value.width());
     for (unsigned bit = 0; bit < value.width(); ++bit) {
-        const auto one = std::uint64_t{1} << bit;
-        result.push_back({(value.meta() & one) ? true_ : -true_,
-                          (value.data() & one) ? true_ : -true_});
+        result.push_back({value.meta().bit(bit) ? true_ : -true_,
+                          value.data().bit(bit) ? true_ : -true_});
     }
     return result;
 }
@@ -148,26 +171,31 @@ EncodedWord Encoder::bitwise(Binary operation, const EncodedWord& left, const En
 
 EncodedWord Encoder::indexed_read(const EncodedWord& value, const EncodedWord& index,
                                   bool signed_index, std::int64_t left, std::int64_t right,
-                                  unsigned width, bool upward) {
+                                  unsigned width, bool upward, unsigned element_width) {
     require_width(value.size());
     require_width(index.size());
     require_width(width);
+    if (element_width == 0 || value.size() % element_width != 0 ||
+        (element_width != 1 && width != element_width)) {
+        throw std::invalid_argument("invalid packed element width");
+    }
+    const auto count = value.size() / element_width;
     const bool descending = left >= right;
     const auto l = static_cast<std::uint64_t>(left);
     const auto r = static_cast<std::uint64_t>(right);
-    if ((descending ? l - r : r - l) != value.size() - 1) {
+    if ((descending ? l - r : r - l) != count - 1) {
         throw std::invalid_argument("invalid packed bit-select bounds");
     }
     auto unknown = -true_;
     for (const auto bit : index) unknown = disjunction(unknown, bit.meta);
 
-    std::map<std::uint64_t, Literal> decoded_bases;
-    const auto decoder = [&](std::uint64_t raw_base) {
-        auto [entry, inserted] = decoded_bases.emplace(raw_base, true_);
+    constexpr unsigned index_width = 65;
+    std::map<std::pair<std::uint64_t, bool>, Literal> decoded_bases;
+    const auto decoder = [&](const PackedValue& base, const PackedValue& candidate) {
+        auto [entry, inserted] = decoded_bases.emplace(std::make_pair(base.limb(0), base.bit(64)), true_);
         if (inserted) {
             for (std::size_t bit = 0; bit < index.size(); ++bit) {
-                const bool one = ((raw_base >> bit) & 1U) != 0;
-                entry->second = conjunction(entry->second, one ? index[bit].data : -index[bit].data);
+                entry->second = conjunction(entry->second, candidate.bit(bit) ? index[bit].data : -index[bit].data);
             }
         }
         return entry->second;
@@ -176,24 +204,23 @@ EncodedWord Encoder::indexed_read(const EncodedWord& value, const EncodedWord& i
     EncodedWord result;
     result.reserve(width);
     for (unsigned bit = 0; bit < width; ++bit) {
-        const int delta = indexed_result_delta(descending, upward, width, bit);
+        const int delta = element_width == 1 ? indexed_result_delta(descending, upward, width, bit) : 0;
         auto valid = -true_;
         auto selected_meta = -true_;
         auto selected_data = -true_;
-        for (std::size_t offset = 0; offset < value.size(); ++offset) {
+        for (std::size_t offset = 0; offset < count; ++offset) {
             const auto position = static_cast<std::int64_t>(offset);
             const auto bound = descending ? right + position : right - position;
-            const auto base = offset_packed_index(bound, -delta);
-            const auto raw = static_cast<std::uint64_t>(bound) - static_cast<std::uint64_t>(delta);
-            const auto candidate = Word(static_cast<unsigned>(index.size()), 0, raw);
-            if (signed_index ? !base || packed_index(candidate, true) != base :
-                    ((!base && delta >= 0) || (base && *base < 0) || candidate.data() != raw)) {
-                continue;
-            }
-            const auto matches = decoder(raw & candidate.mask());
+            const auto base = PackedValue::from_signed(index_width, bound)
+                .add(PackedValue::from_signed(index_width, delta), true);
+            if (!signed_index && base.bit(index_width - 1)) continue;
+            const auto candidate = base.resized(index.size(), signed_index);
+            if (candidate.resized(index_width, signed_index) != base) continue;
+            const auto matches = decoder(base, candidate);
             valid = disjunction(valid, matches);
-            selected_meta = disjunction(selected_meta, conjunction(matches, value[offset].meta));
-            selected_data = disjunction(selected_data, conjunction(matches, value[offset].data));
+            const auto selected = value[offset * element_width + bit % element_width];
+            selected_meta = disjunction(selected_meta, conjunction(matches, selected.meta));
+            selected_data = disjunction(selected_data, conjunction(matches, selected.data));
         }
         result.push_back({disjunction(unknown, disjunction(-valid, selected_meta)), conjunction(-unknown, selected_data)});
     }
@@ -210,7 +237,8 @@ EncodedWord Encoder::shift(const EncodedWord& value, const EncodedWord& distance
     for (const auto bit : distance) unknown = disjunction(unknown, bit.meta);
     auto overshift = -true_;
     for (std::size_t stage = 0; stage < distance.size(); ++stage) {
-        const auto step = std::uint64_t{1} << stage;
+        const auto step = stage < std::numeric_limits<std::size_t>::digits ?
+            std::size_t{1} << stage : value.size();
         const auto enabled = distance[stage].data;
         if (step >= value.size()) {
             overshift = disjunction(overshift, enabled);

@@ -172,7 +172,7 @@ int check_artifact(int argc, char** argv) {
     q3a::WriteLockedInput artifact_input(proof_file_path(argv[3]));
     const q3a::checker::ArtifactMetadata expected{
         argv[7], q3a::checker::kCheckerId, argv[5], query_hash};
-    q3a::checker::CheckerLimits limits;
+    auto limits = q3a::checker::artifact_checker_limits(expected.query_kind);
     limits.check_memory = [&](std::uint64_t pending) { memory_budget.check(pending); };
     const auto result = q3a::checker::verify_drat_artifact(
         cnf_input, artifact_input.stream(), expected, limits);

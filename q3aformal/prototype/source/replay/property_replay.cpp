@@ -10,31 +10,15 @@
 namespace q3a::replay {
 namespace {
 
-std::uint64_t width_mask(std::uint64_t width) {
-    if (width == 0 || width > 64) {
-        throw std::invalid_argument("replay encountered a width outside 1..64");
-    }
-    return width == 64 ? std::numeric_limits<std::uint64_t>::max()
-                       : (std::uint64_t{1} << width) - 1;
-}
+using lowering::PackedValue;
 
-std::uint64_t parse_number(const std::string& text, int base) {
-    std::uint64_t value = 0;
-    const auto parsed = std::from_chars(
-        text.data(), text.data() + text.size(), value, base);
-    if (text.empty() || parsed.ec != std::errc{} ||
-        parsed.ptr != text.data() + text.size()) {
-        throw std::invalid_argument("malformed or out-of-range RTL literal '" + text + "'");
-    }
-    return value;
-}
-
-std::uint64_t literal_value(const lowering::TypedExpression& expression) {
-    const auto mask = width_mask(expression.width);
-    if (expression.kind == "constant") {
+PackedValue literal_value(const lowering::TypedExpression& expression) {
+    const auto width = expression.width;
+    const auto raw_width = std::max<std::uint64_t>(width, 64);
+    if (expression.kind == "constant" && expression.value.find('\'') == std::string::npos) {
         if (!expression.is_signed && !expression.value.empty() &&
             expression.value.front() != '-') {
-            return parse_number(expression.value, 10) & mask;
+            return PackedValue::parse_unsigned(raw_width, expression.value, 10).resized(width);
         }
         std::int64_t value = 0;
         const auto parsed = std::from_chars(
@@ -45,12 +29,12 @@ std::uint64_t literal_value(const lowering::TypedExpression& expression) {
             throw std::invalid_argument("malformed signed T-IR constant '" +
                 expression.value + "'");
         }
-        return static_cast<std::uint64_t>(value) & mask;
+        return PackedValue::from_signed(width, value);
     }
 
     const auto& text = expression.value;
-    if (text == "'0") return 0;
-    if (text == "'1") return mask;
+    if (text == "'0") return PackedValue(width, 0);
+    if (text == "'1") return PackedValue::all_ones(width);
     const auto quote = text.find('\'');
     if (quote == std::string::npos) {
         std::int64_t signed_value = 0;
@@ -60,7 +44,7 @@ std::uint64_t literal_value(const lowering::TypedExpression& expression) {
             parsed.ptr != text.data() + text.size()) {
             throw std::invalid_argument("malformed unsized decimal literal '" + text + "'");
         }
-        return static_cast<std::uint64_t>(signed_value) & mask;
+        return PackedValue::from_signed(width, signed_value);
     }
 
     auto radix_index = quote + 1;
@@ -79,76 +63,22 @@ std::uint64_t literal_value(const lowering::TypedExpression& expression) {
     if (base == 0) throw std::invalid_argument("unsupported literal radix in '" + text + "'");
     std::string digits = text.substr(radix_index + 1);
     digits.erase(std::remove(digits.begin(), digits.end(), '_'), digits.end());
-    return parse_number(digits, base) & mask;
+    return PackedValue::parse_unsigned(raw_width, digits, base).resized(width);
 }
 
-bool truth(std::uint64_t value) { return value != 0; }
+bool truth(const PackedValue& value) { return value.any(); }
 
-bool signed_less(std::uint64_t left, std::uint64_t right, std::uint64_t width) {
-    const auto sign_bit = std::uint64_t{1} << (width - 1);
-    const bool left_negative = (left & sign_bit) != 0;
-    const bool right_negative = (right & sign_bit) != 0;
-    if (left_negative != right_negative) return left_negative;
-    return left < right;
-}
-
-std::uint64_t extend_value(std::uint64_t value,
-                           std::uint64_t source_width,
-                           std::uint64_t result_width,
-                           bool sign_extend) {
-    const auto source_mask = width_mask(source_width);
-    value &= source_mask;
-    if (sign_extend && source_width < result_width &&
-        ((value >> (source_width - 1)) & 1U) != 0) {
-        value |= ~source_mask;
-    }
-    return value & width_mask(result_width);
-}
-
-bool is_constant_shift_distance(
-    const lowering::TypedExpression& expression) {
-    if (expression.kind == "literal" || expression.kind == "constant") return true;
-    if (expression.kind == "assignment_resize" || expression.kind == "bit_vector_function") {
-        return expression.operands.size() == 1 &&
-            is_constant_shift_distance(expression.operands.front());
-    }
-    if (expression.kind == "concatenation" ||
-        (expression.kind == "conditional" && expression.operands.size() == 3)) {
-        return std::all_of(expression.operands.begin(), expression.operands.end(),
-            is_constant_shift_distance);
-    }
-    if (expression.kind == "unary") {
-        return expression.operands.size() == 1 &&
-            (expression.value == "+" || expression.value == "-" ||
-             expression.value == "!" || expression.value == "~") &&
-            is_constant_shift_distance(expression.operands.front());
-    }
-    if (expression.kind == "binary") {
-        return expression.operands.size() == 2 &&
-            (expression.value == "+" || expression.value == "-" ||
-             expression.value == "&" || expression.value == "|" ||
-             expression.value == "^" || expression.value == "~^" ||
-             expression.value == "^~" || expression.value == "&&" ||
-             expression.value == "||" || expression.value == "==" ||
-             expression.value == "!=" || expression.value == "<" ||
-             expression.value == "<=" || expression.value == ">" ||
-             expression.value == ">=" || expression.value == "<<" ||
-             expression.value == ">>") &&
-            is_constant_shift_distance(expression.operands[0]) &&
-            is_constant_shift_distance(expression.operands[1]);
-    }
-    return false;
-}
-
-std::uint64_t evaluate(
+PackedValue evaluate(
     const lowering::TypedExpression& expression, const Frame& frame) {
-    const auto mask = width_mask(expression.width);
+    const auto width = expression.width;
+    if (width == 0 || width > PackedValue::max_width)
+        throw std::invalid_argument("invalid packed expression width during replay");
     if (expression.kind == "signal" || expression.kind == "history_ref") {
         const auto found = frame.find(expression.value);
         if (found == frame.end()) {
             throw std::invalid_argument("trace lacks signal '" + expression.value + "'");
         }
-        return found->second & mask;
+        return found->second.resized(width);
     }
     if (expression.kind == "literal" || expression.kind == "constant") {
         return literal_value(expression);
@@ -159,8 +89,7 @@ std::uint64_t evaluate(
                 "assignment-resize T-IR expression has invalid arity during replay");
         }
         const auto& source = expression.operands.front();
-        return extend_value(evaluate(source, frame), source.width,
-                            expression.width, source.is_signed) & mask;
+        return evaluate(source, frame).resized(width, source.is_signed);
     }
     if (expression.kind == "bit_vector_function") {
         const bool count = expression.value == "$countones";
@@ -169,12 +98,7 @@ std::uint64_t evaluate(
             expression.is_signed != count) {
             throw std::invalid_argument("malformed bit-vector function during replay");
         }
-        auto bits = evaluate(expression.operands.front(), frame);
-        unsigned set_bits = 0;
-        while (bits != 0) {
-            bits &= bits - 1;
-            ++set_bits;
-        }
+        const auto set_bits = evaluate(expression.operands.front(), frame).count_ones();
         if (count) return set_bits;
         return expression.value == "$onehot" ? set_bits == 1 : set_bits <= 1;
     }
@@ -184,9 +108,13 @@ std::uint64_t evaluate(
         }
         const auto value = evaluate(expression.operands.front(), frame);
         if (expression.value == "!") return truth(value) ? 0 : 1;
-        if (expression.value == "~") return (~value) & mask;
-        if (expression.value == "+") return value & mask;
-        if (expression.value == "-") return (std::uint64_t{0} - value) & mask;
+        if (frontend::is_reduction_operator(expression.value)) {
+            if (width != 1 || expression.is_signed) throw std::invalid_argument("invalid reduction result type during replay");
+            return PackedValue(width, value.reduce(expression.value));
+        }
+        if (expression.value == "~") return (~value).resized(width);
+        if (expression.value == "+") return value.resized(width);
+        if (expression.value == "-") return PackedValue(width, 0).add(value.resized(width), true);
         throw std::invalid_argument("unsupported replay unary operator '" +
             expression.value + "'");
     }
@@ -207,23 +135,39 @@ std::uint64_t evaluate(
         const auto& selected_expression = truth(condition)
             ? when_true_expression : when_false_expression;
         const auto selected = evaluate(selected_expression, frame);
-        return extend_value(selected, selected_expression.width,
-                            result_width, sign_extend) & mask;
+        return selected.resized(result_width, sign_extend);
     }
     if (expression.kind == "concatenation") {
-        std::uint64_t value = 0;
-        std::uint64_t accumulated_width = 0;
-        for (const auto& operand : expression.operands) {
-            if (operand.width == 0 || operand.width > 64 ||
-                accumulated_width > 64 - operand.width) {
-                throw std::invalid_argument("concatenation operand width exceeds 64 bits");
+        PackedValue value(width, 0);
+        std::size_t offset = 0;
+        for (auto operand = expression.operands.rbegin(); operand != expression.operands.rend(); ++operand) {
+            if (operand->width == 0 || operand->width > width - offset) {
+                throw std::invalid_argument("concatenation operands exceed result width");
             }
-            const auto part = evaluate(operand, frame);
-            if (operand.width == 64) value = part;
-            else value = (value << operand.width) | part;
-            accumulated_width += operand.width;
+            value = value | evaluate(*operand, frame).resized(width).shifted(offset, true);
+            offset += operand->width;
         }
-        return value & mask;
+        if (offset != width) throw std::invalid_argument("concatenation width mismatch during replay");
+        return value;
+    }
+    if (expression.kind == "packed_element") {
+        if (expression.operands.size() != 2 ||
+            (expression.value != "ascending" && expression.value != "descending" && expression.value != "offset")) {
+            throw std::invalid_argument("invalid packed element operands during replay");
+        }
+        const auto& storage = expression.operands[0];
+        const auto& selector = expression.operands[1];
+        if (selector.is_signed || selector.width == 0 || selector.width > 12 || storage.width % width != 0) {
+            throw std::invalid_argument("invalid packed element selector or storage width during replay");
+        }
+        const auto capacity = std::uint64_t{1} << selector.width;
+        const auto count = storage.width / width;
+        if (count > capacity || (expression.value == "offset" ? count <= capacity / 2 : count != capacity))
+            throw std::invalid_argument("packed element selector does not fit the lane table during replay");
+        auto index = evaluate(selector, frame).to_uint64();
+        if (expression.value == "ascending") index = count - 1 - index;
+        if (index >= count) return PackedValue(width, 0);
+        return evaluate(storage, frame).slice(index * width, width);
     }
     if (expression.kind == "select") {
         if (expression.operands.size() != 2) {
@@ -234,20 +178,20 @@ std::uint64_t evaluate(
             offset_expression.kind != "literal") {
             throw std::invalid_argument("select source bit offset is not a compile-time constant");
         }
-        const auto offset = literal_value(offset_expression);
+        const auto offset = literal_value(offset_expression).to_uint64();
         const auto source = evaluate(expression.operands[0], frame);
         if (expression.value == "bit") {
             if (expression.width != 1 || offset >= expression.operands[0].width) {
                 throw std::invalid_argument("bit-select offset or result width is invalid during replay");
             }
-            return (source >> offset) & 1U;
+            return source.slice(offset, 1);
         }
         if (expression.value == "part") {
             if (offset > expression.operands[0].width ||
                 expression.width > expression.operands[0].width - offset) {
                 throw std::invalid_argument("part-select offset/width exceeds its vector during replay");
             }
-            return (source >> offset) & mask;
+            return source.slice(offset, width);
         }
         throw std::invalid_argument("unsupported normalized select kind during replay");
     }
@@ -271,27 +215,11 @@ std::uint64_t evaluate(
     const auto right = evaluate(right_expression, frame);
     const auto& op = expression.value;
     if (op == "<<" || op == ">>" || op == ">>>") {
-        if (!is_constant_shift_distance(right_expression)) {
-            throw std::invalid_argument(
-                "Phase 0 replay requires a compile-time constant shift distance");
-        }
-        if (right_expression.is_signed && right_expression.width != 0 &&
-            ((right >> (right_expression.width - 1)) & 1U) != 0) {
-            throw std::invalid_argument("negative constant shift distance during replay");
-        }
-        const bool sign_fill = op == ">>>" && left_expression.is_signed &&
-            left_expression.width != 0 &&
-            ((left >> (left_expression.width - 1)) & 1U) != 0;
-        if (right >= left_expression.width) return sign_fill ? mask : 0;
-        const auto shift = static_cast<unsigned>(right);
-        if (op == "<<") return (left << shift) & mask;
-        auto shifted = left >> shift;
-        if (sign_fill && shift != 0) {
-            shifted |= mask & ~width_mask(left_expression.width - shift);
-        }
-        return shifted & mask;
+        const bool sign_fill = op == ">>>" && left_expression.is_signed && left.bit(left_expression.width - 1);
+        const auto distance = right.fits(64) ? right.to_uint64() : left_expression.width;
+        return left.shifted(std::min(distance, left_expression.width), op == "<<", sign_fill).resized(width);
     }
-    if (op == "+" || op == "-") {
+    if (op == "+" || op == "-" || op == "*") {
         const auto result_width = std::max(left_expression.width,
                                            right_expression.width);
         if (expression.width != result_width) {
@@ -299,14 +227,9 @@ std::uint64_t evaluate(
         }
         const bool sign_extend =
             left_expression.is_signed && right_expression.is_signed;
-        const auto extended_left = extend_value(left, left_expression.width,
-                                                 result_width, sign_extend);
-        const auto extended_right = extend_value(right, right_expression.width,
-                                                  result_width, sign_extend);
-        const auto result = op == "+"
-            ? extended_left + extended_right
-            : extended_left - extended_right;
-        return result & mask;
+        const auto lhs = left.resized(result_width, sign_extend);
+        const auto rhs = right.resized(result_width, sign_extend);
+        return op == "*" ? lhs.multiply(rhs) : lhs.add(rhs, op == "-");
     }
     if (op == "&&") return truth(left) && truth(right) ? 1 : 0;
     if (op == "||") return truth(left) || truth(right) ? 1 : 0;
@@ -314,28 +237,23 @@ std::uint64_t evaluate(
         left_expression.is_signed && right_expression.is_signed;
     const auto operand_width = std::max(left_expression.width,
                                         right_expression.width);
-    const auto extended_left = extend_value(left, left_expression.width,
-                                            operand_width, signed_operands);
-    const auto extended_right = extend_value(right, right_expression.width,
-                                             operand_width, signed_operands);
+    const auto extended_left = left.resized(operand_width, signed_operands);
+    const auto extended_right = right.resized(operand_width, signed_operands);
     if (op == "==") return extended_left == extended_right ? 1 : 0;
     if (op == "!=") return extended_left != extended_right ? 1 : 0;
     if (op == "<" || op == "<=" || op == ">" || op == ">=") {
-        const bool less = signed_operands
-            ? signed_less(extended_left, extended_right, operand_width)
-            : extended_left < extended_right;
-        const bool greater = signed_operands
-            ? signed_less(extended_right, extended_left, operand_width)
-            : extended_left > extended_right;
+        const auto comparison = extended_left.compare(extended_right, signed_operands);
+        const bool less = comparison < 0;
+        const bool greater = comparison > 0;
         if (op == "<") return less ? 1 : 0;
         if (op == "<=") return less || extended_left == extended_right ? 1 : 0;
         if (op == ">") return greater ? 1 : 0;
         return greater || extended_left == extended_right ? 1 : 0;
     }
-    if (op == "&") return (extended_left & extended_right) & mask;
-    if (op == "|") return (extended_left | extended_right) & mask;
-    if (op == "^") return (extended_left ^ extended_right) & mask;
-    if (op == "~^" || op == "^~") return (~(extended_left ^ extended_right)) & mask;
+    if (op == "&") return (extended_left & extended_right).resized(width);
+    if (op == "|") return (extended_left | extended_right).resized(width);
+    if (op == "^") return (extended_left ^ extended_right).resized(width);
+    if (op == "~^" || op == "^~") return (~(extended_left ^ extended_right)).resized(width);
     throw std::invalid_argument("unsupported replay binary operator '" + op + "'");
 }
 
@@ -643,7 +561,7 @@ Result validate_decoded_trace(
             if (value == trace[frame].end()) {
                 return {false, "decoded frame is missing signal '" + signal.name + "'"};
             }
-            if ((value->second & ~width_mask(signal.width)) != 0) {
+            if (!value->second.fits(signal.width)) {
                 return {false, "decoded signal value exceeds its declared width: '" +
                     signal.name + "'"};
             }
@@ -687,7 +605,7 @@ Result validate_decoded_trace(
 } // namespace
 
 std::uint64_t evaluate_word(const lowering::TypedExpression& expression, const Frame& frame) {
-    return evaluate(expression, frame);
+    return evaluate(expression, frame).to_uint64();
 }
 
 ActivationReplay validate_bounded_activation(const lowering::TIRModule& module, const FrameView& trace,

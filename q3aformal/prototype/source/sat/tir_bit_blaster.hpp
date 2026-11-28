@@ -3,7 +3,10 @@
 #include "sat_solver.hpp"
 #include "../lowering/lowering.hpp"
 
+#include <array>
 #include <map>
+#include <optional>
+#include <unordered_map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -26,7 +29,10 @@ private:
 // allocated on first reference, in deterministic expression traversal order.
 class TirBitBlaster {
 public:
-    explicit TirBitBlaster(Solver& solver) : solver_(solver) {}
+    explicit TirBitBlaster(Solver& solver, bool compact = false, bool runtime_logical_shifts = false,
+                           bool canonical_parity = false)
+        : solver_(solver), compact_(compact), runtime_logical_shifts_(runtime_logical_shifts),
+          canonical_parity_(canonical_parity) {}
 
     std::vector<Literal> encode_signal(const std::string& name,
                                        std::uint64_t width,
@@ -36,6 +42,8 @@ public:
     Literal encode_predicate(const lowering::TypedExpression& expression);
     void require_true(const lowering::TypedExpression& expression);
     void require_false(const lowering::TypedExpression& expression);
+    void bind_combinational_signal(const std::string& name, std::vector<Literal> bits);
+    void release_gate_caches();
 
     const std::map<std::string, std::vector<Literal>>& signal_variables() const noexcept {
         return signal_variables_;
@@ -49,6 +57,8 @@ private:
     std::vector<Literal> encode_bit_vector_function(const lowering::TypedExpression& expression);
     std::vector<Literal> add_equal_width(const std::vector<Literal>& left,
                                          const std::vector<Literal>& right, bool subtract);
+    std::vector<Literal> multiply_equal_width(const std::vector<Literal>& left,
+                                              const std::vector<Literal>& right);
     std::vector<Literal> encode_conditional(const lowering::TypedExpression& expression);
     std::vector<Literal> encode_concatenation(
         const lowering::TypedExpression& expression);
@@ -59,9 +69,11 @@ private:
                                      bool sign_extend);
 
     Literal constant(bool value);
+    std::optional<bool> known_value(Literal literal) const noexcept;
     Literal make_and(Literal left, Literal right);
     Literal make_or(Literal left, Literal right);
     Literal make_xor(Literal left, Literal right);
+    Literal make_xor_gate(Literal left, Literal right);
     Literal make_mux(Literal select, Literal when_true, Literal when_false);
     Literal compare_less(const std::vector<Literal>& left,
                          const std::vector<Literal>& right,
@@ -72,8 +84,20 @@ private:
     [[noreturn]] void fail(const lowering::TypedExpression& expression,
                            const std::string& message) const;
 
+    using MuxKey = std::array<Literal, 3>;
+    struct MuxHash {
+        std::size_t operator()(const MuxKey& key) const noexcept;
+    };
+
     Solver& solver_;
+    bool compact_;
+    bool runtime_logical_shifts_;
+    bool canonical_parity_;
     std::map<std::string, std::vector<Literal>> signal_variables_;
+    std::unordered_map<std::uint64_t, Literal> and_gates_;
+    std::unordered_map<std::uint64_t, Literal> xor_gates_;
+    std::unordered_map<Literal, std::array<Literal, 2>> xor_operands_;
+    std::unordered_map<MuxKey, Literal, MuxHash> mux_gates_;
     Literal true_literal_ = 0;
     Literal false_literal_ = 0;
 };

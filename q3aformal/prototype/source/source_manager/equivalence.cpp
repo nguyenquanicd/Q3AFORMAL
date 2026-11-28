@@ -28,7 +28,7 @@ constexpr const char* kStateProperty = "__q3a_state_relation";
 struct StatePair {
     Pair signals;
     bool inverted = false;
-    std::uint64_t mask = 0;
+    lowering::PackedValue mask;
 };
 
 enum class InitialScope { Unspecified, Independent, Matched, Reset };
@@ -273,13 +273,13 @@ Product build_product(const Design& reference, const Design& implementation, con
         const auto& names = pair.signals;
         const auto* lhs = driven_state(reference, names.first);
         const auto* rhs = driven_state(implementation, names.second);
-        if (!lhs || !rhs || lhs->width == 0 || lhs->width > 64 || lhs->width != rhs->width || lhs->is_signed != rhs->is_signed ||
+        if (!lhs || !rhs || lhs->width == 0 || lhs->width > lowering::PackedValue::max_width || lhs->width != rhs->width || lhs->is_signed != rhs->is_signed ||
             lhs->packed_left_index != rhs->packed_left_index || lhs->packed_right_index != rhs->packed_right_index ||
             !ref_states.insert(names.first).second || !imp_states.insert(names.second).second) {
             throw std::invalid_argument("invalid equivalence state binding: " + names.first + " " + names.second);
         }
         const auto width = lhs->width;
-        const auto mask = width == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << width) - 1;
+        const auto mask = lowering::PackedValue::all_ones(width);
         const Pair mapped{"reference." + names.first, "implementation." + names.second};
         product.relations.push_back({mapped, pair.inverted, mask});
         auto value = find_signal(mapped.second);
@@ -347,9 +347,9 @@ std::optional<Witness> find_witness(const Product& product, const char* property
     for (std::size_t t = 0; t < witness.trace.size(); ++t) {
         memory.check();
         for (const auto& [name, bits] : encoder.frames()[t]) {
-            std::uint64_t value = 0;
+            lowering::PackedValue value(bits.size(), 0);
             for (std::size_t i = 0; i < bits.size(); ++i) {
-                if (literal_value(bits[i], result)) value |= std::uint64_t{1} << i;
+                if (literal_value(bits[i], result)) value.set_bit(i);
             }
             witness.trace[t].emplace(name, value);
         }
@@ -407,7 +407,7 @@ void write_witness(const std::filesystem::path& path, const Product& product, co
     out << "Q3AFORMAL_EQ_WITNESS 2\n" << product.model.input_hash << '\n'
         << witness.trace.size() << ' ' << witness.frame << '\n';
     for (const auto& frame : witness.trace) {
-        for (const auto& signal : product.model.signals) out << frame.at(signal.name) << ' ';
+        for (const auto& signal : product.model.signals) out << frame.at(signal.name).decimal() << ' ';
         out << '\n';
     }
     out.close();
@@ -450,14 +450,9 @@ Witness read_witness(const std::filesystem::path& path, const Product& product, 
         memory.check();
         replay::Frame frame;
         for (const auto& signal : product.model.signals) {
-            std::uint64_t value = 0;
-            if (!(stream >> token) || token.size() > 20) throw std::invalid_argument("invalid paired witness token");
-            const auto decoded = std::from_chars(token.data(), token.data() + token.size(), value);
-            if (decoded.ec != std::errc{} || decoded.ptr != token.data() + token.size() ||
-                (signal.width < 64 && value >= (std::uint64_t{1} << signal.width))) {
-                throw std::invalid_argument("invalid paired witness signal value");
-            }
-            frame.emplace(signal.name, value);
+            const auto max_digits = std::max<std::uint64_t>(20, (signal.width * 30103) / 100000 + 1);
+            if (!(stream >> token) || token.size() > max_digits) throw std::invalid_argument("invalid paired witness token");
+            frame.emplace(signal.name, lowering::PackedValue::parse_unsigned(signal.width, token, 10));
         }
         witness.trace.push_back(std::move(frame));
     }
@@ -503,13 +498,13 @@ int check(const Design& reference, const Design& implementation, const std::file
             }
             output << ",\"frame\":" << witness->frame << ",\"mismatches\":[";
             const char* separator = "";
-            const auto mismatch = [&](const Pair& pair, bool inverted, std::uint64_t mask) {
+            const auto mismatch = [&](const Pair& pair, bool inverted, const lowering::PackedValue& mask) {
                 const auto left = frame.at(pair.first), right = frame.at(pair.second);
                 if (left == (inverted ? (right ^ mask) : right)) return;
                 output << separator << "{\"reference_signal\":" << std::quoted(pair.first)
                        << ",\"implementation_signal\":" << std::quoted(pair.second)
-                       << ",\"reference_value\":" << std::quoted(std::to_string(left))
-                       << ",\"implementation_value\":" << std::quoted(std::to_string(right));
+                       << ",\"reference_value\":" << std::quoted(left.decimal())
+                       << ",\"implementation_value\":" << std::quoted(right.decimal());
                 if (state_failure) output << ",\"relation\":" << std::quoted(inverted ? "invert" : "equal");
                 output << '}';
                 separator = ",";

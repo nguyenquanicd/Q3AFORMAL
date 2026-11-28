@@ -1,11 +1,13 @@
 #include "sat_solver.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <deque>
 #include <limits>
 #include <ostream>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace q3a::sat {
@@ -45,6 +47,162 @@ struct WatchPositions {
     // A normalized clause contains at most one literal per DIMACS variable.
     std::uint32_t watch_a = 0;
     std::uint32_t watch_b = 0;
+};
+
+class ClauseWatchPositions {
+public:
+    using Small = std::array<std::uint8_t, 2>;
+
+    ClauseWatchPositions(std::size_t base_count, bool compact)
+        : base_count_(base_count), compact_(compact) {
+        if (compact_) small_base_.reserve(base_count);
+        else base_.reserve(base_count);
+    }
+
+    std::size_t size() const noexcept { return size_; }
+
+    void add(std::uint8_t second) {
+        if (compact_) {
+            if (size_ < base_count_) small_base_.push_back({0, second});
+            else small_learned_.push_back({0, second});
+        } else {
+            if (size_ < base_count_) base_.push_back({0, second});
+            else learned_.push_back({0, second});
+        }
+        ++size_;
+    }
+
+    WatchPositions get(std::size_t clause) {
+        if (!compact_) return large(clause);
+        const auto& entry = small(clause);
+        return {position(clause, 0, entry[0]), position(clause, 1, entry[1])};
+    }
+
+    void set(std::size_t clause, std::size_t slot, std::uint32_t value) {
+        if (!compact_) {
+            auto& entry = large(clause);
+            (slot == 0 ? entry.watch_a : entry.watch_b) = value;
+            return;
+        }
+        auto& entry = small(clause)[slot];
+        const auto key = clause * 2 + slot;
+        if (value >= overflow) {
+            wide_.insert_or_assign(key, value);
+            entry = overflow;
+        } else {
+            if (entry == overflow) wide_.erase(key);
+            entry = static_cast<std::uint8_t>(value);
+        }
+    }
+
+private:
+    static constexpr auto overflow = std::numeric_limits<std::uint8_t>::max();
+
+    WatchPositions& large(std::size_t clause) {
+        return clause < base_count_ ? base_[clause] : learned_[clause - base_count_];
+    }
+
+    Small& small(std::size_t clause) {
+        return clause < base_count_ ? small_base_[clause] : small_learned_[clause - base_count_];
+    }
+
+    std::uint32_t position(std::size_t clause, std::size_t slot, std::uint8_t byte) const {
+        return byte == overflow ? wide_.at(clause * 2 + slot) : byte;
+    }
+
+    std::size_t base_count_;
+    std::size_t size_ = 0;
+    bool compact_;
+    std::vector<WatchPositions> base_;
+    std::deque<WatchPositions> learned_;
+    std::vector<Small> small_base_;
+    std::deque<Small> small_learned_;
+    std::unordered_map<std::size_t, std::uint32_t> wide_;
+};
+
+class WatchLists {
+public:
+    static constexpr auto no_link = std::numeric_limits<std::uint32_t>::max();
+    static constexpr auto maximum_clauses = no_link / 2U;
+
+    struct Cursor {
+        std::size_t literal;
+        std::size_t current;
+        std::uint32_t previous = no_link;
+    };
+
+    WatchLists(std::size_t literals, std::size_t base_clauses, bool compact)
+        : compact_(compact), lists_(compact ? 0 : literals),
+          heads_(compact ? literals : 0, no_link), base_links_(compact ? base_clauses * 2 : 0, no_link) {}
+
+    void add(std::size_t clause, ClauseView literals) {
+        if (compact_ && clause >= base_links_.size() / 2) {
+            if (clause >= maximum_clauses) throw std::length_error("compact SAT watch storage exhausted");
+            learned_links_.push_back(no_link);
+            learned_links_.push_back(no_link);
+        }
+        attach(literal_index(literals.front()), clause, 0);
+        if (literals.size() > 1) attach(literal_index(literals[1]), clause, 1);
+    }
+
+    Cursor begin(Literal literal) const {
+        const auto index = literal_index(literal);
+        return {index, compact_ ? heads_[index] : 0};
+    }
+
+    bool valid(const Cursor& cursor) const {
+        return compact_ ? cursor.current != no_link : cursor.current < lists_[cursor.literal].size();
+    }
+
+    std::size_t clause(const Cursor& cursor) const {
+        return compact_ ? cursor.current / 2 : lists_[cursor.literal][cursor.current];
+    }
+
+    void advance(Cursor& cursor) {
+        if (compact_) {
+            cursor.previous = static_cast<std::uint32_t>(cursor.current);
+            cursor.current = link(cursor.current);
+        } else {
+            ++cursor.current;
+        }
+    }
+
+    void move(Cursor& cursor, Literal replacement, std::size_t slot) {
+        const auto destination = literal_index(replacement);
+        if (compact_) {
+            const auto entry = static_cast<std::uint32_t>(cursor.current);
+            cursor.current = link(entry);
+            auto& incoming = cursor.previous == no_link ? heads_[cursor.literal] : link(cursor.previous);
+            incoming = static_cast<std::uint32_t>(cursor.current);
+            attach(destination, entry / 2, slot);
+        } else {
+            auto& list = lists_[cursor.literal];
+            attach(destination, list[cursor.current], slot);
+            list[cursor.current] = list.back();
+            list.pop_back();
+        }
+    }
+
+private:
+    std::uint32_t& link(std::size_t index) {
+        return index < base_links_.size() ? base_links_[index] : learned_links_[index - base_links_.size()];
+    }
+
+    void attach(std::size_t literal, std::size_t clause, std::size_t slot) {
+        if (compact_) {
+            const auto entry = static_cast<std::uint32_t>(clause * 2 + slot);
+            link(entry) = heads_[literal];
+            heads_[literal] = entry;
+        } else {
+            lists_[literal].push_back(clause);
+        }
+    }
+
+    bool compact_;
+    std::vector<std::vector<std::size_t>> lists_;
+    std::vector<std::uint32_t> heads_;
+    std::vector<std::uint32_t> base_links_;
+    std::deque<std::uint32_t> learned_links_;
 };
 
 } // namespace
@@ -89,6 +247,11 @@ void Solver::add_clause(const std::vector<Literal>& input_literals) {
         return;
     }
 
+    if (compact_storage_) {
+        append_compact_clause(literals);
+        return;
+    }
+
     const auto reserve_append = [this](auto& storage, std::size_t count) {
         if (count > storage.max_size() - storage.size()) {
             throw std::length_error("SAT clause arena exceeds its storage limit");
@@ -107,14 +270,53 @@ void Solver::add_clause(const std::vector<Literal>& input_literals) {
     clause_literals_.insert(clause_literals_.end(), literals.begin(), literals.end());
 }
 
+void Solver::append_compact_clause(const std::vector<Literal>& literals) {
+    constexpr std::size_t page_size = 64 * 1024;
+    const bool needs_page = compact_clause_pages_.empty() ||
+        literals.size() > compact_clause_pages_.back().capacity() - compact_clause_pages_.back().size();
+    if (needs_page) {
+        if (compact_clause_pages_.size() >= std::numeric_limits<std::uint32_t>::max()) {
+            throw std::length_error("SAT literal page index exceeds storage limit");
+        }
+        const auto capacity = std::max(page_size, literals.size());
+        if (memory_check_) memory_check_(capacity * sizeof(Literal));
+        std::vector<Literal> page;
+        page.reserve(capacity);
+        compact_clause_pages_.push_back(std::move(page));
+    }
+    auto& page = compact_clause_pages_.back();
+    const auto page_index = static_cast<std::uint64_t>(compact_clause_pages_.size() - 1);
+    try {
+        compact_clause_locations_.push_back((page_index << 32) | page.size());
+    } catch (...) {
+        if (needs_page) compact_clause_pages_.pop_back();
+        throw;
+    }
+    page.insert(page.end(), literals.begin(), literals.end());
+}
+
+std::pair<const Literal*, const Literal*> Solver::permanent_clause(std::size_t index) const noexcept {
+    if (compact_storage_) {
+        const auto location = compact_clause_locations_[index];
+        const auto page_index = location >> 32;
+        const auto& page = compact_clause_pages_[static_cast<std::size_t>(page_index)];
+        auto end = page.size();
+        if (index + 1 < compact_clause_locations_.size()) {
+            const auto next = compact_clause_locations_[index + 1];
+            if ((next >> 32) == page_index) end = static_cast<std::uint32_t>(next);
+        }
+        return {page.data() + static_cast<std::uint32_t>(location), page.data() + end};
+    }
+    const auto end = index + 1 < clause_offsets_.size()
+        ? clause_offsets_[index + 1] : clause_literals_.size();
+    return {clause_literals_.data() + clause_offsets_[index], clause_literals_.data() + end};
+}
+
 void Solver::write_dimacs(std::ostream& output) const {
     output << "p cnf " << variable_count_ << ' ' << clause_count() << '\n';
-    for (std::size_t index = 0; index < clause_offsets_.size(); ++index) {
-        const auto end = index + 1 < clause_offsets_.size()
-            ? clause_offsets_[index + 1] : clause_literals_.size();
-        for (auto offset = clause_offsets_[index]; offset < end; ++offset) {
-            output << clause_literals_[offset] << ' ';
-        }
+    for (std::size_t index = 0; index < permanent_clause_count(); ++index) {
+        const auto [begin, end] = permanent_clause(index);
+        for (auto literal = begin; literal != end; ++literal) output << *literal << ' ';
         output << "0\n";
     }
     if (contains_empty_clause_) output << "0\n";
@@ -128,16 +330,24 @@ void Solver::poll_memory(std::uint64_t pending_bytes) const {
 }
 
 Result Solver::solve_with_temporary_clause(const std::vector<Literal>& literals) {
-    const auto original_offsets = clause_offsets_.size();
+    const auto original_count = permanent_clause_count();
     const auto original_literals = clause_literals_.size();
+    const auto original_pages = compact_clause_pages_.size();
+    const auto original_tail = original_pages ? compact_clause_pages_.back().size() : 0;
     const auto had_empty_clause = contains_empty_clause_;
-    add_clause(literals);
     const auto restore = [&]() noexcept {
-        clause_offsets_.resize(original_offsets);
-        clause_literals_.resize(original_literals);
+        if (compact_storage_) {
+            compact_clause_locations_.resize(original_count);
+            compact_clause_pages_.resize(original_pages);
+            if (original_pages) compact_clause_pages_.back().resize(original_tail);
+        } else {
+            clause_offsets_.resize(original_count);
+            clause_literals_.resize(original_literals);
+        }
         contains_empty_clause_ = had_empty_clause;
     };
     try {
+        add_clause(literals);
         auto result = solve();
         restore();
         return result;
@@ -159,12 +369,18 @@ Result Solver::solve_incremental() {
 Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& assumptions,
                               std::vector<std::vector<Literal>>* retained) const {
     const auto reused = retained ? retained->size() : 0;
+    const auto permanent = permanent_clause_count();
+    const auto base_clauses = permanent + reused;
+    const bool compact = compact_storage_ && base_clauses < WatchLists::maximum_clauses;
     if (memory_check_) {
         const std::uint64_t variable_slots = std::uint64_t{variable_count_} + 1;
+        const auto watch_head_size = compact ? sizeof(std::uint32_t) : sizeof(std::vector<std::size_t>);
         const auto variable_storage = variable_slots *
-            (2 * sizeof(std::vector<std::size_t>) + sizeof(std::size_t) + sizeof(std::uint32_t) +
-             sizeof(std::uint64_t) + sizeof(Literal) + sizeof(std::int8_t));
-        memory_check_(variable_storage + (clause_offsets_.size() + reused) * sizeof(WatchPositions));
+            (2 * watch_head_size + sizeof(std::size_t) + sizeof(std::uint32_t) + sizeof(std::uint64_t) +
+             sizeof(Literal) + sizeof(std::int8_t) * (limits.restart_search ? 2 : 1));
+        const auto clause_storage = compact ? sizeof(ClauseWatchPositions::Small) + 2 * sizeof(std::uint32_t)
+                                            : sizeof(WatchPositions);
+        memory_check_(variable_storage + base_clauses * clause_storage);
     }
     Result result;
     result.reused_clauses = reused;
@@ -186,6 +402,7 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
     const auto record_clause = [&](const std::vector<Literal>& clause) {
         if (limits.proof_records != 0 &&
             result.proof_record_count >= limits.proof_records) {
+            result.limit_reason = "sat_proof_records";
             return false;
         }
         if (limits.proof_sink) limits.proof_sink(clause);
@@ -214,28 +431,20 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
     // Permanent clauses already have offsets in the immutable literal arena.
     // Keep only the watch positions per clause and construct the view on demand.
     std::deque<std::vector<Literal>> learned_literals;
-    const auto permanent = clause_offsets_.size();
     const auto literals_at = [&](std::size_t index) -> ClauseView {
         if (index < permanent) {
-            const auto start = clause_offsets_[index];
-            const auto end = index + 1 < permanent ? clause_offsets_[index + 1] : clause_literals_.size();
-            return {clause_literals_.data() + start, clause_literals_.data() + end};
+            const auto [begin, end] = permanent_clause(index);
+            return {begin, end};
         }
         const auto extra = index - permanent;
         const auto& literals = extra < reused ? (*retained)[extra] : learned_literals[extra - reused];
         return {literals.data(), literals.data() + literals.size()};
     };
-    std::vector<WatchPositions> watch_positions;
-    watch_positions.reserve(permanent + reused);
-    std::vector<std::vector<std::size_t>> watchers(
-        static_cast<std::size_t>(variable_count_) * 2);
+    ClauseWatchPositions watch_positions(base_clauses, compact);
+    WatchLists watchers(static_cast<std::size_t>(variable_count_) * 2, base_clauses, compact);
     const auto attach_clause = [&](std::size_t clause_index, ClauseView literals) {
-        const auto second = literals.size() > 1 ? 1U : 0U;
-        watch_positions.push_back({0, second});
-        watchers[literal_index(literals.front())].push_back(clause_index);
-        if (second != 0) {
-            watchers[literal_index(literals[second])].push_back(clause_index);
-        }
+        watch_positions.add(literals.size() > 1 ? 1 : 0);
+        watchers.add(clause_index, literals);
     };
     for (std::size_t clause_index = 0; clause_index < permanent + reused; ++clause_index) {
         poll_memory();
@@ -249,6 +458,7 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
         static_cast<std::size_t>(variable_count_) + 1, kNoClause);
     std::vector<std::uint64_t> activity(
         static_cast<std::size_t>(variable_count_) + 1, 0);
+    std::vector<std::int8_t> saved_phase(limits.restart_search ? result.assignment.size() : 0, 1);
     std::vector<Literal> trail;
     trail.reserve(variable_count_);
     // Each entry stores the trail boundary at which that decision level began.
@@ -279,17 +489,17 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
             poll_memory();
             if (limits.propagations != 0 &&
                 result.propagations >= limits.propagations) {
+                result.limit_reason = "sat_propagations";
                 return PropagationResult{PropagationKind::LimitReached, kNoClause};
             }
             const auto assigned = trail[propagation_head++];
             ++result.propagations;
             const auto falsified = static_cast<Literal>(-assigned);
-            auto& watching_falsified = watchers[literal_index(falsified)];
-            std::size_t index = 0;
-            while (index < watching_falsified.size()) {
+            auto watch = watchers.begin(falsified);
+            while (watchers.valid(watch)) {
                 poll_memory();
-                const auto clause_index = watching_falsified[index];
-                auto& clause = watch_positions[clause_index];
+                const auto clause_index = watchers.clause(watch);
+                const auto clause = watch_positions.get(clause_index);
                 const auto literals = literals_at(clause_index);
                 const bool watch_a_is_falsified =
                     literals[clause.watch_a] == falsified;
@@ -300,7 +510,7 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
                 const auto other_literal = literals[other_watch];
 
                 if (value_of(other_literal) == 1) {
-                    ++index;
+                    watchers.advance(watch);
                     continue;
                 }
 
@@ -314,22 +524,16 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
                     }
                 }
                 if (replacement < literals.size()) {
-                    if (watch_a_is_falsified) {
-                        clause.watch_a = static_cast<std::uint32_t>(replacement);
-                    } else {
-                        clause.watch_b = static_cast<std::uint32_t>(replacement);
-                    }
-                    watchers[literal_index(literals[replacement])].push_back(
-                        clause_index);
-                    watching_falsified[index] = watching_falsified.back();
-                    watching_falsified.pop_back();
+                    const auto slot = watch_a_is_falsified ? 0U : 1U;
+                    watch_positions.set(clause_index, slot, static_cast<std::uint32_t>(replacement));
+                    watchers.move(watch, literals[replacement], slot);
                     continue;
                 }
 
                 if (!enqueue(other_literal, clause_index)) {
                     return PropagationResult{PropagationKind::Conflict, clause_index};
                 }
-                ++index;
+                watchers.advance(watch);
             }
         }
         return PropagationResult{PropagationKind::Stable, kNoClause};
@@ -366,7 +570,7 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
     // Keep the root assignments (level zero) and discard every decision level
     // above the conflict-analysis target before asserting the learned clause.
     const auto backtrack = [&result, &trail, &propagation_head,
-                            &trail_limits, &decision_level, &reason](
+                            &trail_limits, &decision_level, &reason, &saved_phase](
                                std::size_t target_level) {
         if (target_level >= trail_limits.size()) {
             throw std::logic_error("SAT conflict analysis requested an invalid backtrack level");
@@ -377,6 +581,7 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
             trail.pop_back();
             const auto variable = static_cast<std::size_t>(
                 literal < 0 ? -static_cast<std::int64_t>(literal) : literal);
+            if (!saved_phase.empty()) saved_phase[variable] = result.assignment[variable];
             result.assignment[variable] = -1;
             decision_level[variable] = 0;
             reason[variable] = kNoClause;
@@ -469,6 +674,8 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
     };
 
     std::uint32_t next_unassigned = 1;
+    std::uint64_t restart_interval = 64;
+    std::uint64_t next_restart = restart_interval;
     for (;;) {
         poll_memory();
         propagation = propagate();
@@ -505,6 +712,14 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
             }
             if (!enqueue(literals.front(), learned_index)) {
                 throw std::logic_error("SAT learned clause is not asserting after backtracking");
+            }
+            if (limits.restart_search && result.conflicts >= next_restart) {
+                if (!trail_limits.empty()) {
+                    backtrack(0);
+                    ++result.restarts;
+                }
+                restart_interval = std::min<std::uint64_t>(restart_interval + restart_interval / 2, 1024);
+                next_restart = result.conflicts + restart_interval;
             }
             continue;
         }
@@ -566,11 +781,13 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
             return result;
         }
         if (limits.decisions != 0 && result.decisions >= limits.decisions) {
+            result.limit_reason = "sat_decisions";
             result.status = Status::Unknown;
             discard_partial_proof();
             return result;
         }
-        const auto literal = static_cast<Literal>(selected); // Stable positive-first phase.
+        const auto variable = static_cast<Literal>(selected);
+        const auto literal = !saved_phase.empty() && saved_phase[selected] == 0 ? -variable : variable;
         trail_limits.push_back(trail.size());
         ++result.decisions;
         if (!enqueue(literal, kNoClause)) {

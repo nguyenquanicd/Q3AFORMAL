@@ -190,7 +190,7 @@ SourceGraph build_source_graph(const lowering::TIRModule& model, const Query& qu
             }
             std::uint64_t justice = 0;
             for (std::size_t bit = 0; bit < query.justice.size(); ++bit) {
-                justice |= frame.at(query.justice[bit]) << bit;
+                justice |= frame.at(query.justice[bit]).to_uint64() << bit;
             }
             const auto vertex = result.samples.size();
             if ((state & initial_mask) == 0) result.graph.initial.push_back(vertex);

@@ -114,11 +114,69 @@ struct Problem {
     bool cover = false;
 };
 
+// Follow only Boolean identities whose components must each have the
+// requested value. A falsified scalar event property implies these facts.
+const TypedExpression* forced_equality(const TypedExpression& expression, bool truth, unsigned depth = 0) {
+    if (depth == 64) return nullptr;
+    if (expression.kind == "unary" && expression.value == "!" && expression.operands.size() == 1) {
+        return forced_equality(expression.operands.front(), !truth, depth + 1);
+    }
+    if (expression.kind != "binary" || expression.operands.size() != 2) return nullptr;
+    if ((expression.value == "&&" && truth) || (expression.value == "||" && !truth)) {
+        const auto* left = forced_equality(expression.operands[0], truth, depth + 1);
+        return left ? left : forced_equality(expression.operands[1], truth, depth + 1);
+    }
+    if ((expression.value == "==" && truth) || (expression.value == "!=" && !truth)) {
+        return &expression;
+    }
+    return nullptr;
+}
+
+std::optional<lowering::TIRModule> specialize_failure_model(
+    const lowering::TIRModule& model, const std::string& name, const MemoryBudget& memory) {
+    if (model.cnf_encoding != "compact-v3" && model.cnf_encoding != "compact-v4" &&
+        model.cnf_encoding != "compact-v5" && model.cnf_encoding != "compact-v6") return std::nullopt;
+    const auto property = std::find_if(model.properties.begin(), model.properties.end(),
+        [&](const auto& item) { return item.name == name; });
+    if (property == model.properties.end() || property->kind != "assert" || property->consequent ||
+        !lowering::is_same_sample_sequence(property->antecedent) ||
+        property->antecedent.automaton.transitions.size() != 1) {
+        return std::nullopt;
+    }
+    const auto* predicate = forced_equality(property->antecedent.automaton.transitions.front().predicate, false);
+    if (!predicate) return std::nullopt;
+    const auto& first = predicate->operands[0];
+    const auto& second = predicate->operands[1];
+    const auto& input = first.kind == "signal" ? first : second;
+    const auto& value = first.kind == "signal" ? second : first;
+    if (input.kind != "signal" || (value.kind != "constant" && value.kind != "literal") ||
+        input.width != value.width || input.is_signed != value.is_signed || input.value == property->clock) {
+        return std::nullopt;
+    }
+    const auto signal = std::find_if(model.signals.begin(), model.signals.end(),
+        [&](const auto& item) { return item.name == input.value; });
+    if (signal == model.signals.end() || signal->role != "input" ||
+        signal->width != input.width || signal->is_signed != input.is_signed) {
+        return std::nullopt;
+    }
+    // This equality is a consequence of the violation already required by
+    // the query. Keep the assertion itself and the other model equations.
+    memory.check();
+    auto restricted = model;
+    restricted.signals[static_cast<std::size_t>(signal - model.signals.begin())].role = "internal";
+    restricted.combinational_equations.push_back({input.value, input.width, value, input.location});
+    return restricted;
+}
+
 struct Query {
     Query(const Problem& problem, bool initial, bool transition, bool assumptions,
-          const lowering::TIRModule* cone = nullptr, const std::vector<std::size_t>* positions = nullptr)
+          const lowering::TIRModule* cone = nullptr, const std::vector<std::size_t>* positions = nullptr,
+          bool require_failure = false)
         : solver([&memory = problem.memory](std::uint64_t pending) { memory.check(pending); }),
-          encoder(solver, cone ? *cone : problem.model) {
+          specialized(require_failure && !transition
+              ? specialize_failure_model(cone ? *cone : problem.model, problem.property, problem.memory)
+              : std::nullopt),
+          encoder(solver, specialized ? *specialized : (cone ? *cone : problem.model)) {
         encoder.encode(transition ? 1 : 0, initial);
         // A constraint on the current sample only. Successor input
         // admissibility is considered when that sample is explored.
@@ -206,6 +264,7 @@ struct Query {
     }
 
     sat::Solver solver;
+    std::optional<lowering::TIRModule> specialized;
     sat::TransitionCnfEncoder encoder;
     Clause current;
     Clause next;
@@ -220,14 +279,115 @@ void append_references(const TypedExpression& expression, std::vector<std::strin
 
 struct SearchCone {
     lowering::TIRModule model;
+    std::vector<std::size_t> encoded_positions;
     std::vector<std::size_t> positions;
     std::vector<bool> initially_zero;
     std::size_t signal_bits = 0;
     std::size_t full_signal_bits = 0;
 };
 
+// Keep full-width equations in SAT, but identify the particular state bits
+// needed in cubes. Unrecognized operators conservatively read all operands.
+class StateBitDemand {
+public:
+    explicit StateBitDemand(const lowering::TIRModule& model) {
+        for (const auto& signal : model.signals) {
+            demanded_.emplace(signal.name, std::vector<bool>(signal.width));
+        }
+        for (const auto* equations : {&model.combinational_equations, &model.next_state_equations}) {
+            for (const auto& equation : *equations) drivers_.emplace(equation.target, &equation.expression);
+        }
+        for (const auto& guard : model.history_guards) {
+            for (const auto& state : guard.state_chain) demand(state, 0);
+        }
+    }
+
+    void all(const TypedExpression& expression) {
+        for (std::size_t bit = 0; bit < expression.width; ++bit) visit(expression, bit);
+    }
+
+    void all(std::string_view signal) {
+        const auto width = demanded_.at(signal).size();
+        for (std::size_t bit = 0; bit < width; ++bit) demand(signal, bit);
+    }
+
+    void propagate() {
+        while (!pending_.empty()) {
+            const auto [expression, bit] = pending_.back();
+            pending_.pop_back();
+            visit(*expression, bit);
+        }
+    }
+
+    bool contains(std::string_view name, std::size_t bit) const {
+        return demanded_.at(name).at(bit);
+    }
+
+private:
+    void demand(std::string_view name, std::size_t bit) {
+        auto& bits = demanded_.at(name);
+        if (bits.at(bit)) return;
+        bits[bit] = true;
+        const auto driver = drivers_.find(name);
+        if (driver != drivers_.end()) pending_.emplace_back(driver->second, bit);
+    }
+
+    void resize(const TypedExpression& expression, std::size_t bit, bool sign_extend) {
+        if (bit < expression.width) visit(expression, bit);
+        else if (sign_extend) visit(expression, expression.width - 1);
+    }
+
+    void visit(const TypedExpression& expression, std::size_t bit) {
+        const auto& kind = expression.kind;
+        const auto& operands = expression.operands;
+        if (kind == "signal" || kind == "history_ref") {
+            demand(expression.value, bit);
+            return;
+        }
+        if (kind == "select" && operands.size() == 2 && operands[1].kind == "constant") {
+            const auto& value = operands[1].value;
+            std::size_t offset = 0;
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), offset);
+            if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() &&
+                offset < operands[0].width && bit < operands[0].width - offset) {
+                visit(operands[0], offset + bit);
+                return;
+            }
+        }
+        if (kind == "concatenation") {
+            for (auto operand = operands.rbegin(); operand != operands.rend(); ++operand) {
+                if (bit < operand->width) {
+                    visit(*operand, bit);
+                    return;
+                }
+                bit -= operand->width;
+            }
+        }
+        if (kind == "assignment_resize" && operands.size() == 1) {
+            resize(operands.front(), bit, operands.front().is_signed);
+            return;
+        }
+        if (kind == "conditional" && operands.size() == 3) {
+            all(operands[0]);
+            const bool signed_branches = operands[1].is_signed && operands[2].is_signed;
+            resize(operands[1], bit, signed_branches);
+            resize(operands[2], bit, signed_branches);
+            return;
+        }
+        if (!whole_expressions_.insert(&expression).second) return;
+        for (const auto& operand : operands) all(operand);
+    }
+
+    std::unordered_map<std::string_view, std::vector<bool>> demanded_;
+    std::unordered_map<std::string_view, const TypedExpression*> drivers_;
+    std::unordered_set<const TypedExpression*> whole_expressions_;
+    std::vector<std::pair<const TypedExpression*, std::size_t>> pending_;
+};
+
 SearchCone build_search_cone(const Problem& problem) {
     const auto& model = problem.model;
+    std::optional<StateBitDemand> bit_demand;
+    if (!model.cnf_encoding.empty()) bit_demand.emplace(model);
     std::unordered_map<std::string_view, const TypedExpression*> drivers;
     for (const auto* equations : {&model.combinational_equations, &model.next_state_equations}) {
         for (const auto& equation : *equations) {
@@ -243,15 +403,21 @@ SearchCone build_search_cone(const Problem& problem) {
     for (const auto& property : model.properties) {
         if (property.name != problem.property && property.kind != "assume") continue;
         const auto add_sequence = [&](const auto& sequence) {
-            for (const auto& edge : sequence.automaton.transitions) append_references(edge.predicate, pending);
+            for (const auto& edge : sequence.automaton.transitions) {
+                append_references(edge.predicate, pending);
+                if (bit_demand) bit_demand->all(edge.predicate);
+            }
         };
         add_sequence(property.antecedent);
         if (property.consequent) add_sequence(*property.consequent);
         for (const auto* guard : {&property.history_guard_signal, &lowering::antecedent_history_guard(property),
                 &lowering::consequent_history_guard(property)}) {
-            if (!guard->empty()) pending.push_back(*guard);
+            if (guard->empty()) continue;
+            pending.push_back(*guard);
+            if (bit_demand) bit_demand->all(*guard);
         }
     }
+    if (bit_demand) bit_demand->propagate();
     std::unordered_set<std::string_view> cone;
     while (!pending.empty()) {
         const auto name = pending.back();
@@ -263,6 +429,7 @@ SearchCone build_search_cone(const Problem& problem) {
     SearchCone slice;
     slice.model.schema_version = model.schema_version;
     slice.model.semantic_profile = model.semantic_profile;
+    slice.model.cnf_encoding = model.cnf_encoding;
     slice.model.input_hash = model.input_hash;
     slice.model.name = model.name;
     slice.model.parameters = model.parameters;
@@ -292,20 +459,28 @@ SearchCone build_search_cone(const Problem& problem) {
             // The transition encoder constrains bit zero of each validity
             // register to false at the initial sample.
             if (initially_zero.count(equation.target)) slice.initially_zero.at(index) = true;
-            for (std::size_t bit = 0; bit < width; ++bit) slice.positions.push_back(index + bit);
+            for (std::size_t bit = 0; bit < width; ++bit) {
+                slice.encoded_positions.push_back(index + bit);
+                if (!bit_demand || bit_demand->contains(equation.target, bit)) {
+                    slice.positions.push_back(index + bit);
+                }
+            }
         }
         index += width;
     }
     return slice;
 }
 
-class SearchLimit {};
+struct SearchLimit { const char* reason; };
 
-sat::Limits proof_limits() {
+sat::Limits proof_limits(const lowering::TIRModule& model) {
     sat::Limits limits;
     limits.decisions = 100000;
     limits.propagations = 2000000;
     limits.proof_records = 100000;
+    limits.restart_search = model.cnf_encoding == "compact-v2" ||
+        model.cnf_encoding == "compact-v3" || model.cnf_encoding == "compact-v4" ||
+        model.cnf_encoding == "compact-v5" || model.cnf_encoding == "compact-v6";
     return limits;
 }
 
@@ -375,18 +550,22 @@ public:
     std::optional<std::size_t> feasible_prefix_bound() const noexcept { return feasible_prefix_bound_; }
 
 private:
-    std::unique_ptr<Query> make_query(bool initial, bool transition, bool assumptions) {
+    std::unique_ptr<Query> make_query(bool initial, bool transition, bool assumptions,
+                                      bool require_failure = false) {
         ++cnf_builds_;
-        return std::make_unique<Query>(problem_, initial, transition, assumptions, &cone_.model, &cone_.positions);
+        return std::make_unique<Query>(problem_, initial, transition, assumptions,
+                                       &cone_.model, &cone_.encoded_positions, require_failure);
     }
 
     void begin_query() {
-        if (queries_ == maximum_search_queries_) throw SearchLimit{};
+        if (queries_ == maximum_search_queries_) throw SearchLimit{"search_queries"};
         ++queries_;
     }
 
     static sat::Result require_decision(sat::Result result) {
-        if (result.status == sat::Status::Unknown) throw SearchLimit{};
+        if (result.status == sat::Status::Unknown) {
+            throw SearchLimit{result.limit_reason ? result.limit_reason : "sat_unknown"};
+        }
         return result;
     }
 
@@ -396,17 +575,17 @@ private:
 
     sat::Result solve(sat::Solver& solver) {
         begin_query();
-        return require_decision(solver.solve(proof_limits()));
+        return require_decision(solver.solve(proof_limits(problem_.model)));
     }
 
     sat::Result solve_cube(const Query& query, const Clause& cube, const Clause& variables) {
         begin_query();
-        return require_decision(query.solve_cube(cube, variables, proof_limits()));
+        return require_decision(query.solve_cube(cube, variables, proof_limits(problem_.model)));
     }
 
     std::optional<Clause> bad_state(std::size_t level) {
         if (!bad_query_) {
-            bad_query_ = make_query(level == 0, false, true);
+            bad_query_ = make_query(level == 0, false, true, true);
             bad_query_->constrain(frames_[level], bad_query_->current);
             bad_query_->constrain_target(problem_);
         }
@@ -484,7 +663,7 @@ private:
     }
 
     void add(std::size_t level, const Clause& clause) {
-        if (clause.size() > kMaxInvariantLiterals - stored_literals_) throw SearchLimit{};
+        if (clause.size() > kMaxInvariantLiterals - stored_literals_) throw SearchLimit{"invariant_literals"};
         problem_.memory.check(clause.size() * sizeof(Literal));
         if (!frames_[level].insert(clause).second) return;
         stored_literals_ += clause.size();
@@ -671,7 +850,7 @@ checker::CheckerLimits checker_limits(const MemoryBudget& memory) {
 
 void check_result(const checker::CheckResult& result) {
     if (result.accepted) return;
-    if (result.resource_limited) throw SearchLimit{};
+    if (result.resource_limited) throw SearchLimit{"proof_checker"};
     throw std::runtime_error("independent PDR DRAT check failed: " + result.message);
 }
 
@@ -721,25 +900,29 @@ Result search(const lowering::TIRModule& model, const std::string& property,
         result.initial_zero_rejections = frames.initial_zero_rejections();
         result.feasible_prefix_bound = frames.feasible_prefix_bound();
         return result;
-    } catch (const SearchLimit&) {
+    } catch (const SearchLimit& limit) {
         return {Status::ResourceLimited, frames.depth(), {}, frames.queries(), frames.cnf_builds(),
             frames.projected_bits(), problem.state_bits, frames.signal_bits(), frames.full_signal_bits(),
-            frames.initial_zero_rejections(), frames.feasible_prefix_bound()};
+            frames.initial_zero_rejections(), frames.feasible_prefix_bound(), limit.reason};
     }
 }
 
 std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, const std::string& property,
              const Invariant& invariant, const std::filesystem::path& directory,
-             const MemoryBudget& memory, std::string_view run_configuration) {
+             const MemoryBudget& memory, std::string_view run_configuration,
+             CertificateLimit* limit) {
+    if (limit) *limit = {};
     const Problem problem(model, property, memory);
     CheckedCertificate certificate{model_hash(problem), {}, {}};
     certificate.obligations.reserve(kObligations.size());
     const auto& digest = certificate.model_sha256;
     CertificateStaging staging(directory);
     const auto body_path = staging.path() / "proof-body.tmp";
+    const char* obligation = nullptr;
     try {
         for (std::size_t id = 0; id < kObligations.size(); ++id) {
-            Query query(problem, id == 0, id == 1, id != 0);
+            Query query(problem, id == 0, id == 1, id != 0, nullptr, nullptr, id == 2);
+            obligation = kObligations[id];
             build_obligation(query, problem, invariant, id);
             const auto prefix = staging.path() / kObligations[id];
             auto cnf_path = prefix;
@@ -755,7 +938,7 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
 
             std::fstream body(body_path, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
             if (!body) throw std::runtime_error("cannot stage PDR proof records");
-            auto limits = proof_limits();
+            auto limits = proof_limits(problem.model);
             limits.record_drat_proof = true;
             limits.proof_sink = [&](const auto& clause) {
                 memory.check(clause.size() * sizeof(Literal));
@@ -763,10 +946,12 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
                 body << "0\n";
                 const auto bytes = body.tellp();
                 if (!body || bytes == std::streampos(-1)) throw std::runtime_error("cannot record PDR proof");
-                if (bytes > std::streampos(kMaxProofBodyBytes)) throw SearchLimit{};
+                if (bytes > std::streampos(kMaxProofBodyBytes)) throw SearchLimit{"proof_bytes"};
             };
             const auto proof = query.solver.solve(limits);
-            if (proof.status == sat::Status::Unknown) throw SearchLimit{};
+            if (proof.status == sat::Status::Unknown) {
+                throw SearchLimit{proof.limit_reason ? proof.limit_reason : "sat_unknown"};
+            }
             if (proof.status != sat::Status::Unsatisfiable || proof.proof_record_count == 0) {
                 throw std::runtime_error("PDR invariant failed the regenerated proof obligation");
             }
@@ -813,7 +998,8 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
         memory.check();
         staging.publish();
         return certificate;
-    } catch (const SearchLimit&) {
+    } catch (const SearchLimit& failure) {
+        if (limit) *limit = {failure.reason, obligation};
         return std::nullopt;
     }
 }
@@ -855,7 +1041,7 @@ std::optional<CheckedCertificate> verify(const lowering::TIRModule& model, const
     const auto invariant = read_invariant(problem, digest, root / "invariant.txt");
     try {
         for (std::size_t id = 0; id < kObligations.size(); ++id) {
-            Query query(problem, id == 0, id == 1, id != 0);
+            Query query(problem, id == 0, id == 1, id != 0, nullptr, nullptr, id == 2);
             build_obligation(query, problem, invariant, id);
             const auto expected = sha256_generated([&](std::ostream& out) { query.solver.write_dimacs(out); });
             auto cnf_path = root / kObligations[id];

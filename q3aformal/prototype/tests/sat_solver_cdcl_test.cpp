@@ -6,6 +6,7 @@
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <string>
 #include <utility>
 #include <vector>
@@ -126,7 +127,7 @@ void check_formula(const std::string& label,
     }
 }
 
-void check_wide_base_clause_storage_is_shared() {
+void check_wide_base_clause_storage_is_shared(bool compact = false) {
     constexpr Literal width = 262144;
     constexpr auto literal_bytes = static_cast<std::uint64_t>(width) * sizeof(Literal);
     bool solving = false;
@@ -134,7 +135,7 @@ void check_wide_base_clause_storage_is_shared() {
         if (solving && pending == literal_bytes) {
             throw std::runtime_error("the solve requested a duplicate of the wide base clause");
         }
-    });
+    }, compact);
     std::vector<Literal> clause;
     std::vector<Literal> assumptions;
     clause.reserve(width);
@@ -154,10 +155,15 @@ void check_wide_base_clause_storage_is_shared() {
         solver.clause_count() != 1) {
         throw std::runtime_error("a repeated solve changed the wide base clause");
     }
+    assumptions.front() = -1;
+    assumptions.back() = width;
+    if (solver.solve({}, assumptions).status != Status::Satisfiable || solver.clause_count() != 1) {
+        throw std::runtime_error("a watch did not follow the far end of the wide clause");
+    }
 }
 
-void check_temporary_clause_does_not_change_base_query() {
-    Solver solver;
+void check_temporary_clause_does_not_change_base_query(bool compact = false) {
+    Solver solver({}, compact);
     const auto a = static_cast<Literal>(solver.new_variable());
     const auto b = static_cast<Literal>(solver.new_variable());
     solver.add_clause({-a});
@@ -182,6 +188,40 @@ void check_temporary_clause_does_not_change_base_query() {
     if (!invalid_rejected || before.str() != after.str() ||
         solver.solve().status != Status::Satisfiable) {
         throw std::runtime_error("temporary clauses changed the original CNF");
+    }
+}
+
+void check_compact_clause_page_rollback() {
+    constexpr std::size_t page_literals = 64 * 1024;
+    bool limit_new_page = false;
+    Solver solver([&](std::uint64_t pending) {
+        if (limit_new_page && pending == page_literals * sizeof(Literal)) {
+            throw std::runtime_error("test page allocation limit");
+        }
+    }, true);
+    std::vector<Literal> wide;
+    wide.reserve(page_literals);
+    for (std::size_t index = 0; index < page_literals; ++index) {
+        wide.push_back(static_cast<Literal>(solver.new_variable()));
+    }
+    solver.add_clause(wide);
+    std::ostringstream before;
+    solver.write_dimacs(before);
+
+    limit_new_page = true;
+    bool rejected = false;
+    try {
+        (void)solver.solve_with_temporary_clause({-1});
+    } catch (const std::runtime_error& error) {
+        rejected = std::string_view(error.what()) == "test page allocation limit";
+    }
+    limit_new_page = false;
+    const auto temporary = solver.solve_with_temporary_clause({-1});
+    std::ostringstream after;
+    solver.write_dimacs(after);
+    if (!rejected || temporary.status != Status::Satisfiable || temporary.assignment.at(1) != 0 ||
+        before.str() != after.str() || solver.clause_count() != 1) {
+        throw std::runtime_error("temporary compact clause did not restore the base page");
     }
 }
 
@@ -326,8 +366,8 @@ void check_nonchronological_backjump_case() {
     }
 }
 
-void check_pigeonhole_case(std::uint32_t pigeons, std::uint32_t holes) {
-    Solver solver;
+void check_pigeonhole_case(std::uint32_t pigeons, std::uint32_t holes, bool compact = false) {
+    Solver solver({}, compact);
     std::vector<std::vector<Literal>> occupancy(
         pigeons, std::vector<Literal>(holes));
     for (auto& pigeon : occupancy) {
@@ -376,6 +416,12 @@ void check_pigeonhole_case(std::uint32_t pigeons, std::uint32_t holes) {
         throw std::runtime_error("pigeonhole case produced no learned clauses");
     }
     check_drat_log(label, solver, result);
+    if (pigeons == 6 && holes == 5) {
+        proof_limits.restart_search = true;
+        const auto restarted = solver.solve(proof_limits);
+        if (restarted.restarts == 0) throw std::runtime_error("expected a level-zero SAT restart");
+        check_drat_log(label + "_restarted", solver, restarted);
+    }
 }
 
 void check_root_conflict_proofs() {
@@ -409,7 +455,7 @@ void check_root_conflict_proofs() {
     }
 }
 
-void check_random_formulas() {
+void check_random_formulas(bool compact = false) {
     std::mt19937 random(0x3AFA2026U);
     std::uint64_t sat_queries = 0;
     std::uint64_t unsat_queries = 0;
@@ -419,7 +465,7 @@ void check_random_formulas() {
     for (std::uint32_t formula_index = 0;
          formula_index < kFormulaCount; ++formula_index) {
         const std::uint32_t variable_count = 1U + random() % 8U;
-        Solver solver;
+        Solver solver({}, compact);
         for (std::uint32_t variable = 0; variable < variable_count; ++variable) {
             solver.new_variable();
         }
@@ -460,7 +506,7 @@ void check_random_formulas() {
                 throw std::runtime_error(label + ": invalid SAT assignment");
             }
             if (!expected_sat && query_index == 0) {
-                Solver proof_solver;
+                Solver proof_solver({}, compact);
                 for (std::uint32_t variable = 0; variable < variable_count; ++variable) {
                     proof_solver.new_variable();
                 }
@@ -510,7 +556,8 @@ void check_resource_limits() {
     decision_limited.new_variable();
     decision_limited.new_variable();
     const auto decision_result = decision_limited.solve({1, 0});
-    if (decision_result.status != Status::Unknown || decision_result.decisions != 1) {
+    if (decision_result.status != Status::Unknown || decision_result.decisions != 1 ||
+        std::string_view(decision_result.limit_reason ? decision_result.limit_reason : "") != "sat_decisions") {
         throw std::runtime_error("decision budget did not return UNKNOWN at the limit");
     }
 
@@ -521,7 +568,8 @@ void check_resource_limits() {
     propagation_limited.add_clause({second});
     const auto propagation_result = propagation_limited.solve({0, 1});
     if (propagation_result.status != Status::Unknown ||
-        propagation_result.propagations != 1) {
+        propagation_result.propagations != 1 ||
+        std::string_view(propagation_result.limit_reason ? propagation_result.limit_reason : "") != "sat_propagations") {
         throw std::runtime_error("propagation budget did not return UNKNOWN at the limit");
     }
 
@@ -554,7 +602,8 @@ void check_resource_limits() {
     proof_record_limit.proof_records = 1;
     const auto limited_proof_result = proof_record_limited.solve(proof_record_limit);
     if (limited_proof_result.status != Status::Unknown ||
-        !limited_proof_result.drat_additions.empty()) {
+        !limited_proof_result.drat_additions.empty() ||
+        std::string_view(limited_proof_result.limit_reason ? limited_proof_result.limit_reason : "") != "sat_proof_records") {
         throw std::runtime_error("proof-record limit exposed an incomplete refutation");
     }
 }
@@ -575,6 +624,12 @@ int main() {
         std::cout << "SAT_PIGEONHOLE_ORACLE_PASS 30-variable UNSAT proof and 36-variable SAT model\n";
         check_root_conflict_proofs();
         check_random_formulas();
+        check_temporary_clause_does_not_change_base_query(true);
+        check_compact_clause_page_rollback();
+        check_wide_base_clause_storage_is_shared(true);
+        check_pigeonhole_case(6, 5, true);
+        check_pigeonhole_case(6, 6, true);
+        check_random_formulas(true);
         check_resource_limits();
         std::cout << "SAT_CDCL_ORACLE_PASS\n";
         return 0;

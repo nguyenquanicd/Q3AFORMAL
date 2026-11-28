@@ -128,11 +128,16 @@ function u64(view, position) {
     return value;
 }
 
+const traceLimbs = width => Math.ceil(width / 64);
+const traceRecordBytes = width => 4 + 8 * traceLimbs(width);
+
 async function openIndex(file) {
     if (file.size !== d.indexedBytes) throw new Error('Trace size differs from the bundle.');
     const head = await read(file, 0, 32);
     const decoder = new TextDecoder('utf-8', {fatal:true});
-    if (decoder.decode(new Uint8Array(head.buffer, 0, 8)) !== 'Q3ATRC1\n' ||
+    const magic = decoder.decode(new Uint8Array(head.buffer, 0, 8));
+    const maximumWidth = magic === 'Q3ATRC1\n' ? 64 : magic === 'Q3ATRC2\n' ? 4096 : 0;
+    if (maximumWidth === 0 || d.signals.some(s => !Number.isSafeInteger(s.width) || s.width < 1 || s.width > maximumWidth) ||
         u64(head, 8) !== count || u64(head, 16) !== candidate ||
         head.getUint32(24, true) !== d.signals.length ||
         head.getUint32(28, true) !== d.initial.property.length) {
@@ -158,7 +163,7 @@ async function openIndex(file) {
     const footer = file.size - entries * 8;
     const table = await read(file, footer, entries * 8);
     const blocks = Array.from({length:entries}, (_,i) => u64(table, i * 8));
-    const minimum = 8 * (d.signals.length + 1) + 12 * d.signals.length;
+    const minimum = 8 * (d.signals.length + 1) + d.signals.reduce((n,s) => n + traceRecordBytes(s.width), 0);
     if (blocks[0] !== 32 + nameBytes || blocks.at(-1) !== footer ||
         blocks.some((v,i) => i > 0 && (v - blocks[i - 1] < minimum || v > footer))) {
         throw new Error('Invalid trace block table.');
@@ -168,6 +173,7 @@ async function openIndex(file) {
 
 async function readSeries(index, s, first, last, cancelled, retainBlocks = true) {
     const changes = [];
+    const limbs = traceLimbs(s.width), stride = traceRecordBytes(s.width);
     let lastValue = null;
     const push = (at, value) => {
         if (lastValue === value) return;
@@ -188,7 +194,7 @@ async function readSeries(index, s, first, last, cancelled, retainBlocks = true)
             const pair = await read(index.file, table + s.id * 8, 16);
             if (cancelled()) return null;
             const begin = u64(pair, 0), end = u64(pair, 8), length = end - begin;
-            if (end > table - start || length <= 0 || length % 12 || length > frames * 12) {
+            if (end > table - start || length <= 0 || length % stride || length > frames * stride) {
                 throw new Error('Invalid trace signal offsets.');
             }
             series = await read(index.file, start + begin, length);
@@ -196,8 +202,12 @@ async function readSeries(index, s, first, last, cancelled, retainBlocks = true)
         }
         const windowStart = Math.max(first, base);
         let prior = -1, value = 0n, started = false;
-        for (let at = 0; at < series.byteLength; at += 12) {
-            const sample = series.getUint32(at, true), next = series.getBigUint64(at + 4, true);
+        for (let at = 0; at < series.byteLength; at += stride) {
+            const sample = series.getUint32(at, true);
+            let next = 0n;
+            for (let word = limbs - 1; word >= 0; --word) {
+                next = (next << 64n) | series.getBigUint64(at + 4 + word * 8, true);
+            }
             if ((at === 0 && sample !== 0) || sample <= prior || sample >= frames ||
                 next >> BigInt(s.width)) throw new Error('Invalid trace value record.');
             prior = sample;

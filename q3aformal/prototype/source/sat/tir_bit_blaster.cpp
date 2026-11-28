@@ -1,4 +1,5 @@
 #include "tir_bit_blaster.hpp"
+#include "../lowering/packed_value.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -11,91 +12,55 @@
 namespace q3a::sat {
 namespace {
 
-constexpr std::uint64_t kMaximumBitBlastWidth = 64;
+constexpr auto kMaximumBitBlastWidth = lowering::PackedValue::max_width;
 
 std::string location_prefix(const frontend::SourceLocation& location) {
     return location.file + ":" + std::to_string(location.line) + ":" +
         std::to_string(location.column) + ": ";
 }
 
-std::uint64_t parse_unsigned_digits(const std::string& digits, int base) {
-    if (digits.empty()) throw std::invalid_argument("empty numeric literal");
-    std::uint64_t value = 0;
-    const auto parsed = std::from_chars(
-        digits.data(), digits.data() + digits.size(), value, base);
-    if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size()) {
-        throw std::invalid_argument("unsupported or out-of-range numeric literal");
+lowering::PackedValue decode_literal(const lowering::TypedExpression& expression) {
+    using lowering::PackedValue;
+    const auto width = static_cast<std::size_t>(expression.width);
+    const auto raw_width = std::max<std::size_t>(width, 64);
+    const auto& text = expression.value;
+    if (text == "'0") return PackedValue(width, 0);
+    if (text == "'1") return PackedValue::all_ones(width);
+    const auto quote = text.find('\'');
+    if (quote == std::string::npos) {
+        if (expression.kind == "constant" && !expression.is_signed && !text.empty() && text.front() != '-') {
+            return PackedValue::parse_unsigned(raw_width, text, 10);
+        }
+        std::int64_t value = 0;
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) {
+            throw std::invalid_argument("malformed signed constant or unsized integer literal");
+        }
+        return PackedValue::from_signed(width, value);
     }
-    return value;
+
+    auto radix_index = quote + 1;
+    if (radix_index < text.size() && (text[radix_index] == 's' || text[radix_index] == 'S')) ++radix_index;
+    if (radix_index >= text.size()) throw std::invalid_argument("based literal has no radix");
+    const auto radix = text[radix_index];
+    const unsigned base = radix == 'b' || radix == 'B' ? 2 :
+        radix == 'o' || radix == 'O' ? 8 :
+        radix == 'd' || radix == 'D' ? 10 :
+        radix == 'h' || radix == 'H' ? 16 : 0;
+    if (base == 0) throw std::invalid_argument("unsupported literal radix");
+    auto digits = text.substr(radix_index + 1);
+    digits.erase(std::remove(digits.begin(), digits.end(), '_'), digits.end());
+    return PackedValue::parse_unsigned(raw_width, digits, base);
 }
 
-std::vector<Literal> constant_bits(
-    const lowering::TypedExpression& expression) {
+std::vector<Literal> constant_bits(const lowering::TypedExpression& expression) {
     if (expression.width == 0 || expression.width > kMaximumBitBlastWidth) {
         throw std::invalid_argument("constant width is outside the bit-blaster limit");
     }
-    std::uint64_t raw = 0;
-    if (expression.kind == "constant" && !expression.is_signed && !expression.value.empty() &&
-        expression.value.front() != '-') {
-        raw = parse_unsigned_digits(expression.value, 10);
-    } else if (expression.kind == "constant") {
-        std::int64_t signed_value = 0;
-        const auto parsed = std::from_chars(
-            expression.value.data(),
-            expression.value.data() + expression.value.size(), signed_value);
-        if (parsed.ec != std::errc{} ||
-            parsed.ptr != expression.value.data() + expression.value.size()) {
-            throw std::invalid_argument("malformed constant value");
-        }
-        raw = static_cast<std::uint64_t>(signed_value);
-    } else {
-        const auto& text = expression.value;
-        if (text == "'0" || text == "'1") {
-            const bool one = text == "'1";
-            std::vector<Literal> bits;
-            bits.reserve(static_cast<std::size_t>(expression.width));
-            // Boolean constants are encoded later by the owning encoder.
-            for (std::uint64_t bit = 0; bit < expression.width; ++bit) {
-                bits.push_back(one ? 1 : 0);
-            }
-            return bits;
-        }
-        const auto quote = text.find('\'');
-        if (quote == std::string::npos) {
-            std::int64_t signed_value = 0;
-            const auto parsed = std::from_chars(
-                text.data(), text.data() + text.size(), signed_value);
-            if (parsed.ec != std::errc{} ||
-                parsed.ptr != text.data() + text.size()) {
-                throw std::invalid_argument("malformed unsized integer literal");
-            }
-            raw = static_cast<std::uint64_t>(signed_value);
-        } else {
-            std::size_t radix_index = quote + 1;
-            if (radix_index < text.size() &&
-                (text[radix_index] == 's' || text[radix_index] == 'S')) {
-                ++radix_index;
-            }
-            if (radix_index >= text.size()) {
-                throw std::invalid_argument("based literal has no radix");
-            }
-            const char radix = static_cast<char>(text[radix_index]);
-            const int base = radix == 'b' || radix == 'B' ? 2 :
-                radix == 'o' || radix == 'O' ? 8 :
-                radix == 'd' || radix == 'D' ? 10 :
-                radix == 'h' || radix == 'H' ? 16 : 0;
-            if (base == 0) throw std::invalid_argument("unsupported literal radix");
-            std::string digits = text.substr(radix_index + 1);
-            digits.erase(std::remove(digits.begin(), digits.end(), '_'), digits.end());
-            raw = parse_unsigned_digits(digits, base);
-        }
-    }
-
+    const auto raw = decode_literal(expression);
     std::vector<Literal> bits;
     bits.reserve(static_cast<std::size_t>(expression.width));
-    for (std::uint64_t bit = 0; bit < expression.width; ++bit) {
-        bits.push_back(bit < 64 && ((raw >> bit) & 1U) != 0 ? 1 : 0);
-    }
+    for (std::size_t bit = 0; bit < expression.width; ++bit) bits.push_back(raw.bit(bit) ? 1 : 0);
     return bits;
 }
 
@@ -118,7 +83,7 @@ std::uint64_t extend_constant(std::uint64_t bits,
 
 std::optional<std::uint64_t> try_constant_value(
     const lowering::TypedExpression& expression) {
-    if (expression.width == 0 || expression.width > kMaximumBitBlastWidth) {
+    if (expression.width == 0 || expression.width > 64) {
         return std::nullopt;
     }
     if (expression.kind == "literal" || expression.kind == "constant") {
@@ -174,6 +139,9 @@ std::optional<std::uint64_t> try_constant_value(
         if (expression.value == "-") return (std::uint64_t{0} - *operand) & mask;
         if (expression.value == "~") return ~*operand & mask;
         if (expression.value == "!") return *operand == 0 ? 1U : 0U;
+        if (frontend::is_reduction_operator(expression.value)) {
+            return lowering::PackedValue(expression.operands.front().width, *operand).reduce(expression.value);
+        }
         return std::nullopt;
     }
     if (expression.kind == "conditional" && expression.operands.size() == 3) {
@@ -197,7 +165,7 @@ std::optional<std::uint64_t> try_constant_value(
         if (expression.value == "<<" || expression.value == ">>" ||
             expression.value == ">>>") {
             const auto amount = *right_value & width_mask(right_expression.width);
-            if (right_expression.is_signed && right_expression.width != 0 &&
+            if (expression.value != ">>>" && right_expression.is_signed && right_expression.width != 0 &&
                 ((amount >> (right_expression.width - 1)) & 1U) != 0) {
                 return std::nullopt;
             }
@@ -262,7 +230,32 @@ BitBlastError::BitBlastError(frontend::SourceLocation location,
     throw BitBlastError(expression.location, message);
 }
 
+// Cache only a bounded number of gates per frame. Once full, unseen gates
+// are emitted directly, so the bound affects size but never semantics.
+static constexpr std::size_t kCompactCacheLimit = 131072;
+
+static std::uint64_t commutative_gate_key(Literal left, Literal right) noexcept {
+    if (right < left) std::swap(left, right);
+    return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(left)) << 32) |
+        static_cast<std::uint32_t>(right);
+}
+
+std::size_t TirBitBlaster::MuxHash::operator()(const MuxKey& key) const noexcept {
+    std::size_t hash = 0;
+    for (const auto literal : key) {
+        hash ^= std::hash<Literal>{}(literal) + 0x9e3779b9U + (hash << 6) + (hash >> 2);
+    }
+    return hash;
+}
+
+std::optional<bool> TirBitBlaster::known_value(Literal literal) const noexcept {
+    if (literal == true_literal_ || literal == -false_literal_) return true;
+    if (literal == false_literal_ || literal == -true_literal_) return false;
+    return std::nullopt;
+}
+
 Literal TirBitBlaster::constant(bool value) {
+    if (compact_ && value) return -constant(false);
     auto& cached = value ? true_literal_ : false_literal_;
     if (cached == 0) {
         cached = static_cast<Literal>(solver_.new_variable());
@@ -272,15 +265,27 @@ Literal TirBitBlaster::constant(bool value) {
 }
 
 Literal TirBitBlaster::make_and(Literal left, Literal right) {
+    std::uint64_t key = 0;
+    if (compact_) {
+        if (left == right) return left;
+        if (left == -right) return constant(false);
+        if (const auto value = known_value(left)) return *value ? right : left;
+        if (const auto value = known_value(right)) return *value ? left : right;
+        key = commutative_gate_key(left, right);
+        const auto found = and_gates_.find(key);
+        if (found != and_gates_.end()) return found->second;
+    }
     const auto output = static_cast<Literal>(solver_.new_variable());
     solver_.add_clause({static_cast<Literal>(-output), left});
     solver_.add_clause({static_cast<Literal>(-output), right});
     solver_.add_clause({output, static_cast<Literal>(-left),
                         static_cast<Literal>(-right)});
+    if (compact_ && and_gates_.size() < kCompactCacheLimit) and_gates_.emplace(key, output);
     return output;
 }
 
 Literal TirBitBlaster::make_or(Literal left, Literal right) {
+    if (compact_) return -make_and(-left, -right);
     const auto output = static_cast<Literal>(solver_.new_variable());
     solver_.add_clause({static_cast<Literal>(-left), output});
     solver_.add_clause({static_cast<Literal>(-right), output});
@@ -289,17 +294,99 @@ Literal TirBitBlaster::make_or(Literal left, Literal right) {
 }
 
 Literal TirBitBlaster::make_xor(Literal left, Literal right) {
+    if (!canonical_parity_ || left == right || left == -right) return make_xor_gate(left, right);
+
+    // XOR is the parity of its unsigned leaves plus a single inversion bit.
+    // Bound expansion so unusually large cones keep the ordinary gate path.
+    constexpr std::size_t expansion_limit = 512;
+    std::vector<Literal> pending{left, right};
+    std::vector<Literal> leaves;
+    bool invert = false;
+    for (std::size_t expanded = 0; !pending.empty(); ++expanded) {
+        if (expanded == expansion_limit) return make_xor_gate(left, right);
+        auto member = pending.back();
+        pending.pop_back();
+        if (const auto value = known_value(member)) {
+            invert ^= *value;
+            continue;
+        }
+        if (member < 0) {
+            member = -member;
+            invert = !invert;
+        }
+        if (const auto operands = xor_operands_.find(member); operands != xor_operands_.end()) {
+            pending.push_back(operands->second[0]);
+            pending.push_back(operands->second[1]);
+        } else {
+            leaves.push_back(member);
+        }
+    }
+    std::sort(leaves.begin(), leaves.end());
+    std::vector<Literal> odd_leaves;
+    for (std::size_t first = 0; first < leaves.size();) {
+        auto last = first + 1;
+        while (last < leaves.size() && leaves[last] == leaves[first]) ++last;
+        if ((last - first) % 2 != 0) odd_leaves.push_back(leaves[first]);
+        first = last;
+    }
+    if (odd_leaves.empty()) return constant(invert);
+    const auto encode_parity = [&](const auto& self, std::size_t first, std::size_t last) -> Literal {
+        if (last - first == 1) return odd_leaves[first];
+        const auto middle = first + (last - first) / 2;
+        const auto low = self(self, first, middle);
+        const auto high = self(self, middle, last);
+        return make_xor_gate(low, high);
+    };
+    const auto result = encode_parity(encode_parity, 0, odd_leaves.size());
+    return invert ? -result : result;
+}
+
+Literal TirBitBlaster::make_xor_gate(Literal left, Literal right) {
+    std::uint64_t key = 0;
+    bool invert = false;
+    if (compact_) {
+        if (left == right) return constant(false);
+        if (left == -right) return constant(true);
+        if (const auto value = known_value(left)) return *value ? -right : right;
+        if (const auto value = known_value(right)) return *value ? -left : left;
+        invert = (left < 0) != (right < 0);
+        if (left < 0) left = -left;
+        if (right < 0) right = -right;
+        key = commutative_gate_key(left, right);
+        const auto found = xor_gates_.find(key);
+        if (found != xor_gates_.end()) return invert ? -found->second : found->second;
+    }
     const auto output = static_cast<Literal>(solver_.new_variable());
     solver_.add_clause({left, right, static_cast<Literal>(-output)});
     solver_.add_clause({static_cast<Literal>(-left), static_cast<Literal>(-right),
                         static_cast<Literal>(-output)});
     solver_.add_clause({static_cast<Literal>(-left), right, output});
     solver_.add_clause({left, static_cast<Literal>(-right), output});
-    return output;
+    if (compact_ && xor_gates_.size() < kCompactCacheLimit) xor_gates_.emplace(key, output);
+    if (canonical_parity_ && xor_operands_.size() < kCompactCacheLimit) {
+        xor_operands_.emplace(output, std::array<Literal, 2>{left, right});
+    }
+    return invert ? -output : output;
 }
 
 Literal TirBitBlaster::make_mux(
     Literal select, Literal when_true, Literal when_false) {
+    MuxKey key{};
+    if (compact_) {
+        if (when_true == when_false) return when_true;
+        if (const auto value = known_value(select)) return *value ? when_true : when_false;
+        if (const auto value = known_value(when_true))
+            return *value ? make_or(select, when_false) : make_and(-select, when_false);
+        if (const auto value = known_value(when_false))
+            return *value ? make_or(-select, when_true) : make_and(select, when_true);
+        if (select < 0) {
+            select = -select;
+            std::swap(when_true, when_false);
+        }
+        key = {select, when_true, when_false};
+        const auto found = mux_gates_.find(key);
+        if (found != mux_gates_.end()) return found->second;
+    }
     const auto output = static_cast<Literal>(solver_.new_variable());
     solver_.add_clause({static_cast<Literal>(-select),
                         static_cast<Literal>(-when_true), output});
@@ -307,6 +394,7 @@ Literal TirBitBlaster::make_mux(
                         static_cast<Literal>(-output)});
     solver_.add_clause({select, static_cast<Literal>(-when_false), output});
     solver_.add_clause({select, when_false, static_cast<Literal>(-output)});
+    if (compact_ && mux_gates_.size() < kCompactCacheLimit) mux_gates_.emplace(key, output);
     return output;
 }
 
@@ -358,7 +446,7 @@ Literal TirBitBlaster::reduce_and(const std::vector<Literal>& bits) {
 std::vector<Literal>& TirBitBlaster::signal_bits(
     const lowering::TypedExpression& expression) {
     if (expression.width == 0 || expression.width > kMaximumBitBlastWidth) {
-        fail(expression, "signal width exceeds the current 64-bit CNF bit-blast subset");
+        fail(expression, "signal width is outside the CNF bit-blast limit");
     }
     auto& bits = signal_variables_[expression.value];
     if (!bits.empty() && bits.size() != expression.width) {
@@ -387,7 +475,20 @@ Literal TirBitBlaster::encode_unary(
     if (expression.operands.size() != 1) fail(expression, "unary node must have one operand");
     const auto& operand = expression.operands.front();
     auto bits = encode(operand);
-    if (expression.value == "!") return static_cast<Literal>(-reduce_or(bits));
+    const auto& op = expression.value;
+    if (op == "!") return static_cast<Literal>(-reduce_or(bits));
+    if (frontend::is_reduction_operator(op)) {
+        if (expression.width != 1 || expression.is_signed) fail(expression, "reduction requires an unsigned one-bit result");
+        const auto kind = op[op.front() == '~' ? 1 : 0];
+        Literal result;
+        if (kind == '&') result = reduce_and(bits);
+        else if (kind == '|') result = reduce_or(bits);
+        else {
+            result = constant(false);
+            for (const auto bit : bits) result = make_xor(result, bit);
+        }
+        return op.front() == '~' || op == "^~" ? static_cast<Literal>(-result) : result;
+    }
     if (expression.value == "+") {
         if (expression.width != bits.size()) fail(expression, "unary plus width mismatch");
         return expression.width == 1 ? bits.front() : 0;
@@ -412,6 +513,44 @@ std::vector<Literal> TirBitBlaster::add_equal_width(const std::vector<Literal>& 
         carry = make_or(make_and(left[bit], right_bit), make_and(propagate, carry));
     }
     return result;
+}
+
+std::vector<Literal> TirBitBlaster::multiply_equal_width(const std::vector<Literal>& left,
+    const std::vector<Literal>& right) {
+    const auto width = left.size();
+    std::vector<std::vector<Literal>> columns(width);
+    // A partial product at bit i+j has no effect modulo 2^width once i+j reaches width.
+    for (std::size_t i = 0; i < width; ++i) {
+        const auto lhs = known_value(left[i]);
+        if (lhs == false) continue;
+        for (std::size_t j = 0; j < width - i; ++j) {
+            const auto rhs = known_value(right[j]);
+            if (rhs == false) continue;
+            columns[i + j].push_back(lhs == true ? right[j] : rhs == true ? left[i] : make_and(left[i], right[j]));
+        }
+    }
+
+    // Reduce each column to two bits with full adders, then propagate carries once.
+    std::vector<Literal> first(width, constant(false));
+    auto second = first;
+    for (std::size_t bit = 0; bit < width; ++bit) {
+        auto& column = columns[bit];
+        std::size_t next = 0;
+        while (next + 2 < column.size()) {
+            const auto a = column[next];
+            const auto b = column[next + 1];
+            const auto c = column[next + 2];
+            next += 3;
+            const auto parity = make_xor(a, b);
+            column.push_back(make_xor(parity, c));
+            if (bit + 1 < width) {
+                columns[bit + 1].push_back(make_or(make_and(a, b), make_and(parity, c)));
+            }
+        }
+        if (next < column.size()) first[bit] = column[next++];
+        if (next < column.size()) second[bit] = column[next];
+    }
+    return add_equal_width(first, second, false);
 }
 
 std::vector<Literal> TirBitBlaster::encode_bit_vector_function(const lowering::TypedExpression& expression) {
@@ -465,18 +604,42 @@ std::vector<Literal> TirBitBlaster::encode_binary(
         if (expression.width != left.size()) {
             fail(expression, "shift result width must equal the left operand width");
         }
+        const bool arithmetic_operator = expression.value == ">>>";
+        const bool arithmetic_right = arithmetic_operator && left_expression.is_signed;
+        const bool left_shift = expression.value == "<<";
+        const bool allow_runtime_count = arithmetic_operator || runtime_logical_shifts_;
         const auto amount = try_constant_value(right_expression);
         if (!amount) {
+            if (allow_runtime_count) {
+                // Multiplex the power-of-two shifts, then handle counts beyond the word width.
+                auto result = left;
+                const auto fill = arithmetic_right ? left.back() : constant(false);
+                std::size_t stage = 0;
+                for (std::size_t distance = 1; distance < left.size() && stage < right.size();
+                     distance *= 2, ++stage) {
+                    for (std::size_t index = 0; index < result.size(); ++index) {
+                        const auto bit = left_shift ? result.size() - 1 - index : index;
+                        const auto shifted = left_shift
+                            ? (bit >= distance ? result[bit - distance] : fill)
+                            : (bit + distance < result.size() ? result[bit + distance] : fill);
+                        result[bit] = make_mux(right[stage], shifted, result[bit]);
+                    }
+                }
+                if (stage < right.size()) {
+                    auto overflow = right[stage++];
+                    for (; stage < right.size(); ++stage) overflow = make_or(overflow, right[stage]);
+                    for (auto& bit : result) bit = make_mux(overflow, fill, bit);
+                }
+                return result;
+            }
             throw BitBlastError(expression.location,
                 "Phase 0 supports only compile-time constant shift distances", true);
         }
-        if (right_expression.is_signed && right_expression.width != 0 &&
+        if (!allow_runtime_count && right_expression.is_signed && right_expression.width != 0 &&
             ((*amount >> (right_expression.width - 1)) & 1U) != 0) {
             throw BitBlastError(expression.location,
                 "negative constant shift distances are unsupported", true);
         }
-        const bool arithmetic_right = expression.value == ">>>" &&
-            left_expression.is_signed;
         std::vector<Literal> result(left.size(), constant(false));
         if (*amount >= left.size()) {
             if (arithmetic_right && !left.empty()) {
@@ -486,7 +649,7 @@ std::vector<Literal> TirBitBlaster::encode_binary(
         }
         const auto shift = static_cast<std::size_t>(*amount);
         for (std::size_t bit = 0; bit < left.size(); ++bit) {
-            if (expression.value == "<<") {
+            if (left_shift) {
                 if (bit >= shift) result[bit] = left[bit - shift];
             } else if (bit + shift < left.size()) {
                 result[bit] = left[bit + shift];
@@ -496,7 +659,7 @@ std::vector<Literal> TirBitBlaster::encode_binary(
         }
         return result;
     }
-    if (expression.value == "+" || expression.value == "-") {
+    if (expression.value == "+" || expression.value == "-" || expression.value == "*") {
         const auto result_width = std::max(left.size(), right.size());
         if (expression.width != result_width) {
             fail(expression, "arithmetic result width must equal the maximum operand width in this subset");
@@ -512,6 +675,9 @@ std::vector<Literal> TirBitBlaster::encode_binary(
         };
         const auto lhs = extend(left);
         const auto rhs = extend(right);
+        if (expression.value == "*") {
+            return lhs <= rhs ? multiply_equal_width(lhs, rhs) : multiply_equal_width(rhs, lhs);
+        }
         return add_equal_width(lhs, rhs, expression.value == "-");
     }
     if (expression.value == "<" || expression.value == "<=" ||
@@ -636,7 +802,7 @@ std::vector<Literal> TirBitBlaster::encode_casez_match(
 std::vector<Literal> TirBitBlaster::encode(
     const lowering::TypedExpression& expression) {
     if (expression.width == 0 || expression.width > kMaximumBitBlastWidth) {
-        fail(expression, "expression width exceeds the current 64-bit CNF bit-blast subset");
+        fail(expression, "expression width is outside the CNF bit-blast limit");
     }
     if (expression.kind == "signal" || expression.kind == "history_ref") {
         return signal_bits(expression);
@@ -695,6 +861,41 @@ std::vector<Literal> TirBitBlaster::encode(
     if (expression.kind == "bit_vector_function") return encode_bit_vector_function(expression);
     if (expression.kind == "conditional") return encode_conditional(expression);
     if (expression.kind == "concatenation") return encode_concatenation(expression);
+    if (expression.kind == "packed_element") {
+        if (expression.operands.size() != 2 ||
+            (expression.value != "ascending" && expression.value != "descending" && expression.value != "offset")) {
+            fail(expression, "packed element requires storage, selector, and range direction");
+        }
+        const auto& storage = expression.operands[0];
+        const auto& selector = expression.operands[1];
+        if (selector.is_signed || selector.width == 0 || selector.width > 12 ||
+            storage.width % expression.width != 0) {
+            fail(expression, "packed element selector or storage width is invalid");
+        }
+        const auto capacity = std::uint64_t{1} << selector.width;
+        const auto count = storage.width / expression.width;
+        if (count > capacity || (expression.value == "offset" ? count <= capacity / 2 : count != capacity)) {
+            fail(expression, "packed element selector does not fit the lane table");
+        }
+        auto lanes = encode(storage);
+        const auto index = encode(selector);
+        const auto stride = static_cast<std::size_t>(expression.width);
+        for (auto bit : index) {
+            if (expression.value == "ascending") bit = static_cast<Literal>(-bit);
+            const auto incoming_groups = lanes.size() / stride;
+            const auto outgoing_groups = (incoming_groups + 1) / 2;
+            for (std::size_t group = 0; group < outgoing_groups; ++group) {
+                const bool has_high = 2 * group + 1 < incoming_groups;
+                for (std::size_t lane = 0; lane < stride; ++lane) {
+                    const auto low = 2 * group * stride + lane;
+                    const auto high = has_high ? lanes[low + stride] : constant(false);
+                    lanes[group * stride + lane] = make_mux(bit, high, lanes[low]);
+                }
+            }
+            lanes.resize(outgoing_groups * stride);
+        }
+        return lanes;
+    }
     if (expression.kind == "select") {
         if (expression.operands.size() != 2) {
             fail(expression, "normalized select node must contain a vector and source bit offset");
@@ -742,6 +943,17 @@ std::vector<Literal> TirBitBlaster::encode_signal(
     const lowering::TypedExpression signal{
         "signal", name, width, is_signed, std::move(location), {}};
     return encode(signal);
+}
+
+void TirBitBlaster::bind_combinational_signal(const std::string& name, std::vector<Literal> bits) {
+    signal_variables_.insert_or_assign(name, std::move(bits));
+}
+
+void TirBitBlaster::release_gate_caches() {
+    decltype(and_gates_){}.swap(and_gates_);
+    decltype(xor_gates_){}.swap(xor_gates_);
+    decltype(xor_operands_){}.swap(xor_operands_);
+    decltype(mux_gates_){}.swap(mux_gates_);
 }
 
 Literal TirBitBlaster::encode_predicate(

@@ -1,8 +1,10 @@
 #include "transition_encoder.hpp"
+#include "../lowering/packed_value.hpp"
 
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -57,9 +59,9 @@ void TransitionCnfEncoder::validate() const {
     }
     std::unordered_map<std::string, const lowering::TIRSignal*> signals;
     for (const auto& signal : module_.signals) {
-        if (signal.name.empty() || signal.width == 0 || signal.width > 64) {
+        if (signal.name.empty() || signal.width == 0 || signal.width > lowering::PackedValue::max_width) {
             throw std::invalid_argument(source_prefix(signal.location) +
-                "signal has an empty name or width outside 1..64: " + signal.name);
+                "signal has an empty name or width outside the packed profile: " + signal.name);
         }
         if (!signals.emplace(signal.name, &signal).second) {
             throw std::invalid_argument(source_prefix(signal.location) +
@@ -906,7 +908,7 @@ TransitionCnfEncoder::CoverQuery TransitionCnfEncoder::add_cover_hit(
 }
 
 void TransitionCnfEncoder::encode(
-    std::uint64_t transition_count, bool initialize_history_validity) {
+    std::uint64_t transition_count, bool initialize_history_validity, bool compact_bounded_frames) {
     if (transition_count > kMaximumTransitions) {
         throw std::invalid_argument("transition count exceeds safety limit 10000");
     }
@@ -916,10 +918,24 @@ void TransitionCnfEncoder::encode(
     bitblasters_.reserve(frame_count);
     frames_.reserve(frame_count);
 
+    const bool canonical_parity = module_.cnf_encoding == "compact-v2" ||
+        module_.cnf_encoding == "compact-v3" || module_.cnf_encoding == "compact-v4" ||
+        module_.cnf_encoding == "compact-v5" || module_.cnf_encoding == "compact-v6";
+    const bool compact_frames = compact_bounded_frames && canonical_parity;
+    std::set<std::string> combinational_targets;
+    std::set<std::string> next_state_targets;
+    if (compact_frames) {
+        for (const auto& equation : module_.combinational_equations) combinational_targets.insert(equation.target);
+        for (const auto& equation : module_.next_state_equations) next_state_targets.insert(equation.target);
+    }
     for (std::size_t frame = 0; frame < frame_count; ++frame) {
-        auto bitblaster = std::make_unique<TirBitBlaster>(solver_);
+        auto bitblaster = std::make_unique<TirBitBlaster>(solver_, !module_.cnf_encoding.empty(),
+            module_.semantic_profile == frontend::kEventMaskSynthesisProfile, canonical_parity);
         std::map<std::string, std::vector<Literal>> signals;
         for (const auto& signal : module_.signals) {
+            if (combinational_targets.count(signal.name) || (frame != 0 && next_state_targets.count(signal.name))) {
+                continue;
+            }
             signals.emplace(signal.name, bitblaster->encode_signal(
                 signal.name, signal.width, signal.is_signed, signal.location));
         }
@@ -939,19 +955,82 @@ void TransitionCnfEncoder::encode(
     }
 
     // Continuous equations hold within each sample frame.
+    std::vector<const lowering::TIREquation*> equation_order;
+    equation_order.reserve(module_.combinational_equations.size());
+    if (canonical_parity) {
+        const auto& equations = module_.combinational_equations;
+        std::map<std::string, std::size_t> drivers;
+        for (std::size_t i = 0; i < equations.size(); ++i) drivers.emplace(equations[i].target, i);
+        std::vector<std::vector<std::size_t>> consumers(equations.size());
+        std::vector<std::size_t> unencoded_dependencies(equations.size());
+        std::vector<std::size_t> ready;
+        for (std::size_t i = 0; i < equations.size(); ++i) {
+            std::set<std::size_t> dependencies;
+            const auto visit_operands = [&](const auto& walk, const lowering::TypedExpression& expression) -> void {
+                if (expression.kind == "signal" || expression.kind == "history_ref") {
+                    const auto driver = drivers.find(expression.value);
+                    if (driver != drivers.end()) dependencies.insert(driver->second);
+                }
+                for (const auto& operand : expression.operands) walk(walk, operand);
+            };
+            visit_operands(visit_operands, equations[i].expression);
+            unencoded_dependencies[i] = dependencies.size();
+            for (const auto driver : dependencies) consumers[driver].push_back(i);
+            if (dependencies.empty()) ready.push_back(i);
+        }
+        for (std::size_t i = 0; i < ready.size(); ++i) {
+            const auto current = ready[i];
+            equation_order.push_back(&equations[current]);
+            for (const auto consumer : consumers[current]) {
+                if (--unencoded_dependencies[consumer] == 0) ready.push_back(consumer);
+            }
+        }
+        if (equation_order.size() != equations.size()) {
+            throw std::invalid_argument("combinational dependencies contain a cycle");
+        }
+    } else {
+        for (const auto& equation : module_.combinational_equations) equation_order.push_back(&equation);
+    }
+    const auto bind_frame_value = [&](std::size_t frame, const lowering::TIREquation& equation,
+                                      std::vector<Literal> rhs) {
+        if (rhs.size() != equation.target_width) {
+            throw std::invalid_argument(source_prefix(equation.location) +
+                "bit-blasted equation width mismatch for '" + equation.target + "'");
+        }
+        // Keep each named value for trace decoding, including negated literals.
+        frames_[frame].emplace(equation.target, rhs);
+        bitblasters_[frame]->bind_combinational_signal(equation.target, std::move(rhs));
+    };
+    const auto encode_next_state = [&](std::size_t frame) {
+        for (const auto& equation : module_.next_state_equations) {
+            auto rhs = bitblasters_[frame]->encode_bits(equation.expression);
+            if (compact_frames) {
+                bind_frame_value(frame + 1, equation, std::move(rhs));
+            } else {
+                equate(frames_[frame + 1].at(equation.target), rhs, equation);
+            }
+        }
+    };
     for (std::size_t frame = 0; frame < frame_count; ++frame) {
-        for (const auto& equation : module_.combinational_equations) {
-            const auto rhs = bitblasters_[frame]->encode_bits(equation.expression);
-            equate(frames_[frame].at(equation.target), rhs, equation);
+        auto& bitblaster = *bitblasters_[frame];
+        for (const auto* equation : equation_order) {
+            auto rhs = bitblaster.encode_bits(equation->expression);
+            if (compact_frames) {
+                bind_frame_value(frame, *equation, std::move(rhs));
+            } else {
+                equate(frames_[frame].at(equation->target), rhs, *equation);
+                if (canonical_parity) bitblaster.bind_combinational_signal(equation->target, std::move(rhs));
+            }
+        }
+        if (compact_frames) {
+            if (frame < transition_count) encode_next_state(frame);
+            bitblaster.release_gate_caches();
         }
     }
 
-    // A synchronous edge maps every state RHS from frame t to frame t+1.
-    for (std::size_t frame = 0; frame < static_cast<std::size_t>(transition_count); ++frame) {
-        for (const auto& equation : module_.next_state_equations) {
-            const auto rhs = bitblasters_[frame]->encode_bits(equation.expression);
-            equate(frames_[frame + 1].at(equation.target), rhs, equation);
-        }
+    // Preserve the original order for persisted proof obligations.
+    if (!compact_frames) {
+        for (std::size_t frame = 0; frame < transition_count; ++frame) encode_next_state(frame);
     }
 }
 

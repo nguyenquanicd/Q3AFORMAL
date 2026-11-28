@@ -500,26 +500,24 @@ void report_instances(
                   << instance.module_type << '\n';
         for (const auto& parameter : instance.parameters) {
             std::cout << "  parameter " << parameter.name << " value="
-                      << q3a::elaboration::integral_value_text(parameter.value, parameter.is_signed)
+                      << q3a::elaboration::constant_value_text(parameter)
                       << " width=" << parameter.width << '\n';
         }
         for (const auto& localparam : instance.localparams) {
             std::cout << "  localparam " << localparam.name << " value="
-                      << q3a::elaboration::integral_value_text(localparam.value, localparam.is_signed)
+                      << q3a::elaboration::constant_value_text(localparam)
                       << " width=" << localparam.width << '\n';
         }
         for (const auto& port : instance.ports) {
             std::cout << "  port "
-                      << (port.direction == q3a::frontend::PortDirection::Input
-                              ? "input " : "output ")
+                      << q3a::frontend::port_direction_name(port.direction) << ' '
                       << port.name << " width=" << port.width << '\n';
         }
         for (const auto& connection : instance.connections) {
             std::cout << "  connection " << connection.formal_port << " <- "
                       << connection.actual_expression << " width="
                       << connection.actual_width << " direction="
-                      << (connection.direction == q3a::frontend::PortDirection::Input
-                              ? "input" : "output") << '\n';
+                      << q3a::frontend::port_direction_name(connection.direction) << '\n';
         }
         report_instances(instance.child_instances, path);
     }
@@ -564,15 +562,21 @@ std::vector<q3a::frontend::SyntaxUnit> parse_project_units(
     const q3a::ProjectInput& project,
     std::optional<q3a::frontend::SyntaxProfile> requested_profile = std::nullopt) {
     const auto declared_profile = q3a::frontend::project_syntax_profile(project.profile_id).value();
-    if (requested_profile && declared_profile != q3a::frontend::SyntaxProfile::Released) {
+    using q3a::frontend::SyntaxProfile;
+    if (declared_profile == SyntaxProfile::EventMaskSynthesisDevelopment) {
+        if (requested_profile != declared_profile) {
+            throw std::invalid_argument("event-mask synthesis profile requires a development event command");
+        }
+    } else if (requested_profile && declared_profile != SyntaxProfile::Released) {
         throw std::invalid_argument("the selected command requires a baseline project profile");
     }
     const auto profile = requested_profile.value_or(declared_profile);
     std::vector<q3a::frontend::SyntaxUnit> units;
+    q3a::frontend::PackageTypeContext package_types;
     units.reserve(project.sources.size());
     if (!project.preprocessed_units.empty()) {
         for (const auto& tokens : project.preprocessed_units) {
-            units.push_back(q3a::frontend::parse_source(tokens, project.manifest_version == 2, profile));
+            units.push_back(q3a::frontend::parse_source(tokens, project.manifest_version == 2, profile, &package_types));
         }
         return units;
     }
@@ -581,7 +585,7 @@ std::vector<q3a::frontend::SyntaxUnit> parse_project_units(
         const std::string source(file.contents.begin(), file.contents.end());
         auto tokens = project.manifest_version == 2 ? preprocessor.tokenize_unit(source, file.relative_path)
             : q3a::frontend::tokenize(source, file.relative_path);
-        units.push_back(q3a::frontend::parse_source(std::move(tokens), project.manifest_version == 2, profile));
+        units.push_back(q3a::frontend::parse_source(std::move(tokens), project.manifest_version == 2, profile, &package_types));
     }
     return units;
 }
@@ -598,7 +602,7 @@ int elaborate_and_report(const q3a::ProjectInput& project) {
                   << "top " << result.top.name << '\n';
         for (const auto& parameter : result.top.parameters) {
             std::cout << "parameter " << parameter.name << " value="
-                      << q3a::elaboration::integral_value_text(parameter.value, parameter.is_signed)
+                      << q3a::elaboration::constant_value_text(parameter)
                       << " type="
                       << q3a::elaboration::scalar_type_name(parameter.type)
                       << " width=" << parameter.width
@@ -606,7 +610,7 @@ int elaborate_and_report(const q3a::ProjectInput& project) {
         }
         for (const auto& localparam : result.top.localparams) {
             std::cout << "localparam " << localparam.name << " value="
-                      << q3a::elaboration::integral_value_text(localparam.value, localparam.is_signed)
+                      << q3a::elaboration::constant_value_text(localparam)
                       << " type="
                       << q3a::elaboration::scalar_type_name(localparam.type)
                       << " width=" << localparam.width
@@ -614,8 +618,7 @@ int elaborate_and_report(const q3a::ProjectInput& project) {
         }
         for (const auto& port : result.top.ports) {
             std::cout << "port "
-                      << (port.direction == q3a::frontend::PortDirection::Input
-                              ? "input " : "output ")
+                      << q3a::frontend::port_direction_name(port.direction) << ' '
                       << port.name << " width=" << port.width
                       << " type=" << q3a::elaboration::scalar_type_name(port.type)
                       << " signed=" << (port.is_signed ? 1 : 0) << '\n';
@@ -1028,7 +1031,7 @@ int prove_inductive_project(const q3a::ProjectInput& project,
                 for (std::size_t frame = 0; frame < encoder.frames().size(); ++frame) {
                     q3a::replay::Frame decoded_frame;
                     for (const auto& signal : encoder.frames()[frame]) {
-                        std::uint64_t value = 0;
+                        q3a::lowering::PackedValue value(signal.second.size(), 0);
                         for (std::size_t bit = 0; bit < signal.second.size(); ++bit) {
                             const auto literal = signal.second[bit];
                             const auto variable = static_cast<std::size_t>(
@@ -1039,7 +1042,7 @@ int prove_inductive_project(const q3a::ProjectInput& project,
                             }
                             const bool bit_value = sat_result.assignment[variable] != 0;
                             if (literal < 0 ? !bit_value : bit_value) {
-                                value |= std::uint64_t{1} << bit;
+                                value.set_bit(bit);
                             }
                         }
                         decoded_frame.emplace(signal.first, value);
@@ -1534,12 +1537,7 @@ const signalData = [)HTML";
                << ",width:" << signal.width << ",values:[";
         for (std::size_t frame = 0; frame < trace.size(); ++frame) {
             if (frame != 0) output << ',';
-            const auto value = trace.at(frame).at(signal.name);
-            std::string bits(static_cast<std::size_t>(signal.width), '0');
-            for (std::size_t bit = 0; bit < bits.size(); ++bit) {
-                if (((value >> bit) & 1U) != 0) bits[bits.size() - 1 - bit] = '1';
-            }
-            output << javascript_string(bits);
+            output << javascript_string(trace.at(frame).at(signal.name).binary(signal.width));
         }
         output << "]}";
     }
@@ -1773,7 +1771,7 @@ int bounded_check_project(const q3a::ProjectInput& project,
             decoded_trace.resize(encoder.frames().size());
             for (std::size_t frame = 0; frame < encoder.frames().size(); ++frame) {
                 for (const auto& signal : encoder.frames()[frame]) {
-                    std::uint64_t value = 0;
+                    q3a::lowering::PackedValue value(signal.second.size(), 0);
                     for (std::size_t bit = 0; bit < signal.second.size(); ++bit) {
                         const auto variable = static_cast<std::size_t>(signal.second[bit]);
                         if (result.assignment[variable] < 0) {
@@ -1781,7 +1779,7 @@ int bounded_check_project(const q3a::ProjectInput& project,
                             return command.finish(1, ProofExit::EngineError, "ENGINE_ERROR");
                         }
                         if (result.assignment[variable] != 0) {
-                            value |= std::uint64_t{1} << bit;
+                            value.set_bit(bit);
                         }
                     }
                     decoded_trace[frame].emplace(signal.first, value);
@@ -1954,9 +1952,7 @@ int bounded_check_project(const q3a::ProjectInput& project,
                     command.progress << "Q3A_BMC_TRACE_SIGNAL frame=" << frame
                               << " name=" << signal.name
                               << " width=" << signal.width
-                              << " value=0x" << std::hex
-                              << decoded_trace[frame].at(signal.name)
-                              << std::dec << '\n';
+                              << " value=0x" << decoded_trace[frame].at(signal.name).hex() << '\n';
                 }
             }
         }
@@ -3833,9 +3829,19 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
     const bool proving = mode == DevelopmentEventMode::Prove;
     const bool debug = mode == DevelopmentEventMode::Debug;
     const bool reopen = debug || mode == DevelopmentEventMode::Replay || mode == DevelopmentEventMode::VerifyProof;
-    const auto plain = [](const char* status, int code) {
+    const char* stage = "setup";
+    const auto emit_stop_detail = [&](const char* reason, const char* obligation) {
+        if ((!proving && !bounded) || !reason) return;
+        std::cout << ",\"stop_detail\":{\"stage\":" << std::quoted(stage)
+                  << ",\"reason\":" << std::quoted(reason);
+        if (obligation) std::cout << ",\"obligation\":" << std::quoted(obligation);
+        std::cout << '}';
+    };
+    const auto plain = [&](const char* status, int code, const char* reason = nullptr) {
         std::cout << "{\"schema_version\":1,\"status\":" << std::quoted(status)
-                  << ",\"exit_code\":" << code << "}\n";
+                  << ",\"exit_code\":" << code;
+        emit_stop_detail(reason, nullptr);
+        std::cout << "}\n";
         return code;
     };
     try {
@@ -3886,20 +3892,32 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
         }
         const auto memory = control.budget();
         memory.check();
+        stage = "source_model";
         const auto project = load_proof_project(std::filesystem::u8path(argv[2]), control);
-        const auto profile = q3a::lowering::kFreeEventMaskProfile;
+        const bool synthesis = project.profile_id == q3a::frontend::kEventMaskSynthesisProfile;
+        const auto profile = synthesis ? q3a::frontend::kEventMaskSynthesisProfile : q3a::lowering::kFreeEventMaskProfile;
         const auto input_identity = q3a::sha256_hex(std::string(profile) + "\n" + project.input_hash +
                                                    "\n" + project.manifest_sha256);
-        const auto units = parse_project_units(project, q3a::frontend::SyntaxProfile::Released);
-        const auto design = q3a::elaboration::elaborate_top(units, project.top_module,
+        const auto units = parse_project_units(project, synthesis
+            ? q3a::frontend::SyntaxProfile::EventMaskSynthesisDevelopment
+            : q3a::frontend::SyntaxProfile::EventMaskDevelopment);
+        auto design = q3a::elaboration::elaborate_top(units, project.top_module,
             project.parameters, profile, input_identity);
-        const auto model = q3a::lowering::lower_free_event_mask(units, design);
+        design.allow_undriven_packed = project.allow_undriven_packed;
+        auto model = q3a::lowering::lower_free_event_mask(units, design, project.event_cnf_encoding);
+        for (const auto& range : model.undriven_packed) {
+            std::cerr << "Q3A_EVENT_WARNING " << range.location.file << ':'
+                      << range.location.line << ':' << range.location.column << ": "
+                      << range.signal << " packed offsets " << range.offset << ".."
+                      << range.offset + range.width - 1 << " are unconstrained (" << range.input << ")\n";
+        }
         const std::string property = argv[4];
         const auto requested_evidence = std::filesystem::u8path(argv[6]);
         const auto evidence = q3a::bundle::detail::absolute_windows_file_path(requested_evidence);
         const auto report = [&](const char* status, int code, const q3a::trace::EventWitnessLocation* witness,
                                 const q3a::pdr::CheckedCertificate* certificate = nullptr,
-                                const std::string* configuration_hash = nullptr) {
+                                const std::string* configuration_hash = nullptr,
+                                const char* reason = nullptr, const char* obligation = nullptr) {
             using q3a::bundle::json_string;
             std::cout << "{\"schema_version\":1,\"status\":" << std::quoted(status)
                       << ",\"exit_code\":" << code << ",\"profile\":" << json_string(profile)
@@ -3907,7 +3925,24 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                       << ",\"model_input_sha256\":" << json_string(input_identity)
                       << ",\"source_set_sha256\":" << json_string(project.input_hash)
                       << ",\"manifest_sha256\":" << json_string(project.manifest_sha256)
-                      << ",\"schedule\":\"FREE_EVENT_MASK\"";
+                      << ",\"schedule\":" << json_string(model.clock_history.empty()
+                          ? "FREE_EVENT_MASK" : "LEVEL_DERIVED_EVENT_MASK");
+            if (!model.transition.cnf_encoding.empty()) {
+                std::cout << ",\"cnf_encoding\":" << json_string(model.transition.cnf_encoding);
+            }
+            if (project.allow_undriven_packed) {
+                std::cout << ",\"undriven_packed\":[";
+                const char* separator = "";
+                for (const auto& range : model.undriven_packed) {
+                    std::cout << separator << "{\"signal\":" << json_string(range.signal)
+                              << ",\"offset\":" << range.offset << ",\"width\":" << range.width
+                              << ",\"input\":" << json_string(range.input)
+                              << ",\"source\":" << json_string(range.location.file)
+                              << ",\"line\":" << range.location.line << '}';
+                    separator = ",";
+                }
+                std::cout << ']';
+            }
             if (witness || bounded) {
                 std::cout << ",\"global_frames\":" << (witness ? witness->frame_count : steps + 1);
             }
@@ -3930,6 +3965,7 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                           << ",\"domain_sample\":" << witness->domain_sample
                           << ",\"open_assumption\":" << (witness->open_assumption ? "true" : "false");
             }
+            emit_stop_detail(reason, obligation);
             std::cout << "}\n";
             return code;
         };
@@ -3966,15 +4002,20 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
             return report("PROOF_REVALIDATED", 0, nullptr, &*checked, &*configuration);
         }
         if (proving) {
+            stage = "pdr_search";
             const auto proof = q3a::pdr::search(model.transition, property, maximum_depth,
                 maximum_queries, memory, feasibility_bound);
             switch (proof.status) {
             case q3a::pdr::Status::InvariantFound: {
                 set_proof_configuration(control, project, model.transition, *selected, memory,
                     "pdr", maximum_depth, false, maximum_queries, feasibility_bound);
+                stage = "pdr_certificate";
+                q3a::pdr::CertificateLimit limit;
                 const auto certificate = q3a::pdr::certify(model.transition, property, proof.invariant,
-                    requested_evidence, memory, control.run_configuration);
-                if (!certificate) return report("RESOURCE_LIMIT", 1, nullptr);
+                    requested_evidence, memory, control.run_configuration, &limit);
+                if (!certificate) {
+                    return report("RESOURCE_LIMIT", 1, nullptr, nullptr, nullptr, limit.reason, limit.obligation);
+                }
                 return report(selected->kind == "cover" ? "UNREACHABLE" : "PROVEN", 0, nullptr,
                     &*certificate, &certificate->run_configuration_sha256);
             }
@@ -3983,14 +4024,19 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                 break;
             case q3a::pdr::Status::Inconsistent: return report("INCONSISTENT", 1, nullptr);
             case q3a::pdr::Status::Unknown: return report("INCONCLUSIVE", 1, nullptr);
-            case q3a::pdr::Status::ResourceLimited: return report("RESOURCE_LIMIT", 1, nullptr);
+            case q3a::pdr::Status::ResourceLimited:
+                return report("RESOURCE_LIMIT", 1, nullptr, nullptr, nullptr, proof.limit_reason);
             }
         }
 
-        q3a::sat::Solver solver([&](std::uint64_t bytes) { memory.check(bytes); });
+        stage = "bounded_encode";
+        constexpr std::uint64_t compact_window_threshold = 128;
+        const bool compact_window = bounded && steps >= compact_window_threshold;
+        q3a::sat::Solver solver([&](std::uint64_t bytes) { memory.check(bytes); }, compact_window);
         q3a::sat::TransitionCnfEncoder encoder(solver, model.transition);
-        encoder.encode(steps);
+        encoder.encode(steps, true, compact_window);
         encoder.constrain_assumptions();
+        stage = "bounded_search";
         const auto result = q3a::sat::classify_event_window(model, property, encoder, solver);
         using q3a::sat::EventWindowOutcome;
         if (proving && result.outcome != EventWindowOutcome::Witness) {
@@ -4003,16 +4049,17 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
         case EventWindowOutcome::Inconclusive: return report("INCONCLUSIVE", 1, nullptr);
         case EventWindowOutcome::Witness: break;
         }
+        stage = "bounded_replay";
         std::vector<q3a::replay::Frame> frames(encoder.frames().size());
         for (std::size_t frame = 0; frame < frames.size(); ++frame) {
             memory.check();
             for (const auto& [name, bits] : encoder.frames()[frame]) {
-                std::uint64_t value = 0;
+                q3a::lowering::PackedValue value(bits.size(), 0);
                 for (std::size_t bit = 0; bit < bits.size(); ++bit) {
                     const auto literal = static_cast<std::int64_t>(bits[bit]);
                     const auto assignment = result.assignment.at(static_cast<std::size_t>(literal < 0 ? -literal : literal));
                     if (assignment < 0) throw std::runtime_error("event witness has an unassigned bit");
-                    if ((literal > 0) == (assignment == 1)) value |= std::uint64_t{1} << bit;
+                    if ((literal > 0) == (assignment == 1)) value.set_bit(bit);
                 }
                 frames[frame].emplace(name, value);
             }
@@ -4033,11 +4080,13 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
         return report(selected->kind == "cover" ? "COVERED" : "FAIL", 0, &location);
     } catch (ProofStop stop) {
         if (stop == ProofStop::ControlError) return plain("ENGINE_ERROR", 3);
-        return plain(stop == ProofStop::Timeout ? "TIMEOUT" : "CANCELLED", 1);
-    } catch (const q3a::MemoryBudgetExceeded&) {
-        return plain("RESOURCE_LIMIT", 1);
+        return stop == ProofStop::Timeout ? plain("TIMEOUT", 1, "wall_time")
+                                          : plain("CANCELLED", 1, "cancelled");
+    } catch (const q3a::MemoryBudgetExceeded& error) {
+        std::cerr << "Q3A_EVENT_RESOURCE " << error.what() << '\n';
+        return plain("RESOURCE_LIMIT", 1, "memory_budget");
     } catch (const std::bad_alloc&) {
-        return plain("RESOURCE_LIMIT", 1);
+        return plain("RESOURCE_LIMIT", 1, "allocation_failed");
     } catch (const std::exception& error) {
         std::cerr << "Q3A_EVENT_ERROR " << error.what() << '\n';
         return plain("REJECTED", 2);
@@ -4209,10 +4258,13 @@ q3a::lowering::TIRModule load_four_state_model(const q3a::ProjectInput& project,
         throw std::invalid_argument("expected option profile Q3A-FOUR-STATE-DEVELOPMENT");
     }
     const auto units = parse_project_units(project);
-    q3a::four_state::require_combinational_project(units, project.top_module, sampled, assertions);
     const auto design = q3a::elaboration::elaborate_top(units, project.top_module, project.parameters,
         project.profile_id, project.input_hash);
-    return q3a::lowering::lower_continuous_assignments(units, design);
+    q3a::four_state::require_combinational_project(units, design.top, sampled, assertions);
+    auto model = q3a::lowering::lower_continuous_assignments(units, design);
+    q3a::four_state::prune_unused_undriven_storage(model);
+    for (const auto& property : model.properties) q3a::four_state::disable_reset_marker(model, property);
+    return model;
 }
 
 int development_four_state_model(int argc, const char* const* argv) {
@@ -4267,7 +4319,7 @@ int development_four_state(int argc, const char* const* argv) {
         return 2;
     }
 }
-int development_four_state_proof(int argc, const char* const* argv, bool reopen) {
+int development_four_state_proof(int argc, const char* const* argv, bool reopen, bool stimulus_replay = false) {
     const auto plain = [](const char* status, int code) {
         std::cout << "{\"schema_version\":1,\"status\":" << std::quoted(status)
                   << ",\"exit_code\":" << code << "}\n";
@@ -4275,9 +4327,14 @@ int development_four_state_proof(int argc, const char* const* argv, bool reopen)
     };
     try {
         const bool assertion = argc > 3 && std::string_view(argv[3]) == "--property";
-        const int evidence_index = assertion ? 5 : 6;
-        if (argc <= evidence_index + 1 || (!assertion && std::string_view(argv[3]) != "--expect") ||
-            std::string_view(argv[evidence_index]) != "--evidence-dir" || !*argv[evidence_index + 1]) {
+        const bool assertions_only = stimulus_replay && !assertion;
+        const int evidence_index = assertion ? 5 : assertions_only ? 3 : 6;
+        if (argc <= evidence_index + 1 ||
+            (!assertion && !stimulus_replay && std::string_view(argv[3]) != "--expect") ||
+            std::string_view(argv[evidence_index]) != (stimulus_replay ? "--stimulus" : "--evidence-dir") ||
+            !*argv[evidence_index + 1]) {
+            if (stimulus_replay)
+                throw std::invalid_argument("expected PROJECT [--property COVER] --stimulus FILE --steps N");
             throw std::invalid_argument("expected PROJECT --property NAME or --expect OUTPUT BITS, then --evidence-dir DIR");
         }
         ProofCommand control(true);
@@ -4286,13 +4343,23 @@ int development_four_state_proof(int argc, const char* const* argv, bool reopen)
         std::optional<std::size_t> sample;
         std::filesystem::path vcd;
         bool save_counterexample = false;
+        bool assume_binary_async_reset = false;
+        bool check_assertions = false;
         for (int index = evidence_index + 2; index < argc;) {
             const std::string_view option(argv[index++]);
             if (!seen.insert(option).second) {
                 throw std::invalid_argument("repeated four-state control option");
             }
-            if (option == "--save-witness" && !reopen) {
+            if (option == "--save-witness" && !reopen && !stimulus_replay) {
                 save_counterexample = true;
+                continue;
+            }
+            if (option == "--assume-binary-async-reset") {
+                assume_binary_async_reset = true;
+                continue;
+            }
+            if (option == "--check-assertions" && stimulus_replay) {
+                check_assertions = true;
                 continue;
             }
             if (index == argc) throw std::invalid_argument("missing four-state control option value");
@@ -4307,7 +4374,9 @@ int development_four_state_proof(int argc, const char* const* argv, bool reopen)
             }
             std::uint64_t limit = 0;
             if (!parse_limit(value, limit)) throw std::invalid_argument("invalid four-state limit");
-            if (option == "--steps" && limit <= 128) {
+            if (option == "--steps") {
+                if (limit > q3a::four_state::kMaximumSampleIndex)
+                    throw std::invalid_argument("four-state sample index exceeds profile limit");
                 sample = static_cast<std::size_t>(limit);
                 continue;
             }
@@ -4320,15 +4389,20 @@ int development_four_state_proof(int argc, const char* const* argv, bool reopen)
                 throw std::invalid_argument("invalid four-state control option");
             }
         }
+        if (assertions_only && !check_assertions)
+            throw std::invalid_argument("four-state replay requires --property COVER or --check-assertions");
         const auto memory = control.budget();
         memory.check();
         const q3a::replay::ReplayTiming timing(reopen && vcd.empty());
         const auto started = timing.start();
         const auto project = load_proof_project(std::filesystem::u8path(argv[2]), control);
-        if (assertion && !sample) throw std::invalid_argument("four-state properties require --steps");
-        const auto model = load_four_state_model(project, sample.has_value(), assertion);
-        const q3a::four_state::Claim claim{argv[4],
-            assertion ? std::nullopt : std::optional{q3a::four_state::Word::parse(argv[5])}, sample};
+        if ((assertion || stimulus_replay) && !sample)
+            throw std::invalid_argument("four-state properties and stimulus replay require --steps");
+        const auto model = load_four_state_model(project, sample.has_value(), assertion || stimulus_replay);
+        if (!model.four_state_async_resets.empty() && !assume_binary_async_reset)
+            throw std::invalid_argument("four-state asynchronous resets require --assume-binary-async-reset");
+        const q3a::four_state::Claim claim{assertions_only ? "" : argv[4],
+            assertion || stimulus_replay ? std::nullopt : std::optional{q3a::four_state::Word::parse(argv[5])}, sample};
         const auto model_hash = q3a::sha256_hex(q3a::lowering::serialize_tir(model));
         const auto identity = model_hash + "\n" + project.manifest_sha256 + "\n" + q3a::build_info::kBuildId;
         const auto evidence = q3a::bundle::detail::absolute_windows_file_path(
@@ -4339,6 +4413,58 @@ int development_four_state_proof(int argc, const char* const* argv, bool reopen)
             throw std::invalid_argument("four-state VCD requires an unused file path in an existing directory");
         }
         timing.write(std::cerr, "source_model", timing.elapsed(started));
+        if (stimulus_replay) {
+            using q3a::bundle::json_string;
+            std::vector<q3a::four_state::TraceAssertionResult> assertions;
+            const auto cover = assertion ? std::optional<std::string_view>{claim.signal} : std::nullopt;
+            const auto result = q3a::four_state::replay_stimulus(model, cover, *sample, evidence, memory,
+                check_assertions ? &assertions : nullptr);
+            const auto hit = result.match_sample.has_value();
+            const auto cover_status = result.assumption_boundary_open ? "TRACE_PENDING_ASSUMPTION" :
+                hit ? "TRACE_COVERED" : "TRACE_NO_MATCH";
+            const auto failures = std::count_if(assertions.begin(), assertions.end(),
+                [](const auto& assertion) { return assertion.first_failure_sample.has_value(); });
+            const char* status = cover_status;
+            bool accepted = hit && !result.assumption_boundary_open;
+            if (assertions_only && !result.assumption_boundary_open) {
+                const bool pending = std::any_of(assertions.begin(), assertions.end(),
+                    [](const auto& row) { return row.pending_attempts != 0; });
+                const bool completed = std::any_of(assertions.begin(), assertions.end(),
+                    [](const auto& row) { return row.checked_obligations != 0; });
+                status = pending ? "TRACE_ASSERTIONS_PENDING" :
+                    completed ? "TRACE_ASSERTIONS_CHECKED" : "TRACE_NO_ASSERTION_OBLIGATIONS";
+                accepted = completed && !pending;
+            }
+            if (failures) status = "TRACE_ASSERTION_FAILURE";
+            const auto vcd_hash = vcd.empty() ? std::string{} : q3a::four_state::save_waveform(vcd, model, result, memory);
+            const int code = accepted && failures == 0 ? 0 : 1;
+            std::cout << "{\"schema_version\":1,\"status\":" << json_string(status)
+                      << ",\"exit_code\":" << code << ",\"model_sha256\":" << json_string(model_hash);
+            if (cover) std::cout << ",\"property\":" << json_string(claim.signal);
+            std::cout << ",\"steps\":" << *sample
+                      << ",\"stimulus_sha256\":" << json_string(result.witness_sha256);
+            if (hit) std::cout << ",\"attempt_sample\":" << *result.attempt_sample
+                               << ",\"match_sample\":" << *result.match_sample;
+            if (result.failure_sample) std::cout << ",\"first_assertion_failure_sample\":" << *result.failure_sample;
+            if (!vcd_hash.empty()) std::cout << ",\"vcd_sha256\":" << json_string(vcd_hash);
+            if (check_assertions) {
+                if (cover) std::cout << ",\"cover_status\":" << json_string(cover_status);
+                std::cout << ",\"assertion_failures\":" << failures << ",\"assertions\":[";
+                const char* separator = "";
+                for (const auto& assertion : assertions) {
+                    std::cout << separator << "{\"name\":" << json_string(assertion.name)
+                              << ",\"checked_obligations\":" << assertion.checked_obligations
+                              << ",\"pending_attempts\":" << assertion.pending_attempts;
+                    if (assertion.first_failure_sample)
+                        std::cout << ",\"first_failure_sample\":" << *assertion.first_failure_sample;
+                    std::cout << '}';
+                    separator = ",";
+                }
+                std::cout << ']';
+            }
+            std::cout << "}\n";
+            return code;
+        }
         const auto checked = q3a::four_state::check_exact(model, claim, identity, evidence, memory, reopen,
             save_counterexample, &timing);
         const auto vcd_hash = vcd.empty() || checked.trace.empty() ? std::string{} :
@@ -4359,6 +4485,15 @@ int development_four_state_proof(int argc, const char* const* argv, bool reopen)
                   << ",\"model_sha256\":" << json_string(model_hash)
                   << ",\"proof_model_sha256\":" << json_string(checked.proof_model_sha256)
                   << ",\"query_sha256\":" << json_string(checked.query_sha256);
+        if (!model.four_state_async_resets.empty()) {
+            std::cout << ",\"binary_async_reset_inputs\":[";
+            const char* separator = "";
+            for (const auto& [reset, active_high] : model.four_state_async_resets) {
+                std::cout << separator << json_string(reset);
+                separator = ",";
+            }
+            std::cout << ']';
+        }
         if (assertion) {
             std::cout << ",\"property\":" << json_string(claim.signal)
                       << ",\"property_kind\":" << json_string(checked.cover ? "cover" : "assert");
@@ -4410,9 +4545,11 @@ int development_four_state_proof(int argc, const char* const* argv, bool reopen)
     } catch (ProofStop stop) {
         if (stop == ProofStop::ControlError) return plain("ENGINE_ERROR", 3);
         return plain(stop == ProofStop::Timeout ? "TIMEOUT" : "CANCELLED", 1);
-    } catch (const q3a::MemoryBudgetExceeded&) {
+    } catch (const q3a::MemoryBudgetExceeded& error) {
+        std::cerr << "Q3A_FOUR_STATE_RESOURCE_LIMIT " << error.what() << '\n';
         return plain("RESOURCE_LIMIT", 1);
     } catch (const std::bad_alloc&) {
+        std::cerr << "Q3A_FOUR_STATE_RESOURCE_LIMIT allocation failed\n";
         return plain("RESOURCE_LIMIT", 1);
     } catch (const std::invalid_argument& error) {
         std::cerr << "Q3A_FOUR_STATE_ERROR " << error.what() << '\n';
@@ -4473,9 +4610,10 @@ and 3 engine or evidence error. See the User Guide for legacy commands.
 #ifdef Q3A_ENABLE_DEVELOPMENT_FOUR_STATE
     out << "  dev-lower-four-state PROJECT\n"
            "  dev-eval-four-state PROJECT [--input NAME BITS ...]\n"
-           "  dev-prove-four-state PROJECT --expect OUTPUT BITS --evidence-dir DIR [--steps N] [--vcd FILE] [--save-witness]\n"
+           "  dev-replay-four-state PROJECT [--property COVER] --stimulus FILE --steps N [--check-assertions] [--vcd FILE] [--assume-binary-async-reset]\n"
+           "  dev-prove-four-state PROJECT --expect OUTPUT BITS --evidence-dir DIR [--steps N] [--vcd FILE] [--save-witness] [--assume-binary-async-reset]\n"
            "  dev-verify-four-state PROJECT --expect OUTPUT BITS --evidence-dir DIR [--steps N] [--vcd FILE]\n"
-           "  dev-prove-four-state PROJECT --property NAME --evidence-dir DIR --steps N [--vcd FILE] [--save-witness]\n"
+           "  dev-prove-four-state PROJECT --property NAME --evidence-dir DIR --steps N [--vcd FILE] [--save-witness] [--assume-binary-async-reset]\n"
            "  dev-verify-four-state PROJECT --property NAME --evidence-dir DIR --steps N [--vcd FILE]\n";
 #endif
 #ifdef Q3A_ENABLE_DEVELOPMENT_LIVENESS
@@ -4630,6 +4768,7 @@ static int cli_main(int argc, char** argv) {
     if (argc >= 2 && std::string_view(argv[1]) == "dev-lower-four-state") return development_four_state_model(argc, argv);
     if (argc >= 2 && std::string_view(argv[1]) == "dev-eval-four-state") return development_four_state(argc, argv);
     if (argc >= 2 && std::string_view(argv[1]) == "dev-prove-four-state") return development_four_state_proof(argc, argv, false);
+    if (argc >= 2 && std::string_view(argv[1]) == "dev-replay-four-state") return development_four_state_proof(argc, argv, false, true);
     if (argc >= 2 && std::string_view(argv[1]) == "dev-verify-four-state") return development_four_state_proof(argc, argv, true);
 #endif
 #ifdef Q3A_ENABLE_DEVELOPMENT_LIVENESS

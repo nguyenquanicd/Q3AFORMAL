@@ -21,6 +21,10 @@ The bundle directory must be new. The writer stages its contents in a sibling di
 
 Bundles produced by the product command can include `reports/run-configuration.json`. The file records the initiating engine, property, search and resource limits, and resolved project identity. For a PDR witness, the bundle command and bound describe the bounded replay query. The configuration records the initiating PDR search options. The verifier checks the file digest and compares its source, model, property and bound context with the archive. Earlier bundles remain readable without this optional artifact.
 
+## Indexed trace versions
+
+`Q3ATRC1\n` stores one little-endian 64-bit value per change. The writer continues to use it when all signals are at most 64 bits. For wider two-state signals it writes `Q3ATRC2\n`. Both versions use the same ordered dictionary, 256-frame blocks, and byte-offset tables. In version 2 each series stores a 32-bit sample offset and `ceil(width / 64)` little-endian 64-bit limbs per change. The least significant limb comes first. Readers check that padding bits outside the signal width are zero. JSON and VCD witness exports retain the full value.
+
 ## Reopen and revalidate
 
 ```powershell

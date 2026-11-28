@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../lowering/packed_value.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -15,13 +17,14 @@ enum class CaseMode { Exact, ZWildcard, XZWildcard };
 // 00 = 0, 01 = 1, 10 = X, 11 = Z (meta, data).
 class Word {
 public:
-    Word(unsigned width, std::uint64_t meta, std::uint64_t data);
+    static constexpr unsigned max_width = lowering::PackedValue::max_width;
+    Word(unsigned width, lowering::PackedValue meta, lowering::PackedValue data);
 
     static Word parse(std::string_view bits);
     unsigned width() const noexcept { return width_; }
-    std::uint64_t meta() const noexcept { return meta_; }
-    std::uint64_t data() const noexcept { return data_; }
-    std::uint64_t mask() const noexcept;
+    const lowering::PackedValue& meta() const noexcept { return meta_; }
+    const lowering::PackedValue& data() const noexcept { return data_; }
+    lowering::PackedValue mask() const { return lowering::PackedValue::all_ones(width_); }
     std::string bits() const;
 
     // The caller resolves signedness and result sizing before evaluation.
@@ -30,8 +33,8 @@ public:
 
 private:
     unsigned width_;
-    std::uint64_t meta_;
-    std::uint64_t data_;
+    lowering::PackedValue meta_;
+    lowering::PackedValue data_;
 };
 
 Word concatenate(Word high, Word low);

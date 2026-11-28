@@ -48,9 +48,9 @@ TIRModule global_model() {
     return model;
 }
 
-void pin(std::vector<Literal>& assumptions, const std::vector<Literal>& bits, std::uint64_t value) {
+void pin(std::vector<Literal>& assumptions, const std::vector<Literal>& bits, const PackedValue& value) {
     for (std::size_t bit = 0; bit < bits.size(); ++bit) {
-        assumptions.push_back((value >> bit) & 1 ? bits[bit] : -bits[bit]);
+        assumptions.push_back(bit < value.width() && value.bit(bit) ? bits[bit] : -bits[bit]);
     }
 }
 
@@ -162,7 +162,7 @@ std::size_t memory_checks(std::uint64_t first_address) {
                         prove_source(solver, encoder, control, read_target.name, *observed);
                     }
                     if (checked == 0) {
-                        next["cell0"] ^= 1;
+                        next["cell0"] = next.at("cell0").to_uint64() ^ 1U;
                         require(!q3a::replay::validate_bounded_cover(model, {initial, next}, "replay", 1).validated,
                                 "replay accepted a changed next-state cell");
                     }
@@ -191,8 +191,8 @@ std::size_t event_checks() {
             const Frame initial{{"a", state & 1}, {"b", state >> 1},
                                 {"a_edge", controls & 1}, {"b_edge", controls >> 1}};
             Frame next = initial;
-            if (initial.at("a_edge")) next["a"] = initial.at("b");
-            if (initial.at("b_edge")) next["b"] = initial.at("a");
+            if (initial.at("a_edge") != 0) next["a"] = initial.at("b");
+            if (initial.at("b_edge") != 0) next["b"] = initial.at("a");
             check_transition(model, solver, encoder, {initial, next}, {"a", "b"});
             ++checked;
         }
@@ -658,7 +658,7 @@ endmodule
     const auto [units, design] = from_source(rtl);
     auto scheduled = lower_free_event_mask(units, design);
     require(scheduled.state_domains == std::map<std::string, std::string>{{"x", "clk_a"}, {"y", "clk_b"}} &&
-            scheduled.edge_inputs.size() == 2, "source-derived domain mapping differs");
+            scheduled.edge_signals.size() == 2, "source-derived domain mapping differs");
     auto& model = scheduled.transition;
     require(model.clocks == std::vector<std::string>{kGlobalEventStep} &&
             model.semantic_profile == kFreeEventMaskProfile &&
@@ -669,8 +669,8 @@ endmodule
     q3a::sat::Solver solver;
     q3a::sat::TransitionCnfEncoder encoder(solver, model);
     encoder.encode(1);
-    const auto& a = scheduled.edge_inputs.at("clk_a");
-    const auto& b = scheduled.edge_inputs.at("clk_b");
+    const auto& a = scheduled.edge_signals.at("clk_a");
+    const auto& b = scheduled.edge_signals.at("clk_b");
     std::size_t transitions = 0;
     for (unsigned mask = 0; mask < 4; ++mask) {
         for (unsigned resets = 0; resets < 4; ++resets) {
@@ -680,8 +680,8 @@ endmodule
                 const Frame before{{"x", x}, {"y", y}, {"different", x ^ y},
                     {"rst_a", resets & 1}, {"rst_b", resets >> 1}, {a, mask & 1}, {b, mask >> 1}};
                 auto after = before;
-                if (before.at(a)) after["x"] = before.at("rst_a") ? 0 : y;
-                if (before.at(b)) after["y"] = before.at("rst_b") ? 0 : x;
+                if (before.at(a) != 0) after["x"] = before.at("rst_a") != 0 ? 0 : y;
+                if (before.at(b) != 0) after["y"] = before.at("rst_b") != 0 ? 0 : x;
                 after["different"] = after.at("x") ^ after.at("y");
                 check_transition(model, solver, encoder, {before, after}, {"x", "y", "different"});
                 if (mask == 3 && state == 2 && resets == 0) {
@@ -773,8 +773,8 @@ endmodule
     encoder.encode(0);
     encoder.constrain_assumptions();
     const auto cover = encoder.add_cover_hit("c_peer");
-    const auto& a = scheduled.edge_inputs.at("clk_a");
-    const auto& b = scheduled.edge_inputs.at("clk_b");
+    const auto& a = scheduled.edge_signals.at("clk_a");
+    const auto& b = scheduled.edge_signals.at("clk_b");
     const auto& first = encoder.frames().front();
     const auto a_edge = first.at(a).front();
     const auto b_edge = first.at(b).front();
@@ -1042,7 +1042,7 @@ void check_fixed_edge_embedding() {
     for (std::size_t sample = 0; sample <= transitions; ++sample) {
         const auto& fixed = baseline.frames()[sample];
         const auto& mask = event.frames()[sample];
-        solver.add_clause({mask.at(scheduled.edge_inputs.at("clk")).front()});
+        solver.add_clause({mask.at(scheduled.edge_signals.at("clk")).front()});
         for (const auto* input : {"rst", "d", "gate"}) {
             tie(fixed.at(input).front(), mask.at(input).front());
         }
@@ -1067,6 +1067,110 @@ void check_fixed_edge_embedding() {
     std::cout << "PASS: 56 fixed-edge transition and property observations matched across seven samples.\n";
 }
 
+void check_compact_cover_windows() {
+    for (const auto& [minimum, maximum] : std::array<std::pair<std::uint64_t, std::uint64_t>, 4>{
+            {{0, 2}, {1, 4}, {2, 5}, {3, 9}}}) {
+        auto baseline = global_model();
+        for (const auto* name : {"trigger", "finish", "sample"}) {
+            baseline.signals.emplace_back(name, 1, false, "input", q3a::frontend::SourceLocation{});
+        }
+        const TypedExpression one{"literal", "1'b1", 1, false, {}, {}};
+        const auto repeats = maximum - minimum + 1;
+        baseline.properties.front().antecedent = {
+            {{0, 1, 1, signal("trigger", 1), {}}, {minimum, 1, repeats, one, {}},
+             {0, 1, 1, signal("finish", 1), {}}},
+            {4, 0, 3, {{0, 1, 0, 1, 1, signal("trigger", 1), {}},
+                       {1, 2, minimum, 1, repeats, one, {}},
+                       {2, 3, 0, 1, 1, signal("finish", 1), {}}}}, {3}};
+        auto compact = baseline;
+        std::string pending_baseline, pending_compact;
+        std::size_t baseline_count = 0, compact_count = 0;
+        lower_sequence_monitor(baseline, baseline.properties.front(), baseline_count, 128,
+                               "sample", &pending_baseline);
+        lower_sequence_monitor(compact, compact.properties.front(), compact_count, 128,
+                               "sample", &pending_compact, true);
+        require(compact_count < baseline_count && !pending_baseline.empty() && !pending_compact.empty(),
+                "compact cover did not reduce the model or retain pending status");
+
+        q3a::sat::Solver solver;
+        q3a::sat::TransitionCnfEncoder left(solver, baseline), right(solver, compact);
+        left.encode(11);
+        right.encode(11);
+        for (std::size_t frame = 0; frame < left.frames().size(); ++frame) {
+            for (const auto* name : {"trigger", "finish", "sample"}) {
+                const auto a = left.frames()[frame].at(name).front();
+                const auto b = right.frames()[frame].at(name).front();
+                solver.add_clause({-a, b});
+                solver.add_clause({a, -b});
+            }
+        }
+        const auto left_hits = left.add_cover_hit("replay");
+        const auto right_hits = right.add_cover_hit("replay");
+        require(left_hits.hit_frames == right_hits.hit_frames && left_hits.hit_frames.size() == 12,
+                "compact cover changed the frame horizon");
+        require(solver.solve().status == q3a::sat::Status::Satisfiable,
+                "compact cover comparison is infeasible");
+        const auto equal = [&](Literal a, Literal b) {
+            require(solver.solve({}, {a, -b}).status == q3a::sat::Status::Unsatisfiable &&
+                    solver.solve({}, {-a, b}).status == q3a::sat::Status::Unsatisfiable,
+                    "compact cover changed hit or pending semantics");
+        };
+        for (std::size_t frame = 0; frame < left.frames().size(); ++frame) {
+            equal(left_hits.hit_literals[frame], right_hits.hit_literals[frame]);
+            equal(left.frames()[frame].at(pending_baseline).front(),
+                  right.frames()[frame].at(pending_compact).front());
+        }
+    }
+    auto long_window = global_model();
+    for (const auto* name : {"trigger", "finish", "sample"}) {
+        long_window.signals.emplace_back(name, 1, false, "input", q3a::frontend::SourceLocation{});
+    }
+    const TypedExpression one{"literal", "1'b1", 1, false, {}, {}};
+    auto& cover = long_window.properties.front();
+    cover.antecedent = {
+        {{0, 1, 1, signal("trigger", 1), {}}, {1, 1, 550, one, {}},
+         {0, 1, 1, signal("finish", 1), {}}},
+        {4, 0, 3, {{0, 1, 0, 1, 1, signal("trigger", 1), {}},
+                   {1, 2, 1, 1, 550, one, {}}, {2, 3, 0, 1, 1, signal("finish", 1), {}}}}, {3}};
+    std::string pending;
+    std::size_t generated = 0;
+    lower_sequence_monitor(long_window, cover, generated, 128, "sample", &pending, true);
+    require(long_window.next_state_equations.size() == 10, "550-sample window requires more than ten state bits");
+    Frame frame;
+    for (const auto& entry : long_window.signals) frame.emplace(entry.name, PackedValue(entry.width, 0));
+    std::optional<unsigned> last_trigger;
+    unsigned sample_count = 0;
+    for (unsigned step = 0; step <= 1320; ++step) {
+        const bool sample = (step % 2) == 0;
+        const bool trigger = step == 0 || step == 200;
+        const bool finish = step > 280;
+        frame.at("sample") = PackedValue(1, sample);
+        frame.at("trigger") = PackedValue(1, trigger);
+        frame.at("finish") = PackedValue(1, finish);
+        for (const auto& equation : long_window.combinational_equations) {
+            frame.at(equation.target) = PackedValue(equation.target_width,
+                q3a::replay::evaluate_word(equation.expression, frame));
+        }
+        const auto recent = last_trigger && sample_count - *last_trigger <= 550;
+        const auto expected_pending = (sample && trigger) ||
+            (recent && (!sample || sample_count - *last_trigger < 550));
+        require((q3a::replay::evaluate_word(cover.antecedent.terms.front().predicate, frame) != 0) ==
+                (sample && finish && recent), "long cover changed sample-window behavior");
+        require(frame.at(pending).bit(0) == expected_pending, "long cover changed boundary behavior");
+        auto next = frame;
+        for (const auto& equation : long_window.next_state_equations) {
+            next.at(equation.target) = PackedValue(equation.target_width,
+                q3a::replay::evaluate_word(equation.expression, frame));
+        }
+        frame = std::move(next);
+        if (sample) {
+            if (trigger) last_trigger = sample_count;
+            ++sample_count;
+        }
+    }
+    std::cout << "PASS: compact cover windows match hit and pending behavior across arbitrary event schedules.\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1082,6 +1186,7 @@ int main(int argc, char** argv) {
         source_clock_checks();
         source_domain_sva_checks(argv[1]);
         check_fixed_edge_embedding();
+        check_compact_cover_windows();
         std::cout << "PASS: " << memories + boundaries << " exact memory and " << events
                   << " event-mask transitions validated by SAT and replay, with five invalid descriptions rejected.\n"
                   << "PASS: memory successors proved for arbitrary pre-state and data across 128 address and enable combinations.\n";

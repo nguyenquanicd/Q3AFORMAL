@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <iosfwd>
 #include <utility>
@@ -30,6 +31,8 @@ struct Limits {
     // A sink receives records during search. Discard its output unless the
     // result is UNSAT with a nonzero proof_record_count.
     std::function<void(const std::vector<Literal>&)> proof_sink = {};
+    // Keep learned clauses and saved variable phases across deterministic restarts.
+    bool restart_search = false;
 };
 
 struct Result {
@@ -47,13 +50,15 @@ struct Result {
     // final entry is the empty clause. Assumption queries are not logged.
     std::vector<std::vector<Literal>> drat_additions;
     std::uint64_t proof_record_count = 0;
+    const char* limit_reason = nullptr;
+    std::uint64_t restarts = 0;
 };
 
 class Solver {
 public:
     Solver() = default;
-    explicit Solver(std::function<void(std::uint64_t)> memory_check)
-        : memory_check_(std::move(memory_check)) {}
+    explicit Solver(std::function<void(std::uint64_t)> memory_check, bool compact_storage = false)
+        : memory_check_(std::move(memory_check)), compact_storage_(compact_storage) {}
 
     std::uint32_t new_variable();
     void add_clause(const std::vector<Literal>& literals);
@@ -69,13 +74,18 @@ public:
 
     std::uint32_t variable_count() const noexcept { return variable_count_; }
     std::size_t clause_count() const noexcept {
-        return clause_offsets_.size() + (contains_empty_clause_ ? 1U : 0U);
+        return permanent_clause_count() + (contains_empty_clause_ ? 1U : 0U);
     }
     void write_dimacs(std::ostream& output) const;
 
 private:
     Result solve_internal(const Limits& limits, const std::vector<Literal>& assumptions,
                           std::vector<std::vector<Literal>>* retained) const;
+    std::size_t permanent_clause_count() const noexcept {
+        return compact_storage_ ? compact_clause_locations_.size() : clause_offsets_.size();
+    }
+    std::pair<const Literal*, const Literal*> permanent_clause(std::size_t index) const noexcept;
+    void append_compact_clause(const std::vector<Literal>& literals);
     void poll_memory(std::uint64_t pending_bytes = 0) const;
     std::uint32_t variable_count_ = 0;
     bool contains_empty_clause_ = false;
@@ -84,6 +94,11 @@ private:
     std::vector<Literal> clause_literals_;
     std::vector<std::vector<Literal>> retained_clauses_;
     std::function<void(std::uint64_t)> memory_check_;
+    bool compact_storage_ = false;
+    // Each compact location packs a page index and an offset within that page.
+    // Clauses stay contiguous and never straddle page boundaries.
+    std::deque<std::uint64_t> compact_clause_locations_;
+    std::vector<std::vector<Literal>> compact_clause_pages_;
     mutable std::uint32_t memory_operations_ = 0;
 };
 

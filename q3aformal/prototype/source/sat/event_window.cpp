@@ -19,7 +19,7 @@ EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
     const auto target = std::find_if(properties.begin(), properties.end(),
         [&](const auto& check) { return check.name == property; });
     if (target == properties.end() || (target->kind != "assert" && target->kind != "cover") ||
-        model.transition.semantic_profile != lowering::kFreeEventMaskProfile || encoder.frames().empty()) {
+        !lowering::is_event_mask_profile(model.transition.semantic_profile) || encoder.frames().empty()) {
         throw std::invalid_argument("event window requires an encoded source-bound assertion or cover");
     }
 

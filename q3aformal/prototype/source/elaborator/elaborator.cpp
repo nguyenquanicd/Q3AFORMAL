@@ -1,4 +1,6 @@
 #include "elaborator.hpp"
+#include "../lowering/packed_value.hpp"
+#include "../lowering/unsized_based_literal.hpp"
 #include "../frontend/decimal_literal.hpp"
 
 #include "../frontend/lexer.hpp"
@@ -7,18 +9,93 @@
 #include <charconv>
 #include <cctype>
 #include <limits>
+#include <memory>
 #include <set>
 #include <string_view>
 #include <utility>
 
 namespace q3a::elaboration {
+
+std::map<std::string, const TypedSignal*> visible_generate_signals(
+    const std::vector<GenerateResolution>& scopes, const std::string& scope_path,
+    const std::map<std::string, TypedConstant>& scoped_constants) {
+    std::map<std::string, const TypedSignal*> visible;
+    for (const auto& scope : scopes) {
+        const auto& path = scope.scope_path;
+        if (!scope.declared_signal ||
+            (path != scope_path && !(path.size() < scope_path.size() &&
+                scope_path.compare(0, path.size(), path) == 0 && scope_path[path.size()] == '.'))) {
+            continue;
+        }
+        const auto constant = scoped_constants.find(scope.local_name);
+        if (constant != scoped_constants.end() && path.size() <= constant->second.name.rfind('.')) {
+            continue;
+        }
+        const auto previous = visible.find(scope.local_name);
+        const auto& signal = *scope.declared_signal;
+        if (previous == visible.end() || previous->second->name.size() < signal.name.size()) {
+            visible.insert_or_assign(scope.local_name, &signal);
+        }
+    }
+    return visible;
+}
+
+std::vector<BoundStructPatternField> bind_struct_pattern(const PackedMembers& members,
+    const std::vector<frontend::AssignmentPatternEntry>& entries, const frontend::SourceLocation& location) {
+    std::vector<std::string> fields;
+    for (const auto& [name, member] : members) {
+        if (name.find('.') == std::string::npos) fields.push_back(name);
+    }
+    std::sort(fields.begin(), fields.end(), [&](const auto& lhs, const auto& rhs) {
+        return members.at(lhs).offset > members.at(rhs).offset;
+    });
+    const bool named = entries.front().key.has_value();
+    std::map<std::string, const frontend::AssignmentPatternEntry*> explicit_values;
+    const frontend::AssignmentPatternEntry* default_value = nullptr;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const auto& entry = entries[i];
+        if (entry.key.has_value() != named) {
+            throw ElaborationError(entry.location, "assignment pattern mixes named and positional entries");
+        }
+        if (!named && i >= fields.size()) {
+            throw ElaborationError(entry.location, "assignment pattern has excess positional entries");
+        }
+        const auto& key = named ? *entry.key : fields[i];
+        if (named && key == "default") {
+            if (default_value) throw ElaborationError(entry.location, "duplicate default assignment pattern entry");
+            default_value = &entry;
+        } else if (key.find('.') != std::string::npos || !members.count(key)) {
+            throw ElaborationError(entry.location, "unknown assignment pattern field '" + key + "'");
+        } else if (!explicit_values.emplace(key, &entry).second) {
+            throw ElaborationError(entry.location, "duplicate assignment pattern field '" + key + "'");
+        }
+    }
+
+    std::vector<BoundStructPatternField> bound;
+    bound.reserve(fields.size());
+    for (const auto& field : fields) {
+        const auto selected = explicit_values.find(field);
+        const auto* entry = selected == explicit_values.end() ? default_value : selected->second;
+        if (!entry) throw ElaborationError(location, "assignment pattern omits field '" + field + "'");
+        bound.emplace_back(field, entry);
+    }
+    return bound;
+}
+
 namespace {
 
+using lowering::PackedValue;
 using Environment = std::map<std::string, std::int64_t>;
 struct ConstantType {
     std::uint64_t width;
     bool is_signed;
     std::optional<frontend::PackedBounds> packed_bounds = std::nullopt;
+    std::optional<PackedValue> wide_value = std::nullopt;
+    std::shared_ptr<const PackedMembers> members = {};
+    std::optional<std::string> enum_type = std::nullopt;
+    std::vector<frontend::PackedDimension> dimensions{};
+    bool unpacked_array = false;
+    ConstantArrayElements array_elements{};
 };
 struct ConstantValue {
     std::int64_t value;
@@ -26,10 +103,29 @@ struct ConstantValue {
 };
 using ConstantTypes = std::map<std::string, ConstantType>;
 
+ConstantType field_constant_type(const PackedMembers& members, const std::string& name);
+
 std::int64_t interpret_bits(std::uint64_t bits) {
     constexpr auto max_signed = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
     return bits <= max_signed ? static_cast<std::int64_t>(bits)
                               : -1 - static_cast<std::int64_t>(~bits);
+}
+
+ConstantValue make_constant(PackedValue bits, ConstantType type) {
+    bits = bits.resized(type.width);
+    if (type.width > 64) {
+        // The legacy scalar projection is used only by checked host/index paths.
+        type.wide_value = bits;
+        return {interpret_bits(bits.limb(0)), std::move(type)};
+    }
+    const auto value = interpret_bits(bits.resized(64, type.is_signed).to_uint64());
+    type.wide_value.reset();
+    return {value, std::move(type)};
+}
+
+PackedValue constant_bits(std::int64_t value, const ConstantType& type) {
+    if (type.wide_value) return *type.wide_value;
+    return PackedValue(type.width, static_cast<std::uint64_t>(value));
 }
 
 class ConstantExpression {
@@ -47,7 +143,7 @@ public:
         const auto expression = parse_complete_expression();
         // Keep the prior untyped integer policy at call sites that do not
         // supply declaration types, and for untyped parameter dependencies.
-        if (!bound_types_ || !types_complete_ || destination_width_ > 64 ||
+        if (!bound_types_ || !types_complete_ ||
             (require_signed_index && !destination_width_ && !saw_typed_operand_)) {
             return evaluate_legacy(expression);
         }
@@ -63,21 +159,39 @@ public:
     ConstantValue infer() {
         const auto expression = parse_complete_expression();
         if (!types_complete_) {
-            fail_at(expression.token, "inferred integral constant requires resolved operand widths from 1 to 64 bits");
+            fail_at(expression.token, "inferred integral constant requires resolved packed operand widths");
         }
-        return {evaluate_as(expression, expression.type),
-                {expression.type.width, expression.type.is_signed}};
+        auto type = ConstantType{expression.type.width, expression.type.is_signed};
+        return make_constant(evaluate_bits(expression, type), type);
+    }
+
+    ConstantValue initialize(ConstantType destination) {
+        const auto expression = parse_complete_expression();
+        if (destination.enum_type && expression.type.enum_type != destination.enum_type) {
+            fail_at(expression.token, "enum initializer requires a value of the same enum type");
+        }
+        if (!types_complete_) {
+            const auto scalar = evaluate_legacy(expression);
+            const auto bits = scalar < 0 ? PackedValue::from_signed(destination.width, scalar) :
+                PackedValue(destination.width, static_cast<std::uint64_t>(scalar));
+            return make_constant(bits, destination);
+        }
+        auto context = ConstantType{std::max(expression.type.width, destination.width), expression.type.is_signed};
+        return make_constant(evaluate_bits(expression, context), destination);
     }
 
 private:
+    enum class MembershipKind { Value, ClosedRange, UpperBound, LowerBound };
+
     struct Node {
         std::size_t token;
         ConstantType type;
-        std::uint64_t bits;
+        PackedValue bits;
         std::vector<Node> children;
+        std::vector<MembershipKind> membership{};
     };
 
-    static constexpr ConstantType boolean_type{1, false};
+    static inline const ConstantType boolean_type{1, false};
 
     Node parse_complete_expression() {
         if (index_ >= end_) fail_at(end_ == 0 ? 0 : end_ - 1, "empty constant expression");
@@ -88,26 +202,20 @@ private:
         return expression;
     }
 
-    std::int64_t evaluate_as(const Node& node, ConstantType type) const {
-        return interpret_bits(extend(evaluate_bits(node, type), type));
+    std::int64_t evaluate_as(const Node& node, const ConstantType& type) const {
+        return host_value(evaluate_bits(node, type), type.is_signed, node.token);
     }
 
-    static ConstantType merge_types(ConstantType left, ConstantType right) {
-        return {std::max(left.width, right.width), left.is_signed && right.is_signed};
-    }
-
-    static std::uint64_t bits_mask(std::uint64_t width) {
-        return width >= 64 ? std::numeric_limits<std::uint64_t>::max()
-                           : (std::uint64_t{1} << width) - 1;
-    }
-
-    static std::uint64_t extend(std::uint64_t bits, ConstantType type) {
-        const auto mask = bits_mask(type.width);
-        bits &= mask;
-        if (type.is_signed && type.width < 64 && (bits >> (type.width - 1)) != 0) {
-            bits |= ~mask;
+    std::int64_t host_value(const PackedValue& value, bool is_signed, std::size_t token) const {
+        const auto word = value.resized(64, is_signed);
+        if (value.width() > 64 && word.resized(value.width(), is_signed) != value) {
+            fail_at(token, "constant exceeds the signed 64-bit index or dimension range");
         }
-        return bits;
+        return interpret_bits(word.to_uint64());
+    }
+
+    static ConstantType merge_types(const ConstantType& left, const ConstantType& right) {
+        return {std::max(left.width, right.width), left.is_signed && right.is_signed};
     }
 
     const frontend::Token& current() const { return tokens_[index_]; }
@@ -140,21 +248,45 @@ private:
         if (op == "^" || op == "~^" || op == "^~") return 4;
         if (op == "&") return 5;
         if (op == "==" || op == "!=") return 6;
-        if (op == "<" || op == "<=" || op == ">" || op == ">=") return 7;
-        if (op == "<<" || op == ">>") return 8;
+        if (op == "<" || op == "<=" || op == ">" || op == ">=" || op == "inside") return 7;
+        if (frontend::is_shift_operator(op)) return 8;
         if (op == "+" || op == "-") return 9;
+        if (op == "*" || op == "/" || op == "%") return 10;
+        if (op == "**") return 11;
         return -1;
     }
 
-    Node parse_expression(int minimum_precedence = 0) {
-        auto left = parse_unary();
+    Node parse_expression(int minimum_precedence = 0, bool concat_member = false) {
+        auto left = parse_unary(concat_member);
         while (index_ < end_) {
             const auto precedence = binary_precedence(current().text);
             if (precedence < minimum_precedence) break;
             const auto position = index_++;
+            if (tokens_[position].text == "inside") {
+                const auto require = [&](const char* text) {
+                    if (!accept(text)) fail(std::string("expected '") + text + "' in inside set");
+                };
+                auto entries = frontend::parse_membership_entries(
+                    [&](const char* text) { return accept(text); }, require,
+                    [&] { return parse_expression(); },
+                    [&](const char* message) { fail_at(position, message); });
+                Node membership{position, boolean_type, 0, {}};
+                membership.children.push_back(std::move(left));
+                for (auto& entry : entries) {
+                    membership.membership.push_back(!entry.range ? MembershipKind::Value :
+                        !entry.last ? MembershipKind::LowerBound :
+                        !entry.first ? MembershipKind::UpperBound : MembershipKind::ClosedRange);
+                    if (entry.first) membership.children.push_back(std::move(*entry.first));
+                    if (entry.last) membership.children.push_back(std::move(*entry.last));
+                }
+                left = std::move(membership);
+                saw_typed_operand_ = true;
+                continue;
+            }
             auto right = parse_expression(precedence + 1);
-            const auto type = precedence <= 2 || precedence == 6 || precedence == 7
-                ? boolean_type : precedence == 8 ? left.type : merge_types(left.type, right.type);
+            auto type = precedence <= 2 || precedence == 6 || precedence == 7
+                ? boolean_type : precedence == 8 || precedence == 11 ? left.type : merge_types(left.type, right.type);
+            type.enum_type.reset();
             Node binary{position, type, 0, {}};
             binary.children.push_back(std::move(left));
             binary.children.push_back(std::move(right));
@@ -165,7 +297,9 @@ private:
             auto when_true = parse_expression();
             if (!accept(":")) fail("expected ':' in constant conditional expression");
             auto when_false = parse_expression();
-            Node conditional{position, merge_types(when_true.type, when_false.type), 0, {}};
+            auto type = merge_types(when_true.type, when_false.type);
+            if (when_true.type.enum_type == when_false.type.enum_type) type.enum_type = when_true.type.enum_type;
+            Node conditional{position, std::move(type), 0, {}};
             conditional.children.push_back(std::move(left));
             conditional.children.push_back(std::move(when_true));
             conditional.children.push_back(std::move(when_false));
@@ -174,29 +308,101 @@ private:
         return left;
     }
 
-    Node parse_unary() {
-        if (at("+") || at("-") || at("!") || at("~")) {
+    Node parse_unary(bool concat_member = false) {
+        const bool reduction = index_ < end_ && frontend::is_reduction_operator(current().text);
+        if (at("+") || at("-") || at("!") || at("~") || reduction) {
             const auto position = index_++;
             auto operand = parse_unary();
-            Node unary{position, tokens_[position].text == "!" ? boolean_type : operand.type, 0, {}};
+            Node unary{position, reduction || tokens_[position].text == "!" ? boolean_type : operand.type, 0, {}};
+            unary.type.enum_type.reset();
             unary.children.push_back(std::move(operand));
             return unary;
         }
-        if (at("~^") || at("^~")) {
-            fail("reduction operators are not supported in constant expressions");
-        }
-        return parse_primary();
+        return parse_primary(concat_member);
     }
 
-    Node parse_primary() {
+    Node parse_primary(bool concat_member = false) {
         if (index_ >= end_) fail("expected operand in constant expression");
         const auto position = index_;
+        if (current().size_cast_prefix && index_ + current().size_cast_prefix < end_) {
+            const auto apostrophe = index_ + current().size_cast_prefix;
+            const auto width = ConstantExpression(tokens_, {index_, apostrophe}, environment_, bound_types_).evaluate();
+            if (width <= 0 || width > static_cast<std::int64_t>(PackedValue::max_width)) {
+                fail_at(position, "size cast width must be in 1.." + std::to_string(PackedValue::max_width));
+            }
+            index_ = apostrophe;
+            if (!accept("'") || !accept("(")) fail("expected size cast operand");
+            auto value = parse_expression();
+            if (!accept(")")) fail("expected ')' after size cast operand");
+            saw_typed_operand_ = true;
+            return {position, {static_cast<std::uint64_t>(width), value.type.is_signed}, 0, {std::move(value)}};
+        }
+        if (const auto& cast = current().packed_cast) {
+            const auto width = environment_.find(cast->width_constant);
+            if (width == environment_.end() || width->second <= 0 ||
+                width->second > static_cast<std::int64_t>(PackedValue::max_width)) {
+                fail_at(position, "cannot resolve the target width of a packed cast");
+            }
+            frontend::read_scoped_name(tokens_, index_, end_);
+            if (!accept("'") || !accept("(")) fail("expected packed cast operand");
+            auto value = parse_expression();
+            if (!accept(")")) fail("expected ')' after packed cast operand");
+            ConstantType type{static_cast<std::uint64_t>(width->second), cast->is_signed};
+            type.enum_type = cast->enum_type;
+            if (bound_types_) {
+                const auto resolved = bound_types_->find(cast->width_constant);
+                if (resolved != bound_types_->end() && resolved->second.enum_type) {
+                    type.enum_type = resolved->second.enum_type;
+                }
+            }
+            saw_typed_operand_ = true;
+            return {position, std::move(type), 0, {std::move(value)}};
+        }
         if (current().kind == frontend::TokenKind::Number) {
             advance();
             return parse_integer_literal(position);
         }
+        if (accept("$signed") || accept("$unsigned")) {
+            if (!accept("(")) fail("expected '(' after signing conversion");
+            auto argument = parse_expression();
+            if (!accept(")")) fail("expected ')' after signing conversion argument");
+            saw_typed_operand_ = true;
+            return {position, {argument.type.width, tokens_[position].text == "$signed"},
+                0, {std::move(argument)}};
+        }
+        if (accept("$clog2")) {
+            if (!accept("(")) fail("expected '(' after $clog2");
+            const auto argument = parse_expression();
+            if (!accept(")")) fail("expected ')' after $clog2 argument");
+            const auto value = lowering::ceiling_log2(evaluate_bits(argument, argument.type));
+            saw_typed_operand_ = true;
+            return {position, {32, true}, PackedValue(32, value), {}};
+        }
+        if (frontend::is_fixed_array_query(current().text)) {
+            const auto function = advance().text;
+            if (!accept("(")) fail("expected '(' after " + function);
+            const auto name = frontend::read_scoped_name(tokens_, index_, end_);
+            std::int64_t dimension = 1;
+            if (accept(",")) {
+                const auto argument = parse_expression();
+                dimension = evaluate_as(argument, argument.type);
+            }
+            if (!accept(")")) fail("expected ')' after " + function + " arguments");
+            if (bound_types_) {
+                const auto declaration = bound_types_->find(name);
+                if (declaration != bound_types_->end()) {
+                    const auto& type = declaration->second;
+                    if (const auto value = frontend::fixed_array_query(function, type.dimensions,
+                            type.packed_bounds, dimension)) {
+                        saw_typed_operand_ = true;
+                        return {position, {32, true}, PackedValue(32, static_cast<std::uint32_t>(*value)), {}};
+                    }
+                }
+            }
+            fail_at(position, function + " requires a valid constant dimension of a named fixed constant array or vector");
+        }
         if (current().kind == frontend::TokenKind::Identifier) {
-            const auto& name = advance().text;
+            const auto name = frontend::read_scoped_name(tokens_, index_, end_);
             const auto found = environment_.find(name);
             if (found == environment_.end()) {
                 fail_at(position, "constant expression references unresolved name '" + name + "'");
@@ -205,7 +411,7 @@ private:
             if (bound_types_) {
                 const auto declared = bound_types_->find(name);
                 if (declared == bound_types_->end() || declared->second.width == 0 ||
-                    declared->second.width > 64) {
+                    (declared->second.width > PackedValue::max_width && !declared->second.array_elements)) {
                     types_complete_ = false;
                 } else {
                     type = declared->second;
@@ -213,34 +419,80 @@ private:
                 }
             }
             // Identifier values already carry their declaration conversion.
-            const auto bits = static_cast<std::uint64_t>(found->second);
-            if (!at("[")) return {position, type, bits, {}};
-            const auto selection_token = index_;
-            advance();
-            if (!type.packed_bounds) {
-                fail_at(selection_token, "bit/part select requires a declared packed vector with known bounds");
+            auto bits = type.array_elements ? PackedValue(1, 0) : constant_bits(found->second, type);
+            if (type.unpacked_array && !at("[")) {
+                fail_at(position, "constant array access requires an element index");
             }
-            const auto index_value = [&](const Node& expression) {
-                if (expression.type.width > 64) {
-                    fail_at(expression.token, "constant select requires an index at most 64 bits wide");
+            while (at(".") || at("[")) {
+                const auto selection_token = index_++;
+                if (tokens_[selection_token].text == ".") {
+                    if (!type.dimensions.empty()) {
+                        fail_at(selection_token, "packed array field access requires a complete element selection");
+                    }
+                    if (index_ >= end_ || current().kind != frontend::TokenKind::Identifier) {
+                        fail("expected a constant packed struct field");
+                    }
+                    const auto path = advance().text;
+                    if (!type.members || !type.members->count(path)) {
+                        fail_at(index_ - 1, "unknown constant packed struct field '" + path + "'");
+                    }
+                    const auto& field = type.members->at(path);
+                    bits = bits.slice(field.offset, field.width);
+                    type = field_constant_type(*type.members, path);
+                    continue;
                 }
-                const auto value = evaluate_as(expression, expression.type);
-                if (!expression.type.is_signed && value < 0) {
-                    fail_at(expression.token, "constant select bound exceeds the signed 64-bit index range");
+                const bool dimensioned = !type.dimensions.empty();
+                const auto bounds = dimensioned ? std::optional{type.dimensions.front().bounds} : type.packed_bounds;
+                if (!bounds) {
+                    fail_at(selection_token, "bit/part select requires a declared packed vector with known bounds");
                 }
-                return value;
-            };
-            const auto first = index_value(parse_expression());
-            std::optional<std::int64_t> last;
-            if (accept(":")) last = index_value(parse_expression());
-            if (!accept("]")) fail("expected ']' after select expression");
-            try {
-                const auto selected = frontend::resolve_packed_select(*type.packed_bounds, type.width, first, last);
-                return {position, {selected.width, false},
-                        (bits >> selected.offset) & bits_mask(selected.width), {}};
-            } catch (const std::invalid_argument& error) {
-                fail_at(selection_token, error.what());
+                const auto count = dimensioned ? frontend::packed_extent(*bounds) : type.width;
+                const auto stride = type.width / count;
+                const auto index_value = [&](const Node& expression) {
+                    const auto value = evaluate_as(expression, expression.type);
+                    if (!expression.type.is_signed && value < 0) {
+                        fail_at(expression.token, "constant select bound exceeds the signed 64-bit index range");
+                    }
+                    return value;
+                };
+                const auto first = index_value(parse_expression());
+                std::optional<std::int64_t> last;
+                if (accept(":")) last = index_value(parse_expression());
+                std::optional<frontend::IndexedPartSelect> indexed;
+                if (at("+:") || at("-:")) {
+                    const bool increasing = advance().text == "+:";
+                    indexed = frontend::IndexedPartSelect{increasing, index_value(parse_expression())};
+                }
+                const bool part_select = last.has_value() || indexed.has_value();
+                if (!accept("]")) fail("expected ']' after select expression");
+                if (type.unpacked_array && part_select) {
+                    fail_at(selection_token, "constant array access requires a single element index");
+                }
+                try {
+                    const auto selected = indexed ?
+                        frontend::resolve_indexed_part_select(*bounds, count, first, *indexed) :
+                        frontend::resolve_packed_select(*bounds, count, first, last);
+                    if (type.array_elements) {
+                        auto element = type.array_elements->at(count - 1 - selected.offset);
+                        type.array_elements.reset();
+                        bits = std::move(element);
+                    } else {
+                        bits = bits.slice(selected.offset * stride, selected.width * stride);
+                    }
+                    if (dimensioned && !part_select) {
+                        type.width = stride;
+                        type.is_signed = type.dimensions.front().signed_element;
+                        type.packed_bounds.reset();
+                        type.dimensions.erase(type.dimensions.begin());
+                        type.unpacked_array = false;
+                    } else {
+                        type = ConstantType{selected.width * stride, false};
+                    }
+                } catch (const std::invalid_argument& error) {
+                    fail_at(selection_token, error.what());
+                }
             }
+            return {position, type, bits, {}};
         }
         if (accept("(")) {
             auto value = parse_expression();
@@ -249,20 +501,42 @@ private:
         }
         if (accept("{")) {
             Node concatenation{position, {0, false}, 0, {}};
-            do {
-                auto member = parse_expression();
+            auto member = parse_expression(0, true);
+            if (at("{")) {
+                const auto count = evaluate_as(member, member.type);
+                auto value = parse_primary();
+                if (count < 0 || value.type.width == 0 ||
+                    static_cast<std::uint64_t>(count) > PackedValue::max_width / value.type.width) {
+                    fail_at(position, "replication requires a positive count and a result within the packed profile limit");
+                }
+                concatenation.type.width = static_cast<std::uint64_t>(count) * value.type.width;
+                concatenation.children.assign(static_cast<std::size_t>(count), value);
+                if (!accept("}")) fail("expected '}' after constant replication");
+                if (count == 0) {
+                    if (!concat_member || (!at(",") && !at("}"))) {
+                        fail_at(position, "replication requires a positive count outside a concatenation operand");
+                    }
+                    (void)evaluate_bits(value, value.type);
+                }
+                saw_typed_operand_ = true;
+                return concatenation;
+            }
+            for (;;) {
                 const auto& member_token = tokens_[member.token];
                 if (member.children.empty() && member_token.kind == frontend::TokenKind::Number &&
                     member_token.text.find('\'') == std::string::npos) {
                     fail_at(member.token, "unsized decimal concatenation member requires an explicit width");
                 }
-                if (member.type.width > 64 - concatenation.type.width) {
-                    fail_at(position, "constant concatenation width exceeds the 64-bit implementation limit");
+                if (member.type.width > PackedValue::max_width - concatenation.type.width) {
+                    fail_at(position, "constant concatenation width exceeds the packed profile limit");
                 }
                 concatenation.type.width += member.type.width;
-                concatenation.children.push_back(std::move(member));
-            } while (accept(","));
+                if (member.type.width != 0) concatenation.children.push_back(std::move(member));
+                if (!accept(",")) break;
+                member = parse_expression(0, true);
+            }
             if (!accept("}")) fail("expected '}' after constant concatenation");
+            if (concatenation.type.width == 0) fail_at(position, "concatenation requires at least one nonempty operand");
             saw_typed_operand_ = true;
             return concatenation;
         }
@@ -284,7 +558,13 @@ private:
             return {position, {decimal->width, true}, decimal->value, {}};
         }
         if (quote == 0) {
-            fail_at(position, "unsized based constant is unsupported in Phase 0");
+            try {
+                const auto value = lowering::decode_unsized_based_literal(token.text);
+                saw_typed_operand_ = true;
+                return {position, {value.bits.width(), value.is_signed}, value.bits, {}};
+            } catch (const std::invalid_argument& error) {
+                fail_at(position, error.what());
+            }
         }
         std::string width_text = token.text.substr(0, quote);
         width_text.erase(std::remove(width_text.begin(), width_text.end(), '_'),
@@ -294,8 +574,8 @@ private:
             width_text.data() + width_text.size(), declared_width);
         if (width_parse.ec != std::errc{} ||
             width_parse.ptr != width_text.data() + width_text.size() ||
-            declared_width == 0) {
-            fail_at(position, "based literal width must be a positive constant");
+            declared_width == 0 || declared_width > PackedValue::max_width) {
+            fail_at(position, "based literal width must be positive and fit the packed profile");
         }
         auto base_index = quote + 1;
         bool is_signed = false;
@@ -316,25 +596,15 @@ private:
         else if (base_char == 'h') base = 16;
         else fail_at(position, "unsupported based integer radix");
 
-        std::uint64_t raw = 0;
-        const auto digits = token.text.substr(base_index + 1);
-        if (digits.empty()) fail_at(position, "based integer literal has no digits");
-        for (const char raw_digit : digits) {
-            if (raw_digit == '_') continue;
-            const char digit = static_cast<char>(std::tolower(
-                static_cast<unsigned char>(raw_digit)));
-            unsigned value = 0;
-            if (digit >= '0' && digit <= '9') value = static_cast<unsigned>(digit - '0');
-            else if (digit >= 'a' && digit <= 'f') value = static_cast<unsigned>(digit - 'a' + 10);
-            else fail_at(position, "X/Z digit in a constant expression is unsupported");
-            if (value >= base || raw > (std::numeric_limits<std::uint64_t>::max() - value) / base) {
-                fail_at(position, "based constant is invalid or outside the 64-bit implementation range");
-            }
-            raw = raw * base + value;
-        }
-        types_complete_ = types_complete_ && declared_width <= 64;
+        auto digits = token.text.substr(base_index + 1);
+        digits.erase(std::remove(digits.begin(), digits.end(), '_'), digits.end());
         saw_typed_operand_ = true;
-        return {position, {declared_width, is_signed}, raw, {}};
+        try {
+            const auto raw = PackedValue::parse_unsigned(std::max<std::uint64_t>(64, declared_width), digits, base);
+            return {position, {declared_width, is_signed}, raw.resized(declared_width), {}};
+        } catch (const std::invalid_argument& error) {
+            fail_at(position, error.what());
+        }
     }
 
     template <typename Integer>
@@ -347,90 +617,145 @@ private:
         return left >= right;
     }
 
-    std::uint64_t evaluate_bits(const Node& node, ConstantType context) const {
+    PackedValue evaluate_bits(const Node& node, const ConstantType& context) const {
         const auto& op = tokens_[node.token].text;
         const auto count = node.children.size();
-        const auto mask = bits_mask(context.width);
-        if (op == "{") {
-            std::uint64_t packed = 0;
-            for (const auto& member : node.children) {
-                const auto bits = evaluate_bits(member, member.type);
-                packed = member.type.width == 64 ? bits : (packed << member.type.width) | bits;
+        const auto width = context.width;
+        if (op == "inside") {
+            auto comparison = node.children.front().type;
+            for (const auto& operand : node.children) comparison = merge_types(comparison, operand.type);
+            const auto value = evaluate_bits(node.children.front(), comparison);
+            std::size_t operand_index = 1;
+            const auto compare_next = [&] {
+                return value.compare(evaluate_bits(node.children[operand_index++], comparison), comparison.is_signed);
+            };
+            for (const auto kind : node.membership) {
+                const auto first = compare_next();
+                switch (kind) {
+                    case MembershipKind::Value: if (first == 0) return PackedValue(width, 1); break;
+                    case MembershipKind::LowerBound: if (first >= 0) return PackedValue(width, 1); break;
+                    case MembershipKind::UpperBound: if (first <= 0) return PackedValue(width, 1); break;
+                    case MembershipKind::ClosedRange: {
+                        const auto last = compare_next();
+                        if (first >= 0 && last <= 0) return PackedValue(width, 1);
+                        break;
+                    }
+                }
             }
-            return packed & mask;
+            return PackedValue(width, 0);
+        }
+        if (op == "{") {
+            PackedValue packed(node.type.width, 0);
+            for (const auto& member : node.children) {
+                packed = packed.shifted(member.type.width, true) |
+                    evaluate_bits(member, member.type).resized(node.type.width);
+            }
+            return packed.resized(width);
         }
         if (count == 0) {
-            if (op == "'1") return mask;
-            return extend(node.bits, {node.type.width, node.type.is_signed && context.is_signed}) & mask;
+            if (op == "'1") return PackedValue::all_ones(width);
+            return node.bits.resized(node.type.width).resized(width, node.type.is_signed && context.is_signed);
         }
 
         const auto& left = node.children[0];
         if (count == 1) {
-            if (op == "!") return evaluate_bits(left, left.type) == 0;
+            if (tokens_[node.token].packed_cast || tokens_[node.token].size_cast_prefix) {
+                const ConstantType operand_context{std::max(left.type.width, node.type.width), left.type.is_signed};
+                return evaluate_bits(left, operand_context).resized(node.type.width)
+                    .resized(width, node.type.is_signed && context.is_signed);
+            }
+            if (op == "!") return PackedValue(width, !evaluate_bits(left, left.type).any());
+            if (frontend::is_reduction_operator(op))
+                return PackedValue(width, evaluate_bits(left, left.type).reduce(op));
+            if (op == "$signed" || op == "$unsigned") {
+                return evaluate_bits(left, left.type).resized(width, node.type.is_signed && context.is_signed);
+            }
             const auto value = evaluate_bits(left, context);
             if (op == "+") return value;
-            if (op == "-") return (std::uint64_t{0} - value) & mask;
-            return ~value & mask;
+            if (op == "-") return PackedValue(width, 0).add(value, true);
+            return ~value;
         }
         const auto& right = node.children[1];
         if (count == 3) {
             const auto condition = evaluate_bits(left, left.type);
-            const auto when_true = evaluate_bits(right, context);
-            const auto& third = node.children[2];
-            const auto when_false = evaluate_bits(third, context);
-            return condition != 0 ? when_true : when_false;
+            return evaluate_bits(condition.any() ? right : node.children[2], context);
         }
 
         const auto precedence = binary_precedence(op);
         if (precedence <= 2) {
-            const auto a = evaluate_bits(left, left.type);
-            const auto b = evaluate_bits(right, right.type);
-            return op == "&&" ? a != 0 && b != 0 : a != 0 || b != 0;
+            const auto a = evaluate_bits(left, left.type).any();
+            const auto b = evaluate_bits(right, right.type).any();
+            return PackedValue(width, op == "&&" ? a && b : a || b);
         }
         if (precedence == 6 || precedence == 7) {
             const auto comparison = merge_types(left.type, right.type);
             const auto a = evaluate_bits(left, comparison);
             const auto b = evaluate_bits(right, comparison);
-            if (comparison.is_signed) {
-                return compare(op, interpret_bits(extend(a, comparison)),
-                                   interpret_bits(extend(b, comparison)));
-            }
-            return compare(op, a, b);
+            return PackedValue(width, compare(op, a.compare(b, comparison.is_signed), 0));
         }
         const auto a = evaluate_bits(left, context);
+        if (op == "**") {
+            const auto exponent = evaluate_bits(right, right.type);
+            const PackedValue one(width, 1);
+            if (right.type.is_signed && exponent.bit(right.type.width - 1)) {
+                if (!a.any()) fail_at(node.token, "zero raised to a negative exponent has an unknown value");
+                if (a == one) return one;
+                if (context.is_signed && a == PackedValue::all_ones(width)) return exponent.bit(0) ? a : one;
+                return PackedValue(width, 0);
+            }
+            auto result = one;
+            auto factor = a;
+            for (std::size_t bit = 0; bit < exponent.width() && factor != one; ++bit) {
+                if (exponent.bit(bit)) {
+                    result = result.multiply(factor);
+                    if (!result.any()) break;
+                }
+                if (!exponent.fits(bit + 1)) factor = factor.multiply(factor);
+                else break;
+            }
+            return result;
+        }
         if (precedence == 8) {
             const auto shift = evaluate_bits(right, right.type);
-            if (right.type.is_signed && ((shift >> (right.type.width - 1)) & 1U) != 0) {
+            if (op != ">>>" && right.type.is_signed && shift.bit(right.type.width - 1)) {
                 fail_at(right.token, "negative constant shift distances are unsupported");
             }
-            if (shift >= context.width) return 0;
-            return op == "<<" ? (a << shift) & mask : a >> shift;
+            const auto count_value = shift.fits(64) ? shift.to_uint64() : width;
+            const bool sign_fill = op == ">>>" && context.is_signed && a.bit(width - 1);
+            return a.shifted(std::min(count_value, width), op.front() == '<', sign_fill);
         }
         const auto b = evaluate_bits(right, context);
-        if (op == "+") return (a + b) & mask;
-        if (op == "-") return (a - b) & mask;
+        if (op == "+" || op == "-") return a.add(b, op == "-");
+        if (op == "*") return a.multiply(b);
+        if (op == "/" || op == "%") {
+            if (!b.any()) fail_at(node.token, "division by zero in a constant expression");
+            return a.quotient_or_remainder(b, op == "%", context.is_signed);
+        }
         if (op == "&") return a & b;
         if (op == "|") return a | b;
         if (op == "^") return a ^ b;
-        return ~(a ^ b) & mask;
+        return ~(a ^ b);
     }
 
     std::int64_t evaluate_legacy(const Node& node) const {
         const auto& token = tokens_[node.token];
+        if (token.packed_cast || (token.size_cast_prefix && node.children.size() == 1) ||
+            token.text == "$signed" || token.text == "$unsigned" || token.text == ">>>" || token.text == "inside" ||
+            token.text == "**" || (node.children.size() == 1 && frontend::is_reduction_operator(token.text))) {
+            return evaluate_as(node, node.type);
+        }
         if (token.text == "{") {
             const auto bits = evaluate_bits(node, node.type);
-            if (interpret_bits(bits) < 0) {
-                fail_at(node.token, "constant exceeds the signed 64-bit implementation range");
-            }
-            return interpret_bits(bits);
+            if (!bits.fits(63)) fail_at(node.token, "constant exceeds the signed 64-bit implementation range");
+            return static_cast<std::int64_t>(bits.to_uint64());
         }
         if (node.children.empty()) {
-            if (token.kind == frontend::TokenKind::Identifier) return interpret_bits(node.bits);
-            const auto raw = extend(node.bits, node.type);
-            if (!node.type.is_signed && interpret_bits(raw) < 0) {
+            const auto raw = node.bits.resized(node.type.width);
+            const auto value = host_value(raw, node.type.is_signed, node.token);
+            if (token.kind != frontend::TokenKind::Identifier && !node.type.is_signed && value < 0) {
                 fail_at(node.token, "constant exceeds the signed 64-bit implementation range");
             }
-            return interpret_bits(raw);
+            return value;
         }
 
         const auto left = evaluate_legacy(node.children[0]);
@@ -518,11 +843,11 @@ public:
                     frontend::ExpressionSpan span,
                     const Environment& environment,
                     const std::map<std::string, std::uint64_t>& symbols,
-                    const ConstantTypes& constant_types,
-                    std::uint64_t context_width)
+                    const ConstantTypes& constant_types, const std::map<std::string, std::uint64_t>& memories,
+                    const std::map<std::string, const TypedSignal*>& shapes, std::uint64_t context_width)
         : tokens_(tokens), index_(span.first_token), end_(span.after_last_token),
           environment_(environment), symbols_(symbols), constant_types_(constant_types),
-          context_width_(context_width) {}
+          memories_(memories), shapes_(shapes), context_width_(context_width) {}
 
     std::uint64_t evaluate() {
         if (index_ >= end_) fail("empty port-connection expression");
@@ -561,24 +886,36 @@ private:
         if (op == "^" || op == "~^" || op == "^~") return 4;
         if (op == "&") return 5;
         if (op == "==" || op == "!=") return 6;
-        if (op == "<" || op == "<=" || op == ">" || op == ">=") return 7;
-        if (op == "<<" || op == ">>") return 8;
+        if (op == "<" || op == "<=" || op == ">" || op == ">=" || op == "inside") return 7;
+        if (frontend::is_shift_operator(op)) return 8;
         if (op == "+" || op == "-") return 9;
+        if (op == "*" || op == "/" || op == "%") return 10;
         return -1;
     }
 
-    std::uint64_t parse_expression(int minimum_precedence = 0) {
-        auto lhs = parse_unary();
+    std::uint64_t parse_expression(int minimum_precedence = 0, bool concat_member = false) {
+        auto lhs = parse_unary(concat_member);
         for (;;) {
             const auto op = index_ < end_ ? current().text : std::string{};
             const auto op_precedence = precedence(op);
             if (op_precedence < minimum_precedence) break;
             advance();
+            if (op == "inside") {
+                frontend::parse_membership_entries(
+                    [&](const char* text) { return accept(text); },
+                    [&](const char* text) {
+                        if (!accept(text)) fail(std::string("expected '") + text + "' in inside set");
+                    },
+                    [&] { return parse_expression(); },
+                    [&](const char* message) { fail(message); });
+                lhs = 1;
+                continue;
+            }
             const auto rhs = parse_expression(op_precedence + 1);
             if (op == "&&" || op == "||" || op == "==" || op == "!=" ||
                 op == "<" || op == "<=" || op == ">" || op == ">=") {
                 lhs = 1;
-            } else if (op != "<<" && op != ">>") {
+            } else if (!frontend::is_shift_operator(op)) {
                 lhs = std::max(lhs, rhs);
             }
         }
@@ -591,20 +928,21 @@ private:
         return lhs;
     }
 
-    std::uint64_t parse_unary() {
-        if (accept("!")) {
+    std::uint64_t parse_unary(bool concat_member = false) {
+        if (index_ < end_ && (tokens_[index_].text == "!" || frontend::is_reduction_operator(tokens_[index_].text))) {
+            ++index_;
             (void)parse_unary();
             return 1;
         }
         if (accept("+") || accept("-") || accept("~")) {
             return parse_unary();
         }
-        return parse_primary();
+        return parse_primary(concat_member);
     }
 
     std::uint64_t number_width(const frontend::Token& token) const {
         if (token.text == "'0" || token.text == "'1") {
-            return concat_depth_ == 0 ? context_width_ : 1;
+            return self_determined_depth_ == 0 ? context_width_ : 1;
         }
         const auto quote = token.text.find('\'');
         if (quote == std::string::npos) {
@@ -615,7 +953,13 @@ private:
             }
             return decimal->width;
         }
-        if (quote == 0) return 32;
+        if (quote == 0) {
+            try {
+                return lowering::decode_unsized_based_literal(token.text).bits.width();
+            } catch (const std::invalid_argument& error) {
+                throw ElaborationError(token.location, error.what());
+            }
+        }
         auto digits = token.text.substr(0, quote);
         digits.erase(std::remove(digits.begin(), digits.end(), '_'), digits.end());
         std::uint64_t width = 0;
@@ -628,26 +972,133 @@ private:
         return width;
     }
 
-    std::uint64_t parse_primary() {
+    std::uint64_t parse_primary(bool concat_member = false) {
         if (index_ >= end_) fail("expected operand in port-connection expression");
         const auto token = current();
+        if (token.size_cast_prefix && index_ + token.size_cast_prefix < end_) {
+            const auto apostrophe = index_ + token.size_cast_prefix;
+            const auto width = ConstantExpression(tokens_, {index_, apostrophe}, environment_, &constant_types_).evaluate();
+            if (width <= 0 || width > static_cast<std::int64_t>(PackedValue::max_width)) {
+                fail("size cast width must be in 1.." + std::to_string(PackedValue::max_width));
+            }
+            index_ = apostrophe;
+            if (!accept("'") || !accept("(")) fail("expected size cast operand");
+            (void)parse_expression();
+            if (!accept(")")) fail("expected ')' after size cast operand");
+            return static_cast<std::uint64_t>(width);
+        }
+        if (const auto& cast = token.packed_cast) {
+            const auto width = environment_.find(cast->width_constant);
+            if (width == environment_.end() || width->second <= 0 ||
+                width->second > static_cast<std::int64_t>(PackedValue::max_width)) {
+                fail("cannot resolve the target width of a packed cast");
+            }
+            frontend::read_scoped_name(tokens_, index_, end_);
+            if (!accept("'") || !accept("(")) fail("expected packed cast operand");
+            (void)parse_expression();
+            if (!accept(")")) fail("expected ')' after packed cast operand");
+            return static_cast<std::uint64_t>(width->second);
+        }
         if (token.kind == frontend::TokenKind::Number) {
             advance();
             return number_width(token);
         }
-        if (token.kind == frontend::TokenKind::Identifier) {
+        if (token.text == "$signed" || token.text == "$unsigned" || token.text == "$isunknown") {
             advance();
-            const auto found = symbols_.find(token.text);
+            if (!accept("(")) fail("expected '(' after " + token.text);
+            ++self_determined_depth_;
+            const auto width = parse_expression();
+            --self_determined_depth_;
+            if (!accept(")")) fail("expected ')' after " + token.text + " operand");
+            return token.text == "$isunknown" ? 1 : width;
+        }
+        if (token.text == "$clog2") {
+            const auto start = index_++;
+            if (!accept("(")) fail("expected '(' after $clog2");
+            (void)parse_expression();
+            if (!accept(")")) fail("expected ')' after $clog2 argument");
+            (void)ConstantExpression(tokens_, {start, index_}, environment_, &constant_types_).evaluate();
+            return 32;
+        }
+        if (frontend::is_fixed_array_query(token.text)) {
+            advance();
+            if (!accept("(")) fail("expected '(' after " + token.text);
+            const auto name = frontend::read_scoped_name(tokens_, index_, end_);
+            std::int64_t dimension = 1;
+            if (accept(",")) {
+                const auto first = index_;
+                (void)parse_expression();
+                dimension = ConstantExpression(tokens_, {first, index_}, environment_, &constant_types_).evaluate();
+            }
+            if (!accept(")")) fail("expected ')' after " + token.text + " arguments");
+            if (const auto signal = shapes_.find(name); signal != shapes_.end()) {
+                const auto& shape = *signal->second;
+                std::optional<frontend::PackedBounds> bounds;
+                if (shape.packed_left_index && shape.packed_right_index)
+                    bounds.emplace(*shape.packed_left_index, *shape.packed_right_index);
+                if (frontend::fixed_array_query(token.text, shape.packed_dimensions, bounds, dimension)) return 32;
+            } else if (const auto constant = constant_types_.find(name); constant != constant_types_.end()) {
+                if (frontend::fixed_array_query(token.text, constant->second.dimensions,
+                        constant->second.packed_bounds, dimension)) return 32;
+            }
+            throw ElaborationError(token.location, token.text +
+                " requires a valid constant dimension of a named fixed array or vector");
+        }
+        if (token.kind == frontend::TokenKind::Identifier) {
+            const auto name = frontend::read_scoped_name(tokens_, index_, end_);
+            const auto memory = memories_.find(name);
+            if (memory != memories_.end()) {
+                if (!accept("[")) fail("memory actual must select one element");
+                (void)parse_expression();
+                if (!accept("]")) fail("expected ']' after memory index");
+                if (at("[")) fail("packed selects of unpacked elements are outside the event-memory profile");
+                return memory->second;
+            }
+            const auto found = symbols_.find(name);
             if (found == symbols_.end()) {
-                fail("port connection references unresolved signal or constant '" +
-                     token.text + "'");
+                fail("port connection references unresolved signal or constant '" + name + "'");
             }
             auto width = found->second;
-            while (accept("[")) {
+            const auto shape = shapes_.find(name);
+            const auto constant = constant_types_.find(name);
+            const bool unpacked_array = shape != shapes_.end() ? shape->second->unpacked_array :
+                constant != constant_types_.end() && constant->second.unpacked_array;
+            if (unpacked_array && !at("[")) fail("constant array access requires an element index");
+            const PackedMembers* members = shape != shapes_.end() ? &shape->second->packed_members :
+                constant != constant_types_.end() ? constant->second.members.get() : nullptr;
+            const std::vector<frontend::PackedDimension>* dimensions = shape != shapes_.end() ?
+                &shape->second->packed_dimensions : constant != constant_types_.end() ?
+                &constant->second.dimensions : nullptr;
+            std::string field;
+            std::size_t shape_index = 0;
+            bool partial_element = false;
+            while (at(".") || at("[")) {
+                const bool declared_dimensions = dimensions && !dimensions->empty();
+                if (accept(".")) {
+                    if (partial_element || (declared_dimensions && shape_index != dimensions->size()))
+                        fail("packed array field access requires a complete element selection");
+                    if (!members || index_ == end_ || current().kind != frontend::TokenKind::Identifier)
+                        fail("port connection requires a declared packed struct field");
+                    if (!field.empty()) field += ".";
+                    field += advance().text;
+                    const auto member = members->find(field);
+                    if (member == members->end()) fail("unknown packed struct field '" + field + "'");
+                    width = member->second.width;
+                    dimensions = &member->second.dimensions;
+                    shape_index = 0;
+                    continue;
+                }
+                accept("[");
+                if (declared_dimensions && shape_index == dimensions->size())
+                    fail("too many indices for the declared packed dimensions");
+                const auto stride = declared_dimensions
+                    ? width / frontend::packed_extent(dimensions->at(shape_index++).bounds) : 1;
                 const auto first = index_;
                 (void)parse_expression();
                 const frontend::ExpressionSpan left{first, index_};
                 if (accept(":")) {
+                    if (unpacked_array && shape_index == 1 && field.empty())
+                        fail("constant array access requires a single element index");
                     const auto right_first = index_;
                     (void)parse_expression();
                     const frontend::ExpressionSpan right{right_first, index_};
@@ -660,18 +1111,29 @@ private:
                     if (distance == std::numeric_limits<std::uint64_t>::max()) {
                         fail("part-select width overflows the implementation limit");
                     }
-                    width = distance + 1;
+                    partial_element = true;
+                    if (declared_dimensions && at("[")) fail("a packed dimension range must be the final selection");
+                    if (distance >= PackedValue::max_width / stride)
+                        fail("part-select width exceeds the packed profile limit");
+                    width = (distance + 1) * stride;
                 } else if (accept("+:") || accept("-:")) {
+                    if (unpacked_array && shape_index == 1 && field.empty())
+                        fail("constant array access requires a single element index");
                     const auto first_width_token = index_;
                     (void)parse_expression();
                     const frontend::ExpressionSpan width_span{first_width_token, index_};
                     if (!accept("]")) fail("expected ']' after indexed part-select");
                     const auto selected = ConstantExpression(tokens_, width_span, environment_, &constant_types_).evaluate();
-                    if (selected <= 0 || selected > 64) fail("indexed part-select width must be 1..64");
-                    width = static_cast<std::uint64_t>(selected);
+                    partial_element = true;
+                    if (declared_dimensions && at("[")) fail("a packed dimension range must be the final selection");
+                    if (selected <= 0 || static_cast<std::uint64_t>(selected) > PackedValue::max_width / stride) {
+                        fail("indexed part-select width exceeds the packed profile limit or is nonpositive");
+                    }
+                    width = static_cast<std::uint64_t>(selected) * stride;
                 } else {
                     if (!accept("]")) fail("expected ']' after bit-select");
-                    width = 1;
+                    if (!declared_dimensions) partial_element = true;
+                    width = stride;
                 }
             }
             return width;
@@ -682,17 +1144,35 @@ private:
             return width;
         }
         if (accept("{")) {
-            ++concat_depth_;
+            ++self_determined_depth_;
+            const auto first = index_;
+            auto element_width = parse_expression(0, true);
+            if (at("{")) {
+                const auto count = ConstantExpression(tokens_, {first, index_}, environment_, &constant_types_).evaluate();
+                const auto body_width = parse_primary();
+                if (count < 0 || body_width == 0 ||
+                    static_cast<std::uint64_t>(count) > PackedValue::max_width / body_width) {
+                    fail("replication requires a positive count and a result within the packed profile limit");
+                }
+                if (!accept("}")) fail("expected '}' after replication");
+                if (count == 0 && (!concat_member || (!at(",") && !at("}")))) {
+                    fail("replication requires a positive count outside a concatenation operand");
+                }
+                --self_determined_depth_;
+                return static_cast<std::uint64_t>(count) * body_width;
+            }
             std::uint64_t total = 0;
-            do {
-                const auto element_width = parse_expression();
+            for (;;) {
                 if (total > std::numeric_limits<std::uint64_t>::max() - element_width) {
                     fail("concatenation width overflows the implementation limit");
                 }
                 total += element_width;
-            } while (accept(","));
+                if (!accept(",")) break;
+                element_width = parse_expression(0, true);
+            }
             if (!accept("}")) fail("expected '}' after concatenation");
-            --concat_depth_;
+            if (total == 0) fail("concatenation requires at least one nonempty operand");
+            --self_determined_depth_;
             return total;
         }
         fail("unsupported port-connection expression operand '" + token.text + "'");
@@ -704,8 +1184,10 @@ private:
     const Environment& environment_;
     const std::map<std::string, std::uint64_t>& symbols_;
     const ConstantTypes& constant_types_;
+    const std::map<std::string, std::uint64_t>& memories_;
+    const std::map<std::string, const TypedSignal*>& shapes_;
     std::uint64_t context_width_;
-    std::size_t concat_depth_ = 0;
+    std::size_t self_determined_depth_ = 0;
 };
 
 std::string expression_text(const std::vector<frontend::Token>& tokens,
@@ -735,7 +1217,13 @@ std::string resolved_expression_text(
             result += token.text;
         } else {
             const auto type = types.find(token.text);
-            result += integral_value_text(constant->second, type == types.end() || type->second.is_signed);
+            if (type != types.end() && type->second.array_elements) {
+                result += token.text;
+            } else if (type != types.end() && type->second.wide_value) {
+                result += packed_literal_text(*type->second.wide_value, type->second.is_signed);
+            } else {
+                result += integral_value_text(constant->second, type == types.end() || type->second.is_signed);
+            }
         }
     }
     return result;
@@ -749,8 +1237,8 @@ std::uint64_t packed_width(const std::optional<std::pair<std::int64_t, std::int6
     const auto unsigned_right = static_cast<std::uint64_t>(right);
     const auto distance = left >= right ? unsigned_left - unsigned_right
                                         : unsigned_right - unsigned_left;
-    if (distance == std::numeric_limits<std::uint64_t>::max()) {
-        throw ElaborationError(location, "packed range width overflows the implementation limit");
+    if (distance >= lowering::PackedValue::max_width) {
+        throw ElaborationError(location, "packed range width exceeds the packed profile limit");
     }
     return distance + 1;
 }
@@ -766,24 +1254,160 @@ std::optional<std::pair<std::int64_t, std::int64_t>> packed_bounds(
     return std::make_pair(left, right);
 }
 
-std::int64_t apply_declared_type(std::int64_t value,
-                                std::uint64_t width,
-                                bool is_signed,
-                                const frontend::SourceLocation& location) {
-    if (width == 0) return value;
-    if (width > 64) {
-        throw ElaborationError(location,
-                               "Phase 0 typed constant width must be in the range 1..64 in this prototype");
+template <typename Signal>
+std::optional<frontend::PackedBounds> signal_bounds(const Signal& declaration,
+    const std::vector<frontend::Token>& tokens, const Environment& environment,
+    const ConstantTypes& types) {
+    if (declaration.type == frontend::ScalarType::Integer) {
+        return frontend::PackedBounds{31, 0};
     }
-    auto raw = static_cast<std::uint64_t>(value);
-    if (width < 64) {
-        const auto mask = (std::uint64_t{1} << width) - 1;
-        raw &= mask;
-        if (is_signed && (raw & (std::uint64_t{1} << (width - 1))) != 0) {
-            raw |= ~mask;
+    return packed_bounds(declaration.packed_range, tokens, environment, types);
+}
+
+struct PackedLayout {
+    std::optional<frontend::PackedBounds> bounds;
+    PackedMembers members;
+    std::uint64_t width;
+    std::vector<frontend::PackedDimension> dimensions{};
+};
+
+PackedLayout packed_layout_with_bounds(const std::vector<frontend::PackedFieldSyntax>& fields,
+    std::optional<frontend::PackedBounds> ordinary_bounds, bool signed_element,
+    const std::vector<frontend::PackedRangeSyntax>& additional_ranges, const frontend::SourceLocation& location,
+    const std::function<std::int64_t(frontend::ExpressionSpan)>& evaluate) {
+    if (fields.empty() && additional_ranges.empty() && !signed_element)
+        return {ordinary_bounds, {}, packed_width(ordinary_bounds, location)};
+
+    PackedLayout layout{std::nullopt, {}, 0};
+    std::uint64_t offset = 0;
+    // The first declared member is the most significant.
+    for (auto field = fields.rbegin(); field != fields.rend(); ++field) {
+        std::optional<frontend::PackedBounds> bounds;
+        if (field->type == frontend::ScalarType::Integer) bounds.emplace(31, 0);
+        else if (field->packed_range) bounds.emplace(evaluate(field->packed_range->left), evaluate(field->packed_range->right));
+        const auto child = packed_layout_with_bounds(field->fields, bounds,
+            field->packed_range && field->packed_range->signed_element,
+            field->additional_packed_ranges, field->location, evaluate);
+        const auto width = child.width;
+        if (width > lowering::PackedValue::max_width - offset) {
+            throw ElaborationError(field->location, "packed struct width exceeds the packed profile limit");
         }
+        layout.members.emplace(field->name, PackedMember{
+            offset, width, field->is_signed, child.bounds, child.dimensions, field->enum_type});
+        for (const auto& [path, member] : child.members) {
+            layout.members.emplace(field->name + "." + path,
+                PackedMember{offset + member.offset, member.width, member.is_signed,
+                             member.bounds, member.dimensions, member.enum_type});
+        }
+        offset += width;
     }
-    return interpret_bits(raw);
+    layout.width = offset ? offset : 1;
+    if (!ordinary_bounds) {
+        layout.bounds.emplace(static_cast<std::int64_t>(layout.width - 1), 0);
+        return layout;
+    }
+    const auto append_dimension = [&](frontend::PackedBounds bounds, bool sign) {
+        const auto width = packed_width(bounds, location);
+        if (width > PackedValue::max_width / layout.width)
+            throw ElaborationError(location, "packed dimensions exceed the packed profile width limit");
+        layout.width *= width;
+        layout.dimensions.push_back({bounds, sign});
+    };
+    append_dimension(*ordinary_bounds, signed_element);
+    for (const auto& range : additional_ranges)
+        append_dimension({evaluate(range.left), evaluate(range.right)}, range.signed_element);
+    return layout;
+}
+
+PackedLayout packed_layout(const std::vector<frontend::PackedFieldSyntax>& fields,
+    std::optional<frontend::PackedBounds> bounds, bool signed_element,
+    const std::vector<frontend::PackedRangeSyntax>& additional_ranges, const frontend::SourceLocation& location,
+    const std::vector<frontend::Token>& tokens, const Environment& environment, const ConstantTypes& types) {
+    return packed_layout_with_bounds(fields, bounds, signed_element, additional_ranges, location,
+        [&](frontend::ExpressionSpan span) { return evaluate_span(tokens, span, environment, &types); });
+}
+
+void add_unpacked_dimension(std::uint64_t& width, std::optional<frontend::PackedBounds>& packed_bounds,
+    std::vector<frontend::PackedDimension>& dimensions, bool has_members, bool element_signed,
+    const frontend::PackedRangeSyntax& range, const frontend::SourceLocation& location,
+    const std::vector<frontend::Token>& tokens, const Environment& environment, const ConstantTypes& types,
+    bool large_constant = false) {
+    auto right = evaluate_span(tokens, range.right, environment, &types);
+    std::int64_t left = 0;
+    if (range.left.first_token != range.left.after_last_token) {
+        left = evaluate_span(tokens, range.left, environment, &types);
+    } else {
+        if (right <= 0) throw ElaborationError(location, "unpacked array size must be positive");
+        --right;
+    }
+    const frontend::PackedBounds bounds{left, right};
+    const auto count = packed_width(bounds, location);
+    constexpr std::uint64_t table_bit_limit = 1'048'576;
+    constexpr std::uint64_t table_element_limit = 1024;
+    if (large_constant && width != 0 && count > PackedValue::max_width / width) {
+        if (width == 0 || count > table_bit_limit / width || count > table_element_limit) {
+            throw ElaborationError(location, "unpacked constant array exceeds its element or storage limit");
+        }
+    } else if (width == 0 || count > PackedValue::max_width / width) {
+        throw ElaborationError(location, "unpacked array requires a fixed element type and at most 4096 bits");
+    }
+    if (dimensions.empty() && packed_bounds && !has_members) dimensions.push_back({*packed_bounds, false});
+    dimensions.insert(dimensions.begin(), {bounds, element_signed});
+    width *= count;
+    packed_bounds.reset();
+}
+
+template <typename Declaration>
+TypedSignal elaborate_packed_signal(const Declaration& signal, frontend::PortDirection direction,
+    bool is_port, const std::vector<frontend::Token>& tokens, const Environment& environment,
+    const ConstantTypes& types) {
+    auto layout = packed_layout(signal.packed_fields, signal_bounds(signal, tokens, environment, types),
+        signal.packed_range && signal.packed_range->signed_element, signal.additional_packed_ranges,
+        signal.location, tokens, environment, types);
+    if (signal.unpacked_range) {
+        add_unpacked_dimension(layout.width, layout.bounds, layout.dimensions, !layout.members.empty(),
+            signal.is_signed, *signal.unpacked_range, signal.location, tokens, environment, types);
+    }
+    return TypedSignal{signal.name, layout.width, signal.is_signed && !signal.unpacked_range, signal.type,
+        direction, is_port, signal.location,
+        layout.bounds ? std::optional{layout.bounds->first} : std::nullopt,
+        layout.bounds ? std::optional{layout.bounds->second} : std::nullopt,
+        std::move(layout.members), signal.enum_type, std::move(layout.dimensions), signal.unpacked_range.has_value()};
+}
+
+bool same_packed_dimensions(const std::vector<frontend::PackedDimension>& a,
+    const std::vector<frontend::PackedDimension>& b, std::size_t first = 0) {
+    return a.size() == b.size() && std::equal(a.begin() + first, a.end(), b.begin() + first,
+        [](const auto& left, const auto& right) {
+            return left.bounds == right.bounds && left.signed_element == right.signed_element;
+        });
+}
+
+} // namespace
+
+bool matching_array_element_layout(std::uint64_t lhs_width, std::uint64_t rhs_width,
+    const std::vector<frontend::PackedDimension>& lhs_dimensions,
+    const std::vector<frontend::PackedDimension>& rhs_dimensions,
+    const PackedMembers& lhs_members, const PackedMembers& rhs_members) {
+    if (lhs_dimensions.empty() || rhs_dimensions.empty() || lhs_width != rhs_width ||
+        frontend::packed_extent(lhs_dimensions.front().bounds) != frontend::packed_extent(rhs_dimensions.front().bounds) ||
+        lhs_dimensions.front().signed_element != rhs_dimensions.front().signed_element ||
+        !same_packed_dimensions(lhs_dimensions, rhs_dimensions, 1)) return false;
+    return std::equal(lhs_members.begin(), lhs_members.end(), rhs_members.begin(), rhs_members.end(),
+        [](const auto& left, const auto& right) {
+            const auto& x = left.second;
+            const auto& y = right.second;
+            return left.first == right.first && x.offset == y.offset && x.width == y.width &&
+                x.is_signed == y.is_signed && x.bounds == y.bounds && x.enum_type == y.enum_type &&
+                same_packed_dimensions(x.dimensions, y.dimensions);
+        });
+}
+
+namespace {
+
+const PackedMembers& constant_members(const ConstantType& value) {
+    static const PackedMembers empty;
+    return value.members ? *value.members : empty;
 }
 
 ConstantValue resolve_initializer(const std::vector<frontend::Token>& tokens,
@@ -792,20 +1416,213 @@ ConstantValue resolve_initializer(const std::vector<frontend::Token>& tokens,
                                   const ConstantTypes& types,
                                   ConstantType destination,
                                   const frontend::SourceLocation& location) {
+    if (destination.unpacked_array) {
+        auto end = span.first_token;
+        const auto name = frontend::read_scoped_name(tokens, end, span.after_last_token);
+        const auto existing = types.find(name);
+        if (end != span.after_last_token || existing == types.end() || !existing->second.unpacked_array ||
+            destination.enum_type != existing->second.enum_type ||
+            !matching_array_element_layout(destination.width, existing->second.width, destination.dimensions,
+                existing->second.dimensions, constant_members(destination), constant_members(existing->second))) {
+            throw ElaborationError(location, "constant array initializer requires a shape-compatible array or an assignment pattern");
+        }
+        if (existing->second.array_elements) {
+            destination.array_elements = existing->second.array_elements;
+            return {0, std::move(destination)};
+        }
+        return make_constant(constant_bits(environment.at(name), existing->second), std::move(destination));
+    }
     ConstantExpression initializer(tokens, span, environment, &types, destination.width);
-    auto result = destination.width == 0 ? initializer.infer()
-                                         : ConstantValue{initializer.evaluate(), destination};
-    result.value = apply_declared_type(result.value, result.type.width, result.type.is_signed, location);
-    return result;
+    return destination.width == 0 ? initializer.infer() : initializer.initialize(destination);
 }
 
 ConstantType declared_constant_type(const frontend::ParameterSyntax& declaration,
                                     const std::vector<frontend::Token>& tokens,
                                     const Environment& environment, const ConstantTypes& types) {
-    if (declaration.type == frontend::ScalarType::Integer) return {32, declaration.is_signed};
-    if (declaration.type == frontend::ScalarType::Untyped) return {0, declaration.is_signed};
-    const auto bounds = packed_bounds(declaration.packed_range, tokens, environment, types);
-    return {packed_width(bounds, declaration.location), declaration.is_signed, bounds};
+    ConstantType result{0, declaration.is_signed};
+    result.enum_type = declaration.enum_type;
+    if (declaration.type == frontend::ScalarType::Integer) {
+        result.width = 32;
+        result.packed_bounds.emplace(31, 0);
+    } else if (declaration.type != frontend::ScalarType::Untyped) {
+        const auto bounds = packed_bounds(declaration.packed_range, tokens, environment, types);
+        auto layout = packed_layout(declaration.packed_fields, bounds,
+            declaration.packed_range && declaration.packed_range->signed_element,
+            declaration.additional_packed_ranges, declaration.location, tokens, environment, types);
+        result.width = layout.width;
+        result.packed_bounds = layout.bounds;
+        result.dimensions = std::move(layout.dimensions);
+        if (!layout.members.empty()) result.members = std::make_shared<const PackedMembers>(std::move(layout.members));
+    }
+    if (declaration.unpacked_range) {
+        add_unpacked_dimension(result.width, result.packed_bounds, result.dimensions, bool(result.members),
+            result.is_signed, *declaration.unpacked_range, declaration.location, tokens, environment, types,
+            declaration.allow_large_constant_array);
+        result.is_signed = false;
+        result.unpacked_array = true;
+    }
+    return result;
+}
+
+ConstantType field_constant_type(const PackedMembers& members, const std::string& name) {
+    const auto& field = members.at(name);
+    PackedMembers descendants;
+    const auto prefix = name + ".";
+    for (auto member = members.lower_bound(prefix);
+         member != members.end() && member->first.compare(0, prefix.size(), prefix) == 0; ++member) {
+        auto relative = member->second;
+        relative.offset -= field.offset;
+        descendants.emplace(member->first.substr(prefix.size()), std::move(relative));
+    }
+    ConstantType type{field.width, field.is_signed, field.bounds, std::nullopt, {},
+                      field.enum_type, field.dimensions};
+    if (!descendants.empty()) type.members = std::make_shared<const PackedMembers>(std::move(descendants));
+    return type;
+}
+
+ConstantValue resolve_assignment_pattern(
+    const std::vector<frontend::AssignmentPatternEntry>& entries, std::size_t start,
+    const std::vector<frontend::Token>& tokens, const Environment& environment,
+    const ConstantTypes& types, ConstantType destination, const frontend::SourceLocation& location);
+
+PackedValue pattern_element_bits(const frontend::AssignmentPatternEntry& entry, std::size_t start,
+    const std::vector<frontend::Token>& tokens, const Environment& environment,
+    const ConstantTypes& types, ConstantType destination) {
+    ConstantValue value{};
+    if (entry.value) {
+        const frontend::ExpressionSpan span{start + entry.value->first_token, start + entry.value->after_last_token};
+        value = resolve_initializer(tokens, span, environment, types, std::move(destination), entry.location);
+    } else {
+        value = resolve_assignment_pattern(entry.nested, start, tokens, environment, types,
+                                           std::move(destination), entry.location);
+    }
+    return constant_bits(value.value, value.type);
+}
+
+void set_pattern_element(PackedValue& result, std::size_t offset,
+    const frontend::AssignmentPatternEntry& entry, std::size_t start,
+    const std::vector<frontend::Token>& tokens, const Environment& environment,
+    const ConstantTypes& types, ConstantType destination) {
+    const auto bits = pattern_element_bits(entry, start, tokens, environment, types, std::move(destination));
+    for (std::size_t bit = 0; bit < bits.width(); ++bit) {
+        if (bits.bit(bit)) result.set_bit(offset + bit);
+    }
+}
+
+ConstantValue resolve_assignment_pattern(
+    const std::vector<frontend::AssignmentPatternEntry>& entries, std::size_t start,
+    const std::vector<frontend::Token>& tokens, const Environment& environment,
+    const ConstantTypes& types, ConstantType destination, const frontend::SourceLocation& location) {
+    // A plain packed vector keeps one range instead of a dimension list.
+    const bool vector = destination.dimensions.empty() && destination.packed_bounds &&
+        !destination.members && !destination.enum_type;
+    if (vector || !destination.dimensions.empty()) {
+        const auto dimension = vector ? frontend::PackedDimension{*destination.packed_bounds, false} :
+            destination.dimensions.front();
+        const auto count = frontend::packed_extent(dimension.bounds);
+        const bool use_default = entries.size() == 1 && entries.front().key == "default";
+        if (!use_default && (entries.size() != count ||
+            std::any_of(entries.begin(), entries.end(), [](const auto& entry) { return entry.key.has_value(); }))) {
+            throw ElaborationError(location,
+                "constant array pattern requires one positional value per element or a single default");
+        }
+        auto element = destination;
+        element.width /= count;
+        element.is_signed = dimension.signed_element;
+        if (!vector) element.dimensions.erase(element.dimensions.begin());
+        element.unpacked_array = false;
+        element.packed_bounds = element.dimensions.empty() ?
+            std::nullopt : std::optional{element.dimensions.front().bounds};
+        if (destination.unpacked_array && destination.width > PackedValue::max_width) {
+            auto values = std::make_shared<std::vector<PackedValue>>();
+            values->reserve(count);
+            if (use_default) {
+                values->assign(count, pattern_element_bits(entries.front(), start, tokens, environment, types, element));
+            } else {
+                for (const auto& entry : entries)
+                    values->push_back(pattern_element_bits(entry, start, tokens, environment, types, element));
+            }
+            destination.array_elements = std::move(values);
+            return {0, std::move(destination)};
+        }
+        PackedValue packed(destination.width, 0);
+        for (std::size_t i = 0; i < count; ++i) {
+            set_pattern_element(packed, (count - i - 1) * element.width, entries[use_default ? 0 : i],
+                                start, tokens, environment, types, element);
+        }
+        return make_constant(std::move(packed), std::move(destination));
+    }
+    if (!destination.members) throw ElaborationError(location, "nested assignment pattern requires a packed struct field");
+    const auto& members = *destination.members;
+    PackedValue packed(destination.width, 0);
+    for (const auto& [field, entry] : bind_struct_pattern(members, entries, location)) {
+        set_pattern_element(packed, members.at(field).offset, *entry, start, tokens, environment, types,
+                            field_constant_type(members, field));
+    }
+    return make_constant(std::move(packed), std::move(destination));
+}
+
+ConstantValue resolve_declaration_initializer(const frontend::ParameterSyntax& declaration,
+    const std::vector<frontend::Token>& tokens, const Environment& environment,
+    const ConstantTypes& types, ConstantType destination) {
+    if (declaration.type_width_query) {
+        ConstantType result{32, true};
+        result.enum_type = destination.enum_type;
+        return make_constant(PackedValue(32, destination.width), std::move(result));
+    }
+    if (!declaration.pattern.empty()) {
+        const auto start = declaration.initializer->first_token;
+        return resolve_assignment_pattern(declaration.pattern, start,
+                                          tokens, environment, types, std::move(destination), declaration.location);
+    }
+    return resolve_initializer(tokens, *declaration.initializer, environment, types,
+                               std::move(destination), declaration.location);
+}
+
+using EnumEncodings = std::map<std::string, std::set<std::string>>;
+
+ConstantValue resolve_enum_member(const frontend::ParameterSyntax& declaration,
+    const std::vector<frontend::Token>& tokens, const Environment& environment,
+    const ConstantTypes& types, ConstantType destination, EnumEncodings& encodings,
+    std::string_view scope = {}) {
+    const auto& member = *declaration.enum_member;
+    const auto width = destination.width;
+    const auto fail = [&](const char* reason) {
+        throw ElaborationError(declaration.location, "enumerator '" + declaration.name + "' " + reason);
+    };
+    if (width == 0 || width > PackedValue::max_width) fail("requires an integral base within the packed profile");
+    PackedValue bits(width, 0);
+    if (declaration.initializer) {
+        const auto span = *declaration.initializer;
+        const auto evaluated = ConstantExpression(tokens, span, environment, &types).infer();
+        const auto& first = tokens[span.first_token];
+        if (span.after_last_token == span.first_token + 1 && first.kind == frontend::TokenKind::Number) {
+            const auto quote = first.text.find('\'');
+            if (quote != std::string::npos && quote > 0 && evaluated.type.width != width) {
+                fail("uses a sized literal with a width different from its enum base");
+            }
+        }
+        const auto raw = constant_bits(evaluated.value, evaluated.type);
+        bits = raw.resized(width, evaluated.type.is_signed);
+        if (raw.width() > width && bits.resized(raw.width(), destination.is_signed) != raw) {
+            fail("overflows its enum base type");
+        }
+    } else if (member.predecessor) {
+        const auto previous = environment.find(*member.predecessor);
+        const auto type = types.find(*member.predecessor);
+        if (previous == environment.end() || type == types.end()) fail("cannot resolve its preceding enumerator");
+        const auto prior = constant_bits(previous->second, type->second);
+        const auto max = destination.is_signed ? PackedValue::all_ones(width).shifted(1, false) :
+            PackedValue::all_ones(width);
+        if (prior == max) fail("overflows its enum base type");
+        bits = prior.add(PackedValue(width, 1));
+    }
+    const auto type_id = scope.empty() ? member.type_id : member.type_id + "/" + std::string(scope);
+    if (!member.imported_alias && !encodings[type_id].insert(bits.hex()).second) {
+        fail("duplicates another encoding in the same enum");
+    }
+    destination.enum_type = type_id;
+    return make_constant(std::move(bits), destination);
 }
 
 std::string module_error_prefix(const frontend::ParsedModule& module) {
@@ -842,6 +1659,18 @@ struct ActiveBind {
 
 using ScopedConstants = std::map<std::string, TypedConstant>;
 
+void bind_generate_enum(std::optional<std::string>& enum_type, const ConstantTypes& types) {
+    if (!enum_type || enum_type->compare(0, frontend::generate_enum_prefix.size(), frontend::generate_enum_prefix) != 0) return;
+    const auto binding = types.find(*enum_type);
+    if (binding != types.end()) enum_type = binding->second.enum_type;
+}
+
+void bind_generate_members(PackedMembers& members, const ConstantTypes& types) {
+    for (auto& [name, member] : members) {
+        bind_generate_enum(member.enum_type, types);
+    }
+}
+
 void resolve_generate_node(
     const frontend::GenerateSyntax& node,
     const std::vector<frontend::Token>& tokens,
@@ -871,7 +1700,13 @@ void resolve_generate_list(
     };
     std::vector<PriorBinding> prior_bindings;
     std::set<std::string> declarations;
+    std::set<std::string> local_enum_types;
+    EnumEncodings enum_encodings;
     for (const auto& node : nodes) {
+        if (node.function && !declarations.insert(node.function->result.name).second) {
+            throw ElaborationError(node.function->result.location,
+                "duplicate generate-local declaration '" + node.function->result.name + "'");
+        }
         for (const auto& signal : node.declarations) {
             if (!declarations.insert(signal.name).second) {
                 throw ElaborationError(signal.location, "duplicate generate-local declaration '" + signal.name + "'");
@@ -893,14 +1728,25 @@ void resolve_generate_list(
                 previous_value == environment.end() ? std::nullopt : std::optional{previous_value->second},
                 previous_type == types.end() ? std::nullopt : std::optional{previous_type->second},
                 previous_scoped == scoped_constants.end() ? std::nullopt : std::optional{previous_scoped->second}});
-            const auto target = declared_constant_type(declaration, tokens, environment, types);
-            const auto resolved = resolve_initializer(tokens, *declaration.initializer,
-                environment, types, target, declaration.location);
+            auto target = declared_constant_type(declaration, tokens, environment, types);
+            bind_generate_enum(target.enum_type, types);
+            if (target.members) {
+                auto members = *target.members;
+                bind_generate_members(members, types);
+                target.members = std::make_shared<const PackedMembers>(std::move(members));
+            }
+            const auto resolved = declaration.enum_member
+                ? resolve_enum_member(declaration, tokens, environment, types, target, enum_encodings, prefix)
+                : resolve_declaration_initializer(declaration, tokens, environment, types, target);
+            if (declaration.enum_member && local_enum_types.insert(declaration.enum_member->type_id).second) {
+                types.emplace(declaration.enum_member->type_id, resolved.type);
+            }
             const auto qualified = child_path(prefix, name);
             TypedConstant constant{qualified, resolved.value,
                 declaration.type == frontend::ScalarType::Untyped
                     ? frontend::ScalarType::Logic : declaration.type,
-                resolved.type.is_signed, resolved.type.width, declaration.location, resolved.type.packed_bounds};
+                resolved.type.is_signed, resolved.type.width, declaration.location, resolved.type.packed_bounds,
+                resolved.type.wide_value, resolved.type.members, resolved.type.dimensions, resolved.type.unpacked_array, resolved.type.enum_type, resolved.type.array_elements};
             environment.insert_or_assign(name, resolved.value);
             types.insert_or_assign(name, resolved.type);
             scoped_constants.insert_or_assign(name, constant);
@@ -909,9 +1755,12 @@ void resolve_generate_list(
             entry.declared_constant = std::move(constant);
             output.push_back(std::move(entry));
         }
+    }
+    for (const auto& node : nodes) {
         resolve_generate_node(node, tokens, environment, types, prefix, output,
                               instances, scoped_constants, generate_variables);
     }
+    for (const auto& key : local_enum_types) types.erase(key);
     for (const auto& saved : prior_bindings) {
         if (saved.value) environment.insert_or_assign(saved.name, *saved.value);
         else environment.erase(saved.name);
@@ -933,9 +1782,30 @@ void resolve_generate_node(
     ScopedConstants& scoped_constants,
     std::map<std::string, std::int64_t>& generate_variables) {
     if (node.kind == frontend::GenerateKind::Other) {
-        if (node.assignment) {
-            output.push_back(GenerateResolution{"assignment", prefix, true,
+        if (node.elaboration_fatal) {
+            throw ElaborationError(node.location, "active elaboration $fatal" +
+                (node.elaboration_fatal->empty() ? std::string{} : ": " + *node.elaboration_fatal));
+        }
+        if (node.function) {
+            const auto& name = node.function->result.name;
+            output.push_back(GenerateResolution{"function", child_path(prefix, name), true,
+                std::nullopt, 0, node.location, generate_variables, prefix, name});
+            output.back().function_token = node.first_token;
+            output.back().scoped_constants = scoped_constants;
+        } else if (node.property_check) {
+            output.push_back(GenerateResolution{"property", prefix, true,
                 std::nullopt, 0, node.location, generate_variables});
+            output.back().property_token = node.first_token;
+            output.back().scoped_constants = scoped_constants;
+        } else if (node.startup_assertion) {
+            output.push_back(GenerateResolution{"startup_assertion", prefix, true,
+                std::nullopt, 0, node.location, generate_variables});
+            output.back().startup_assertion_token = node.first_token;
+            output.back().scoped_constants = scoped_constants;
+        } else if (node.assignment || node.process) {
+            output.push_back(GenerateResolution{node.process ? "process" : "assignment", prefix, true,
+                std::nullopt, 0, node.location, generate_variables});
+            output.back().statement_token = node.first_token;
             output.back().scoped_constants = scoped_constants;
         }
         for (const auto& declaration : node.declarations) {
@@ -943,15 +1813,12 @@ void resolve_generate_node(
                 throw ElaborationError(declaration.location,
                     "generate-local signal declarations must be inside a named or implicit generate block");
             }
-            const auto bounds = packed_bounds(declaration.packed_range,
-                                               tokens, environment, types);
             const auto qualified_name = child_path(prefix, declaration.name);
-            TypedSignal signal{qualified_name,
-                packed_width(bounds, declaration.location),
-                declaration.is_signed, declaration.type,
-                frontend::PortDirection::Input, false, declaration.location,
-                bounds ? std::optional<std::int64_t>{bounds->first} : std::nullopt,
-                bounds ? std::optional<std::int64_t>{bounds->second} : std::nullopt};
+            auto signal = elaborate_packed_signal(declaration, frontend::PortDirection::Input, false,
+                                                  tokens, environment, types);
+            signal.name = qualified_name;
+            bind_generate_enum(signal.enum_type, types);
+            bind_generate_members(signal.packed_members, types);
             GenerateResolution resolution{"declaration", qualified_name,
                 true, std::nullopt, 0, declaration.location, generate_variables};
             resolution.scope_path = prefix;
@@ -1002,7 +1869,7 @@ void resolve_generate_node(
     }
 
     if (node.kind == frontend::GenerateKind::Loop) {
-        if (!node.initial_value || !node.condition || !node.update_value) {
+        if (!node.initial_value || !node.condition || (!node.update_value && node.update_increment == 0)) {
             throw ElaborationError(node.location,
                 "generate-for is missing an initialization, condition, or update expression");
         }
@@ -1010,10 +1877,17 @@ void resolve_generate_node(
             throw ElaborationError(node.location,
                                    "generate-for update must assign the declared genvar");
         }
-        constexpr ConstantType genvar_type{32, true};
+        const ConstantType genvar_type{32, true, frontend::PackedBounds{31, 0}};
         const auto assign_genvar = [&](const frontend::ExpressionSpan& expression) {
             const auto raw = evaluate_span(tokens, expression, environment, &types, genvar_type.width);
-            return apply_declared_type(raw, genvar_type.width, genvar_type.is_signed, node.location);
+            return make_constant(PackedValue(genvar_type.width, static_cast<std::uint64_t>(raw)), genvar_type).value;
+        };
+        const auto next_genvar = [&](std::int64_t current) {
+            const auto operand = node.update_value ? assign_genvar(*node.update_value) : 1;
+            if (node.update_increment == 0) return operand;
+            const auto updated = node.update_increment > 0 ? current + operand : current - operand;
+            return make_constant(PackedValue(genvar_type.width, static_cast<std::uint64_t>(updated)),
+                                 genvar_type).value;
         };
         auto value = assign_genvar(*node.initial_value);
         const auto prior = environment.find(node.variable);
@@ -1056,7 +1930,7 @@ void resolve_generate_node(
                                       iteration_path, output,
                                       instances, scoped_constants, generate_variables);
             }
-            const auto next_value = assign_genvar(*node.update_value);
+            const auto next_value = next_genvar(value);
             if (next_value == value) {
                 throw ElaborationError(node.location,
                                        "generate-for update does not advance the genvar");
@@ -1107,8 +1981,9 @@ std::vector<const frontend::ParameterSyntax*> constants_in_source_order(
     declarations.reserve(module.parameters.size() + module.localparams.size());
     for (const auto& parameter : module.parameters) declarations.push_back(&parameter);
     for (const auto& localparam : module.localparams) declarations.push_back(&localparam);
-    std::sort(declarations.begin(), declarations.end(), [](const auto* left, const auto* right) {
-        return left->location.byte_offset < right->location.byte_offset;
+    std::stable_sort(declarations.begin(), declarations.end(), [](const auto* left, const auto* right) {
+        return left->token_order.value_or(left->location.byte_offset) <
+               right->token_order.value_or(right->location.byte_offset);
     });
     return declarations;
 }
@@ -1147,6 +2022,7 @@ Environment resolve_instance_parameters(
     Environment child_environment;
     std::set<std::string> parameter_names;
     std::size_t ordinal = 0;
+    EnumEncodings enum_encodings;
     for (const auto* declaration : constants_in_source_order(child)) {
         const auto& parameter = *declaration;
         if (child_environment.count(parameter.name)) {
@@ -1164,17 +2040,23 @@ Environment resolve_instance_parameters(
             }
             ++ordinal;
         }
-        if (!override && !parameter.initializer) {
+        if (!override && !parameter.initializer && !parameter.enum_member && !parameter.type_width_query) {
             throw ElaborationError(parameter.location,
                 parameter.is_localparam ? "child localparam requires an initializer"
                     : "child parameter '" + parameter.name + "' has no default and no instance override");
         }
         const auto destination = declared_constant_type(parameter, child_unit.tokens, child_environment, child_types);
-        const auto resolved = override
-            ? resolve_initializer(parent_tokens, override->value, parent_environment,
-                                  parent_types, destination, override->location)
-            : resolve_initializer(child_unit.tokens, *parameter.initializer, child_environment,
-                                  child_types, destination, parameter.location);
+        ConstantValue resolved{};
+        if (parameter.enum_member) {
+            resolved = resolve_enum_member(parameter, child_unit.tokens, child_environment,
+                child_types, destination, enum_encodings);
+        } else if (override) {
+            resolved = resolve_initializer(parent_tokens, override->value, parent_environment,
+                parent_types, destination, override->location);
+        } else {
+            resolved = resolve_declaration_initializer(parameter, child_unit.tokens, child_environment,
+                child_types, destination);
+        }
         child_environment.emplace(parameter.name, resolved.value);
         child_types.emplace(parameter.name, resolved.type);
     }
@@ -1187,6 +2069,21 @@ Environment resolve_instance_parameters(
     return child_environment;
 }
 
+TypedMemory elaborate_memory(const frontend::MemorySyntax& memory, const std::vector<frontend::Token>& tokens,
+                             const Environment& environment, const ConstantTypes& types) {
+    const auto& element = memory.element;
+    const auto indices = packed_bounds(memory.index_range, tokens, environment, types);
+    if (!indices || indices->first < 0 || indices->second < 0) {
+        throw ElaborationError(element.location, "development memory bounds must be nonnegative constants");
+    }
+    const auto packed = packed_bounds(element.packed_range, tokens, environment, types);
+    return {{element.name, packed_width(packed, element.location), element.is_signed, element.type,
+        frontend::PortDirection::Input, false, element.location,
+        packed ? std::optional<std::int64_t>{packed->first} : std::nullopt,
+        packed ? std::optional<std::int64_t>{packed->second} : std::nullopt},
+        static_cast<std::uint64_t>(indices->first), static_cast<std::uint64_t>(indices->second)};
+}
+
 void elaborate_direct_instances(
     const std::vector<frontend::SyntaxUnit>& source_units,
     const frontend::ParsedModule& parent,
@@ -1195,6 +2092,7 @@ void elaborate_direct_instances(
     const ConstantTypes& parent_constant_types,
     const std::vector<TypedSignal>& parent_ports,
     const std::vector<TypedSignal>& parent_signals,
+    const std::vector<TypedMemory>& parent_memories,
     std::vector<ElaboratedInstance>& output,
     std::vector<GenerateResolution>& generate_scopes,
     const std::vector<std::string>& module_stack,
@@ -1222,17 +2120,42 @@ void elaborate_direct_instances(
     }
 
     std::map<std::string, std::uint64_t> parent_symbols;
+    std::map<std::string, const TypedSignal*> parent_shapes;
+    std::map<std::string, std::uint64_t> memory_widths;
+    for (const auto& memory : parent_memories) memory_widths.emplace(memory.element.name, memory.element.width);
     for (const auto& signal : parent_ports) {
         parent_symbols.emplace(signal.name, signal.width);
+        parent_shapes.emplace(signal.name, &signal);
     }
     for (const auto& signal : parent_signals) {
         parent_symbols.emplace(signal.name, signal.width);
+        parent_shapes.emplace(signal.name, &signal);
     }
     for (const auto& [name, type] : parent_constant_types) {
         parent_symbols.emplace(name, type.width);
     }
     for (const auto& value : parent_environment) {
         parent_symbols.emplace(value.first, 32);
+    }
+    std::map<std::string, std::string> enum_storage;
+    for (const auto* declarations : {&parent_ports, &parent_signals}) {
+        for (const auto& signal : *declarations) {
+            if (signal.enum_type) enum_storage.emplace(signal.name, *signal.enum_type);
+            for (const auto& [path, member] : signal.packed_members) {
+                if (member.enum_type) enum_storage.emplace(signal.name + "." + path, *member.enum_type);
+            }
+        }
+    }
+    auto enum_values = enum_storage;
+    for (const auto& constant : parent.localparams) {
+        if (constant.enum_member) enum_values.emplace(constant.name, constant.enum_member->type_id);
+    }
+    for (const auto& [name, type] : parent_constant_types) {
+        if (type.enum_type && !type.unpacked_array) enum_values.emplace(name, *type.enum_type);
+        if (!type.members) continue;
+        for (const auto& [path, member] : *type.members) {
+            if (member.enum_type) enum_values.emplace(name + "." + path, *member.enum_type);
+        }
     }
     std::set<std::string> instance_names;
 
@@ -1247,10 +2170,6 @@ void elaborate_direct_instances(
         }
         const auto [child, child_unit] = find_module(source_units,
             instance.module_type, instance.location);
-        if (!child->memories.empty()) {
-            throw ElaborationError(child->memories.front().element.location,
-                "development memory declarations are supported only on the elaborated top");
-        }
         if (std::find(module_stack.begin(), module_stack.end(), child->name) !=
             module_stack.end()) {
             throw ElaborationError(instance.location,
@@ -1258,16 +2177,41 @@ void elaborate_direct_instances(
                 instance.instance_name + "' of module '" + child->name + "'");
         }
         auto connection_constant_types = parent_constant_types;
+        auto connection_environment = active.environment;
+        auto connection_shapes = parent_shapes;
+        auto connection_symbols = parent_symbols;
+        auto connection_memories = memory_widths;
         for (const auto& genvar : active.generate_variables) {
-            connection_constant_types[genvar.first] = ConstantType{32, true};
+            connection_constant_types[genvar.first] = ConstantType{32, true, frontend::PackedBounds{31, 0}};
+            connection_shapes.erase(genvar.first);
+            connection_memories.erase(genvar.first);
+            connection_symbols.insert_or_assign(genvar.first, 32);
         }
         for (const auto& [name, value] : active.scoped_constants) {
-            connection_constant_types[name] = ConstantType{value.width, value.is_signed, value.packed_bounds};
+            connection_constant_types[name] = ConstantType{
+                value.width, value.is_signed, value.packed_bounds, value.wide_value, value.packed_members,
+                value.enum_type, value.packed_dimensions, value.unpacked_array, value.array_elements};
+            connection_shapes.erase(name);
+            connection_memories.erase(name);
+            connection_symbols.insert_or_assign(name, value.width);
+        }
+        for (const auto& value : active.environment) {
+            connection_symbols.emplace(value.first, 32);
+        }
+        const auto separator = instance_path.rfind('.');
+        const auto instance_scope = instance_path.substr(0, separator == std::string::npos ? 0 : separator);
+        for (const auto& [name, signal] : visible_generate_signals(
+                generate_scopes, instance_scope, active.scoped_constants)) {
+            connection_shapes.insert_or_assign(name, signal);
+            connection_symbols.insert_or_assign(name, signal->width);
+            connection_constant_types.erase(name);
+            connection_environment.erase(name);
+            connection_memories.erase(name);
         }
         ConstantTypes child_types;
         auto child_environment = resolve_instance_parameters(
             *child, *child_unit, instance, connection_tokens,
-            active.environment, connection_constant_types, child_types);
+            connection_environment, connection_constant_types, child_types);
         const bool has_named = !instance.port_connections.empty() &&
             instance.port_connections.front().formal_name.has_value();
         std::map<std::string, const frontend::PortConnectionSyntax*> named;
@@ -1317,7 +2261,7 @@ void elaborate_direct_instances(
             result.parameters.push_back(TypedConstant{
                 parameter.name, value, parameter.type == frontend::ScalarType::Untyped
                     ? frontend::ScalarType::Logic : parameter.type, type.is_signed, type.width,
-                parameter.location, type.packed_bounds});
+                parameter.location, type.packed_bounds, type.wide_value, type.members, type.dimensions, type.unpacked_array, type.enum_type, type.array_elements});
         }
         for (const auto& localparam : child->localparams) {
             const auto value = child_environment.at(localparam.name);
@@ -1325,7 +2269,7 @@ void elaborate_direct_instances(
             result.localparams.push_back(TypedConstant{
                 localparam.name, value, localparam.type == frontend::ScalarType::Untyped
                     ? frontend::ScalarType::Logic : localparam.type, type.is_signed, type.width,
-                localparam.location, type.packed_bounds});
+                localparam.location, type.packed_bounds, type.wide_value, type.members, type.dimensions, type.unpacked_array, type.enum_type, type.array_elements});
         }
         std::set<std::string> child_symbol_names;
         for (const auto& port : child->ports) {
@@ -1334,13 +2278,8 @@ void elaborate_direct_instances(
                     "module '" + child->name + "' declares duplicate port '" +
                     port.name + "'");
             }
-            const auto bounds = packed_bounds(port.packed_range,
-                child_unit->tokens, child_environment, child_types);
-            result.ports.push_back(TypedSignal{
-                port.name, packed_width(bounds, port.location), port.is_signed, port.type,
-                port.direction, true, port.location,
-                bounds ? std::optional<std::int64_t>{bounds->first} : std::nullopt,
-                bounds ? std::optional<std::int64_t>{bounds->second} : std::nullopt});
+            result.ports.push_back(elaborate_packed_signal(port, port.direction, true,
+                child_unit->tokens, child_environment, child_types));
         }
         for (const auto& signal : child->signals) {
             if (!child_symbol_names.insert(signal.name).second) {
@@ -1348,14 +2287,14 @@ void elaborate_direct_instances(
                     "module '" + child->name +
                     "' declares a duplicate port/signal '" + signal.name + "'");
             }
-            const auto bounds = packed_bounds(signal.packed_range,
-                child_unit->tokens, child_environment, child_types);
-            result.signals.push_back(TypedSignal{
-                signal.name, packed_width(bounds, signal.location), signal.is_signed,
-                signal.type, frontend::PortDirection::Input, false,
-                signal.location,
-                bounds ? std::optional<std::int64_t>{bounds->first} : std::nullopt,
-                bounds ? std::optional<std::int64_t>{bounds->second} : std::nullopt});
+            result.signals.push_back(elaborate_packed_signal(signal, frontend::PortDirection::Input, false,
+                child_unit->tokens, child_environment, child_types));
+        }
+        for (const auto& memory : child->memories) {
+            if (!child_symbol_names.insert(memory.element.name).second) {
+                throw ElaborationError(memory.element.location, "duplicate memory declaration '" + memory.element.name + "'");
+            }
+            result.memories.push_back(elaborate_memory(memory, child_unit->tokens, child_environment, child_types));
         }
         std::set<std::string> formal_names;
         for (std::size_t i = 0; i < child->ports.size(); ++i) {
@@ -1378,23 +2317,91 @@ void elaborate_direct_instances(
                 connection = positional[i];
             }
 
+            if (formal.direction == frontend::PortDirection::Inout) {
+                throw ElaborationError(connection->location,
+                    "bidirectional ports are supported only at the project top");
+            }
             const auto formal_width = result.ports[i].width;
+            if (connection->actual.first_token == connection->actual.after_last_token) {
+                if (formal.direction != frontend::PortDirection::Output) {
+                    throw ElaborationError(connection->location, "input port '" + formal.name + "' cannot be left open");
+                }
+                result.connections.push_back({formal.name, {}, formal_width, 0, formal.direction, true});
+                continue;
+            }
             const auto& actual_start = connection_tokens[connection->actual.first_token];
+            auto actual_end = connection->actual.first_token;
+            const auto actual_name = frontend::read_packed_designator(connection_tokens, actual_end,
+                                                                     connection->actual.after_last_token);
+            const bool whole_actual = actual_end == connection->actual.after_last_token;
+            const auto& formal_signal = result.ports[i];
+            if (formal_signal.unpacked_array) {
+                const auto signal = connection_shapes.find(actual_name);
+                const auto constant = connection_constant_types.find(actual_name);
+                bool compatible = false;
+                if (whole_actual && signal != connection_shapes.end() && signal->second->unpacked_array) {
+                    const auto& actual = *signal->second;
+                    compatible = formal.type == actual.type && formal.enum_type == actual.enum_type &&
+                        matching_array_element_layout(formal_width, actual.width, formal_signal.packed_dimensions,
+                            actual.packed_dimensions, formal_signal.packed_members, actual.packed_members);
+                } else if (whole_actual && formal.direction == frontend::PortDirection::Input &&
+                           constant != connection_constant_types.end() && constant->second.unpacked_array &&
+                           formal.enum_type == constant->second.enum_type) {
+                    const auto& actual = constant->second;
+                    compatible = matching_array_element_layout(formal_width, actual.width, formal_signal.packed_dimensions,
+                        actual.dimensions, formal_signal.packed_members, constant_members(actual));
+                }
+                if (!compatible) {
+                    throw ElaborationError(connection->location,
+                        "unpacked array port '" + formal.name + "' requires a whole shape-compatible array");
+                }
+                result.connections.push_back({formal.name, actual_name, formal_width, formal_width, formal.direction});
+                continue;
+            }
+            const auto actual_shape = connection_shapes.find(actual_start.text);
+            std::optional<std::string> storage_enum;
+            if (actual_shape != connection_shapes.end()) {
+                const auto& shape = *actual_shape->second;
+                if (actual_name == actual_start.text) {
+                    storage_enum = shape.enum_type;
+                } else {
+                    const auto field = shape.packed_members.find(actual_name.substr(actual_start.text.size() + 1));
+                    if (field != shape.packed_members.end()) storage_enum = field->second.enum_type;
+                }
+            }
+            if (formal.direction == frontend::PortDirection::Input && formal.enum_type) {
+                auto actual_enum = storage_enum;
+                const auto* cast = frontend::whole_packed_cast(connection_tokens, connection->actual.first_token,
+                                                             connection->actual.after_last_token);
+                if (actual_shape == connection_shapes.end()) {
+                    const auto constant = connection_constant_types.find(actual_name);
+                    if (constant != connection_constant_types.end() && !constant->second.unpacked_array) {
+                        actual_enum = constant->second.enum_type;
+                    } else if (!active.scoped_constants.count(actual_start.text)) {
+                        const auto found = enum_values.find(actual_name);
+                        if (found != enum_values.end()) actual_enum = found->second;
+                    }
+                }
+                if (cast) actual_enum = cast->enum_type;
+                if ((!whole_actual && !cast) || actual_enum != formal.enum_type) {
+                    throw ElaborationError(connection->location,
+                        "enum input port '" + formal.name + "' requires an actual of the same enum type");
+                }
+            }
+            if (formal.direction == frontend::PortDirection::Output) {
+                if (storage_enum && (!whole_actual || storage_enum != formal.enum_type)) {
+                    throw ElaborationError(connection->location,
+                        "enum output connection requires a whole destination of the same enum type");
+                }
+            }
             if (formal.direction == frontend::PortDirection::Output &&
-                active.scoped_constants.count(actual_start.text)) {
+                active.scoped_constants.count(actual_start.text) && !connection_shapes.count(actual_start.text)) {
                 throw ElaborationError(connection->location,
                     "output port cannot drive generate-local constant '" + actual_start.text + "'");
             }
-            auto connection_symbols = parent_symbols;
-            for (const auto& value : active.environment) {
-                connection_symbols.emplace(value.first, 32);
-            }
-            for (const auto& [name, value] : active.scoped_constants) {
-                connection_symbols.insert_or_assign(name, value.width);
-            }
             const auto actual_width = ExpressionWidth(connection_tokens,
-                connection->actual, active.environment, connection_symbols,
-                connection_constant_types, formal_width).evaluate();
+                connection->actual, connection_environment, connection_symbols,
+                connection_constant_types, connection_memories, connection_shapes, formal_width).evaluate();
             if (actual_width != formal_width) {
                 throw ElaborationError(connection->location,
                     "instance '" + instance_path + "' port '" +
@@ -1406,14 +2413,14 @@ void elaborate_direct_instances(
             result.connections.push_back(ElaboratedConnection{
                 formal.name,
                 resolved_expression_text(connection_tokens, connection->actual,
-                                         active.environment, connection_constant_types),
+                                         connection_environment, connection_constant_types),
                 formal_width, actual_width,
                 formal.direction});
         }
         auto child_stack = module_stack;
         child_stack.push_back(child->name);
         elaborate_direct_instances(source_units, *child, *child_unit,
-            child_environment, child_types, result.ports, result.signals,
+            child_environment, child_types, result.ports, result.signals, result.memories,
             result.child_instances, result.generate_scopes, child_stack,
             child_path(parent_path, instance_path), binds);
         output.push_back(std::move(result));
@@ -1421,6 +2428,23 @@ void elaborate_direct_instances(
 }
 
 } // namespace
+
+TypedSignal elaborate_subprogram_input(const frontend::PortSyntax& declaration,
+    const std::function<std::int64_t(frontend::ExpressionSpan)>& evaluate) {
+    std::optional<frontend::PackedBounds> bounds;
+    if (declaration.type == frontend::ScalarType::Integer) bounds.emplace(31, 0);
+    else if (declaration.packed_range) {
+        bounds.emplace(evaluate(declaration.packed_range->left), evaluate(declaration.packed_range->right));
+    }
+    auto layout = packed_layout_with_bounds(declaration.packed_fields, bounds,
+        declaration.packed_range && declaration.packed_range->signed_element, declaration.additional_packed_ranges,
+        declaration.location, evaluate);
+    return {declaration.name, layout.width, declaration.is_signed, declaration.type,
+        frontend::PortDirection::Input, false, declaration.location,
+        layout.bounds ? std::optional{layout.bounds->first} : std::nullopt,
+        layout.bounds ? std::optional{layout.bounds->second} : std::nullopt,
+        std::move(layout.members), declaration.enum_type, std::move(layout.dimensions)};
+}
 
 ElaborationError::ElaborationError(frontend::SourceLocation location,
                                    const std::string& message)
@@ -1462,6 +2486,7 @@ ElaborationResult elaborate_top(
     ConstantTypes constant_types;
     std::set<std::string> parameter_names;
 
+    EnumEncodings enum_encodings;
     for (const auto* declaration : constants_in_source_order(*selected)) {
         const auto& parameter = *declaration;
         if (environment.count(parameter.name)) {
@@ -1474,7 +2499,10 @@ ElaborationResult elaborate_top(
             : parameter_overrides.find(parameter.name);
         const auto destination = declared_constant_type(parameter, tokens, environment, constant_types);
         ConstantValue resolved{};
-        if (value_it != parameter_overrides.end()) {
+        if (parameter.enum_member) {
+            resolved = resolve_enum_member(parameter, tokens, environment, constant_types,
+                destination, enum_encodings);
+        } else if (value_it != parameter_overrides.end()) {
             auto override_tokens = frontend::tokenize(value_it->second,
                                                       "<parameter-override>");
             if (override_tokens.size() < 2) {
@@ -1484,9 +2512,8 @@ ElaborationResult elaborate_top(
             const frontend::ExpressionSpan span{0, override_tokens.size() - 1};
             resolved = resolve_initializer(override_tokens, span, environment,
                 constant_types, destination, parameter.location);
-        } else if (parameter.initializer) {
-            resolved = resolve_initializer(tokens, *parameter.initializer, environment,
-                constant_types, destination, parameter.location);
+        } else if (parameter.initializer || parameter.type_width_query) {
+            resolved = resolve_declaration_initializer(parameter, tokens, environment, constant_types, destination);
         } else {
             throw ElaborationError(parameter.location,
                 parameter.is_localparam ? "localparam requires an initializer"
@@ -1498,7 +2525,8 @@ ElaborationResult elaborate_top(
         output.push_back(TypedConstant{
             parameter.name, resolved.value, parameter.type == frontend::ScalarType::Untyped
                 ? frontend::ScalarType::Logic : parameter.type, resolved.type.is_signed,
-            resolved.type.width, parameter.location, resolved.type.packed_bounds});
+            resolved.type.width, parameter.location, resolved.type.packed_bounds, resolved.type.wide_value,
+            resolved.type.members, resolved.type.dimensions, resolved.type.unpacked_array, resolved.type.enum_type, resolved.type.array_elements});
     }
     for (const auto& item : parameter_overrides) {
         if (parameter_names.find(item.first) == parameter_names.end()) {
@@ -1514,25 +2542,15 @@ ElaborationResult elaborate_top(
             throw ElaborationError(port.location,
                                    "duplicate port declaration '" + port.name + "'");
         }
-        const auto bounds = packed_bounds(port.packed_range, tokens, environment, constant_types);
-        elaborated.ports.push_back(TypedSignal{
-            port.name, packed_width(bounds, port.location),
-            port.is_signed, port.type, port.direction, true, port.location,
-            bounds ? std::optional<std::int64_t>{bounds->first} : std::nullopt,
-            bounds ? std::optional<std::int64_t>{bounds->second} : std::nullopt});
+        elaborated.ports.push_back(elaborate_packed_signal(port, port.direction, true, tokens, environment, constant_types));
     }
     for (const auto& signal : selected->signals) {
         if (!symbol_names.insert(signal.name).second) {
             throw ElaborationError(signal.location,
                                    "duplicate port/signal declaration '" + signal.name + "'");
         }
-        const auto bounds = packed_bounds(signal.packed_range, tokens, environment, constant_types);
-        elaborated.signals.push_back(TypedSignal{
-            signal.name, packed_width(bounds, signal.location),
-            signal.is_signed, signal.type, frontend::PortDirection::Input,
-            false, signal.location,
-            bounds ? std::optional<std::int64_t>{bounds->first} : std::nullopt,
-            bounds ? std::optional<std::int64_t>{bounds->second} : std::nullopt});
+        elaborated.signals.push_back(elaborate_packed_signal(signal, frontend::PortDirection::Input, false,
+            tokens, environment, constant_types));
     }
 
     for (const auto& memory : selected->memories) {
@@ -1540,17 +2558,7 @@ ElaborationResult elaborate_top(
         if (!symbol_names.insert(element.name).second) {
             throw ElaborationError(element.location, "duplicate memory declaration '" + element.name + "'");
         }
-        const auto indices = packed_bounds(memory.index_range, tokens, environment, constant_types);
-        if (!indices || indices->first < 0 || indices->second < 0) {
-            throw ElaborationError(element.location, "development memory bounds must be nonnegative constants");
-        }
-        const auto packed = packed_bounds(element.packed_range, tokens, environment, constant_types);
-        elaborated.memories.push_back({
-            {element.name, packed_width(packed, element.location), element.is_signed, element.type,
-             frontend::PortDirection::Input, false, element.location,
-             packed ? std::optional<std::int64_t>{packed->first} : std::nullopt,
-             packed ? std::optional<std::int64_t>{packed->second} : std::nullopt},
-            static_cast<std::uint64_t>(indices->first), static_cast<std::uint64_t>(indices->second)});
+        elaborated.memories.push_back(elaborate_memory(memory, tokens, environment, constant_types));
     }
 
     std::vector<ActiveBind> binds;
@@ -1570,7 +2578,7 @@ ElaborationResult elaborate_top(
     }
     const std::vector<std::string> module_stack(1, selected->name);
     elaborate_direct_instances(source_units, *selected, *selected_unit,
-        environment, constant_types, elaborated.ports, elaborated.signals, elaborated.instances,
+        environment, constant_types, elaborated.ports, elaborated.signals, elaborated.memories, elaborated.instances,
         elaborated.generate_scopes, module_stack, selected->name, binds);
     for (const auto& entry : binds) {
         if (entry.binding->hierarchical && !entry.matched) {

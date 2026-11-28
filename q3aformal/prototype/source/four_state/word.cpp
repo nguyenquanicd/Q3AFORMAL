@@ -2,24 +2,22 @@
 
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace q3a::four_state {
 namespace {
 
-std::uint64_t width_mask(unsigned width) {
-    if (width == 0 || width > 64) throw std::invalid_argument("four-state width must be 1..64");
-    return std::numeric_limits<std::uint64_t>::max() >> (64 - width);
-}
+using lowering::PackedValue;
 
-std::uint64_t known_one(Word value) {
+PackedValue known_one(const Word& value) {
     return value.data() & ~value.meta();
 }
 
-std::uint64_t known_zero(Word value) {
+PackedValue known_zero(const Word& value) {
     return value.mask() & ~(value.data() | value.meta());
 }
 
-unsigned common_width(Word left, Word right) {
+unsigned common_width(const Word& left, const Word& right) {
     if (left.width() != right.width()) throw std::invalid_argument("four-state operand widths differ");
     return left.width();
 }
@@ -32,59 +30,47 @@ Logic invert(Logic value) {
 
 } // namespace
 
-Word::Word(unsigned width, std::uint64_t meta, std::uint64_t data)
-    : width_(width), meta_(meta & width_mask(width)), data_(data & width_mask(width)) {}
+Word::Word(unsigned width, PackedValue meta, PackedValue data)
+    : width_(width), meta_(meta.width() == width ? std::move(meta) : meta.resized(width)),
+      data_(data.width() == width ? std::move(data) : data.resized(width)) {}
 
 Word Word::parse(std::string_view bits) {
-    if (bits.empty() || bits.size() > 64) throw std::invalid_argument("four-state word must have 1..64 digits");
-    std::uint64_t meta = 0;
-    std::uint64_t data = 0;
-    for (char bit : bits) {
-        meta <<= 1;
-        data <<= 1;
-        switch (bit) {
+    PackedValue meta(bits.size(), 0), data(bits.size(), 0);
+    for (std::size_t bit = 0; bit < bits.size(); ++bit) {
+        switch (bits[bits.size() - 1 - bit]) {
         case '0': break;
-        case '1': data |= 1; break;
-        case 'X': case 'x': meta |= 1; break;
-        case 'Z': case 'z': meta |= 1; data |= 1; break;
+        case '1': data.set_bit(bit); break;
+        case 'X': case 'x': meta.set_bit(bit); break;
+        case 'Z': case 'z': meta.set_bit(bit); data.set_bit(bit); break;
         default: throw std::invalid_argument("invalid four-state digit");
         }
     }
-    return Word(static_cast<unsigned>(bits.size()), meta, data);
-}
-
-std::uint64_t Word::mask() const noexcept {
-    return std::numeric_limits<std::uint64_t>::max() >> (64 - width_);
+    return Word(static_cast<unsigned>(bits.size()), std::move(meta), std::move(data));
 }
 
 std::string Word::bits() const {
     std::string result(width_, '0');
     for (unsigned bit = 0; bit < width_; ++bit) {
-        const auto code = (((meta_ >> bit) & 1) << 1) | ((data_ >> bit) & 1);
+        const auto code = (static_cast<unsigned>(meta_.bit(bit)) << 1) | static_cast<unsigned>(data_.bit(bit));
         result[width_ - 1 - bit] = "01xz"[code];
     }
     return result;
 }
 
 Word Word::resized(unsigned width, bool sign_extend) const {
-    const auto extension = width_mask(width) & ~mask();
-    if (!sign_extend || extension == 0) return Word(width, meta_, data_);
-    const auto sign = std::uint64_t{1} << (width_ - 1);
-    return Word(width, meta_ | ((meta_ & sign) == 0 ? 0 : extension),
-                data_ | ((data_ & sign) == 0 ? 0 : extension));
+    return Word(width, meta_.resized(width, sign_extend), data_.resized(width, sign_extend));
 }
 
 Word Word::slice(unsigned least_bit, unsigned width) const {
     if (width == 0 || least_bit >= width_ || width > width_ - least_bit)
         throw std::invalid_argument("four-state select is outside the word");
-    return Word(width, meta_ >> least_bit, data_ >> least_bit);
+    return Word(width, meta_.slice(least_bit, width), data_.slice(least_bit, width));
 }
 
 Word concatenate(Word high, Word low) {
     const auto width = high.width() + low.width();
-    if (width > 64) throw std::invalid_argument("four-state concatenation exceeds 64 bits");
-    return Word(width, (high.meta() << low.width()) | low.meta(),
-                (high.data() << low.width()) | low.data());
+    return Word(width, high.meta().resized(width).shifted(low.width(), true) | low.meta(),
+                high.data().resized(width).shifted(low.width(), true) | low.data());
 }
 
 Word bit_not(Word value) {
@@ -141,23 +127,19 @@ Logic reduce_or(Word value) { return truth(value); }
 
 Logic reduce_xor(Word value) {
     if (value.meta() != 0) return Logic::X;
-    auto bits = value.data();
-    bool odd = false;
-    while (bits != 0) {
-        bits &= bits - 1;
-        odd = !odd;
-    }
-    return odd ? Logic::One : Logic::Zero;
+    return value.data().count_ones() % 2 ? Logic::One : Logic::Zero;
 }
 
 std::optional<std::int64_t> packed_index(Word value, bool signed_index) {
     if (value.meta() != 0) return std::nullopt;
-    const auto raw = value.data();
-    if (signed_index && (raw >> (value.width() - 1)) != 0) {
-        return -1 - static_cast<std::int64_t>(value.mask() & ~raw);
+    const auto& raw = value.data();
+    if (signed_index && raw.bit(value.width() - 1)) {
+        const auto inverted = ~raw;
+        if (!inverted.fits(63)) return std::nullopt;
+        return -1 - static_cast<std::int64_t>(inverted.to_uint64());
     }
-    if (raw > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) return std::nullopt;
-    return static_cast<std::int64_t>(raw);
+    if (!raw.fits(63)) return std::nullopt;
+    return static_cast<std::int64_t>(raw.to_uint64());
 }
 
 std::optional<std::int64_t> offset_packed_index(std::int64_t base, int delta) {
@@ -170,11 +152,13 @@ std::optional<std::int64_t> offset_packed_index(std::int64_t base, int delta) {
 
 std::optional<std::int64_t> offset_packed_index(Word base, bool signed_index, int delta) {
     if (const auto signed_base = packed_index(base, signed_index)) return offset_packed_index(*signed_base, delta);
-    if (base.meta() != 0 || signed_index || delta >= 0) return std::nullopt;
-    constexpr auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
-    const auto reduced = base.data() - static_cast<std::uint64_t>(-delta);
-    if (reduced > maximum) return std::nullopt;
-    return static_cast<std::int64_t>(reduced);
+    if (base.meta() != 0 || (!signed_index && delta >= 0)) return std::nullopt;
+    constexpr unsigned work_width = 66;
+    const auto raw = base.data().resized(work_width, signed_index);
+    if (base.width() > work_width && raw.resized(base.width(), signed_index) != base.data()) {
+        return std::nullopt;
+    }
+    return packed_index(Word(work_width, 0, raw.add(PackedValue::from_signed(work_width, delta))), signed_index);
 }
 
 int indexed_result_delta(bool descending, bool upward, unsigned width, unsigned bit) {
@@ -187,24 +171,29 @@ int indexed_result_delta(bool descending, bool upward, unsigned width, unsigned 
 Word shift(Word value, Word distance, Shift direction) {
     const auto width = value.width();
     if (distance.meta() != 0) return Word(width, value.mask(), 0);
-    const auto count = distance.data();
+    const auto count = distance.data().fits(64) ? distance.data().to_uint64() : width;
     const bool extend = direction == Shift::ArithmeticRight;
     if (count >= width) return extend ? value.slice(width - 1, 1).resized(width, true) : Word(width, 0, 0);
-    if (direction == Shift::Left) return Word(width, value.meta() << count, value.data() << count);
+    if (direction == Shift::Left) return Word(width, value.meta().shifted(count, true), value.data().shifted(count, true));
     return value.slice(static_cast<unsigned>(count), width - static_cast<unsigned>(count)).resized(width, extend);
 }
 
 Word add_subtract(Word left, Word right, bool subtract) {
     const auto width = common_width(left, right);
     if (left.meta() != 0 || right.meta() != 0) return Word(width, left.mask(), 0);
-    const auto data = subtract ? left.data() - right.data() : left.data() + right.data();
+    const auto data = left.data().add(right.data(), subtract);
     return Word(width, 0, data);
 }
 
 Word multiply(Word left, Word right) {
     const auto width = common_width(left, right);
     if (left.meta() != 0 || right.meta() != 0) return Word(width, left.mask(), 0);
-    return Word(width, 0, left.data() * right.data());
+    if (width <= 64) return Word(width, 0, left.data().to_uint64() * right.data().to_uint64());
+    PackedValue product(width, 0);
+    for (unsigned bit = 0; bit < width; ++bit) {
+        if (right.data().bit(bit)) product = product.add(left.data().shifted(bit, true));
+    }
+    return Word(width, 0, std::move(product));
 }
 
 Word divide(Word left, Word right, bool signed_operands, bool take_remainder) {
@@ -212,21 +201,35 @@ Word divide(Word left, Word right, bool signed_operands, bool take_remainder) {
     if (left.meta() != 0 || right.meta() != 0 || right.data() == 0) {
         return Word(width, left.mask(), 0);
     }
-    const auto sign = signed_operands ? std::uint64_t{1} << (width - 1) : 0;
-    const bool left_negative = (left.data() & sign) != 0;
-    const bool right_negative = (right.data() & sign) != 0;
-    const auto dividend = left_negative ? (-left.data() & left.mask()) : left.data();
-    const auto divisor = right_negative ? (-right.data() & right.mask()) : right.data();
-    const auto result = take_remainder ? dividend % divisor : dividend / divisor;
+    const bool left_negative = signed_operands && left.data().bit(width - 1);
+    const bool right_negative = signed_operands && right.data().bit(width - 1);
+    const PackedValue zero(width, 0);
+    const auto dividend = left_negative ? zero.add(left.data(), true) : left.data();
+    const auto divisor = right_negative ? zero.add(right.data(), true) : right.data();
     const bool negate = take_remainder ? left_negative : left_negative != right_negative;
-    return Word(width, 0, negate ? -result : result);
+    PackedValue result(width, 0);
+    if (width <= 64) {
+        const auto a = dividend.to_uint64(), b = divisor.to_uint64();
+        result = PackedValue(width, take_remainder ? a % b : a / b);
+    } else {
+        PackedValue quotient(width, 0), remainder(width, 0);
+        for (auto bit = width; bit > 0; --bit) {
+            remainder = remainder.shifted(1, true);
+            if (dividend.bit(bit - 1)) remainder.set_bit(0);
+            if (remainder.compare(divisor) >= 0) {
+                remainder = remainder.add(divisor, true);
+                quotient.set_bit(bit - 1);
+            }
+        }
+        result = take_remainder ? std::move(remainder) : std::move(quotient);
+    }
+    return Word(width, 0, negate ? zero.add(result, true) : std::move(result));
 }
 
 Logic less_than(Word left, Word right, bool signed_operands) {
-    const auto width = common_width(left, right);
+    common_width(left, right);
     if (left.meta() != 0 || right.meta() != 0) return Logic::X;
-    const auto bias = signed_operands ? std::uint64_t{1} << (width - 1) : 0;
-    return (left.data() ^ bias) < (right.data() ^ bias) ? Logic::One : Logic::Zero;
+    return left.data().compare(right.data(), signed_operands) < 0 ? Logic::One : Logic::Zero;
 }
 
 Logic equal(Word left, Word right) {
@@ -247,7 +250,7 @@ Logic wildcard_equal(Word left, Word right) {
 bool case_match(Word left, Word right, CaseMode mode) {
     common_width(left, right);
     const auto diff = (left.meta() ^ right.meta()) | (left.data() ^ right.data());
-    std::uint64_t ignored = 0;
+    PackedValue ignored(left.width(), 0);
     switch (mode) {
     case CaseMode::Exact: break;
     case CaseMode::ZWildcard:

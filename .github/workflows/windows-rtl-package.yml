@@ -1,0 +1,77 @@
+name: Windows x64 RTL package qualification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
+      - name: Expose the native UCRT64 tools to PowerShell
+        shell: msys2 {0}
+        run: cygpath -w /ucrt64/bin >> "$(cygpath -u "$GITHUB_PATH")"
+      - name: Build and verify the Windows package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = Join-Path $env:RUNNER_TEMP 'q3aformal-build'
+          $source = Join-Path $build 'q3aformal-sourcecheck.exe'
+          $checker = Join-Path $build 'q3aformal-proofcheck.exe'
+          $features = @{
+            EnableDevelopmentMemory = $true
+            EnableDevelopmentEventMask = $true
+            EnableDevelopmentSampledValues = $true
+            EnableDevelopmentLiveness = $true
+            EnableDevelopmentFourState = $true
+          }
+          & ./q3aformal/prototype/source/source_manager/build.ps1 -Output $source @features
+          & ./q3aformal/prototype/checker/build.ps1 -Output $checker
+          New-Item -ItemType Directory -Path candidate, (Join-Path $build 'licenses') | Out-Null
+          $compilerLicenses = Join-Path (Split-Path (Split-Path (Get-Command g++).Source)) 'share/licenses'
+          $licenses = Join-Path $build 'licenses'
+          Copy-Item -LiteralPath (Join-Path $compilerLicenses gcc) -Destination (Join-Path $licenses 'libstdc++') -Recurse
+          foreach ($component in 'libgcc','crt','libwinpthread') {
+            Copy-Item -LiteralPath (Join-Path $compilerLicenses $component) -Destination $licenses -Recurse
+          }
+          $archive = 'candidate/q3aformal-windows-x64.zip'
+          $parameters = @{
+            Archive = $archive
+            CompilerLicenseDirectory = $licenses
+            SourceBuildDirectory = $build
+            ProofCheckerExecutable = $checker
+            DevelopmentPreview = $true
+          }
+          & ./q3aformal/scripts/package_windows.ps1 @parameters
+          & ./q3aformal/prototype/tests/test_windows_package.ps1 -Archive $archive
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  $(Split-Path -Leaf $archive)" | Set-Content -Encoding ascii candidate/INSTALL_SHA256SUMS
+          Copy-Item -LiteralPath install.py -Destination candidate/
+      - name: Install and qualify the packaged executables
+        shell: pwsh
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP 'q3aformal-installed'
+          python candidate/install.py --prefix $target
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python q3aformal/prototype/tests/qualify_rtl_package.py $target rtl-compatibility
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: rtl-compatibility-windows-x64
+          path: rtl-compatibility/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: q3aformal-windows-x64-candidate
+          path: candidate/
+          if-no-files-found: error

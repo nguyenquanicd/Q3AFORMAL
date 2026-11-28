@@ -118,12 +118,12 @@ replay::Frame decode_frame(const std::map<std::string, std::vector<sat::Literal>
                           const sat::Result& solved) {
     replay::Frame frame;
     for (const auto& [name, bits] : encoded) {
-        std::uint64_t value = 0;
+        lowering::PackedValue value(bits.size(), 0);
         for (std::size_t bit = 0; bit < bits.size(); ++bit) {
             const auto literal = static_cast<std::int64_t>(bits[bit]);
             const auto assignment = solved.assignment.at(static_cast<std::size_t>(literal < 0 ? -literal : literal));
             if (assignment < 0) throw std::runtime_error("memory witness contains an unassigned bit");
-            if ((literal > 0) == (assignment != 0)) value |= std::uint64_t{1} << bit;
+            if ((literal > 0) == (assignment != 0)) value.set_bit(bit);
         }
         frame.emplace(name, value);
     }

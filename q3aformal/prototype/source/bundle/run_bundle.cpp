@@ -499,11 +499,7 @@ void write_trace_json(
             if (!first) output << ',';
             first = false;
             output << json_string(signal.first) << ':'
-                   << json_string("0x" + [&]() {
-                       std::ostringstream value;
-                       value << std::hex << signal.second;
-                       return value.str();
-                   }());
+                   << json_string("0x" + signal.second.hex());
         }
         output << "}}";
     }
@@ -532,7 +528,7 @@ void write_induction_witness_text(
         output << "frame " << frame << '\n';
         for (const auto& entry : frames[frame]) {
             output << "signal " << entry.first << " width=" << widths.at(entry.first)
-                   << " value=0x" << std::hex << entry.second << std::dec << '\n';
+                   << " value=0x" << entry.second.hex() << '\n';
         }
     }
     output << "replay VALIDATED frame=" << failure_frame << '\n';

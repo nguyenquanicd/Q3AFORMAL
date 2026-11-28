@@ -1,6 +1,6 @@
 # Four-state expression qualification
 
-This Phase 3 component evaluates already sized SystemVerilog packed integral expressions over `0`, `1`, unknown (`X`), and high impedance (`Z`). The concrete evaluator stores two 64-bit planes. The symbolic encoder represents each bit by two Boolean Satisfiability (SAT) literals. Both representations distinguish all four symbols. The width limit is 1–64 bits. The caller resolves SystemVerilog context sizing and signedness before evaluation.
+This Phase 3 component evaluates already sized SystemVerilog packed integral expressions over `0`, `1`, unknown (`X`), and high impedance (`Z`). The concrete evaluator stores two packed planes using 64-bit limbs. The symbolic encoder represents each bit by two Boolean Satisfiability (SAT) literals. Both distinguish all four symbols. Packed words can contain 1 to 4096 bits. The same width applies to witness replay and Value Change Dump (VCD) export. The caller resolves SystemVerilog context sizing and signedness before evaluation.
 
 | Operation | Concrete evaluation | SAT encoding |
 | --- | --- | --- |

@@ -17,13 +17,142 @@ struct ExpressionSpan {
     std::size_t after_last_token = 0;
 };
 
+template <typename Expression>
+struct MembershipEntry {
+    bool range = false;
+    std::optional<Expression> first;
+    std::optional<Expression> last;
+};
+
+template <typename Accept, typename Require, typename Parse, typename Reject>
+auto parse_membership_entries(Accept accept, Require require, Parse parse, Reject reject) {
+    using Expression = decltype(parse());
+    std::vector<MembershipEntry<Expression>> entries;
+    require("{");
+    do {
+        MembershipEntry<Expression> entry;
+        entry.range = accept("[");
+        if (!entry.range || !accept("$")) entry.first = parse();
+        if (entry.range) {
+            require(":");
+            if (!accept("$")) entry.last = parse();
+            require("]");
+            if (!entry.first && !entry.last) reject("inside range requires at least one finite endpoint");
+        }
+        entries.push_back(std::move(entry));
+        if (entries.size() > 1024) reject("inside expression exceeds the set entry limit");
+    } while (accept(","));
+    require("}");
+    return entries;
+}
+
+inline constexpr std::string_view type_width_prefix = "@q3a.type-width/";
+inline constexpr std::string_view generate_enum_prefix = "@q3a.generate-enum/";
+
+inline std::string read_scoped_name(const std::vector<Token>& tokens, std::size_t& index, std::size_t end) {
+    auto name = tokens.at(index++).text;
+    if (name.compare(0, type_width_prefix.size(), type_width_prefix) == 0) {
+        if (index == end || tokens[index].text != "(") return name;
+        std::size_t depth = 0;
+        do {
+            if (index == end) break;
+            const auto& token = tokens[index++].text;
+            if (token == "(") ++depth;
+            else if (token == ")") --depth;
+        } while (depth != 0);
+        return name;
+    }
+    if (index + 1 < end && tokens[index].text == "::" &&
+        tokens[index + 1].kind == TokenKind::Identifier) {
+        name += "::" + tokens[index + 1].text;
+        index += 2;
+    }
+    return name;
+}
+
+inline const PackedCastType* whole_packed_cast(const std::vector<Token>& tokens, std::size_t first, std::size_t end) {
+    if (first >= end || !tokens[first].packed_cast) return nullptr;
+    auto operand = first;
+    read_scoped_name(tokens, operand, end);
+    if (operand + 2 >= end || tokens[operand].text != "'" || tokens[operand + 1].text != "(") return nullptr;
+    std::size_t depth = 1;
+    for (auto index = operand + 2; index < end; ++index) {
+        if (tokens[index].text == "(") ++depth;
+        else if (tokens[index].text == ")" && --depth == 0)
+            return index + 1 == end ? tokens[first].packed_cast.get() : nullptr;
+    }
+    return nullptr;
+}
+
+// Return the declared name of a packed designator. Indices selecting enclosing
+// aggregate elements do not change the identity of a subsequently named field.
+inline std::string read_packed_designator(const std::vector<Token>& tokens,
+                                          std::size_t& index, std::size_t end) {
+    auto name = read_scoped_name(tokens, index, end);
+    auto cursor = index;
+    while (cursor < end) {
+        if (tokens[cursor].text == "[") {
+            std::size_t depth = 1;
+            ++cursor;
+            while (cursor < end && depth != 0) {
+                if (tokens[cursor].text == "[") ++depth;
+                if (tokens[cursor].text == "]") --depth;
+                ++cursor;
+            }
+            continue;
+        }
+        if (tokens[cursor].text != "." || cursor + 1 >= end ||
+            tokens[cursor + 1].kind != TokenKind::Identifier) break;
+        name += "." + tokens[cursor + 1].text;
+        cursor += 2;
+        index = cursor;
+    }
+    return name;
+}
+
 struct PackedRangeSyntax {
     ExpressionSpan left;
     ExpressionSpan right;
+    bool signed_element = false;
 };
 
 enum class ScalarType { Untyped, Integer, Logic, Bit };
-enum class PortDirection { Input, Output };
+enum class PortDirection { Input, Output, Inout };
+
+inline const char* port_direction_name(PortDirection direction) noexcept {
+    if (direction == PortDirection::Inout) return "inout";
+    return direction == PortDirection::Input ? "input" : "output";
+}
+
+struct EnumMemberSyntax {
+    std::string type_id;
+    std::optional<std::string> predecessor;
+    bool imported_alias = false;
+};
+
+struct PackedFieldSyntax {
+    std::string name;
+    SourceLocation location;
+    bool is_signed = false;
+    std::optional<PackedRangeSyntax> packed_range;
+    std::vector<PackedFieldSyntax> fields{};
+    std::vector<PackedRangeSyntax> additional_packed_ranges{};
+    std::optional<std::string> enum_type = std::nullopt;
+    ScalarType type = ScalarType::Logic;
+};
+
+struct AssignmentPatternEntry {
+    std::optional<std::string> key;
+    SourceLocation location;
+    // Relative to the first token of the enclosing initializer.
+    std::optional<ExpressionSpan> value;
+    std::vector<AssignmentPatternEntry> nested;
+};
+
+struct AssignmentPatternSyntax {
+    std::size_t token_count;
+    std::vector<AssignmentPatternEntry> entries;
+};
 
 struct ParameterSyntax {
     std::string name;
@@ -33,6 +162,15 @@ struct ParameterSyntax {
     std::optional<ExpressionSpan> initializer;
     bool is_localparam = false;
     std::optional<PackedRangeSyntax> packed_range;
+    std::optional<EnumMemberSyntax> enum_member = std::nullopt;
+    std::optional<std::size_t> token_order = std::nullopt;
+    std::vector<PackedFieldSyntax> packed_fields{};
+    std::vector<AssignmentPatternEntry> pattern{};
+    std::vector<PackedRangeSyntax> additional_packed_ranges{};
+    std::optional<PackedRangeSyntax> unpacked_range = std::nullopt;
+    std::optional<std::string> enum_type = std::nullopt;
+    bool type_width_query = false;
+    bool allow_large_constant_array = false;
 };
 
 struct PortSyntax {
@@ -42,6 +180,10 @@ struct PortSyntax {
     ScalarType type = ScalarType::Logic;
     bool is_signed = false;
     std::optional<PackedRangeSyntax> packed_range;
+    std::vector<PackedFieldSyntax> packed_fields{};
+    std::optional<std::string> enum_type = std::nullopt;
+    std::vector<PackedRangeSyntax> additional_packed_ranges{};
+    std::optional<PackedRangeSyntax> unpacked_range = std::nullopt;
 };
 
 struct SignalSyntax {
@@ -50,6 +192,11 @@ struct SignalSyntax {
     ScalarType type = ScalarType::Logic;
     bool is_signed = false;
     std::optional<PackedRangeSyntax> packed_range;
+    std::optional<std::string> enum_type = std::nullopt;
+    std::vector<PackedFieldSyntax> packed_fields{};
+    bool implicit_wire = false;
+    std::vector<PackedRangeSyntax> additional_packed_ranges{};
+    std::optional<PackedRangeSyntax> unpacked_range = std::nullopt;
 };
 
 struct MemorySyntax {
@@ -89,9 +236,12 @@ struct ContinuousAssignmentSyntax {
     ExpressionSpan expression;
     SourceLocation location;
     bool nonblocking = false;
+    std::vector<AssignmentPatternEntry> assignment_pattern{};
 };
 
-enum class StatementKind { Block, If, Case, CaseZ, Assignment, CaseX };
+enum class StatementKind {
+    Block, If, Case, CaseZ, Assignment, CaseX, For, TaskCall, TaskReturn, Foreach, Break, Continue
+};
 
 struct StatementSyntax;
 
@@ -100,6 +250,27 @@ struct CaseItemSyntax {
     SourceLocation location;
     std::vector<ExpressionSpan> labels;
     std::vector<StatementSyntax> statements;
+};
+
+struct ProceduralForSyntax {
+    std::string variable;
+    ExpressionSpan initial;
+    ExpressionSpan condition;
+    std::optional<ExpressionSpan> update;
+    int increment = 0;
+    bool declares_variable = true;
+    bool declared_signed = true;
+    bool allow_unsigned = false;
+};
+
+struct TaskCallSyntax {
+    std::string name;
+    std::vector<ExpressionSpan> arguments;
+};
+
+struct ProceduralForeachSyntax {
+    std::string array;
+    std::vector<std::optional<std::string>> indices;
 };
 
 struct StatementSyntax {
@@ -112,15 +283,53 @@ struct StatementSyntax {
     std::vector<StatementSyntax> body;
     std::vector<StatementSyntax> else_body;
     std::vector<CaseItemSyntax> case_items;
+    std::optional<ProceduralForSyntax> loop;
+    std::vector<SignalSyntax> local_declarations;
+    bool function_return = false;
+    std::optional<TaskCallSyntax> task_call = std::nullopt;
+    std::optional<ExpressionSpan> nba_delay = std::nullopt;
+    std::optional<std::string> compound_operator = std::nullopt;
+    std::vector<AssignmentPatternEntry> assignment_pattern{};
+    std::vector<ExpressionSpan> concatenated_targets{};
+    std::optional<ProceduralForeachSyntax> foreach_loop = std::nullopt;
 };
 
-enum class ProcessKind { AlwaysComb, AlwaysFF };
+struct FunctionSyntax {
+    std::string package_name;
+    PortSyntax result;
+    std::vector<PortSyntax> inputs;
+    StatementSyntax body;
+};
+
+enum class ArgumentDirection { Input, Output, InOut };
+
+struct ArgumentSyntax {
+    ArgumentDirection direction = ArgumentDirection::Input;
+    PortSyntax value;
+    std::optional<ExpressionSpan> default_value = std::nullopt;
+};
+
+struct TaskSyntax {
+    SourceLocation location;
+    std::vector<ArgumentSyntax> arguments;
+    StatementSyntax body;
+};
+
+enum class ProcessKind { AlwaysComb, AlwaysFF, AlwaysLatch };
+
+struct AsyncResetSyntax {
+    std::string signal;
+    bool active_high;
+};
 
 struct ProcessSyntax {
     ProcessKind kind = ProcessKind::AlwaysComb;
     SourceLocation location;
     std::optional<std::string> clock;
     StatementSyntax body;
+    bool wildcard_sensitivity = false;
+    std::optional<AsyncResetSyntax> async_reset;
+    std::vector<ExpressionSpan> sensitivity{};
 };
 
 enum class PropertyCheckKind { Assert, Assume, Cover };
@@ -136,6 +345,7 @@ struct PropertyDeclarationSyntax {
     SourceLocation location;
     std::string clock;
     ExpressionSpan sequence;
+    std::optional<ExpressionSpan> disable_iff = std::nullopt;
 };
 
 struct PropertyCheckSyntax {
@@ -145,6 +355,14 @@ struct PropertyCheckSyntax {
     std::optional<ExpressionSpan> sequence;
     std::optional<std::string> property_reference;
     std::optional<std::string> label;
+    std::optional<ExpressionSpan> disable_iff = std::nullopt;
+};
+
+struct StartupAssertionSyntax {
+    SourceLocation location;
+    std::optional<std::string> label;
+    ExpressionSpan condition;
+    std::optional<StatementSyntax> setup = std::nullopt;
 };
 
 enum class GenerateKind { Block, Conditional, Loop, Instance, Other };
@@ -158,6 +376,7 @@ struct GenerateSyntax {
     std::optional<ExpressionSpan> condition;
     std::optional<ExpressionSpan> initial_value;
     std::optional<ExpressionSpan> update_value;
+    int update_increment = 0;
     std::optional<InstanceSyntax> instance;
     std::optional<ContinuousAssignmentSyntax> assignment;
     std::vector<SignalSyntax> declarations;
@@ -166,6 +385,11 @@ struct GenerateSyntax {
     std::size_t after_last_token = 0;
     std::vector<GenerateSyntax> body;
     std::vector<GenerateSyntax> else_body;
+    std::optional<ProcessSyntax> process;
+    std::optional<FunctionSyntax> function;
+    std::optional<PropertyCheckSyntax> property_check;
+    std::optional<StartupAssertionSyntax> startup_assertion;
+    std::optional<std::string> elaboration_fatal;
 };
 
 struct ParsedModule {
@@ -180,6 +404,8 @@ struct ParsedModule {
     std::vector<MemorySyntax> memories;
     std::vector<ContinuousAssignmentSyntax> continuous_assignments;
     std::vector<ProcessSyntax> processes;
+    std::map<std::string, FunctionSyntax> functions;
+    std::map<std::string, TaskSyntax> tasks;
     std::vector<SequenceDeclarationSyntax> sequence_declarations;
     std::vector<PropertyDeclarationSyntax> property_declarations;
     std::vector<PropertyCheckSyntax> property_checks;
@@ -209,7 +435,8 @@ private:
     InputDiagnosticKind kind_;
 };
 
-enum class SyntaxProfile { Released, ExactMemoryDevelopment, SampledValueDevelopment, LivenessDevelopment, FourStateDevelopment };
+enum class SyntaxProfile { Released, ExactMemoryDevelopment, SampledValueDevelopment, LivenessDevelopment, FourStateDevelopment, EventMaskDevelopment, EventMaskSynthesisDevelopment };
+inline constexpr char kEventMaskSynthesisProfile[] = "Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT";
 inline constexpr std::string_view kFourStateProfile = "Q3A-FOUR-STATE-DEVELOPMENT";
 inline constexpr std::string_view kLivenessProfile = "Q3A-LIVENESS-DEVELOPMENT";
 inline constexpr std::string_view kSampledValueProfile = "Q3A-SAMPLED-VALUE-DEVELOPMENT";
@@ -224,6 +451,9 @@ inline bool is_bit_vector_assertion_function(std::string_view name) noexcept {
 
 inline std::optional<SyntaxProfile> project_syntax_profile(std::string_view name) noexcept {
     if (name == "Q3A-P0-R0.9.1") return SyntaxProfile::Released;
+#ifdef Q3A_ENABLE_DEVELOPMENT_EVENT_MASK
+    if (name == kEventMaskSynthesisProfile) return SyntaxProfile::EventMaskSynthesisDevelopment;
+#endif
 #ifdef Q3A_ENABLE_DEVELOPMENT_SAMPLED_VALUES
     if (name == kSampledValueProfile) return SyntaxProfile::SampledValueDevelopment;
 #endif
@@ -235,7 +465,53 @@ inline std::optional<SyntaxProfile> project_syntax_profile(std::string_view name
 #endif
     return std::nullopt;
 }
+// Package declarations are shared across the source units of one project.
+struct PackagePackedBounds {
+    std::vector<Token> left;
+    std::vector<Token> right;
+    bool signed_element = false;
+};
+
+struct PackagePackedField {
+    std::string name;
+    SourceLocation location;
+    bool is_signed = false;
+    std::optional<PackagePackedBounds> bounds;
+    std::vector<PackagePackedField> fields{};
+    std::vector<PackagePackedBounds> additional_bounds{};
+    std::optional<std::string> enum_type = std::nullopt;
+    ScalarType type = ScalarType::Logic;
+};
+
+struct PackagePackedType {
+    ScalarType scalar = ScalarType::Logic;
+    bool is_signed = false;
+    std::optional<PackagePackedBounds> bounds;
+    std::vector<PackagePackedField> fields{};
+    std::optional<std::string> enum_type = std::nullopt;
+    std::vector<PackagePackedBounds> additional_bounds{};
+};
+
+struct PackageConstant {
+    ParameterSyntax declaration;
+    std::optional<PackagePackedBounds> bounds;
+    std::optional<std::vector<Token>> initializer;
+    std::vector<PackagePackedField> fields{};
+    std::vector<PackagePackedBounds> additional_bounds{};
+    std::optional<PackagePackedBounds> unpacked_bounds = std::nullopt;
+};
+
+struct PackageTypes {
+    std::size_t declaration_order = 0;
+    std::map<std::string, PackagePackedType> types;
+    std::vector<PackageConstant> constants;
+    std::vector<std::vector<Token>> function_tokens;
+};
+
+using PackageTypeContext = std::map<std::string, PackageTypes>;
+
 SyntaxUnit parse_source(std::vector<Token> tokens, bool allow_empty = false,
-                        SyntaxProfile profile = SyntaxProfile::Released);
+                        SyntaxProfile profile = SyntaxProfile::Released,
+                        PackageTypeContext* packages = nullptr);
 
 } // namespace q3a::frontend

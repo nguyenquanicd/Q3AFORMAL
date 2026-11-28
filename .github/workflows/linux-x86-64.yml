@@ -40,6 +40,7 @@ jobs:
           )
           cp install.py candidate/
           python3 candidate/install.py --prefix "$RUNNER_TEMP/q3aformal"
+          python3 q3aformal/prototype/tests/qualify_rtl_package.py "$RUNNER_TEMP/q3aformal" rtl-compatibility
           python3 q3aformal/prototype/tests/test_linux_cli.py "$RUNNER_TEMP/q3aformal/prototype/bin/q3aformal-sourcecheck" "$RUNNER_TEMP/q3aformal/prototype/bin/q3aformal-proofcheck"
       - name: Benchmark the installed binary
         run: |
@@ -50,7 +51,9 @@ jobs:
         if: always()
         with:
           name: linux-qualification-evidence
-          path: evidence/
+          path: |
+            evidence/
+            rtl-compatibility/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: qualified-release-files

@@ -69,7 +69,7 @@ if ($LASTEXITCODE -ne 0 -or $failure -notcontains 'Q3A_BMC_STATUS BOUNDED_FAIL' 
 
 foreach ($invalid in @(
     @{ File = 'rtl-inferred-parameters-local-override.q3a'; Message = 'override names no parameter.*BODY_ALIAS' },
-    @{ File = 'rtl-inferred-parameters-concat-width-reject.q3a'; Message = 'constant concatenation width exceeds the 64-bit implementation limit' },
+    @{ File = 'rtl-inferred-parameters-concat-width-reject.q3a'; Message = 'constant concatenation width exceeds the packed profile limit' },
     @{ File = 'rtl-inferred-parameters-concat-unsized-reject.q3a'; Message = 'unsized decimal concatenation member requires an explicit width' }
 )) {
     $rejection = @(& $tool --lower-project (Join-Path $prototypeRoot $invalid.File) 2>&1)

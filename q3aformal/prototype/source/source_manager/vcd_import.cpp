@@ -121,12 +121,7 @@ void write_witness_vcd(std::ostream& output, const lowering::TIRModule& module,
     write_sampled_vcd(output, module, trace.size(), emitted_signals, failure_frame, exporter,
         [&](std::size_t frame) -> const auto& { return trace[frame]; },
         [](const auto& values, const auto& signal) {
-            const auto value = values.at(signal.name);
-            std::string bits(static_cast<std::size_t>(signal.width), '0');
-            for (std::size_t bit = 0; bit < bits.size(); ++bit) {
-                if (((value >> bit) & 1U) != 0) bits[bits.size() - 1 - bit] = '1';
-            }
-            return bits;
+            return values.at(signal.name).binary(signal.width);
         });
 }
 
@@ -265,9 +260,7 @@ public:
 
     void change(std::size_t index, const std::string& bits) {
         if (!signals_[index]) return;
-        std::uint64_t value = 0;
-        for (const char bit : bits) value = (value << 1) | static_cast<unsigned>(bit == '1');
-        values_[index] = value;
+        values_[index] = lowering::PackedValue::parse_unsigned(signals_[index]->width, bits, 2);
     }
 
     void sample(std::uint64_t index, const Reader& reader) const {
@@ -292,7 +285,7 @@ private:
     const replay::FrameView& frames_;
     bool source_ranges_available_;
     CaptureSignals signals_;
-    std::vector<std::uint64_t> values_;
+    std::vector<lowering::PackedValue> values_;
 };
 
 std::string identifier(std::string text) {

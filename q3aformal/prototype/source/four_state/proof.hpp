@@ -10,6 +10,8 @@ namespace q3a::replay { class ReplayTiming; }
 
 namespace q3a::four_state {
 
+inline constexpr std::size_t kMaximumSampleIndex = 512;
+
 struct Claim {
     std::string signal;
     std::optional<Word> expected;
@@ -38,6 +40,17 @@ ProofResult check_exact(const lowering::TIRModule& model, const Claim& claim,
     std::string_view model_identity, const std::filesystem::path& evidence,
     const MemoryBudget& budget, bool reopen, bool save_counterexample,
     const replay::ReplayTiming* timing = nullptr);
+
+struct TraceAssertionResult {
+    std::string name;
+    std::size_t checked_obligations = 0;
+    std::size_t pending_attempts = 0;
+    std::optional<std::size_t> first_failure_sample;
+};
+
+ProofResult replay_stimulus(const lowering::TIRModule& model, std::optional<std::string_view> cover,
+    std::size_t last, const std::filesystem::path& stimulus, const MemoryBudget& budget,
+    std::vector<TraceAssertionResult>* assertions = nullptr);
 
 std::string save_waveform(const std::filesystem::path& path, const lowering::TIRModule& model,
                           const ProofResult& result, const MemoryBudget& budget);

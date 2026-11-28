@@ -13,8 +13,8 @@ Word digits(unsigned code) {
 
 void append_rails(std::vector<q3a::sat::Literal>& pinned, const EncodedWord& rails, Word value, bool invert = false) {
     for (unsigned bit = 0; bit < value.width(); ++bit) {
-        const auto mark = ((value.meta() >> bit) & 1) != 0;
-        const auto data = ((value.data() >> bit) & 1) != 0;
+        const auto mark = value.meta().bit(bit);
+        const auto data = value.data().bit(bit);
         pinned.push_back(mark != invert ? rails.at(bit).meta : -rails.at(bit).meta);
         pinned.push_back(data != invert ? rails.at(bit).data : -rails.at(bit).data);
     }
@@ -88,8 +88,8 @@ void check_arithmetic() {
             const auto left = digits(a);
             const auto right = digits(b);
             const bool unknown = left.meta() != 0 || right.meta() != 0;
-            const int x = static_cast<int>(left.data());
-            const int y = static_cast<int>(right.data());
+            const int x = static_cast<int>(left.data().to_uint64());
+            const int y = static_cast<int>(right.data().to_uint64());
             const int signed_x = x >= 2 ? x - 4 : x;
             const int signed_y = y >= 2 ? y - 4 : y;
             const auto expected_sum = unknown ? Word::parse("xx") : Word(2, 0, (x + y) % 4);
@@ -121,6 +121,43 @@ void check_arithmetic() {
         }
     }
     std::cout << "arithmetic_pairs=" << cases << "\nchecked_arithmetic_vectors=" << (cases * 4) << '\n';
+}
+
+void check_wide_rails() {
+    constexpr unsigned width = 129;
+    const auto marked = Word::parse("xz" + std::string(width - 2, '0'));
+    const auto far = Word::parse("1" + std::string(width - 1, '0'));
+    const Word zero(width, 0, 0);
+    q3a::sat::Solver solver;
+    Encoder encoder(solver);
+    const auto source = encoder.fresh(width);
+    const auto index = encoder.fresh(width);
+    const auto shifted = encoder.shift(source, index, Shift::Left);
+    const auto selected = encoder.indexed_read(source, index, false, width - 1, 0, 2, false);
+    const auto top = encoder.constant(Word(width, 0, width - 1));
+    const auto wide_selected = encoder.indexed_read(source, top, false, width - 1, 0, width - 1, false);
+    std::vector<q3a::sat::Literal> input;
+    append_rails(input, source, marked);
+    append_rails(input, index, far);
+    std::vector<q3a::sat::Literal> mismatch;
+    append_rails(mismatch, shifted, zero, true);
+    append_rails(mismatch, selected, Word::parse("xx"), true);
+    auto outside = solver;
+    outside.add_clause(mismatch);
+    if (outside.solve({}, input).status != q3a::sat::Status::Unsatisfiable) {
+        throw std::runtime_error("wide overshift or out-of-range indexed select disagrees with oracle");
+    }
+    input.clear();
+    mismatch.clear();
+    append_rails(input, source, marked);
+    append_rails(input, index, Word(width, 0, width - 1));
+    append_rails(mismatch, selected, Word::parse("xz"), true);
+    append_rails(mismatch, wide_selected, Word::parse("xz" + std::string(width - 3, '0')), true);
+    solver.add_clause(mismatch);
+    if (solver.solve({}, input).status != q3a::sat::Status::Unsatisfiable) {
+        throw std::runtime_error("wide indexed select loses the high rails");
+    }
+    std::cout << "wide SAT rail vectors passed\n";
 }
 
 void check_shifts() {
@@ -180,6 +217,7 @@ int main() {
         check();
         check_arithmetic();
         check_shifts();
+        check_wide_rails();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

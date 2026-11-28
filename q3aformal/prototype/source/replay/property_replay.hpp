@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../lowering/lowering.hpp"
+#include "../lowering/packed_value.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -13,7 +14,7 @@
 
 namespace q3a::replay {
 
-using Frame = std::map<std::string, std::uint64_t>;
+using Frame = std::map<std::string, lowering::PackedValue>;
 
 // Evaluate a typed combinational value in an already decoded frame.
 std::uint64_t evaluate_word(const lowering::TypedExpression& expression, const Frame& frame);

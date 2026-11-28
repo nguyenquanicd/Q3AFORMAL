@@ -8,6 +8,8 @@
 #include <windows.h>
 #endif
 
+#include "../lowering/packed_value.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -17,7 +19,7 @@ namespace q3a::debug {
 
 struct WaveChange {
     std::uint64_t frame;
-    std::uint64_t value;
+    lowering::PackedValue value;
 };
 
 struct WaveSignal {

@@ -5,6 +5,7 @@
 
 #include <iosfwd>
 #include <string>
+#include <string_view>
 
 namespace q3a::checker {
 
@@ -17,6 +18,8 @@ struct ArtifactMetadata {
     std::string model_sha256;
     std::string query_sha256;
 };
+
+CheckerLimits artifact_checker_limits(std::string_view query_kind);
 
 CheckResult write_drat_artifact(
     const ProofResult& proof,
