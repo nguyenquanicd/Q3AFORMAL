@@ -3,7 +3,9 @@
 #include "verify_bundle.hpp"
 #include "debug_session_state.hpp"
 #include "windows_file_path.hpp"
+#include "q3a_build_info.hpp"
 #include <commdlg.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <system_error>
 
@@ -27,7 +29,12 @@ namespace q3a::debug {
 namespace {
 
 constexpr wchar_t window_class[] = L"Q3AFormalNativeDebug";
+constexpr wchar_t about_window_class[] = L"Q3AFormalNativeAbout";
+constexpr wchar_t github_repository[] = L"https://github.com/nguyenquanicd/Q3AFORMAL";
 enum Button : int { Previous = 101, Next, Witness, ZoomIn, ZoomOut, SignalList, OpenSession, SaveSession, ShowSignal, PreviousChange, NextChange, Radix, ToggleMarker, GoToMarker, SignalSearch, GroupName, SaveGroup, UseGroup, OpenBundle };
+enum MenuCommand : int { ToggleFullscreen = 301, ExitFullscreen, ShowAbout };
+constexpr int about_github_link = 401;
+constexpr int about_close = 402;
 
 std::wstring widen(const std::string& text) {
     if (text.empty()) return {};
@@ -144,6 +151,123 @@ std::string narrow(const std::wstring& text) {
     return result;
 }
 
+struct AboutDialogState {
+    std::wstring description;
+};
+
+LRESULT CALLBACK about_message(HWND handle, UINT message, WPARAM wp, LPARAM lp) {
+    auto* state = reinterpret_cast<AboutDialogState*>(GetWindowLongPtrW(handle, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        const auto create = reinterpret_cast<const CREATESTRUCTW*>(lp);
+        state = static_cast<AboutDialogState*>(create->lpCreateParams);
+        SetWindowLongPtrW(handle, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+    }
+    switch (message) {
+    case WM_CREATE: {
+        const auto description = CreateWindowExW(0, L"STATIC", state->description.c_str(),
+            WS_CHILD | WS_VISIBLE | SS_LEFT, 22, 18, 586, 260, handle, nullptr,
+            GetModuleHandleW(nullptr), nullptr);
+        const auto link = CreateWindowExW(0, L"BUTTON", github_repository,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 22, 292, 470, 26, handle,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(about_github_link)),
+            GetModuleHandleW(nullptr), nullptr);
+        const auto close = CreateWindowExW(0, L"BUTTON", L"Close",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 514, 292, 94, 28, handle,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(about_close)),
+            GetModuleHandleW(nullptr), nullptr);
+        if (!description || !link || !close) return -1;
+        const auto font = reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT));
+        SendMessageW(description, WM_SETFONT, font, FALSE);
+        SendMessageW(link, WM_SETFONT, font, FALSE);
+        SendMessageW(close, WM_SETFONT, font, FALSE);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == about_github_link && HIWORD(wp) == BN_CLICKED) {
+            const auto opened = reinterpret_cast<INT_PTR>(ShellExecuteW(
+                handle, L"open", github_repository, nullptr, nullptr, SW_SHOWNORMAL));
+            if (opened <= 32)
+                MessageBoxW(handle, L"Windows could not open the Q3AFORMAL GitHub repository.",
+                    L"About Q3AFORMAL", MB_OK | MB_ICONERROR);
+            return 0;
+        }
+        if (LOWORD(wp) == about_close || LOWORD(wp) == IDCANCEL) {
+            DestroyWindow(handle);
+            return 0;
+        }
+        break;
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) {
+            DestroyWindow(handle);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        DestroyWindow(handle);
+        return 0;
+    case WM_NCDESTROY:
+        SetWindowLongPtrW(handle, GWLP_USERDATA, 0);
+        break;
+    default:
+        break;
+    }
+    return DefWindowProcW(handle, message, wp, lp);
+}
+
+void show_about_dialog(HWND owner) {
+    WNDCLASSW kind{};
+    kind.lpfnWndProc = about_message;
+    kind.hInstance = GetModuleHandleW(nullptr);
+    kind.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    kind.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    kind.lpszClassName = about_window_class;
+    if (!RegisterClassW(&kind) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        throw std::runtime_error("cannot register the Q3AFORMAL About window");
+
+    std::wstring build_id;
+    for (const char* digit = q3a::build_info::kBuildId; *digit; ++digit)
+        build_id.push_back(static_cast<wchar_t>(*digit));
+    AboutDialogState state;
+    state.description = L"Q3AFORMAL\r\n"
+        L"Independent formal verification software for ASIC RTL.\r\n\r\n"
+        L"Origin\r\n"
+        L"Q3AFORMAL is an independently developed project for source-based RTL formal verification. "
+        L"Its repository contains the RTL frontend, proof engines, trace replay, and proof checker. "
+        L"It is not an official product of a commercial EDA vendor.\r\n\r\n"
+        L"Version\r\n"
+        L"Development build (R17 Preview source line)\r\nBuild ID: " + build_id + L"\r\n\r\n"
+        L"Authors\r\nNguyen Quan and Codex";
+
+    RECT owner_bounds{};
+    if (!owner || !GetWindowRect(owner, &owner_bounds))
+        throw std::runtime_error("cannot locate the native debug window for About");
+    const int x = owner_bounds.left + ((owner_bounds.right - owner_bounds.left) - 640) / 2;
+    const int y = owner_bounds.top + ((owner_bounds.bottom - owner_bounds.top) - 370) / 2;
+    EnableWindow(owner, FALSE);
+    const auto dialog = CreateWindowExW(WS_EX_DLGMODALFRAME, about_window_class,
+        L"About Q3AFORMAL", WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        x, y, 640, 370, owner, nullptr, GetModuleHandleW(nullptr), &state);
+    if (!dialog) {
+        EnableWindow(owner, TRUE);
+        throw std::runtime_error("cannot create the Q3AFORMAL About window");
+    }
+    ShowWindow(dialog, SW_SHOW);
+    UpdateWindow(dialog);
+    MSG incoming{};
+    BOOL status = 1;
+    while (IsWindow(dialog) && (status = GetMessageW(&incoming, nullptr, 0, 0)) > 0) {
+        if (!IsDialogMessageW(dialog, &incoming)) {
+            TranslateMessage(&incoming);
+            DispatchMessageW(&incoming);
+        }
+    }
+    if (status == 0) PostQuitMessage(static_cast<int>(incoming.wParam));
+    if (IsWindow(dialog)) DestroyWindow(dialog);
+    EnableWindow(owner, TRUE);
+    SetActiveWindow(owner);
+    if (status < 0) throw std::runtime_error("the About window message loop failed");
+}
+
 struct Window {
     Window() = default;
     explicit Window(const bundle::VerifiedDebugSession& input, std::uint64_t initial_span = 32)
@@ -169,8 +293,21 @@ struct Window {
     HWND source{};
     HWND location{};
     std::vector<HWND> buttons;
+    HMENU menu_bar{};
+    HMENU view_menu{};
     std::wstring failure;
     bool closed = false;
+    int left_pane_width = 242;
+    double horizontal_split_ratio = 2.0 / 3.0;
+    int horizontal_split_y = 0;
+    RECT vertical_splitter{};
+    RECT horizontal_splitter{};
+    bool dragging_vertical_splitter = false;
+    bool dragging_horizontal_splitter = false;
+    bool fullscreen = false;
+    LONG_PTR windowed_style{};
+    LONG_PTR windowed_ex_style{};
+    WINDOWPLACEMENT windowed_placement{};
 
     struct WindowCacheEntry {
         std::vector<std::string> selection;
@@ -363,21 +500,107 @@ struct Window {
         }
     }
 
+    void paint_splitters(HDC dc) const {
+        const auto brush = CreateSolidBrush(RGB(185, 193, 201));
+        if (!brush) return;
+        FillRect(dc, &vertical_splitter, brush);
+        FillRect(dc, &horizontal_splitter, brush);
+        RECT vertical_grip = vertical_splitter;
+        const int vertical_center = (vertical_grip.top + vertical_grip.bottom) / 2;
+        vertical_grip.top = vertical_center - 15;
+        vertical_grip.bottom = vertical_center + 15;
+        vertical_grip.left += 1;
+        vertical_grip.right -= 1;
+        FillRect(dc, &vertical_grip, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+        RECT horizontal_grip = horizontal_splitter;
+        const int horizontal_center = (horizontal_grip.left + horizontal_grip.right) / 2;
+        horizontal_grip.left = horizontal_center - 20;
+        horizontal_grip.right = horizontal_center + 20;
+        horizontal_grip.top += 1;
+        horizontal_grip.bottom -= 1;
+        FillRect(dc, &horizontal_grip, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+        DeleteObject(brush);
+    }
+
+    void toggle_fullscreen(HWND handle) {
+        if (!fullscreen) {
+            windowed_placement.length = sizeof(windowed_placement);
+            if (!GetWindowPlacement(handle, &windowed_placement))
+                throw std::runtime_error("cannot save the current window placement");
+            windowed_style = GetWindowLongPtrW(handle, GWL_STYLE);
+            windowed_ex_style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
+            const auto monitor = MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO info{};
+            info.cbSize = sizeof(info);
+            if (!monitor || !GetMonitorInfoW(monitor, &info))
+                throw std::runtime_error("cannot identify the display for fullscreen mode");
+            SetMenu(handle, nullptr);
+            SetWindowLongPtrW(handle, GWL_STYLE,
+                windowed_style & ~static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW));
+            SetWindowLongPtrW(handle, GWL_EXSTYLE,
+                windowed_ex_style & ~static_cast<LONG_PTR>(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE));
+            const auto& area = info.rcMonitor;
+            if (!SetWindowPos(handle, HWND_TOP, area.left, area.top,
+                    area.right - area.left, area.bottom - area.top,
+                    SWP_FRAMECHANGED | SWP_NOOWNERZORDER)) {
+                SetWindowLongPtrW(handle, GWL_STYLE, windowed_style);
+                SetWindowLongPtrW(handle, GWL_EXSTYLE, windowed_ex_style);
+                SetMenu(handle, menu_bar);
+                throw std::runtime_error("cannot enter fullscreen mode");
+            }
+            fullscreen = true;
+        } else {
+            SetWindowLongPtrW(handle, GWL_STYLE, windowed_style);
+            SetWindowLongPtrW(handle, GWL_EXSTYLE, windowed_ex_style);
+            SetMenu(handle, menu_bar);
+            if (!SetWindowPlacement(handle, &windowed_placement) ||
+                !SetWindowPos(handle, nullptr, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED))
+                throw std::runtime_error("cannot restore the window from fullscreen mode");
+            fullscreen = false;
+        }
+        if (view_menu)
+            CheckMenuItem(view_menu, ToggleFullscreen,
+                MF_BYCOMMAND | (fullscreen ? MF_CHECKED : MF_UNCHECKED));
+        DrawMenuBar(handle);
+        InvalidateRect(handle, nullptr, TRUE);
+    }
+
+    void exit_fullscreen(HWND handle) {
+        if (fullscreen) toggle_fullscreen(handle);
+    }
+
     void layout(int width, int height) {
-        if (!source || width < 640 || height < 380) return;
+        if (!source || width < 520 || height < 340) return;
+        constexpr int min_left_pane = 180;
+        constexpr int min_right_pane = 390;
+        left_pane_width = std::clamp(left_pane_width, min_left_pane,
+            std::max(min_left_pane, width - min_right_pane - 31));
+        const int split_min = 145;
+        const int split_max = std::max(split_min, height - 135);
+        const int vertical_split = std::clamp(
+            static_cast<int>(height * horizontal_split_ratio), split_min, split_max);
+        horizontal_split_y = vertical_split;
+        const int right_x = left_pane_width + 21;
         const int right = width - 10;
-        const int vertical_split = height * 2 / 3;
-        MoveWindow(run, 10, 10, 242, vertical_split - 15, TRUE);
-        MoveWindow(search, 10, vertical_split, 242, 24, TRUE);
-        MoveWindow(signals, 10, vertical_split + 28, 242, height - vertical_split - 102, TRUE);
-        MoveWindow(group_name, 10, height - 68, 242, 120, TRUE);
-        MoveWindow(save_group, 10, height - 34, 117, 24, TRUE);
-        MoveWindow(use_group, 134, height - 34, 118, 24, TRUE);
+        MoveWindow(run, 10, 10, left_pane_width, vertical_split - 20, TRUE);
+        MoveWindow(search, 10, vertical_split + 6, left_pane_width, 24, TRUE);
+        MoveWindow(signals, 10, vertical_split + 32, left_pane_width,
+            std::max(1, height - vertical_split - 106), TRUE);
+        MoveWindow(group_name, 10, height - 68, left_pane_width, 120, TRUE);
+        const int group_button_width = std::max(70, (left_pane_width - 17) / 2);
+        MoveWindow(save_group, 10, height - 34, group_button_width, 24, TRUE);
+        MoveWindow(use_group, 17 + group_button_width, height - 34,
+            left_pane_width - group_button_width - 7, 24, TRUE);
         for (std::size_t i = 0; i < buttons.size(); ++i)
-            MoveWindow(buttons[i], 263 + static_cast<int>(i % 4) * 86, 10 + static_cast<int>(i / 4) * 27, 82, 25, TRUE);
-        plot = {263, 119, right, vertical_split - 5};
-        MoveWindow(location, 263, vertical_split, right - 263, 22, TRUE);
-        MoveWindow(source, 263, vertical_split + 22, right - 263, height - vertical_split - 32, TRUE);
+            MoveWindow(buttons[i], right_x + static_cast<int>(i % 4) * 86,
+                10 + static_cast<int>(i / 4) * 27, 82, 25, TRUE);
+        plot = {right_x, 119, right, vertical_split - 7};
+        MoveWindow(location, right_x, vertical_split + 7, right - right_x, 22, TRUE);
+        MoveWindow(source, right_x, vertical_split + 29, right - right_x,
+            height - vertical_split - 39, TRUE);
+        vertical_splitter = {left_pane_width + 12, 119, left_pane_width + 19, height - 10};
+        horizontal_splitter = {10, vertical_split - 4, right, vertical_split + 4};
     }
 
 
@@ -579,6 +802,18 @@ LRESULT CALLBACK on_message(HWND handle, UINT message, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_LBUTTONDOWN: {
             const POINT at{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (PtInRect(&state->vertical_splitter, at)) {
+                state->dragging_vertical_splitter = true;
+                SetCapture(handle);
+                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32644)));
+                return 0;
+            }
+            if (PtInRect(&state->horizontal_splitter, at)) {
+                state->dragging_horizontal_splitter = true;
+                SetCapture(handle);
+                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32645)));
+                return 0;
+            }
             if (state->session && PtInRect(&state->plot, at)) {
                 state->viewport.cursor = sample_at_pixel(state->plot, state->viewport, at.x);
                 if (state->session->describe_cursor) state->update_run_panel();
@@ -586,7 +821,76 @@ LRESULT CALLBACK on_message(HWND handle, UINT message, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case WM_MOUSEMOVE: {
+            if (state->dragging_vertical_splitter || state->dragging_horizontal_splitter) {
+                RECT client{};
+                GetClientRect(handle, &client);
+                if (state->dragging_vertical_splitter) {
+                    state->left_pane_width = GET_X_LPARAM(lp) - 16;
+                    SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32644)));
+                } else {
+                    const int min_y = 145;
+                    const int max_y = std::max(min_y, static_cast<int>(client.bottom) - 135);
+                    const int y = std::clamp(GET_Y_LPARAM(lp), min_y, max_y);
+                    state->horizontal_split_ratio = static_cast<double>(y) /
+                        std::max(1, static_cast<int>(client.bottom));
+                    SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32645)));
+                }
+                state->layout(client.right, client.bottom);
+                InvalidateRect(handle, nullptr, TRUE);
+                return 0;
+            }
+            const POINT at{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (PtInRect(&state->vertical_splitter, at)) {
+                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32644)));
+                return 0;
+            }
+            if (PtInRect(&state->horizontal_splitter, at)) {
+                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32645)));
+                return 0;
+            }
+            break;
+        }
+        case WM_LBUTTONUP:
+            if (state->dragging_vertical_splitter || state->dragging_horizontal_splitter) {
+                state->dragging_vertical_splitter = false;
+                state->dragging_horizontal_splitter = false;
+                if (GetCapture() == handle) ReleaseCapture();
+                return 0;
+            }
+            break;
+        case WM_CAPTURECHANGED:
+            state->dragging_vertical_splitter = false;
+            state->dragging_horizontal_splitter = false;
+            return 0;
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT) {
+                POINT at{};
+                if (GetCursorPos(&at) && ScreenToClient(handle, &at)) {
+                    if (PtInRect(&state->vertical_splitter, at)) {
+                        SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32644)));
+                        return TRUE;
+                    }
+                    if (PtInRect(&state->horizontal_splitter, at)) {
+                        SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32645)));
+                        return TRUE;
+                    }
+                }
+            }
+            break;
         case WM_COMMAND:
+            if (HIWORD(wp) == 0 && LOWORD(wp) == ToggleFullscreen) {
+                state->toggle_fullscreen(handle);
+                return 0;
+            }
+            if (HIWORD(wp) == 0 && LOWORD(wp) == ExitFullscreen) {
+                state->exit_fullscreen(handle);
+                return 0;
+            }
+            if (HIWORD(wp) == 0 && LOWORD(wp) == ShowAbout) {
+                show_about_dialog(handle);
+                return 0;
+            }
             state->command(handle, LOWORD(wp), HIWORD(wp));
             InvalidateRect(handle, &state->plot, FALSE);
             return 0;
@@ -607,11 +911,18 @@ LRESULT CALLBACK on_message(HWND handle, UINT message, WPARAM wp, LPARAM lp) {
                 DrawTextW(dc, L"Open a verified Q3AFORMAL bundle to view its waveform and RTL source.",
                     -1, &message, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
+            if (dc) state->paint_splitters(dc);
             EndPaint(handle, &paint);
             return 0;
         }
         case WM_DESTROY:
             state->closed = true;
+            if (state->menu_bar) {
+                SetMenu(handle, nullptr);
+                DestroyMenu(state->menu_bar);
+                state->menu_bar = nullptr;
+                state->view_menu = nullptr;
+            }
             PostQuitMessage(0);
             return 0;
         default:
@@ -626,6 +937,28 @@ LRESULT CALLBACK on_message(HWND handle, UINT message, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(handle, message, wp, lp);
 }
 
+HMENU create_debug_menu(Window& state) {
+    const auto menu_bar = CreateMenu();
+    const auto view_menu = CreatePopupMenu();
+    const auto help_menu = CreatePopupMenu();
+    if (!menu_bar || !view_menu || !help_menu) {
+        if (menu_bar) DestroyMenu(menu_bar);
+        if (view_menu) DestroyMenu(view_menu);
+        if (help_menu) DestroyMenu(help_menu);
+        throw std::runtime_error("cannot create the native debug menu");
+    }
+    if (!AppendMenuW(view_menu, MF_STRING, ToggleFullscreen, L"Full Screen\tF11") ||
+        !AppendMenuW(help_menu, MF_STRING, ShowAbout, L"About Q3AFORMAL...") ||
+        !AppendMenuW(menu_bar, MF_POPUP, reinterpret_cast<UINT_PTR>(view_menu), L"View") ||
+        !AppendMenuW(menu_bar, MF_POPUP, reinterpret_cast<UINT_PTR>(help_menu), L"Help")) {
+        DestroyMenu(menu_bar);
+        throw std::runtime_error("cannot populate the native debug menu");
+    }
+    state.menu_bar = menu_bar;
+    state.view_menu = view_menu;
+    return menu_bar;
+}
+
 HWND create_debug_window(Window& state) {
     WNDCLASSW kind{};
     kind.lpfnWndProc = on_message;
@@ -635,10 +968,38 @@ HWND create_debug_window(Window& state) {
     kind.lpszClassName = window_class;
     if (!RegisterClassW(&kind) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
         throw std::runtime_error("cannot register the native debug window");
+    const auto menu = create_debug_menu(state);
     const auto handle = CreateWindowExW(0, window_class, L"Q3AFormal Debug", WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1150, 730, nullptr, nullptr, kind.hInstance, &state);
-    if (!handle) throw std::runtime_error("cannot create the native debug window");
+        CW_USEDEFAULT, CW_USEDEFAULT, 1150, 730, nullptr, menu, kind.hInstance, &state);
+    if (!handle) {
+        DestroyMenu(menu);
+        state.menu_bar = nullptr;
+        state.view_menu = nullptr;
+        throw std::runtime_error("cannot create the native debug window");
+    }
     return handle;
+}
+
+int run_debug_message_loop(HWND handle) {
+    ACCEL shortcuts[]{
+        {FVIRTKEY, VK_F11, ToggleFullscreen},
+        {FVIRTKEY, VK_ESCAPE, ExitFullscreen}
+    };
+    const auto accelerator = CreateAcceleratorTableW(shortcuts,
+        static_cast<int>(sizeof(shortcuts) / sizeof(shortcuts[0])));
+    if (!accelerator) throw std::runtime_error("cannot create native GUI keyboard shortcuts");
+    MSG incoming{};
+    BOOL status;
+    while ((status = GetMessageW(&incoming, nullptr, 0, 0)) > 0) {
+        if (TranslateAcceleratorW(handle, accelerator, &incoming)) continue;
+        if (!IsDialogMessageW(handle, &incoming)) {
+            TranslateMessage(&incoming);
+            DispatchMessageW(&incoming);
+        }
+    }
+    DestroyAcceleratorTable(accelerator);
+    if (status < 0) DestroyWindow(handle);
+    return status < 0 ? 1 : 0;
 }
 
 } // namespace
@@ -761,16 +1122,7 @@ int run_native_debug(const bundle::VerifiedDebugSession& session, const std::fil
     }
     ShowWindow(handle, SW_SHOW);
     UpdateWindow(handle);
-    MSG incoming{};
-    BOOL status;
-    while ((status = GetMessageW(&incoming, nullptr, 0, 0)) > 0) {
-        if (!IsDialogMessageW(handle, &incoming)) {
-            TranslateMessage(&incoming);
-            DispatchMessageW(&incoming);
-        }
-    }
-    if (status < 0) DestroyWindow(handle);
-    return status < 0 ? 1 : 0;
+    return run_debug_message_loop(handle);
 }
 
 int run_native_debug_empty() {
@@ -778,16 +1130,7 @@ int run_native_debug_empty() {
     const auto handle = create_debug_window(state);
     ShowWindow(handle, SW_SHOW);
     UpdateWindow(handle);
-    MSG incoming{};
-    BOOL status;
-    while ((status = GetMessageW(&incoming, nullptr, 0, 0)) > 0) {
-        if (!IsDialogMessageW(handle, &incoming)) {
-            TranslateMessage(&incoming);
-            DispatchMessageW(&incoming);
-        }
-    }
-    if (status < 0) DestroyWindow(handle);
-    return status < 0 ? 1 : 0;
+    return run_debug_message_loop(handle);
 }
 
 int qualify_native_debug_empty(const std::filesystem::path& bundle_path) {
