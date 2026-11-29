@@ -4,6 +4,7 @@
 #include "debug_session_state.hpp"
 #include "windows_file_path.hpp"
 #include <commdlg.h>
+#include <shlobj.h>
 #include <system_error>
 
 #include <algorithm>
@@ -13,7 +14,11 @@
 #include <type_traits>
 #include <limits>
 #include <cwctype>
+#include <cwchar>
 #include <commctrl.h>
+#include <iostream>
+#include <memory>
+#include <objbase.h>
 #include <stdexcept>
 #include <utility>
 #include <windowsx.h>
@@ -22,7 +27,7 @@ namespace q3a::debug {
 namespace {
 
 constexpr wchar_t window_class[] = L"Q3AFormalNativeDebug";
-enum Button : int { Previous = 101, Next, Witness, ZoomIn, ZoomOut, SignalList, OpenSession, SaveSession, ShowSignal, PreviousChange, NextChange, Radix, ToggleMarker, GoToMarker, SignalSearch, GroupName, SaveGroup, UseGroup };
+enum Button : int { Previous = 101, Next, Witness, ZoomIn, ZoomOut, SignalList, OpenSession, SaveSession, ShowSignal, PreviousChange, NextChange, Radix, ToggleMarker, GoToMarker, SignalSearch, GroupName, SaveGroup, UseGroup, OpenBundle };
 
 std::wstring widen(const std::string& text) {
     if (text.empty()) return {};
@@ -96,6 +101,29 @@ std::optional<std::filesystem::path> session_path(HWND owner, bool save) {
     return std::filesystem::path(path.c_str());
 }
 
+std::optional<std::filesystem::path> bundle_directory(HWND owner) {
+    const auto apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE)
+        throw std::runtime_error("cannot initialize the Windows folder picker");
+    struct ApartmentCleanup {
+        HRESULT result;
+        ~ApartmentCleanup() { if (SUCCEEDED(result)) CoUninitialize(); }
+    } cleanup{apartment};
+
+    BROWSEINFOW dialog{};
+    dialog.hwndOwner = owner;
+    dialog.lpszTitle = L"Select a Q3AFORMAL witness bundle folder";
+    dialog.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX;
+    const auto item = SHBrowseForFolderW(&dialog);
+    if (!item) return std::nullopt;
+    std::unique_ptr<ITEMIDLIST, decltype(&CoTaskMemFree)> item_owner(item, &CoTaskMemFree);
+    std::wstring path(32768, L'\0');
+    if (!SHGetPathFromIDListW(item_owner.get(), path.data()))
+        throw std::runtime_error("cannot resolve the selected bundle folder");
+    path.resize(std::wcslen(path.c_str()));
+    return std::filesystem::path(path);
+}
+
 
 std::wstring control_text(HWND control) {
     const auto len = GetWindowTextLengthW(control);
@@ -117,19 +145,18 @@ std::string narrow(const std::wstring& text) {
 }
 
 struct Window {
+    Window() = default;
     explicit Window(const bundle::VerifiedDebugSession& input, std::uint64_t initial_span = 32)
-        : session(input), selected(input.view.selected), span(initial_span) {
-        if (session.frame_count == 0 || selected.empty()) throw std::invalid_argument("no validated waveform");
-        retained.groups = session.view.groups;
-        jump_to_witness();
-    }
+        : span(initial_span) { attach_session(input); }
 
-    const bundle::VerifiedDebugSession& session;
+    const bundle::VerifiedDebugSession* session = nullptr;
+    std::unique_ptr<bundle::VerifiedDebugSession> owned_session;
     std::vector<std::string> selected;
     WaveViewport viewport{};
     bundle::DebugSessionState retained;
     frontend::SourceLocation active_source;
     std::filesystem::path test_path;
+    std::filesystem::path test_bundle_path;
     std::uint64_t span = 32;
     RECT plot{};
     HWND run{};
@@ -153,6 +180,39 @@ struct Window {
     std::size_t uncached_windows = 0;
     std::size_t completed_paints = 0;
 
+    bool loaded() const { return session != nullptr; }
+
+    void attach_session(const bundle::VerifiedDebugSession& input) {
+        if (input.frame_count == 0 || input.view.selected.empty())
+            throw std::invalid_argument("no validated waveform");
+        session = &input;
+        selected = input.view.selected;
+        retained = {};
+        retained.groups = input.view.groups;
+        window_cache.clear();
+        uncached_windows = 0;
+        jump_to_witness();
+        if (run) {
+            update_run_panel();
+            update_signal_list();
+            update_group_list();
+            show_source(input.view.assertion);
+            update_loaded_controls();
+            InvalidateRect(GetParent(run), nullptr, TRUE);
+        }
+    }
+
+    void load_bundle(const std::filesystem::path& directory) {
+        auto staged = std::make_unique<bundle::VerifiedDebugSession>(
+            bundle::open_verified_debug_session(directory, {}));
+        if (staged->frame_count == 0 || staged->view.selected.empty())
+            throw std::invalid_argument("selected bundle contains no validated waveform");
+        span = 32;
+        owned_session = std::move(staged);
+        attach_session(*owned_session);
+        failure.clear();
+    }
+
     WaveViewport window_for(std::uint64_t first, std::uint64_t last, std::uint64_t cursor,
                             const std::vector<std::string>& selection) {
         const auto existing = std::find_if(window_cache.begin(), window_cache.end(), [&](const auto& entry) {
@@ -164,7 +224,7 @@ struct Window {
             wave.cursor = cursor;
             return wave;
         }
-        auto wave = read_verified_viewport(session, first, last, cursor, selection);
+        auto wave = read_verified_viewport(*session, first, last, cursor, selection);
         constexpr std::size_t max_cache_entries = 4;
         if (window_cache.size() == max_cache_entries) window_cache.erase(window_cache.begin());
         window_cache.push_back({selection, wave});
@@ -173,17 +233,17 @@ struct Window {
     }
 
     void read(std::uint64_t first, std::uint64_t cursor) {
-        auto count = std::min(span, session.frame_count);
-        first = std::min(first, session.frame_count - count);
+        auto count = std::min(span, session->frame_count);
+        first = std::min(first, session->frame_count - count);
         const auto last = first + count - 1;
         viewport = window_for(first, last, cursor, selected);
         viewport.radix = retained.radix == "Binary" ? 2 : retained.radix == "Unsigned" ? 10 : 16;
         viewport.markers = retained.markers;
-        if (session.describe_cursor) update_run_panel();
+        if (session->describe_cursor) update_run_panel();
     }
 
     void jump_to_witness() {
-        const auto frame = session.candidate_frame;
+        const auto frame = session->candidate_frame;
         read(frame > span / 2 ? frame - span / 2 : 0, frame);
     }
 
@@ -191,8 +251,8 @@ struct Window {
         active_source = at;
         auto title = widen(at.file) + L":" + std::to_wstring(at.line);
         SetWindowTextW(location, title.c_str());
-        const auto found = session.view.sources.find(at.file);
-        if (found == session.view.sources.end()) {
+        const auto found = session->view.sources.find(at.file);
+        if (found == session->view.sources.end()) {
             SetWindowTextW(source, L"Source text unavailable in this bundle.");
             return;
         }
@@ -230,8 +290,9 @@ struct Window {
         std::transform(search_for.begin(), search_for.end(), search_for.begin(), lower);
         SendMessageW(signals, LB_RESETCONTENT, 0, 0);
         signal_rows.clear();
-        for (std::size_t index = 0; index < session.view.signals.size(); ++index) {
-            const auto name = widen(session.view.signals[index].name);
+        if (!session) return;
+        for (std::size_t index = 0; index < session->view.signals.size(); ++index) {
+            const auto name = widen(session->view.signals[index].name);
             auto folded = name;
             std::transform(folded.begin(), folded.end(), folded.begin(), lower);
             if (folded.find(search_for) == std::wstring::npos) continue;
@@ -264,24 +325,42 @@ struct Window {
         source = widget(host, L"EDIT", WS_BORDER | ES_MULTILINE | ES_READONLY | WS_VSCROLL |
             WS_HSCROLL | ES_AUTOHSCROLL | ES_NOHIDESEL | WS_TABSTOP);
         SendMessageW(source, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(ANSI_FIXED_FONT)), FALSE);
-        const int actions[]{Previous, Next, Witness, ZoomIn, ZoomOut, OpenSession, SaveSession, ShowSignal, PreviousChange, NextChange, Radix, ToggleMarker, GoToMarker};
-        const wchar_t* labels[]{L"Previous", L"Next", L"Witness", L"Zoom in", L"Zoom out", L"Open", L"Save", L"Show signal", L"Prev change", L"Next change", L"Radix", L"Mark/clear", L"Next marker"};
+        const int actions[]{OpenBundle, Previous, Next, Witness, ZoomIn, ZoomOut, OpenSession, SaveSession, ShowSignal, PreviousChange, NextChange, Radix, ToggleMarker, GoToMarker};
+        const wchar_t* labels[]{L"Open bundle", L"Previous", L"Next", L"Witness", L"Zoom in", L"Zoom out", L"Open", L"Save", L"Show signal", L"Prev change", L"Next change", L"Radix", L"Mark/clear", L"Next marker"};
         for (std::size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); ++i)
             buttons.push_back(widget(host, L"BUTTON", BS_PUSHBUTTON | WS_TABSTOP, labels[i], actions[i]));
 
         update_run_panel();
         update_signal_list();
         update_group_list();
+        update_loaded_controls();
+        if (session) show_source(session->view.assertion);
     }
 
     void update_run_panel() {
         if (!run) return;
+        if (!session) {
+            SetWindowTextW(run, L"No bundle loaded.\r\n\r\nSelect Open bundle to choose and verify a witness bundle.");
+            return;
+        }
         std::wstring details;
-        if (session.describe_cursor) details = widen(session.describe_cursor(viewport.cursor)) + L"\r\n\r\n";
-        for (const auto& [label, value] : session.view.run) details += widen(label + "  " + value) + L"\r\n";
-        if (!session.view.assumptions.empty()) details += L"\r\nAssumptions\r\n";
-        for (const auto& assumption : session.view.assumptions) details += widen(assumption) + L"\r\n";
+        if (session->describe_cursor) details = widen(session->describe_cursor(viewport.cursor)) + L"\r\n\r\n";
+        for (const auto& [label, value] : session->view.run) details += widen(label + "  " + value) + L"\r\n";
+        if (!session->view.assumptions.empty()) details += L"\r\nAssumptions\r\n";
+        for (const auto& assumption : session->view.assumptions) details += widen(assumption) + L"\r\n";
         SetWindowTextW(run, details.c_str());
+    }
+
+    void update_loaded_controls() {
+        const bool enabled = loaded();
+        for (std::size_t index = 0; index < buttons.size(); ++index)
+            EnableWindow(buttons[index], enabled || index == 0);
+        for (const auto control : {signals, search, group_name, save_group, use_group})
+            if (control) EnableWindow(control, enabled);
+        if (!enabled) {
+            if (location) SetWindowTextW(location, L"No bundle loaded. Choose a bundle folder to begin.");
+            if (source) SetWindowTextW(source, L"Select Open bundle to verify and load a Q3AFORMAL witness bundle.");
+        }
     }
 
     void layout(int width, int height) {
@@ -313,17 +392,17 @@ struct Window {
     }
 
     void load_session(const std::filesystem::path& path) {
-        auto state = bundle::decode_debug_session(session, read_session_file(path));
-        const auto count = std::min<std::uint64_t>(state.span, session.frame_count);
+        auto state = bundle::decode_debug_session(*session, read_session_file(path));
+        const auto count = std::min<std::uint64_t>(state.span, session->frame_count);
         const auto centered = state.frame > count / 2 ? state.frame - count / 2 : 0;
-        const auto first = state.first.value_or(std::min(centered, session.frame_count - count));
+        const auto first = state.first.value_or(std::min(centered, session->frame_count - count));
         auto next = window_for(first, first + count - 1, state.frame, state.signals);
         next.radix = state.radix == "Binary" ? 2 : state.radix == "Unsigned" ? 10 : 16;
         next.markers = state.markers;
         selected = state.signals;
         span = state.span;
         viewport = std::move(next);
-        if (session.describe_cursor) update_run_panel();
+        if (session->describe_cursor) update_run_panel();
         show_source(state.source);
         retained = std::move(state);
         update_group_list();
@@ -332,7 +411,7 @@ struct Window {
     void show_signal_at_source() {
         const auto line = SendMessageW(source, EM_LINEFROMCHAR, static_cast<WPARAM>(-1), 0);
         if (line < 0) return;
-        const auto& signals_by_source = session.view.signals;
+        const auto& signals_by_source = session->view.signals;
         const auto found = std::find_if(signals_by_source.begin(), signals_by_source.end(), [&](const auto& signal) {
             return signal.location.file == active_source.file &&
                 signal.location.line == static_cast<std::uint64_t>(line) + 1;
@@ -354,6 +433,16 @@ struct Window {
 
 
     void command(HWND owner, int action, int notification) {
+        if (action == OpenBundle) {
+            const auto directory = test_bundle_path.empty()
+                ? bundle_directory(owner) : std::optional<std::filesystem::path>{test_bundle_path};
+            if (!directory) return;
+            SetWindowTextW(location, L"Verifying bundle and witness. Please wait...");
+            UpdateWindow(location);
+            load_bundle(*directory);
+            return;
+        }
+        if (!session) return;
         switch (action) {
         case Previous:
             read(viewport.first > span ? viewport.first - span : 0, viewport.cursor);
@@ -363,7 +452,7 @@ struct Window {
             break;
         case Witness:
             jump_to_witness();
-            show_source(session.view.assertion);
+            show_source(session->view.assertion);
             break;
         case ZoomIn:
         case ZoomOut:
@@ -376,7 +465,7 @@ struct Window {
             const bool save = action == SaveSession;
             const auto path = test_path.empty() ? session_path(owner, save) : std::optional{test_path};
             if (path) {
-                if (save) write_session_file(*path, session, snapshot());
+                if (save) write_session_file(*path, *session, snapshot());
                 else load_session(*path);
             }
             break;
@@ -434,8 +523,8 @@ struct Window {
             if (selected.empty()) break;
             const auto control_index = SendMessageW(signals, LB_GETCURSEL, 0, 0);
             const auto& name = control_index < 0 ? selected.front() :
-                session.view.signals.at(signal_rows.at(static_cast<std::size_t>(control_index))).name;
-            const auto found = session.find_transition(name, viewport.cursor, action == NextChange);
+                session->view.signals.at(signal_rows.at(static_cast<std::size_t>(control_index))).name;
+            const auto found = session->find_transition(name, viewport.cursor, action == NextChange);
             if (found) read(*found > span / 2 ? *found - span / 2 : 0, *found);
             else SetWindowTextW(location, action == NextChange ? L"No later transition." : L"No earlier transition.");
             break;
@@ -447,7 +536,7 @@ struct Window {
             if (notification != LBN_SELCHANGE) break;
             const auto index = SendMessageW(signals, LB_GETCURSEL, 0, 0);
             if (index < 0 || static_cast<std::size_t>(index) >= signal_rows.size()) break;
-            const auto& signal = session.view.signals[signal_rows[static_cast<std::size_t>(index)]];
+            const auto& signal = session->view.signals[signal_rows[static_cast<std::size_t>(index)]];
             if (std::find(selected.begin(), selected.end(), signal.name) == selected.end()) {
                 if (selected.size() < 16) selected.push_back(signal.name);
                 else selected.back() = signal.name;
@@ -476,7 +565,7 @@ LRESULT CALLBACK on_message(HWND handle, UINT message, WPARAM wp, LPARAM lp) {
             RECT client{};
             if (!GetClientRect(handle, &client)) return -1;
             state->layout(client.right, client.bottom);
-            state->show_source(state->session.view.assertion);
+            if (state->session) state->show_source(state->session->view.assertion);
             return 0;
         }
         case WM_GETMINMAXINFO: {
@@ -490,9 +579,9 @@ LRESULT CALLBACK on_message(HWND handle, UINT message, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_LBUTTONDOWN: {
             const POINT at{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            if (PtInRect(&state->plot, at)) {
+            if (state->session && PtInRect(&state->plot, at)) {
                 state->viewport.cursor = sample_at_pixel(state->plot, state->viewport, at.x);
-                if (state->session.describe_cursor) state->update_run_panel();
+                if (state->session->describe_cursor) state->update_run_panel();
                 InvalidateRect(handle, &state->plot, FALSE);
             }
             return 0;
@@ -504,12 +593,19 @@ LRESULT CALLBACK on_message(HWND handle, UINT message, WPARAM wp, LPARAM lp) {
         case WM_PAINT: {
             PAINTSTRUCT paint{};
             const auto dc = BeginPaint(handle, &paint);
-            if (dc && state->plot.right > state->plot.left) {
+            if (dc && state->plot.right > state->plot.left && state->session) {
                 try {
                     paint_waveform(dc, state->plot, state->viewport);
                     ++state->completed_paints;
                 }
                 catch (...) { EndPaint(handle, &paint); throw; }
+            } else if (dc && state->plot.right > state->plot.left) {
+                FillRect(dc, &state->plot, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, RGB(92, 105, 118));
+                RECT message = state->plot;
+                DrawTextW(dc, L"Open a verified Q3AFORMAL bundle to view its waveform and RTL source.",
+                    -1, &message, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
             EndPaint(handle, &paint);
             return 0;
@@ -675,6 +771,43 @@ int run_native_debug(const bundle::VerifiedDebugSession& session, const std::fil
     }
     if (status < 0) DestroyWindow(handle);
     return status < 0 ? 1 : 0;
+}
+
+int run_native_debug_empty() {
+    Window state;
+    const auto handle = create_debug_window(state);
+    ShowWindow(handle, SW_SHOW);
+    UpdateWindow(handle);
+    MSG incoming{};
+    BOOL status;
+    while ((status = GetMessageW(&incoming, nullptr, 0, 0)) > 0) {
+        if (!IsDialogMessageW(handle, &incoming)) {
+            TranslateMessage(&incoming);
+            DispatchMessageW(&incoming);
+        }
+    }
+    if (status < 0) DestroyWindow(handle);
+    return status < 0 ? 1 : 0;
+}
+
+int qualify_native_debug_empty(const std::filesystem::path& bundle_path) {
+    Window state;
+    state.test_bundle_path = bundle_path;
+    const auto handle = create_debug_window(state);
+    const bool starts_empty = !state.loaded() && !state.buttons.empty() &&
+        IsWindowEnabled(state.buttons.front()) &&
+        !IsWindowEnabled(state.buttons.at(1)) &&
+        control_text(state.run).find(L"No bundle loaded.") == 0;
+    SendMessageW(handle, WM_COMMAND, OpenBundle, 0);
+    const bool loaded = state.loaded() && state.session->frame_count > 0 &&
+        !state.selected.empty() && !state.window_cache.empty() &&
+        SendMessageW(state.signals, LB_GETCOUNT, 0, 0) > 0 &&
+        IsWindowEnabled(state.buttons.at(1)) && state.failure.empty();
+    DestroyWindow(handle);
+    if (!starts_empty || !loaded || !state.closed)
+        throw std::runtime_error("standalone native GUI did not open empty and load a verified bundle");
+    std::cout << "Q3A_NATIVE_GUI_EMPTY_LOAD VERIFIED\n";
+    return 0;
 }
 
 int capture_native_workload(const bundle::VerifiedDebugSession& session, const NativeCaptureRequest& request,

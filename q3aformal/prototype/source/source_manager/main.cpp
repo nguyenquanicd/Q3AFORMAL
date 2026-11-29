@@ -4856,12 +4856,27 @@ static int cli_main(int argc, char** argv) {
         }
     }
 
+    if (argc >= 2 && std::string_view(argv[1]) == "--qualify-native-gui-empty") {
+        if (argc != 3) {
+            std::cerr << "usage: q3aformal-sourcecheck --qualify-native-gui-empty <bundle-directory>\n";
+            return 2;
+        }
+        try {
+            return q3a::debug::qualify_native_debug_empty(std::filesystem::u8path(argv[2]));
+        } catch (const std::exception& error) {
+            std::cerr << "Q3A_NATIVE_DEBUG_EMPTY " << error.what() << '\n';
+            return 1;
+        }
+    }
+
     if (argc >= 2 && (std::string_view(argv[1]) == "gui" ||
                      std::string_view(argv[1]) == "--qualify-native-gui")) {
+        if (std::string_view(argv[1]) == "gui" && argc == 2)
+            return q3a::debug::run_native_debug_empty();
         const bool smoke = std::string_view(argv[1]) == "--qualify-native-gui";
         const int options_start = smoke ? 4 : 3;
         if (argc < options_start) {
-            std::cerr << "usage: q3aformal-sourcecheck gui <bundle-directory> [--obligation base|step] "
+            std::cerr << "usage: q3aformal-sourcecheck gui | gui <bundle-directory> [--obligation base|step] "
                          "[--reset SIGNAL high|low] [--group LABEL SIGNAL] ...\n";
             return 2;
         }
@@ -5162,7 +5177,7 @@ static int cli_main(int argc, char** argv) {
     }
 
     if (argc != 2) {
-        std::cerr << "usage: q3aformal-sourcecheck <project.q3a> | "
+        std::cerr << "usage: q3aformal-sourcecheck <project.q3a> | gui | gui <bundle-directory> | "
                      "debug <bundle-directory> [--obligation base|step] [--reset SIGNAL high|low] [--group LABEL SIGNAL] ... | "
                      "--lex <source.sv> | --parse <source.sv> | "
                      "--preprocess-project <project.q3a> | --parse-project <project.q3a> | "

@@ -1,10 +1,13 @@
 
 #requires -Version 7.0
-param([Parameter(Mandatory)][string]$OutputDirectory)
+param(
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    [string]$Executable
+)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $prototype = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $prototype 'bin/q3aformal-sourcecheck.exe'
+$exe = if ($Executable) { (Resolve-Path -LiteralPath $Executable).Path } else { Join-Path $prototype 'bin/q3aformal-sourcecheck.exe' }
 $project = Join-Path $prototype 'pdr-cover.q3a'
 $root = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
 $bundle = Join-Path $root 'witness'
@@ -22,6 +25,10 @@ $log = @(& $exe --verify-bundle $bundle --require-source-model)
 if ($LASTEXITCODE -ne 0 -or $log -cnotcontains 'Q3A_BUNDLE_SOURCE_MODEL VERIFIED' -or
     $log -cnotcontains 'Q3A_BUNDLE_STATUS REVALIDATED') { throw 'Native debug source witness was not revalidated' }
 $log | Set-Content -LiteralPath (Join-Path $root 'witness.revalidation.txt')
+$standalone = @(& $exe --qualify-native-gui-empty $bundle)
+if ($LASTEXITCODE -ne 0 -or $standalone -cnotcontains 'Q3A_NATIVE_GUI_EMPTY_LOAD VERIFIED') {
+    throw 'Standalone native GUI did not start empty and load the selected verified bundle'
+}
 & $exe --qualify-native-gui $bundle $session
 if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $session -PathType Leaf)) {
     throw 'Native waveform and session command test did not pass'
@@ -58,7 +65,7 @@ if ((Get-FileHash -LiteralPath $session).Hash -cne $digestBefore -or @(Get-Child
     executable_sha256 = (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant()
     bundle_manifest_sha256 = $digest
     session_sha256 = (Get-FileHash -LiteralPath $session).Hash.ToLowerInvariant()
-    checks = @('verified witness', 'native waveform events', 'two-way source navigation', 'transition and radix controls', 'signal search', 'marker and group persistence', 'viewport cache', 'session round-trip', 'same-bundle replacement', 'foreign and locked file preservation')
+    checks = @('verified witness', 'standalone empty GUI launch and bundle load', 'native waveform events', 'two-way source navigation', 'transition and radix controls', 'signal search', 'marker and group persistence', 'viewport cache', 'session round-trip', 'same-bundle replacement', 'foreign and locked file preservation')
     gui_performance = 'NOT_MEASURED'
 } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $root 'qualification.json') -Encoding utf8
 'PASS: native waveform events and session restore on a source-backed cover witness.'

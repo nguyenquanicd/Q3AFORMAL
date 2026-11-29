@@ -14,6 +14,8 @@ WaveViewport read_verified_viewport(const bundle::VerifiedDebugSession& session,
     const std::vector<std::string>& selected);
 
 int run_native_debug(const bundle::VerifiedDebugSession& session, const std::filesystem::path& test_path = {});
+int run_native_debug_empty();
+int qualify_native_debug_empty(const std::filesystem::path& bundle_directory);
 
 struct NativeCaptureRequest {
     std::uint64_t span;

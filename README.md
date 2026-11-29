@@ -29,9 +29,11 @@ The archive-plus-install figures are a storage floor for keeping both the downlo
 
 Dung lượng “tải gói + cài đặt” là mức sàn nếu giữ lại cả archive và thư mục đã cài; chưa tính chứng cứ, source snapshot, witness bundle và waveform. Q3AFORMAL không có một mức RAM tối thiểu áp dụng cho mọi thiết kế RTL. Gói thực thi nhỏ, nhưng các proof lớn có thể cần nhiều bộ nhớ hơn các ví dụ đi kèm. Qualification trên Secure Ibex từng dùng ngân sách tìm kiếm 4 GiB cho mỗi thuộc tính; đây là giới hạn cấu hình, không có nghĩa mỗi lượt dùng hết 4 GiB. Với proof lớn, hãy giảm số thuộc tính chạy song song và dành đủ RAM trống cho mô hình cùng quá trình tìm kiếm. Tool báo trạng thái giới hạn tài nguyên nếu chạm ngân sách đã cấu hình.
 
-The native Windows viewer is a waveform debugger for a verified witness bundle. It currently opens with a bundle path; the interface layout is shown below. Linux and macOS users can generate an offline HTML waveform page.
+The native Windows GUI can start without a bundle. Select **Open bundle** to choose and verify a witness bundle from inside the window; the existing `gui <bundle-directory>` command still opens a specific bundle directly. Linux and macOS users can generate an offline HTML waveform page.
 
-Viewer native trên Windows dùng để debug waveform từ một witness bundle đã xác minh. Hiện tại cần truyền đường dẫn bundle ngay khi mở GUI; hình bên dưới mô tả bố cục giao diện. Người dùng Linux và macOS có thể tạo trang waveform HTML chạy ngoại tuyến.
+GUI native trên Windows có thể khởi chạy độc lập, không cần bundle. Chọn **Open bundle** trong cửa sổ để chọn và xác minh witness bundle; lệnh `gui <bundle-directory>` cũ vẫn dùng để mở thẳng một bundle. Người dùng Linux và macOS có thể tạo trang waveform HTML chạy ngoại tuyến.
+
+Open the standalone GUI with `q3aformal-sourcecheck.exe gui`; it starts with an empty workspace and lets you load a bundle later. / Chạy GUI độc lập bằng `q3aformal-sourcecheck.exe gui`; cửa sổ mở ở trạng thái trống và cho phép nạp bundle sau.
 
 ![Illustrative layout of the Q3AFORMAL native Windows waveform debugger](q3aformal/docs/images/native-debug-gui.svg)
 
@@ -78,6 +80,8 @@ $q3a = '.\prototype\bin\q3aformal-sourcecheck.exe'
 & $q3a --verify-bundle cover-witness --require-source-model
 & $q3a gui cover-witness
 ~~~
+
+To open the standalone GUI without loading a bundle first, run `& $q3a gui` and select **Open bundle** in the window. / Để mở GUI độc lập trước khi có bundle, chạy `& $q3a gui` rồi chọn **Open bundle** trong cửa sổ.
 
 To save an offline waveform page, run `& $q3a debug cover-witness > cover-witness.html` in PowerShell 7.4 or later and open the HTML file in a browser.
 

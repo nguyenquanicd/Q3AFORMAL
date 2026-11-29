@@ -273,7 +273,7 @@ Các lệnh `trace window`, `trace import-vcd` và `trace view-vcd` hỗ trợ �
 
 **English: Open the four-panel debug GUI.**
 
-Trên Windows, chạy `q3aformal-sourcecheck.exe gui <bundle-directory>` để mở cửa sổ waveform từ bundle có witness. Công cụ xác minh lại witness và tái tạo mô hình từ mã nguồn lưu trong bundle trước khi hiển thị. Dùng các nút điều hướng để đổi vùng xem hoặc trở về mẫu witness. Chọn tín hiệu để mở dòng RTL tương ứng, hoặc chọn một dòng RTL và bấm **Show signal**. **Save** và **Open** lưu và mở trạng thái JSON cho cùng bundle và trace. **Prev change** và **Next change** chuyển tới mẫu đổi giá trị của tín hiệu đang chọn. **Radix** lần lượt hiển thị giá trị ở hệ thập lục phân, nhị phân và thập phân không dấu. Dùng **Mark/clear** và **Next marker** để đánh dấu và duyệt các mẫu. Nhập tên nhóm rồi bấm **Save group** để lưu bộ tín hiệu đang hiển thị. **Use group** áp dụng nhóm đã lưu. Phiên JSON giữ viewport, marker và nhóm của cùng bundle.
+Trên Windows, chạy `q3aformal-sourcecheck.exe gui` để mở cửa sổ debug độc lập, không cần bundle lúc khởi chạy. Cửa sổ bắt đầu ở trạng thái rỗng; bấm **Open bundle** rồi chọn thư mục witness bundle để công cụ xác minh bundle và tái tạo mô hình trước khi hiển thị. Lệnh `gui <bundle-directory>` vẫn được hỗ trợ để mở thẳng một bundle. Dùng các nút điều hướng để đổi vùng xem hoặc trở về mẫu witness. Chọn tín hiệu để mở dòng RTL tương ứng, hoặc chọn một dòng RTL và bấm **Show signal**. **Open** và **Save** lưu/mở trạng thái JSON cho bundle đang mở; dùng **Open bundle** để nạp bundle khác. **Prev change** và **Next change** chuyển tới mẫu đổi giá trị của tín hiệu đang chọn. **Radix** lần lượt hiển thị giá trị ở hệ thập lục phân, nhị phân và thập phân không dấu. Dùng **Mark/clear** và **Next marker** để đánh dấu và duyệt các mẫu. Nhập tên nhóm rồi bấm **Save group** để lưu bộ tín hiệu đang hiển thị. **Use group** áp dụng nhóm đã lưu. Phiên JSON giữ viewport, marker và nhóm của cùng bundle.
 
 ![Sơ đồ bố cục giao diện debug native trên Windows](docs/images/native-debug-gui.svg)
 
@@ -281,23 +281,23 @@ Trên Windows, chạy `q3aformal-sourcecheck.exe gui <bundle-directory>` để m
 
 *English: The figure illustrates the functional panels; it is not an application screenshot. The actual window displays the signals, source and trace from the opened bundle.*
 
-Hiện tại, GUI cần đường dẫn bundle ngay khi khởi chạy; chưa có chế độ mở cửa sổ rỗng rồi nạp bundle sau. Nếu bundle `cover-witness` đã tồn tại trong thư mục cài đặt, đây là lệnh mở ngắn nhất:
+Khởi chạy GUI rỗng bằng lệnh dưới đây; sau đó bấm **Open bundle** trong cửa sổ và chọn thư mục bundle:
 
 ~~~powershell
 Set-Location "$env:LOCALAPPDATA\Q3AFORMAL"
-.\prototype\bin\q3aformal-sourcecheck.exe gui .\cover-witness
+.\prototype\bin\q3aformal-sourcecheck.exe gui
 ~~~
 
-Nếu bạn đã cài bằng `--prefix`, hãy đổi thư mục ở dòng đầu thành prefix đó. Nếu chưa có bundle, chạy ví dụ cover trong phần [Chạy thử và xem waveform](#chạy-thử-và-xem-waveform) trước để tạo bundle.
+Nếu bạn đã cài bằng `--prefix`, hãy đổi thư mục ở dòng đầu thành prefix đó. Nếu muốn mở thẳng một bundle đã biết, dùng `q3aformal-sourcecheck.exe gui <bundle-directory>`.
 
-**English.** The GUI currently requires a bundle path at launch; it cannot yet open as an empty window and load a bundle later. If `cover-witness` already exists in the installation directory, the shortest launch command is:
+**English.** To open an empty GUI and choose a bundle later, run:
 
 ~~~powershell
 Set-Location "$env:LOCALAPPDATA\Q3AFORMAL"
-.\prototype\bin\q3aformal-sourcecheck.exe gui .\cover-witness
+.\prototype\bin\q3aformal-sourcecheck.exe gui
 ~~~
 
-If you installed with `--prefix`, change the first line to that directory. If no bundle exists yet, follow the [repository README quick start](../README.md) to create one. The current **Open** and **Save** buttons load and save debug-session JSON for the already opened bundle; they do not load a different bundle.
+The window starts empty. Click **Open bundle** and choose a witness-bundle directory; Q3AFORMAL verifies it before displaying the waveform and RTL source. If you installed with `--prefix`, change the first line to that directory. To open a known bundle directly, use `q3aformal-sourcecheck.exe gui <bundle-directory>`. **Open** and **Save** continue to load and save debug-session JSON for the current bundle.
 
 Với witness của k-induction, dùng `gui <bundle-directory> --obligation base` hoặc `gui <bundle-directory> --obligation step` để chọn phần bằng chứng cần xem. Có thể truyền `--group LABEL SIGNAL` nhiều lần để tạo nhóm tín hiệu khi mở cửa sổ. Dùng `--reset SIGNAL high|low` để tô các khoảng reset đang có hiệu lực, kể cả khi tín hiệu reset không nằm trong nhóm đang hiển thị.
 

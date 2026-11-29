@@ -51,19 +51,20 @@
 
   <!-- Right: native controls -->
   <g class="ui" font-size="12" text-anchor="middle">
-    <rect x="338" y="90" width="82" height="30" rx="4" class="button"/><text x="379" y="109">Previous</text>
-    <rect x="424" y="90" width="82" height="30" rx="4" class="button"/><text x="465" y="109">Next</text>
-    <rect x="510" y="90" width="82" height="30" rx="4" class="button"/><text x="551" y="109">Witness</text>
-    <rect x="596" y="90" width="82" height="30" rx="4" class="button"/><text x="637" y="109">Zoom in</text>
-    <rect x="338" y="124" width="82" height="30" rx="4" class="button"/><text x="379" y="143">Zoom out</text>
-    <rect x="424" y="124" width="82" height="30" rx="4" class="button"/><text x="465" y="143">Open</text>
-    <rect x="510" y="124" width="82" height="30" rx="4" class="button"/><text x="551" y="143">Save</text>
-    <rect x="596" y="124" width="82" height="30" rx="4" class="button"/><text x="637" y="143">Show signal</text>
-    <rect x="338" y="158" width="82" height="30" rx="4" class="button"/><text x="379" y="177">Prev change</text>
-    <rect x="424" y="158" width="82" height="30" rx="4" class="button"/><text x="465" y="177">Next change</text>
-    <rect x="510" y="158" width="82" height="30" rx="4" class="button"/><text x="551" y="177">Radix</text>
-    <rect x="596" y="158" width="82" height="30" rx="4" class="button"/><text x="637" y="177">Mark/clear</text>
-    <rect x="338" y="192" width="82" height="30" rx="4" class="button"/><text x="379" y="211">Next marker</text>
+    <rect x="338" y="90" width="82" height="30" rx="4" class="button"/><text x="379" y="109">Open bundle</text>
+    <rect x="424" y="90" width="82" height="30" rx="4" class="button"/><text x="465" y="109">Previous</text>
+    <rect x="510" y="90" width="82" height="30" rx="4" class="button"/><text x="551" y="109">Next</text>
+    <rect x="596" y="90" width="82" height="30" rx="4" class="button"/><text x="637" y="109">Witness</text>
+    <rect x="338" y="124" width="82" height="30" rx="4" class="button"/><text x="379" y="143">Zoom in</text>
+    <rect x="424" y="124" width="82" height="30" rx="4" class="button"/><text x="465" y="143">Zoom out</text>
+    <rect x="510" y="124" width="82" height="30" rx="4" class="button"/><text x="551" y="143">Open</text>
+    <rect x="596" y="124" width="82" height="30" rx="4" class="button"/><text x="637" y="143">Save</text>
+    <rect x="338" y="158" width="82" height="30" rx="4" class="button"/><text x="379" y="177">Show signal</text>
+    <rect x="424" y="158" width="82" height="30" rx="4" class="button"/><text x="465" y="177">Prev change</text>
+    <rect x="510" y="158" width="82" height="30" rx="4" class="button"/><text x="551" y="177">Next change</text>
+    <rect x="596" y="158" width="82" height="30" rx="4" class="button"/><text x="637" y="177">Radix</text>
+    <rect x="338" y="192" width="82" height="30" rx="4" class="button"/><text x="379" y="211">Mark/clear</text>
+    <rect x="424" y="192" width="82" height="30" rx="4" class="button"/><text x="465" y="211">Next marker</text>
   </g>
 
   <!-- Waveform viewport -->
