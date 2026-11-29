@@ -1,0 +1,11 @@
+{
+  "rtl_modified": false,
+  "result_status": "UNSUPPORTED",
+  "command_exit": 2,
+  "stderr": "Q3A_PROVE_STAGE ELABORATION\r\nQ3A_PARSE_ERROR design/rtl/m_vlsit_axi2tlul_arb.sv:139:28: $bits requires a supported packed data type\r\n",
+  "proof_completed": false,
+  "engine_started": false,
+  "run_id": "run-rtl-formal-attempt-20261129-101709-9404958c",
+  "tool_build_id": "af9a6c49a0b4f1e7d9347e47a275531350dcdbf379a2f54908b95f881f815ad2",
+  "stdout": "{\"schema_version\":1,\"exit_code\":2,\"status\":\"UNSUPPORTED\",\"timeout_ms\":120000,\"elapsed_ms\":16,\"diagnostics\":[{\"code\":\"Q3A_PARSE_ERROR\",\"severity\":\"error\",\"message\":\"design/rtl/m_vlsit_axi2tlul_arb.sv:139:28: $bits requires a supported packed data type\",\"location\":{\"file\":\"design/rtl/m_vlsit_axi2tlul_arb.sv\",\"line\":139,\"column\":28}}],\"properties\":[{\"name\":\"as_axi_r_stable\",\"status\":\"UNSUPPORTED\"}]}"
+}

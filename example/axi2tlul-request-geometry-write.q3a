@@ -1,0 +1,8 @@
+Q3AFORMAL_PROJECT 2
+top axi2tlul_request_geometry_formal
+define Q3A_GEOM_WRITE
+source systemverilog "design/rtl/m_vlsit_axi2tlul_wr_req.sv"
+source systemverilog "verification/axi2tlul_request_geometry_formal.sv"
+option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT
+option event_cnf compact-v6
+initial_reset rst_n active_low

@@ -1,0 +1,28 @@
+Q3AFORMAL_PROJECT 2
+top m_vlsit_axi2tlul_top
+source systemverilog "design/rtl/m_vlsit_axi2tlul_arb.sv"
+source systemverilog "design/rtl/m_vlsit_axi2tlul_evt.sv"
+source systemverilog "design/rtl/m_vlsit_axi2tlul_rd_req.sv"
+source systemverilog "design/rtl/m_vlsit_axi2tlul_rd_rob.sv"
+source systemverilog "design/rtl/m_vlsit_axi2tlul_rsp_dec.sv"
+source systemverilog "design/rtl/m_vlsit_axi2tlul_skid.sv"
+source systemverilog "design/rtl/m_vlsit_axi2tlul_store.sv"
+source systemverilog "design/rtl/m_vlsit_axi2tlul_wr_req.sv"
+source systemverilog "design/rtl/m_vlsit_axi2tlul_wr_rob.sv"
+source systemverilog "design/rtl/m_vlsit_axi2tlul_top.sv"
+property_source systemverilog "verification/axi2tlul_sva.sv"
+parameter PARA_DATA_W 32
+parameter PARA_ADDR_W 32
+parameter PARA_AXI_ID_W 1
+parameter PARA_TL_SRC_W 3
+parameter PARA_TL_AUSER_W 18
+parameter PARA_NUM_RD 4
+parameter PARA_NUM_WR 4
+parameter PARA_NUM_ID_RD 2
+parameter PARA_NUM_ID_WR 2
+parameter PARA_ARB_MODE 0
+parameter PARA_ARB_LIMIT 0
+parameter PARA_STORE_MACRO 0
+option profile Q3A-P0-R0.10
+option engine pdr
+

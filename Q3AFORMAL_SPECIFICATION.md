@@ -1,11 +1,11 @@
 # Q3AFormal — Technical Specification
 
-**Status:** Draft for technical review; Phase 0 RTL/SVA subset selected by owner
-**Version:** 0.10
-**Date:** 2026-11-15
+**Status:** Draft for technical review; includes optional two-state RTL profile Q3A-P0-R0.10
+**Version:** 0.11
+**Date:** 2026-11-29
 **Purpose:** Define the product scope, architecture, proof semantics, model semantics, language profiles, public interfaces, implementation phases, and acceptance criteria for an independent formal-verification tool for application-specific integrated circuit (ASIC) designs written at the register-transfer level (RTL).
 
-> Revision 0.10 retains the owner-approved dispositions of Q3A-SPEC-001 through Q3A-SPEC-011 and records a follow-up Phase 0 decision: connected module ports must have exact bit-width matches. The owner selected the balanced RTL/SVA subset, positive repetition bounds, exact-width ports, C++17, and Windows x64 on 2026-11-15. Revision 0.9 is preserved as a snapshot; final MVP language, proof format, and numeric benchmark thresholds remain subject to later review.
+> Revision 0.11 retains the owner-approved dispositions of Q3A-SPEC-001 through Q3A-SPEC-011 and preserves `Q3A-P0-R0.9.1` unchanged. It adds the optional two-state RTL profile `Q3A-P0-R0.10` in §15.1.1.1 for selected RTL operators with proof and replay support. Exact-width connected ports, single positive-edge clocking, and synchronous reset remain unchanged in both profiles. Revision 0.10 remains available in Git history and in its preserved snapshot; C++17, DRAT, and Windows x64 were selected on 2026-11-15.
 >
 > "Q3AFormal" is the product name. The owner has not supplied an expansion for "Q3A."
 
@@ -132,6 +132,20 @@ where **S** is the state, **I** is the environment input, **T(S, I, S′)** is t
 | **ELABORATION_ERROR** | The project could not be elaborated under the supplied configuration. |
 | **ENGINE_ERROR** | An internal execution or consistency failure prevented a valid result. |
 
+The current command-line implementation also exposes operation-level statuses. These values refine the 12 property-result categories above and must not be substituted for a conclusive proof status:
+
+| Operation-level status | Meaning |
+|---|---|
+| **SETUP_ERROR** | The command, manifest, or source input is malformed or cannot be loaded. |
+| **BOUNDED_FAIL** | BMC found and independently replayed a property-violating execution whose failure sample is within the stated bound. The finite counterexample demonstrates a violation; the status does not claim that all executions were explored. |
+| **BOUNDED_COVER_MISS** | BMC found no cover witness within the stated finite bound. This does not prove **UNREACHABLE**. |
+| **INCONSISTENT_MODEL_OR_ASSUMPTIONS** | The transition relation and assumptions have no satisfying execution in the checked scope. This is not a functional design pass. |
+| **NOT_<k>_INDUCTIVE** | The k-induction step was satisfiable; by itself this is inconclusive and does not establish a reachable counterexample. |
+| **ACTIVATION_REACHED** | A property activation witness was found within the checked scope. This reports activation analysis, not the property's safety result. |
+| **ACTIVATION_UNREACHABLE** | The activation query was proved unreachable under the recorded model and scope. This reports activation analysis, not the property's safety result. |
+
+The exact status set is command- and engine-specific. Consumers must use the JSON `status`, `exit_code`, property result, and evidence fields together rather than infer the result from an exit code alone.
+
 `CANCELLED` is distinct from `UNKNOWN`, `TIMEOUT`, and `ENGINE_ERROR`: it records an intentional interruption, and the run bundle must record the cancellation cause and the work completed up to that point.
 
 Additional rules:
@@ -232,15 +246,17 @@ The MVP T-IR is a typed expression directed acyclic graph shared by the bit-blas
 
 ### 7.2 Reset and initial-state semantics (proposed MVP default)
 
+**Implementation and profile boundary:** the released `Q3A-P0-R0.9.1` and `Q3A-P0-R0.10` product profiles model reset logic in each transition, leave RTL state unconstrained at frame zero, and add no startup-reset assumption. They do not implement the general `reset` field proposed in §13.1. The current source tree separately implements the development-only version-2 directive `initial_reset SIGNAL active_high|active_low` for the event-mask synthesis profile. That directive is restricted to a one-bit RTL asynchronous-reset input and assumes it is asserted at frame zero; it is not the general reset declaration specified below. The development directive and its limits are documented in the User Guide and Source Manager README. Do not treat it as support in the released product profiles.
+
 The owner-approved default models reset in the transition relation, not as an initial-state substitute.
 
 - **Cycle model.** State S[t] is the state immediately before active clock edge t. Inputs, including reset, are sampled at that edge. The transition relation computes S[t+1].
 - **Synchronous reset.** Reset is evaluated at every active clock edge and is included in T(S[t], I[t], S[t+1]). If reset is asserted at edge t, each register with a synchronous reset assignment takes that value in S[t+1]. Reset may remain asserted or be reasserted later.
-- **Reset configuration.** The manifest declares reset signal, polarity, and clock edge. The Phase 0 profile uses one positive-edge clock and one synchronous reset. Asynchronous reset is outside the approved Phase 0 subset.
+- **Target reset configuration.** The proposed product manifest declares reset signal, polarity, and policy. The Phase 0 product profiles use one positive-edge clock and model supported synchronous reset in the transition relation. Asynchronous reset is outside these profiles. The development-only `initial_reset` directive is a separate, narrower mechanism and does not implement this general field.
 - **Initial states.** Unless a supported RTL initialization construct or explicit initial assumption constrains them, state bits are unconstrained in S[0]. Synchronous reset does not constrain S[0] before its first active edge.
 - **Unreset state.** Registers without reset assignments remain unconstrained initially and evolve according to their transition logic.
 - **Clock and assertion sampling.** Concurrent properties sample preponed values at the active edge, corresponding to S[t] and I[t]; sequential RTL updates produce S[t+1].
-- **Reset assumptions.** Any startup protocol is an explicit environment assumption in the manifest and proof obligation. No startup reset is silently assumed.
+- **Reset assumptions.** Any startup protocol is an explicit environment assumption in the manifest and proof obligation. No startup reset is silently assumed by the product profiles. The development-only `initial_reset` directive is an explicit frame-zero assumption, as described above.
 - **Acceptance evidence.** Separate cases cover reset held for multiple edges, release, later reassertion, missing reset, and unconstrained initial state. Cases verify both state transition and property sampling.
 
 ### 7.3 Memory policy
@@ -322,7 +338,7 @@ Every conclusive result must be tied to a specific evidence obligation. The tabl
 |---|---|---|---|
 | Witness replay | FAIL, COVERED | Each frame satisfies `T` and the assumptions; the failure frame violates the property | T-IR semantics, candidate-witness generation, lowering |
 | SAT model | Any SAT-based result | The returned assignment re-evaluates to true under the CNF query | Bit-blaster correctness (T-IR → CNF), CNF query formulation |
-| CNF unsatisfiability | BOUNDED_PASS | A DRAT-style proof is checked by the Q3A proof checker | Bit-blaster correctness, proof format, the checker itself |
+| Bounded CNF unsatisfiability | BOUNDED_PASS | **Current implementation:** the bundle reader can regenerate the bounded query from saved T-IR, compare its CNF digest, check feasibility, and rerun the UNSAT query when the recorded SAT component fingerprint matches. This is query re-execution, not independent DRAT proof checking. **Target evidence:** independently checked DRAT for the exact CNF. | Current: T-IR, CNF generation, SAT bit-blaster, SAT solver and query formulation. An independently checked DRAT artifact would reduce trust in the search solver, but not in lowering or bit-blasting. |
 | k-induction base and step | PROVEN | Both obligations re-established independently of the search | T-IR, assumption semantics, induction formulation |
 | PDR invariant | PROVEN | Initiation `S₀ ⊆ F₀`, consecution `Fᵢ ∧ A ∧ T → Fᵢ₊₁′`, and implication `Fₖ → ¬bad` are re-checked | T-IR, assumption semantics, the invariant checker |
 
@@ -429,7 +445,7 @@ The manifest is a versioned text document (proposed: TOML or YAML). Fields inclu
 - `parameters` — top-level parameter overrides.
 - `properties` — property/bind files.
 - `options` — engine, algorithm, depth, seed, resource limits, and profile selection.
-- `reset` — reset signal name, polarity, and policy reference (§7.2).
+- `reset` — **proposed general product field**, containing reset signal name, polarity, and policy reference (§7.2). This field is not implemented by the released R0.9.1/R0.10 profiles. The development-only `initial_reset SIGNAL active_high|active_low` directive described in §7.2 is a distinct, asynchronous-reset-only frame-zero assumption; it is not an alias for this field.
 
 Unknown or unsupported manifest fields produce a diagnostic, not silent acceptance. Parameter precedence is: command-line override > manifest `parameters` > source default.
 
@@ -450,25 +466,28 @@ Exit codes are stable and documented: `0` conclusive success (proof or validated
 
 ### 13.3 Result bundle layout
 
-A result bundle is a versioned, integrity-checked directory:
+A current `Q3A-RUN-BUNDLE-1` result bundle is a versioned, integrity-checked directory. The layout below describes the current writer; individual evidence files are present only when applicable to that run:
 
     <run-id>/
-      manifest.json           # config, source/build/component hashes, policies, seeds
-      summary.json            # per-property result and vacuity metadata
+      manifest.json           # config, source/build/component hashes, policies, artifact index
+      manifest.sha256         # integrity digest of manifest.json
+      summary.json            # run/property result summary and vacuity metadata
+      reports/
+        run-configuration.json # resolved run configuration when emitted
+      source-snapshot/
+        project.q3a           # exact project manifest
+        rtl/                  # exact source bytes under manifest-relative paths
       model/
         model.json            # canonical T-IR, schema, provenance, model hash
+      queries/
+        <query-id>.cnf         # exact bounded or proof-obligation query bytes
       properties/
         <property-id>/
-          property.json       # binding, assumptions, exact query identity
-          witness.bin         # candidate witness when applicable
-          proof.bin           # proof artifact when applicable
-          checker-report.json # checker identity and verdict
-          log.txt
-      trace/                  # native trace, VCD export, and trace manifest
-      report/                 # human-readable report
-      source-snapshot/        # optional source snapshot; each file hash-verified
+          property.json       # status, binding, assumptions, query identity
+          <evidence files>    # applicable witness/trace, DRAT, or PDR artifacts
+      trace/                  # optional capture manifest and exported VCD/HTML
 
-The exact model used to produce evidence is always included. A bundle supports inspection of historical results and witness replay without source/model substitution. Rechecking a proof requires a compatible Q3A checker. If unavailable or incompatible, label the result historic and not revalidated by the current executable; never present a stale verdict as current revalidation. Source snapshots may be omitted only when model and source/provenance hashes are present.
+The exact model used to produce evidence is always included. The current writer also stores the project manifest and RTL source snapshot under `source-snapshot/`. A bundle supports inspection of historical results and witness replay without source/model substitution. Rechecking a proof requires a compatible Q3A checker. If unavailable or incompatible, label the result historic and not revalidated by the current executable; never present a stale verdict as current revalidation.
 
 ### 13.4 Versioning and migration
 
@@ -536,25 +555,31 @@ The owner-approved Phase 0 profile is a balanced, single-clock, two-valued subse
 
 #### 15.1.1 Types, literals, and expressions
 
-- **Types and values.** Packed integral values only. The model is two-valued (0 and 1). Four-state X/Z data semantics are unsupported.
+- **Types and values.** Packed integral values in the qualified two-state type subset, including tested `typedef` aliases, enumerations, packed structures, and package-scoped packed types/constants. Unpacked arrays, unions, interfaces/modports, classes, and X/Z data semantics are not part of this product type subset.
 - **Unsized decimal literals.** Apply the IEEE 1800 minimum-width, signedness, and expression-context rules; keep these distinct from fill literals.
 - **Sized based literals.** Apply declared width and optional signed marker under IEEE 1800 rules. X/Z literal digits are unsupported.
 - **Unbased unsized fill literals.** '0 and '1 fill the receiving context with zeroes or ones. 'x and 'z are rejected.
 - **Unsized based literals.** Excluded from Phase 0 until exact width/signedness behavior and reviewed conformance vectors are added.
-- **Expression operations.** The initial matrix supports unary +, -, !, and ~; binary + and -; bitwise &, |, ^, and ~^; logical && and ||; equality == and !=; relational <, <=, >, and >=; conditional ?:; packed concatenation; constant bit/part selects; and constant-distance << and >>. Case equality/inequality, multiplication/division/modulo, exponentiation, arithmetic right shift, real numbers, dynamic selects, streaming operators, and unlisted operators are unsupported.
+- **Expression operations in `Q3A-P0-R0.9.1`.** The initial matrix supports unary +, -, !, and ~; binary + and -; bitwise &, |, ^, and ~^; logical && and ||; equality == and !=; relational <, <=, >, and >=; conditional ?:; packed concatenation; constant bit/part selects; and constant-distance << and >>. Case equality/inequality, multiplication/division/modulo, exponentiation, arithmetic right shift, real numbers, dynamic selects, streaming operators, and unlisted operators are unsupported in this profile.
 - **Sizing and signedness.** Each supported expression form follows IEEE 1800 sizing and signedness rules. The conformance matrix gives operand/result widths, signedness, extension, truncation, and boundary behavior; assignment-context width is not applied indiscriminately.
+
+#### 15.1.1.1 Optional two-state RTL extension `Q3A-P0-R0.10`
+
+The version 2 project manifest may select `option profile Q3A-P0-R0.10`. It retains the single positive-edge clock, synchronous-reset transition model, two-valued data domain, exact-width module connections, and the `Q3A-P0-R0.9.1` RTL/SVA subset. It additionally supports packed multiplication; all seven unary reductions; `===` and `!==` with two-state semantics; arithmetic right shift `>>>`; and integral size casts such as `4'(value)` and `$bits(signal)'(value)`. These forms must lower into T-IR and use matching SAT and source-replay semantics. Since X/Z data are excluded, case equality has the same truth value as logical equality in this profile.
+
+This extension does not add asynchronous reset, multiple clocks, generic event scheduling, division/remainder of runtime operands, exponentiation, real values, or X/Z behavior. Types, procedures, memories, and any other constructs not explicitly admitted by the profile remain subject to the corresponding conformance rows. The original `Q3A-P0-R0.9.1` profile remains available with its original operator boundary.
 
 #### 15.1.2 Structure and processes
 
-Supported forms are module hierarchy and instances; parameter/localparam elaboration; packed integral values; continuous assignment; combinational always_comb; edge-triggered always_ff on the configured positive edge; if/else; case and casez; and static generate if/for with constant elaboration conditions.
+Supported forms include module hierarchy and instances; parameter/localparam elaboration; the qualified packed type subset; continuous assignment; combinational always_comb and recognized `always @*`/`always @(*)` forms with complete assignments; edge-triggered always_ff and recognized `always @(posedge clk)` forms on the configured positive edge; if/else; case/casez; static generate if/for; finite procedural for loops; supported automatic functions/tasks; and package-scoped packed types/constants.
 
 Phase 0 module connections require an exact bit-width match between each connected actual and formal port. A mismatch is rejected before transition-model lowering. The frontend must not insert implicit extension or truncation. This is a conservative profile restriction; later profile revisions may add IEEE 1800 port-resizing behavior with dedicated conformance evidence.
 
-Combinational processes use blocking assignments and must assign every output on every path; inferred latches are rejected. Sequential processes use nonblocking assignments. Synchronous reset is modeled in every transition frame per §7.2. No asynchronous reset is supported.
+Combinational processes use blocking assignments and must assign every output on every path; inferred latches are rejected. Sequential processes use nonblocking assignments. Synchronous reset is modeled in every transition frame per §7.2. No asynchronous reset is supported in the two-state product proof profile. Recognized generic `always` forms are limited to the event controls qualified above; arbitrary event lists are not accepted.
 
-case compares two-valued expressions using exact case-item matching and a default arm when required for complete combinational assignment. casez treats Z and ? bits in static case-item patterns as wildcards, with the first matching item in source order selected. The selector is two-valued; X-valued data and X pattern values are unsupported. unique/priority qualifiers are unsupported unless a separate matrix row defines their checks.
+`case` compares two-valued expressions using exact case-item matching and a default arm when required for complete combinational assignment. `casez` treats Z and ? bits in static case-item patterns as wildcards, with the first matching item in source order selected. The selector is two-valued; X-valued data and X pattern values are unsupported. `unique`, `unique0`, and `priority` qualifiers are accepted syntactically in tested case forms, but the current product model does not create a separate exclusivity/coverage property from those qualifiers.
 
-Generic always, interfaces/modports, unions, unpacked/dynamic arrays, memories, classes, DPI, force/release, delays, functions/tasks, and unlisted constructs are unsupported in Phase 0. Black boxes require an explicit model; an unmodeled black box is rejected.
+Interfaces/modports, unions, unpacked/dynamic arrays and general memories, classes, DPI, force/release, delays, non-automatic subprograms, and unlisted constructs remain unsupported in the ordinary two-state product profile. Development profiles contain separate support for selected unpacked-memory and event-mask semantics; they do not widen the ordinary `prove` profile by implication. Black boxes require an explicit model; an unmodeled black box is rejected.
 
 #### 15.1.3 Generate and diagnostics
 

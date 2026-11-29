@@ -1,0 +1,2 @@
+Q3A_PROVE_STAGE ELABORATION
+Q3A_PARSE_ERROR design/rtl/m_vlsit_axi2tlul_arb.sv:139:28: $bits requires a supported packed data type

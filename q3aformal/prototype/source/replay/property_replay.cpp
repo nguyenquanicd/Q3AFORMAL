@@ -239,8 +239,8 @@ PackedValue evaluate(
                                         right_expression.width);
     const auto extended_left = left.resized(operand_width, signed_operands);
     const auto extended_right = right.resized(operand_width, signed_operands);
-    if (op == "==") return extended_left == extended_right ? 1 : 0;
-    if (op == "!=") return extended_left != extended_right ? 1 : 0;
+    if (op == "==" || op == "===") return extended_left == extended_right ? 1 : 0;
+    if (op == "!=" || op == "!==") return extended_left != extended_right ? 1 : 0;
     if (op == "<" || op == "<=" || op == ">" || op == ">=") {
         const auto comparison = extended_left.compare(extended_right, signed_operands);
         const bool less = comparison < 0;
@@ -572,6 +572,16 @@ Result validate_decoded_trace(
         }
     }
     if (require_initial_history_validity) {
+        for (const auto& initial : module.initial_values) {
+            const auto signal = trace.front().find(initial.signal);
+            if (signal == trace.front().end()) {
+                return {false, "initial-value signal is missing at frame zero: '" + initial.signal + "'"};
+            }
+            if (signal->second != initial.value) {
+                return {false, "initial-value constraint is violated at frame zero for '" +
+                    initial.signal + "'"};
+            }
+        }
         for (const auto& guard : module.history_guards) {
             for (const auto& state : guard.state_chain) {
                 if (trace.front().at(state) != 0) {

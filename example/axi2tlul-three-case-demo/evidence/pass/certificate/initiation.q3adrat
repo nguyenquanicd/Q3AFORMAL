@@ -1,0 +1,9 @@
+Q3A_DRAT_ARTIFACT 2
+query_kind pdr-initiation
+checker_id q3a-drat-checker-0.2
+model_sha256 746a81308a7a8cad319537398f233d62d71c715f98e2da8f80643e8d9f788dbf
+query_sha256 9130d1594e8227987340d0651a5448f0906534caa73604396f3850804965d002
+proof_records 1
+proof_begin
+0
+proof_end

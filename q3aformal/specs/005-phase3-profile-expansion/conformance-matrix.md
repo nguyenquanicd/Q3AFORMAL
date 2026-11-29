@@ -52,6 +52,8 @@ python specs/005-phase3-profile-expansion/audit_four_state_conformance.py `
 
 ## Reusable named properties in the development source build
 
+Cross-profile clarification: the richer cases in the table below (including empty calls, aliases, inherited clocks, and multiple instances) remain documented as development-profile evidence. The released `Q3A-P0-R0.9.1` profile also accepts a module-local property with no formal arguments when it has an explicit clock and is referenced by a bare name in `assert property (p_name)`. A source-backed BMC witness for this baseline subset is checked in [the review regression](../../prototype/tests/test_q3a_review_regressions.ps1). This narrower baseline behavior does not imply support for empty-call syntax, formal arguments, or all Phase 3 named-property cases.
+
 | Construct | Expected lowered behavior | Positive and boundary evidence | Negative evidence or documented limit |
 | --- | --- | --- | --- |
 | Module-local `property` with no formal arguments | Resolve whole-property references in their declaring module. Bind the single explicit sampling clock, preserve check kind and source location, and resolve the predicates in each elaborated instance. | Bare and empty calls, a forward alias, a named-sequence antecedent, inherited clock, two child instances and reuse across assertion, assumption and cover. Three certificates were independently checked and two witnesses reopened. [Source-build evidence](../../evidence/p3-named-property/final-named_property/qualification.json) | Nine rejected cases cover recursion, missing and conflicting clocks, an unresolved name, formal and actual arguments, a mismatched end label, a duplicate declaration and a signal name collision. |

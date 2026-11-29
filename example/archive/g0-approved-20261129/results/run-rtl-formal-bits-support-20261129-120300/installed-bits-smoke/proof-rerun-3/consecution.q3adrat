@@ -1,0 +1,9 @@
+Q3A_DRAT_ARTIFACT 2
+query_kind pdr-consecution
+checker_id q3a-drat-checker-0.2
+model_sha256 2ade72d72bfa870d1afd28ab2dc9687bad2603f100f999d63d39360f0eeec7d8
+query_sha256 579ca7839ab3126f251050ba065f9eccd33c13d3378198bf6e6a367d8f68d29f
+proof_records 1
+proof_begin
+0
+proof_end

@@ -1,0 +1,4 @@
+Q3AFORMAL_PROJECT 2
+top bits_function
+source systemverilog "bits_function.sv"
+option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT

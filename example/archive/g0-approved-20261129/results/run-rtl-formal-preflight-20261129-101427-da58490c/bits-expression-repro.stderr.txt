@@ -1,0 +1,1 @@
+Q3A_PROPERTIES_ERROR bits-expression-repro.sv:2:22: $bits requires a supported packed data type

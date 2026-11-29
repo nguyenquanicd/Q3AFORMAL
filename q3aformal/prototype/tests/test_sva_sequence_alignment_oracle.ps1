@@ -8,8 +8,8 @@ if ($LASTEXITCODE -ne 0) {
     throw "SVA alignment manifest should lower:`n$($text -join "`n")"
 }
 $tir = ($text -join "`n") | ConvertFrom-Json
-if ($tir.schema_version -ne 'Q3A-TIR-0.4') {
-    throw "Expected Q3A-TIR-0.4 schema with split history guards; got '$($tir.schema_version)'"
+if ($tir.schema_version -ne 'Q3A-TIR-0.5') {
+    throw "Expected Q3A-TIR-0.5 schema; got '$($tir.schema_version)'"
 }
 
 function Find-Property([string] $name) {

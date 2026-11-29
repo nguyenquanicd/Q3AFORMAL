@@ -1,0 +1,9 @@
+{
+  "actual_RAM_write_sample": 12,
+  "reset_low_without_clock": [
+    13
+  ],
+  "release_sample": 14,
+  "word_written": "0xffffffff",
+  "word_after_reset": "0xffffffff"
+}

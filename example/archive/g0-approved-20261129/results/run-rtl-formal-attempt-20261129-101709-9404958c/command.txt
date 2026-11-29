@@ -1,0 +1,1 @@
+C:\HQuan\Tools\Q3AFORMAL-R17\prototype\bin\q3aformal-sourcecheck.exe prove axi2tlul.q3a --timeout-ms 120000 --engine pdr --property as_axi_r_stable --evidence-dir <run>/pdr-certificate --bundle-dir <run>/pdr-bundle --max-depth 128

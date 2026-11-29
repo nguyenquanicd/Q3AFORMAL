@@ -87,6 +87,11 @@ std::string canonical_input_text(const ProjectInput& project) {
     };
     append_field('P', project.profile_id);
     append_field('T', project.top_module);
+    for (const auto& [signal, active_high] : project.initial_resets) {
+        canonical << "R\n";
+        append_field('N', signal);
+        append_field('V', active_high ? "active_high" : "active_low");
+    }
     for (const auto& parameter : project.parameters) {
         canonical << "A\n";
         append_field('N', parameter.first);
@@ -319,6 +324,23 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
             continue;
         }
 
+        if (directive == "initial_reset") {
+            std::string signal;
+            std::string active_level;
+            if (project.manifest_version != 2 || !(row >> signal >> active_level) ||
+                !is_identifier(signal) ||
+                (active_level != "active_high" && active_level != "active_low")) {
+                manifest_error(canonical_manifest, line_number,
+                    "initial_reset syntax is: initial_reset SIGNAL active_high|active_low (project version 2)");
+            }
+            ensure_no_extra(row, canonical_manifest, line_number);
+            const bool active_high = active_level == "active_high";
+            if (!project.initial_resets.emplace(signal, active_high).second) {
+                manifest_error(canonical_manifest, line_number, "duplicate initial_reset signal: " + signal);
+            }
+            continue;
+        }
+
         if (directive == "parameter") {
             std::string name;
             std::string value;
@@ -512,6 +534,10 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
     if (!project.event_cnf_encoding.empty() && project.profile_id != frontend::kEventMaskSynthesisProfile) {
         throw std::runtime_error(canonical_manifest.filename().u8string() +
             ": option event_cnf " + project.event_cnf_encoding + " requires the event-mask synthesis profile");
+    }
+    if (!project.initial_resets.empty() && project.profile_id != frontend::kEventMaskSynthesisProfile) {
+        throw std::runtime_error(canonical_manifest.filename().u8string() +
+            ": initial_reset declarations require the event-mask synthesis development profile");
     }
 
     preprocess_project_includes(project, [&](const std::string& path)

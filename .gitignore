@@ -4,6 +4,7 @@
 /q3aformal/prototype/bin/
 /q3aformal/dist/
 /q3aformal/q3aformal-results/
+/q3aformal-results/
 /q3aformal/evidence/*
 !/q3aformal/evidence/r16/
 /q3aformal/evidence/r16/*
@@ -14,3 +15,10 @@
 !/q3aformal/evidence/r16/phase2-acceptance/verdict.json
 **/__pycache__/
 *.py[cod]
+
+# Fresh artifacts produced when rerunning the curated three-case example
+/example/axi2tlul-three-case-demo/runs/
+
+# Per-run logs, generated models, solver artifacts, traces and build snapshots.
+# Curated, reproducible example evidence lives in example/axi2tlul-three-case-demo/.
+/example/results/runs/

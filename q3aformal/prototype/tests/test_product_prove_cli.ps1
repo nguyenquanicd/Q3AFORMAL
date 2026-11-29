@@ -244,6 +244,10 @@ try {
     Check-Prove 'replayed witness before deadline' 0 'BOUNDED_FAIL' 'p_wraps_to_zero' @(
         $badCounter, '--timeout-ms', '30000', '--engine', 'bmc', '--property',
         'p_wraps_to_zero', '--frames', '1') -ExpectedTimeout 30000
+    $lateDeadlineBundle = Join-Path $scratch.FullName 'late-deadline-bundle'
+    Check-Prove 'deadline after engine options' 0 'BOUNDED_FAIL' 'p_wraps_to_zero' @(
+        $badCounter, '--engine', 'bmc', '--property', 'p_wraps_to_zero', '--frames', '1',
+        '--bundle-dir', $lateDeadlineBundle, '--timeout-ms', '30000') -ExpectedTimeout 30000
 
     $timedWave = Join-Path $scratch.FullName 'timed.vcd'
     $timedBundle = Join-Path $scratch.FullName 'timed-bundle'

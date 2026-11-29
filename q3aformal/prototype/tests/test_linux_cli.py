@@ -112,27 +112,49 @@ def async_reset_event_edges(cwd):
     root = cwd / "async-reset-events"
     root.mkdir()
     project = project_from(root, "reset_edges", """
-module reset_edges(input logic clk, rst_n, rst_high, d, output logic low_state, high_state);
+module reset_edges(input logic clk, rst_n, rst_high, d,
+                   output logic low_state, high_state, comma_ff_state, comma_always_state, or_always_state);
     always_ff @(posedge clk or negedge rst_n) begin : reset_low
         if (!rst_n) low_state <= 1'b0;
         else low_state <= d;
     end : reset_low
+    always_ff @(posedge clk, negedge rst_n) begin : comma_reset_ff
+        if (!rst_n) comma_ff_state <= 1'b0;
+        else comma_ff_state <= d;
+    end : comma_reset_ff
+    always @(posedge clk, negedge rst_n) begin : comma_reset_always
+        if (!rst_n) comma_always_state <= 1'b0;
+        else comma_always_state <= d;
+    end : comma_reset_always
+    always @(posedge clk or negedge rst_n) begin : or_reset_always
+        if (!rst_n) or_always_state <= 1'b0;
+        else or_always_state <= d;
+    end : or_reset_always
     always @(posedge clk, posedge rst_high) begin
         if (rst_high) high_state <= 1'b1;
         else high_state <= !d;
     end
     p_keeps_reset: assert property (@(posedge clk)
-        (!rst_n && rst_high) |=> (!low_state && high_state));
+        (!rst_n && rst_high) |=> (!low_state && !comma_ff_state && !comma_always_state &&
+                                 !or_always_state && high_state));
     c_between: cover property (@(posedge clk)
-        (rst_n && !rst_high && d && low_state && !high_state)
-        ##1 (rst_n && !rst_high && !low_state && high_state));
+        (rst_n && !rst_high && d && low_state && comma_ff_state && comma_always_state &&
+         or_always_state && !high_state)
+        ##1 (rst_n && !rst_high && !low_state && !comma_ff_state && !comma_always_state &&
+             !or_always_state && high_state));
 endmodule
 """)
     proof = root / "proof"
     assert claim("dev-prove-events", project, "--property", "p_keeps_reset",
                  "--output-dir", proof, cwd=root)["status"] == "PROVEN"
-    assert claim("dev-verify-event-proof", project, "--property", "p_keeps_reset",
-                 "--evidence-dir", proof, cwd=root)["status"] == "PROOF_REVALIDATED"
+    verified = claim("dev-verify-event-proof", project, "--property", "p_keeps_reset",
+                     "--evidence-dir", proof, cwd=root)
+    assert verified["status"] == "PROOF_REVALIDATED"
+    for obligation in ("initiation", "consecution", "safety"):
+        assert "Q3A_PROOF_CHECK ACCEPTED" in run(
+            "--check-drat", proof / f"{obligation}.cnf", proof / f"{obligation}.q3adrat",
+            "--model-sha256", verified["certificate_model_sha256"], "--query-kind", f"pdr-{obligation}",
+            cwd=root, executable=CHECKER)
     witness = root / "witness"
     result = claim("dev-check-events", project, "--property", "c_between", "--output-dir", witness,
                    "--frames", "4", cwd=root)
@@ -141,8 +163,10 @@ endmodule
                     "--evidence-dir", witness, cwd=root)
     assert checked["status"] == "REVALIDATED"
     schedule = (witness / "witness.schedule").read_text(encoding="utf-8").splitlines()
-    assert 'reset "low_state" "rst_n" negedge' in schedule
-    assert 'reset "high_state" "rst_high" posedge' in schedule
+    assert {line for line in schedule if line.startswith("reset ")} == {
+        f'reset "{state}" "rst_n" negedge'
+        for state in ("low_state", "comma_ff_state", "comma_always_state", "or_always_state")
+    } | {'reset "high_state" "rst_high" posedge'}
     candidate = int(next(line.split()[1] for line in schedule if line.startswith("candidate ")))
     clock_steps = [line.split()[2] for line in schedule if line.startswith("step ")]
     previous_clock = max(step for step in range(candidate) if clock_steps[step] != "-")
@@ -163,6 +187,116 @@ endmodule
                                "--output-dir", root / "invalid", "--frames", "1"], cwd=root,
                               capture_output=True, encoding="utf-8", timeout=60)
     assert rejected.returncode != 0 and "asynchronous reset edge must match the outer if guard" in rejected.stderr
+
+
+def asynchronous_reset_initial_contract(cwd):
+    root = cwd / "async-reset-initial-contract"
+    root.mkdir()
+    project = project_from(root, "initial_reset_demo", """
+module initial_reset_demo(input logic clk, rst_n, rst_high, d, d_hi,
+                          output logic q_ff, q_always, q_or, q_hi);
+    always_ff @(posedge clk, negedge rst_n) begin
+        if (!rst_n) q_ff <= 1'b0;
+        else q_ff <= d;
+    end
+    always @(posedge clk, negedge rst_n) begin
+        if (!rst_n) q_always <= 1'b0;
+        else q_always <= d;
+    end
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) q_or <= 1'b0;
+        else q_or <= d;
+    end
+    always_ff @(posedge clk, posedge rst_high) begin
+        if (rst_high) q_hi <= 1'b1;
+        else q_hi <= d_hi;
+    end
+    p_startup_reset_ff: assert property (@(posedge clk) !rst_n |=> !q_ff);
+    p_startup_reset_always: assert property (@(posedge clk) !rst_n |=> !q_always);
+    p_startup_reset_or: assert property (@(posedge clk) !rst_n |=> !q_or);
+    p_startup_reset_high: assert property (@(posedge clk) rst_high |=> q_hi);
+    logic equal_q;
+    assign equal_q = q_ff == q_always;
+    // Frame-zero reset is needed to rule out an arbitrary initial mismatch.
+    p_initial_cone_equivalence: assert property (@(posedge clk) disable iff (!rst_n)
+        q_ff == q_always);
+    p_unmasked_initial_failure: assert property (@(posedge clk) rst_n);
+    c_reset_release: cover property (@(posedge clk)
+        rst_n && !rst_high && !q_ff && !q_always && !q_or && q_hi);
+endmodule
+""")
+    project.write_text(project.read_text(encoding="utf-8") +
+        "option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT\n"
+        "option event_cnf compact-v6\n"
+        "initial_reset rst_n active_low\n"
+        "initial_reset rst_high active_high\n", encoding="utf-8")
+
+    proof = root / "proof"
+    for prop in ("p_startup_reset_ff", "p_startup_reset_always", "p_startup_reset_or",
+                 "p_startup_reset_high", "p_initial_cone_equivalence"):
+        property_proof = root / prop
+        result = claim("dev-prove-events", project, "--property", prop,
+                       "--output-dir", property_proof, cwd=root)
+        assert result["status"] == "PROVEN", result
+        checked = claim("dev-verify-event-proof", project, "--property", prop,
+                        "--evidence-dir", property_proof, cwd=root)
+        assert checked["status"] == "PROOF_REVALIDATED", checked
+
+    explicit_proof = root / "source-invariant"
+    invariant_option = ("--invariant-signal", "equal_q")
+    proved = claim("dev-prove-events", project, "--property", "p_initial_cone_equivalence",
+                   "--output-dir", explicit_proof, *invariant_option, cwd=root)
+    assert proved["status"] == "PROVEN", proved
+    assert (explicit_proof / "invariant.txt").read_text().splitlines()[-1] == "equal_q"
+    verify_args = ("dev-verify-event-proof", project, "--property", "p_initial_cone_equivalence",
+                   "--evidence-dir", explicit_proof)
+    checked = claim(*verify_args, *invariant_option, cwd=root)
+    assert checked["status"] == "PROOF_REVALIDATED", checked
+    for wrong_option in ((), ("--invariant-signal", "q_ff")):
+        assert claim(*verify_args, *wrong_option, cwd=root, code=2)["status"] == "REJECTED"
+    for target, signal, obligation in (
+        ("p_initial_cone_equivalence", "q_ff", "consecution"),
+        ("p_unmasked_initial_failure", "equal_q", "safety"),
+    ):
+        failed_proof = root / f"failed-{obligation}"
+        rejected = claim("dev-prove-events", project, "--property", target, "--output-dir", failed_proof,
+                         "--invariant-signal", signal, cwd=root, code=1)
+        assert rejected["status"] == "INCONCLUSIVE", rejected
+        assert rejected["stop_detail"]["obligation"] == obligation, rejected
+        assert not (failed_proof / "invariant.txt").exists()
+
+    result = claim("dev-check-events", project, "--property", "p_initial_cone_equivalence",
+                   "--output-dir", root / "initial-cone-bounded", "--frames", "12", cwd=root, code=1)
+    assert result["status"] == "BOUNDED_COMPLETE", result
+    initial_failure = root / "initial-failure"
+    failed = claim("dev-prove-events", project, "--property", "p_unmasked_initial_failure",
+                   "--output-dir", initial_failure, cwd=root)
+    assert failed["status"] == "FAIL" and failed["global_step"] == 0, failed
+    checked_failure = claim("dev-verify-events", project, "--property", "p_unmasked_initial_failure",
+                            "--evidence-dir", initial_failure, cwd=root)
+    assert checked_failure["status"] == "REVALIDATED", checked_failure
+
+    witness = root / "cover"
+    covered = claim("dev-check-events", project, "--property", "c_reset_release",
+                    "--output-dir", witness, "--frames", "1", cwd=root)
+    assert covered["status"] == "COVERED", covered
+    replayed = claim("dev-verify-events", project, "--property", "c_reset_release",
+                     "--evidence-dir", witness, cwd=root)
+    assert replayed["status"] == "REVALIDATED", replayed
+    schedule = (witness / "witness.schedule").read_text(encoding="utf-8")
+    assert schedule.startswith("Q3AFORMAL_EVENT_SCHEDULE 2\n")
+    assert 'initial "rst_n" 0' in schedule
+    assert 'initial "__q3a_reset_previous_rst_n" 1' in schedule
+    assert 'initial "rst_high" 1' in schedule
+    assert 'initial "__q3a_reset_previous_rst_high" 0' in schedule
+
+    bad_polarity = project.read_text(encoding="utf-8").replace(
+        "initial_reset rst_n active_low", "initial_reset rst_n active_high")
+    (root / "wrong-polarity.q3a").write_text(bad_polarity, encoding="utf-8")
+    rejected = subprocess.run([SOURCE, "dev-check-events", root / "wrong-polarity.q3a",
+        "--property", "c_reset_release", "--output-dir", root / "wrong-polarity-cover", "--frames", "1"],
+        cwd=root, capture_output=True, encoding="utf-8", timeout=60)
+    assert rejected.returncode != 0 and "initial_reset polarity does not match RTL asynchronous reset" in rejected.stderr
 
 
 
@@ -353,7 +487,7 @@ endmodule
     released = subprocess.run([SOURCE, "prove", project, "--engine", "bmc", "--property", "p_reset",
                                "--frames", "1"], cwd=root,
                               capture_output=True, encoding="utf-8", timeout=60)
-    assert released.returncode == 2 and "requires a development event command" in released.stderr
+    assert released.returncode == 2 and "cannot run through prove; use one of the supported development commands" in released.stderr
 
     for tag, delay in (("runtime", "d"), ("negative", "(-1)"), ("unresolved", "MISSING")):
         invalid = root / f"{tag}.q3a"
@@ -439,7 +573,7 @@ module legacy_mux(input logic clk, we, input logic [1:0] op, input logic [3:0] d
     logic [3:0] mem [0:1];
     always_ff @(posedge clk) if (we) mem[op[0]] <= d;
     assign peek = mem[0];
-    always @(op or d[3:2] or mem[0] or mem[1]) begin
+    always @(op or d[3:2], mem[0] or mem[1]) begin
         casex (op)
             2'b1x: y = {2'b00, d[3:2]};
             2'bx1: y = mem[1];
@@ -1837,6 +1971,52 @@ endmodule
     assert claim("dev-prove-four-state", *args, cwd=workspace)["status"] == "COVERED"
     verified = claim("dev-verify-four-state", *args, cwd=workspace)
     assert verified["status"] == "COVERED" and verified["source_replayed"], verified
+
+
+def event_hierarchical_packed_reads(cwd):
+    workspace = cwd / "event-hierarchical-packed-reads"
+    workspace.mkdir()
+    source = """
+module event_read_lane(input logic clk, rst_n, input logic [1:0] d, output logic [1:0] q);
+    logic [1:0] store [2];
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            store[0] <= 2'b00;
+            store[1] <= 2'b00;
+        end else begin
+            store[0] <= ~d;
+            store[1] <= d;
+        end
+    end
+    assign q = store[1];
+endmodule
+module event_read_inner(input logic clk, rst_n, input logic [1:0] d, output logic [1:0] q);
+    event_read_lane lane(.clk(clk), .rst_n(rst_n), .d(d), .q(q));
+endmodule
+module event_cross_read(input logic clk, rst_n, input logic [1:0] d, output logic [1:0] selected);
+    logic [1:0] q;
+    event_read_inner inner(.clk(clk), .rst_n(rst_n), .d(d), .q(q));
+    assign selected = inner.lane.store[1];
+    p_alias: assert property (@(posedge clk) selected == q);
+    c_value: cover property (@(posedge clk) disable iff (!rst_n)
+        inner.lane.store[1] == 2'b10 && selected == 2'b10);
+endmodule
+"""
+    project = project_from(workspace, "event_cross_read", source)
+    with project.open("a", encoding="utf-8") as manifest:
+        manifest.write("option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT\n"
+                       "option event_cnf compact-v6\n"
+                       "initial_reset rst_n active_low\n")
+    proof = workspace / "proof"
+    assert claim("dev-prove-events", project, "--property", "p_alias", "--output-dir", proof,
+                 cwd=workspace)["status"] == "PROVEN"
+    assert claim("dev-verify-event-proof", project, "--property", "p_alias", "--evidence-dir", proof,
+                 cwd=workspace)["status"] == "PROOF_REVALIDATED"
+    cover = workspace / "cover"
+    assert claim("dev-check-events", project, "--property", "c_value", "--output-dir", cover,
+                 "--frames", "4", cwd=workspace)["status"] == "COVERED"
+    assert claim("dev-verify-events", project, "--property", "c_value", "--evidence-dir", cover,
+                 cwd=workspace)["status"] == "REVALIDATED"
 
 
 def four_state_hierarchical_continuous_reads(cwd):
@@ -6880,6 +7060,45 @@ endmodule
     assert rejected.returncode == 2 and "not assigned on every control path" in rejected.stderr
 
 
+def four_state_dynamic_array_element_writes(cwd):
+    workspace = cwd / "four-state-dynamic-array-element-writes"
+    workspace.mkdir()
+    project = project_from(workspace, "array_element_writes", """
+module array_element_writes(input logic clk, input logic signed [2:0] index,
+    input logic [3:0] value, output logic [3:0] asc[-1:1], desc[1:-1]);
+    always_ff @(posedge clk) begin
+        asc[index] <= value;
+        desc[index] <= value;
+    end
+    Layout_A: assert property (@(posedge clk) 1'b1 |=>
+        asc[-1] === (($past(index) === -3'sd1) ? $past(value) : $past(asc[-1])) &&
+        asc[0] === (($past(index) === 3'sd0) ? $past(value) : $past(asc[0])) &&
+        asc[1] === (($past(index) === 3'sd1) ? $past(value) : $past(asc[1])) &&
+        desc[-1] === (($past(index) === -3'sd1) ? $past(value) : $past(desc[-1])) &&
+        desc[0] === (($past(index) === 3'sd0) ? $past(value) : $past(desc[0])) &&
+        desc[1] === (($past(index) === 3'sd1) ? $past(value) : $past(desc[1])));
+    Unknown_C: cover property (@(posedge clk)
+        (index === 3'b0xz && value === 4'b0x1z) ##1
+        (asc[0] === $past(asc[0]) && desc[0] === $past(desc[0])));
+endmodule
+""")
+    with project.open("a", encoding="utf-8") as manifest:
+        manifest.write("option profile Q3A-FOUR-STATE-DEVELOPMENT\n")
+    proof = workspace / "proof"
+    args = (project, "--property", "Layout_A", "--evidence-dir", proof, "--steps", "2")
+    assert claim("dev-prove-four-state", *args, cwd=workspace)["status"] == "BOUNDED_PASS"
+    checked = claim("dev-verify-four-state", *args, cwd=workspace)
+    assert checked["status"] == "REVALIDATED"
+    assert "Q3A_PROOF_CHECK ACCEPTED" in run(
+        "--check-drat", proof / "query.cnf", proof / "proof.q3adrat",
+        "--model-sha256", checked["proof_model_sha256"], "--query-kind", "four-state-sampled-sva",
+        cwd=workspace, executable=CHECKER)
+    args = (project, "--property", "Unknown_C", "--evidence-dir", workspace / "cover", "--steps", "2")
+    assert claim("dev-prove-four-state", *args, cwd=workspace)["status"] == "COVERED"
+    checked = claim("dev-verify-four-state", *args, cwd=workspace)
+    assert checked["status"] == "COVERED" and checked["source_replayed"], checked
+
+
 def four_state_generated_array_reset(cwd):
     workspace = cwd / "four-state-generated-array-reset"
     workspace.mkdir()
@@ -6937,36 +7156,48 @@ def four_state_binary_async_reset(cwd):
     project = project_from(workspace, "reset_top", """
 module bank(input logic clk, rst_n, input logic [3:0] data, output logic [3:0] q);
     if (1) begin : active
-        always_ff @(posedge clk or negedge rst_n) begin
+        always @(posedge clk, negedge rst_n) begin
             if (!rst_n) q <= 4'h6;
             else q <= ~data;
         end
     end
 endmodule
 module reset_top(input logic clk, rst_n, reset, input logic [3:0] data,
-    output logic [3:0] q, q_copy, q_high);
+    output logic [3:0] q, q_copy, q_ff_comma, q_always_or, q_high);
     bank u_bank(.clk(clk), .rst_n(rst_n), .data(data), .q(q_copy));
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) q <= 4'h9;
         else q <= data;
+    end
+    always_ff @(posedge clk, negedge rst_n) begin
+        if (!rst_n) q_ff_comma <= 4'h5;
+        else q_ff_comma <= data;
+    end
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) q_always_or <= 4'ha;
+        else q_always_or <= ~data;
     end
     always_ff @(posedge clk or posedge reset) begin
         if (reset) q_high <= 4'h3;
         else q_high <= data;
     end
     AtClock_A: assert property (@(posedge clk)
-        !rst_n |=> q === 4'h9 && q_copy === 4'h6);
+        !rst_n |=> q === 4'h9 && q_copy === 4'h6 &&
+        q_ff_comma === 4'h5 && q_always_or === 4'ha);
     Gap_A: assert property (@(posedge clk)
-        (rst_n && __q3a_async_reset_between_rst_n) |=> q === 4'h9 && q_copy === 4'h6);
+        (rst_n && __q3a_async_reset_between_rst_n) |=> q === 4'h9 && q_copy === 4'h6 &&
+        q_ff_comma === 4'h5 && q_always_or === 4'ha);
     High_A: assert property (@(posedge clk)
         (reset || __q3a_async_reset_between_reset) |=> q_high === 4'h3);
     Normal_A: assert property (@(posedge clk)
-        (rst_n && !__q3a_async_reset_between_rst_n) |=> q === $past(data) && q_copy === ~$past(data));
+        (rst_n && !__q3a_async_reset_between_rst_n) |=> q === $past(data) && q_copy === ~$past(data) &&
+            q_ff_comma === $past(data) && q_always_or === ~$past(data));
     Binary_A: assert property (@(posedge clk)
         !$isunknown(rst_n) && !$isunknown(__q3a_async_reset_between_rst_n) && !$isunknown(reset));
     Gap_C: cover property (@(posedge clk)
         (rst_n && __q3a_async_reset_between_rst_n && data === 4'h2) ##1
-        (rst_n && q === 4'h9 && q_copy === 4'h6));
+        (rst_n && q === 4'h9 && q_copy === 4'h6 &&
+        q_ff_comma === 4'h5 && q_always_or === 4'ha));
 endmodule
 """)
     with project.open("a", encoding="utf-8") as manifest:
@@ -7182,7 +7413,7 @@ endmodule
     rtl = workspace / "type_width.sv"
     source = rtl.read_text(encoding="utf-8")
     for replacement, diagnostic in (
-        ("$bits(enable)", "$bits requires a supported packed data type"),
+        ("$bits(missing_signal)", "$bits expression must name a supported packed module signal or port"),
         ("$bits(mode_t)", "enum assignment requires a value of the same enum type"),
     ):
         injected = source.replace("    logic captured;", "    logic captured;\n"
@@ -7192,6 +7423,54 @@ endmodule
                                    "--output-dir", workspace / "invalid"], cwd=workspace,
                                   capture_output=True, encoding="utf-8", timeout=60)
         assert rejected.returncode == 2 and diagnostic in rejected.stderr, rejected.stderr
+
+
+def packed_expression_width_queries(cwd):
+    workspace = cwd / "packed-expression-width"
+    workspace.mkdir()
+    project = project_from(workspace, "bits_expression", """
+module bits_expression #(parameter logic [31:0] WIDTH = 3)
+    (input logic clk, input logic [WIDTH-1:0] value, output logic [WIDTH-1:0] casted);
+    logic [WIDTH-1:0] packed_value;
+    assign packed_value = value;
+    assign casted = $bits(packed_value)'(value);
+    p_identity: assert property (@(posedge clk) casted == value);
+endmodule
+""")
+    project.write_text(
+        project.read_text(encoding="utf-8") + "option profile Q3A-P0-R0.10\n", encoding="utf-8")
+    for width in (3, 5):
+        proof = workspace / f"proof-{width}"
+        result = claim("prove", project, "--parameter", "WIDTH", str(width), "--engine", "pdr",
+                       "--property", "p_identity", "--evidence-dir", proof, cwd=workspace)
+        assert result["status"] == "PROVEN", result
+        assert "Q3A_PDR_CERTIFICATE VERIFIED" in run(
+            "verify-pdr", project, "--parameter", "WIDTH", str(width), "--property", "p_identity",
+            "--evidence-dir", proof, cwd=workspace)
+
+    function_project = project_from(workspace, "bits_function", """
+module bits_function #(parameter logic [31:0] WIDTH = 3)
+    (input logic clk, input logic [WIDTH-1:0] value, output logic [WIDTH-1:0] casted);
+    function automatic logic [WIDTH-1:0] cast_to_signal_width(input logic [WIDTH-1:0] data);
+        logic [WIDTH-1:0] local_value;
+        begin
+            local_value = data;
+            cast_to_signal_width = $bits(local_value)'(data);
+        end
+    endfunction
+    assign casted = cast_to_signal_width(value);
+    p_identity: assert property (@(posedge clk) casted == value);
+endmodule
+""")
+    function_project.write_text(
+        function_project.read_text(encoding="utf-8") +
+        "option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT\n", encoding="utf-8")
+    function_proof = workspace / "function-proof"
+    result = claim("dev-prove-events", function_project, "--property", "p_identity",
+                   "--output-dir", function_proof, cwd=workspace)
+    assert result["status"] == "PROVEN", result
+    assert claim("dev-verify-event-proof", function_project, "--property", "p_identity",
+                 "--evidence-dir", function_proof, cwd=workspace)["status"] == "PROOF_REVALIDATED"
 
 
 def signing_system_functions(cwd):
@@ -7986,6 +8265,7 @@ with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     subsystem(root)
     extended(root)
     async_reset_event_edges(root)
+    asynchronous_reset_initial_contract(root)
     hierarchical_event_edges(root)
     non_ansi_port_projects(root)
     synthesis_nba_delays(root)
@@ -8012,6 +8292,7 @@ with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     four_state_unsized_based_literals(root)
     four_state_dpi_stubs(root)
     four_state_generated_hierarchy_checks(root)
+    event_hierarchical_packed_reads(root)
     four_state_hierarchical_continuous_reads(root)
     four_state_hierarchical_procedural_reads(root)
     four_state_generated_macro_statements(root)
@@ -8102,6 +8383,7 @@ with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     four_state_named_cast_and_split_drivers(root)
     four_state_struct_input_and_display(root)
     four_state_binary_async_reset(root)
+    four_state_dynamic_array_element_writes(root)
     four_state_generated_array_reset(root)
     four_state_dynamic_bit_writes(root)
     four_state_unused_clock_tap(root)
@@ -8110,6 +8392,7 @@ with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     four_state_extended_sample_bound(root)
     enum_typed_parameters(root)
     packed_type_width_queries(root)
+    packed_expression_width_queries(root)
     static_indexed_part_selects(root)
     wide_packed_trace_replay(root)
     wide_equivalence_witness(root)

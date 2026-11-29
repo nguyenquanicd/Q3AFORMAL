@@ -1,0 +1,1 @@
+Q3A_PROPERTIES_ERROR bits-type-control.sv:2:34: expected ';', found '''

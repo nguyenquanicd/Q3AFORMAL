@@ -700,7 +700,8 @@ std::vector<Literal> TirBitBlaster::encode_binary(
         if (expression.value == ">") return {greater};
         return {make_or(greater, equal)};
     }
-    if (expression.value == "==" || expression.value == "!=") {
+    if (expression.value == "==" || expression.value == "!=" ||
+        expression.value == "===" || expression.value == "!==") {
         const bool signed_equality =
             left_expression.is_signed && right_expression.is_signed;
         const auto comparison_width = std::max(left.size(), right.size());
@@ -716,7 +717,8 @@ std::vector<Literal> TirBitBlaster::encode_binary(
         }
         const auto equal = reduce_and(equal_bits);
         if (expression.width != 1) fail(expression, "equality operator result must be one bit");
-        return {expression.value == "==" ? equal : static_cast<Literal>(-equal)};
+        return {expression.value == "==" || expression.value == "==="
+            ? equal : static_cast<Literal>(-equal)};
     }
     const auto result_width = std::max(left.size(), right.size());
     if (expression.width != result_width) {

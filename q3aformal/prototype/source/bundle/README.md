@@ -1,6 +1,6 @@
 # Q3AFormal Result Bundles
 
-The Phase 0 result-bundle writer stores a portable, versioned record of a bounded-model-checking or supported k-induction run. The current bundle schema is `Q3A-RUN-BUNDLE-1`.
+The Phase 0 result-bundle writer stores a portable, versioned record of a bounded-model-checking, supported k-induction, or Property Directed Reachability (PDR) run. BMC results remain bounded; k-induction and PDR may report `PROVEN` only after their engine-specific proof obligations are checked. The current bundle schema is `Q3A-RUN-BUNDLE-1`.
 
 ## Create a bundle
 
@@ -62,7 +62,7 @@ For a compatible BMC witness, the verifier releases the decoded trace after repl
 
 When a BMC bundle includes a Value Change Dump (VCD), the verifier checks the archived waveform against the replayed witness. It checks the selected signal hierarchy and widths, sample indices, values, and declared sampling events. Source-backed verification also checks the packed ranges available from RTL. Legacy VCDs use timestamps for clock sampling. A match emits `Q3A_BUNDLE_VCD VERIFIED`. The verifier holds the waveform open with writes denied and compares one sample at a time.
 
-Current source lowering writes T-IR `Q3A-TIR-0.4`, including separate antecedent/consequent `$past` history guards. The bundle verifier also accepts legacy T-IR `Q3A-TIR-0.3` models and replays them using their saved property-wide guard fields.
+Current source lowering writes T-IR `Q3A-TIR-0.5`, including explicit frame-zero bit constraints and separate antecedent/consequent `$past` history guards. The bundle verifier also accepts T-IR `Q3A-TIR-0.3` and `Q3A-TIR-0.4` models and replays them using their saved property-wide or split guard fields.
 
 For a matching source pipeline, the verifier recomputes the resolved source-set digest from the archived source roster, top and parameters. It parses and elaborates the archived RTL bytes, lowers the result, and compares the serialized T-IR digest to the saved model. The source result is `Q3A_BUNDLE_SOURCE_MODEL VERIFIED` or `UNVERIFIED` for an older pipeline. This checks reproducibility with the recorded compiler components. Independent source-to-model conformance remains a separate verification activity.
 
@@ -89,11 +89,11 @@ The writer serializes bounded query CNF and replay trace JSON directly into stag
 
 The reader verifies every listed file size and SHA-256 in 64 KiB blocks. It keeps an index of verified paths, roles, sizes and digests. Proof checking loads one CNF/proof pair at a time. Replay loads the trace and model it needs. Each input loaded for a semantic check is checked again against its verified size and digest. See [the bundle evidence](../../corpus/results/t024-t026-result-bundles.md) for the measured effect on a bundle with a large passive attachment.
 
-For contradictory assumptions, the bundle records the model-feasibility CNF and `INCONSISTENT_MODEL_OR_ASSUMPTIONS`; this does not claim functional coverage. A resource-limited feasibility query is recorded as `UNKNOWN`. BMC statuses remain bounded; only the k-induction flow for supported scalar or same-cycle overlapped implication invariants can report `PROVEN`, and its scope is `GENERATED_TIR_MODEL`.
+For contradictory assumptions, the bundle records the model-feasibility CNF and `INCONSISTENT_MODEL_OR_ASSUMPTIONS`; this does not claim functional coverage. A resource-limited feasibility query is recorded as `UNKNOWN`. BMC statuses remain bounded. Supported k-induction runs can report `PROVEN` after checked base and step obligations; supported PDR runs can report `PROVEN` after checking initiation, consecution, and safety of the invariant. Both conclusions are scoped to `GENERATED_TIR_MODEL`; they do not independently establish RTL-to-T-IR translation correctness.
 
 ## Current boundary
 
-Bundle reopening revalidates compatible DRAT proof artifacts, replay-validates saved BMC witnesses, and can regenerate/reexecute no-witness bounded-pass assertion and bounded-cover-miss queries against the bundled T-IR when the SAT component fingerprint matches. Query reexecution is scoped to the serialized model: it does not reconstruct or validate RTL-to-T-IR semantics. A cover miss remains bounded and non-conclusive. Optional proof caching is limited to checked DRAT artifacts from supported k-induction queries; it is not a bundle cache and does not cache BMC results or SAT witnesses. The stored source/model evidence does not independently prove that RTL was translated correctly. See [proof-cache design](../cache/README.md).
+Bundle reopening revalidates compatible DRAT proof artifacts, replay-validates saved BMC witnesses, and can regenerate/reexecute no-witness bounded-pass assertion and bounded-cover-miss queries against the bundled T-IR when the SAT component fingerprint matches. A BMC `BOUNDED_PASS` is revalidated by exact CNF regeneration and query re-execution, not by an independently checked DRAT certificate. Query re-execution is scoped to the serialized model: it does not reconstruct or validate RTL-to-T-IR semantics. A cover miss remains bounded and non-conclusive. Optional proof caching is limited to checked DRAT artifacts from supported k-induction queries; it is not a bundle cache and does not cache BMC results or SAT witnesses. The stored source/model evidence does not independently prove that RTL was translated correctly. See [proof-cache design](../cache/README.md).
 
 Run the bundle regression with:
 

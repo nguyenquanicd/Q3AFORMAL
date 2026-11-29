@@ -1,0 +1,8 @@
+{
+  "review": "No independent human review has been recorded.",
+  "artifact": "verification/axi2tlul_sva.sv",
+  "label": "AI-generated; specification-grounded; not tool-produced",
+  "human_approval": "G0 plan approval recorded in verification/G0_SIGNOFF.md",
+  "model": "GPT-6 (Codex)",
+  "used": true
+}

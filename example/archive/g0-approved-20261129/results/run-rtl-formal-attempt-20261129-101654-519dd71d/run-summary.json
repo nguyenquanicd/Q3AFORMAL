@@ -1,0 +1,15 @@
+{
+  "run_id": "run-rtl-formal-attempt-20261129-101654-519dd71d",
+  "platform": "Windows",
+  "tool": "Q3AFORMAL R17 Preview",
+  "build_id": "af9a6c49a0b4f1e7d9347e47a275531350dcdbf379a2f54908b95f881f815ad2",
+  "syntax_preflight_exit": 0,
+  "property_records": 35,
+  "pdr_attempt_exit": 2,
+  "pdr_status": "SETUP_ERROR",
+  "pdr_stdout": "{\"schema_version\":1,\"exit_code\":2,\"status\":\"SETUP_ERROR\",\"properties\":[{\"name\":\"as_axi_r_stable\",\"status\":\"SETUP_ERROR\"}]}",
+  "pdr_stderr": "Q3A_PROVE_ERROR unsupported PDR option: --timeout-ms\r\n",
+  "design_proof_completed": false,
+  "rtl_modified": false,
+  "classification": "PDR blocked at source preprocessing/elaboration before formal engine launch"
+}

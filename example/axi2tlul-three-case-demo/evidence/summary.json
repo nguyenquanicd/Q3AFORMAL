@@ -1,0 +1,26 @@
+{
+  "build_id": "b81909deccf241188c45cbb5a2c78ddfea19aec0d212e305cd37bb1ec2a5b4c0",
+  "mode": "test",
+  "results": {
+    "pass": {
+      "property": "u_sva.as_tl_a_valid_stable",
+      "status": "PROVEN",
+      "replay": "PROOF_REVALIDATED",
+      "drat_obligations_accepted": 3
+    },
+    "cover": {
+      "property": "u_sva.c_distinct_id_write_b_overtakes_incomplete_older",
+      "status": "COVERED",
+      "replay": "REVALIDATED",
+      "open_assumption": false,
+      "witness_step": 16
+    },
+    "fail": {
+      "property": "as_literal_reset_clears_written_storage",
+      "status": "FAIL",
+      "replay": "REVALIDATED",
+      "open_assumption": false,
+      "witness_step": 14
+    }
+  }
+}

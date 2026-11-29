@@ -1,0 +1,3 @@
+Q3AFORMAL_PROJECT 2
+top bits_type
+source systemverilog "bits-type-control.sv"

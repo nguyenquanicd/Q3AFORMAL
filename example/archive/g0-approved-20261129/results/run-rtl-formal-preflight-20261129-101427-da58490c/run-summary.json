@@ -1,0 +1,14 @@
+{
+  "run_id": "run-rtl-formal-preflight-20261129-101427-da58490c",
+  "date": "2026-11-29 10:14:28 +07:00",
+  "platform": "Microsoft Windows NT 10.0.26300.0",
+  "command": "q3aformal-sourcecheck properties axi2tlul.q3a",
+  "main_exit_code": 2,
+  "main_result": "",
+  "syntax_command": "q3aformal-sourcecheck properties axi2tlul_sva_syntax.q3a",
+  "syntax_exit_code": 0,
+  "syntax_property_count": 33,
+  "rtl_formal_proof_run": false,
+  "reason": "Main RTL project stopped during source elaboration at unsupported $bits(expression) in source line 139; no proof was attempted.",
+  "rtl_modified": false
+}

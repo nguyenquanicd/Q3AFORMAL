@@ -66,7 +66,7 @@ struct CertificateLimit {
 std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, const std::string& property,
              const Invariant& invariant, const std::filesystem::path& directory,
              const MemoryBudget& memory, std::string_view run_configuration = {},
-             CertificateLimit* limit = nullptr);
+             CertificateLimit* limit = nullptr, std::string_view invariant_signal = {});
 
 struct CertificateGroupEntry {
     std::string property;
@@ -82,6 +82,7 @@ std::optional<std::string> certify_group(const lowering::TIRModule& model,
 
 // Regenerates all three queries and returns the identities of the checked files.
 std::optional<CheckedCertificate> verify(const lowering::TIRModule& model, const std::string& property,
-            const std::filesystem::path& directory, const MemoryBudget& memory);
+            const std::filesystem::path& directory, const MemoryBudget& memory,
+            std::string_view invariant_signal = {});
 
 } // namespace q3a::pdr

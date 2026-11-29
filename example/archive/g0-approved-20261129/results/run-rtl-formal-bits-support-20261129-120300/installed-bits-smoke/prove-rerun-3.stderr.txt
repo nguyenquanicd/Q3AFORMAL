@@ -1,0 +1,4 @@
+Q3A_PROVE_STAGE ELABORATION
+Q3A_PDR_DEPTH 1
+Q3A_PDR_SEARCH_STATS queries=3 cnf_builds=3 state_bits=0 full_state_bits=0 signal_bits=7 full_signal_bits=10 initial_zero_rejections=0
+Q3A_PDR_CERTIFICATE VERIFIED clauses=0

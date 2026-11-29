@@ -1,0 +1,39 @@
+Q3AFORMAL_PROJECT 2
+top axi2tlul_formal_top
+define Q3A_TAG_LEGAL_ENV
+define Q3A_ATTRIBUTES
+define Q3A_SLOT_A_LINK
+define Q3A_TAG_LIFECYCLE
+define Q3A_WRITE_ERROR_LINEAGE
+define Q3A_SAME_ID_REVERSE_ENV
+define Q3A_SAME_ID_REVERSE_WRITE
+define Q3A_SAME_ID_ERROR_EARLIER
+define Q3A_INTEGRATED_ELIGIBILITY
+source systemverilog "design/rtl/m_vlsit_axi2tlul_arb.sv"
+source systemverilog "design/rtl/m_vlsit_axi2tlul_evt.sv"
+source systemverilog "design/rtl/m_vlsit_axi2tlul_rd_req.sv"
+source systemverilog "design/rtl/m_vlsit_axi2tlul_rd_rob.sv"
+source systemverilog "design/rtl/m_vlsit_axi2tlul_rsp_dec.sv"
+source systemverilog "design/rtl/m_vlsit_axi2tlul_skid.sv"
+source systemverilog "design/rtl/m_vlsit_axi2tlul_store.sv"
+source systemverilog "design/rtl/m_vlsit_axi2tlul_wr_req.sv"
+source systemverilog "design/rtl/m_vlsit_axi2tlul_wr_rob.sv"
+source systemverilog "design/rtl/m_vlsit_axi2tlul_top.sv"
+source systemverilog "verification/axi2tlul_sva_eventmask.sv"
+source systemverilog "verification/axi2tlul_formal_wrapper.sv"
+parameter PARA_DATA_W 32
+parameter PARA_ADDR_W 32
+parameter PARA_AXI_ID_W 1
+parameter PARA_TL_SRC_W 3
+parameter PARA_TL_AUSER_W 18
+parameter PARA_NUM_RD 4
+parameter PARA_NUM_WR 4
+parameter PARA_NUM_ID_RD 2
+parameter PARA_NUM_ID_WR 2
+parameter PARA_ARB_MODE 0
+parameter PARA_ARB_LIMIT 0
+parameter PARA_STORE_MACRO 0
+option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT
+option event_cnf compact-v6
+option engine pdr
+initial_reset i_rst_n_main active_low

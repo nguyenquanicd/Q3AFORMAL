@@ -1,0 +1,2 @@
+{"schema_version":1,"tool":"q3aformal-sourcecheck","build_id":"af9a6c49a0b4f1e7d9347e47a275531350dcdbf379a2f54908b95f881f815ad2","compiler":"g++.exe (Rev4, Built by MSYS2 project) 16.2.0","build_configuration":"-std=c++17 -O2 -Wall -Wextra -Wpedantic -static -municode -DQ3A_ENABLE_DEVELOPMENT_MEMORY -DQ3A_ENABLE_DEVELOPMENT_EVENT_MASK -DQ3A_ENABLE_DEVELOPMENT_SAMPLED_VALUES -DQ3A_ENABLE_DEVELOPMENT_LIVENESS -DQ3A_ENABLE_DEVELOPMENT_FOUR_STATE","checker_id":"q3a-drat-checker-0.2","proof_artifact_schema":2}
+

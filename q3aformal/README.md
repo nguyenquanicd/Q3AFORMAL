@@ -4,7 +4,7 @@ This workspace holds the product specification, the Phase 0 feasibility plan, ow
 
 ## Current product baseline
 
-The canonical product specification is [Q3AFORMAL_SPECIFICATION.md](../Q3AFORMAL_SPECIFICATION.md), revision 0.10. The approved revision 0.9 baseline is preserved at [Q3AFORMAL_SPECIFICATION_v0.9.md](specs/002-phase0-feasibility/proposed/Q3AFORMAL_SPECIFICATION_v0.9.md); revision 0.8 remains preserved as the original hash-identified input under specs/002-phase0-feasibility/inputs/.
+The canonical product specification is [Q3AFORMAL_SPECIFICATION.md](../Q3AFORMAL_SPECIFICATION.md), revision 0.11. It preserves the original `Q3A-P0-R0.9.1` profile and documents the optional `Q3A-P0-R0.10` two-state RTL extension. The approved revision 0.9 baseline is preserved at [Q3AFORMAL_SPECIFICATION_v0.9.md](specs/002-phase0-feasibility/proposed/Q3AFORMAL_SPECIFICATION_v0.9.md); revision 0.8 remains preserved as the original hash-identified input under specs/002-phase0-feasibility/inputs/.
 
 ## Accepted Windows x64 release
 

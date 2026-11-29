@@ -1,0 +1,71 @@
+{
+  "source_rtl_root": "C:\\HQuan\\102_MyGithub\\VLSIT_OPEN_IP_CORE\\008_AXI2TLUL_Bridge\\rtl",
+  "source_spec": "C:\\HQuan\\102_MyGithub\\VLSIT_OPEN_IP_CORE\\008_AXI2TLUL_Bridge\\spec\\AXI2TLUL_Bridge_Design_Specification.md",
+  "archived_g0_snapshot": "C:\\HQuan\\102_MyGithub\\Q3AFORMAL\\example\\archive\\g0-approved-20261129",
+  "checked_count": 10,
+  "all_match": true,
+  "previous_spec_sha256": "fef63dc90b985a17339f7849736c6b755c6f29e59b3f6ee2b56bf55a11254644",
+  "live_spec_sha256": "e7331a1045aa71fd711e31290c7936332309d58c51f4e5ceb2bfe1a06ba7e52b",
+  "files": [
+    {
+      "file": "m_vlsit_axi2tlul_arb.sv",
+      "live_sha256": "5cbde6394e4f7fa20b22cdcf795caeead841a143d921cb42459c6b28f5276902",
+      "working_sha256": "5cbde6394e4f7fa20b22cdcf795caeead841a143d921cb42459c6b28f5276902",
+      "match": true
+    },
+    {
+      "file": "m_vlsit_axi2tlul_evt.sv",
+      "live_sha256": "44df5b5ec7328d3cb2bb1dab016098577ac986f492d104c2e15f2ec46399e113",
+      "working_sha256": "44df5b5ec7328d3cb2bb1dab016098577ac986f492d104c2e15f2ec46399e113",
+      "match": true
+    },
+    {
+      "file": "m_vlsit_axi2tlul_rd_req.sv",
+      "live_sha256": "dce9568aa70343e020f57e4311e471f5f779ae138b19e024b0d1b7199d9cc0e6",
+      "working_sha256": "dce9568aa70343e020f57e4311e471f5f779ae138b19e024b0d1b7199d9cc0e6",
+      "match": true
+    },
+    {
+      "file": "m_vlsit_axi2tlul_rd_rob.sv",
+      "live_sha256": "769d70610a19e29802beb63b447c94793a2a14a151d4312d1017b2a036581503",
+      "working_sha256": "769d70610a19e29802beb63b447c94793a2a14a151d4312d1017b2a036581503",
+      "match": true
+    },
+    {
+      "file": "m_vlsit_axi2tlul_rsp_dec.sv",
+      "live_sha256": "5af4cc98dbaabc471bd9c36554168473bd645431e550b35e9c7e601555c3cae4",
+      "working_sha256": "5af4cc98dbaabc471bd9c36554168473bd645431e550b35e9c7e601555c3cae4",
+      "match": true
+    },
+    {
+      "file": "m_vlsit_axi2tlul_skid.sv",
+      "live_sha256": "4582bb8d56473fb3021f2b2c95d5e909fa821c10ec611e1ef03f5bf02abccbef",
+      "working_sha256": "4582bb8d56473fb3021f2b2c95d5e909fa821c10ec611e1ef03f5bf02abccbef",
+      "match": true
+    },
+    {
+      "file": "m_vlsit_axi2tlul_store.sv",
+      "live_sha256": "5ee0e3901a6cc2861b020dc9c911fbc8700d7bf79dc812f451bcc69df74d52da",
+      "working_sha256": "5ee0e3901a6cc2861b020dc9c911fbc8700d7bf79dc812f451bcc69df74d52da",
+      "match": true
+    },
+    {
+      "file": "m_vlsit_axi2tlul_wr_req.sv",
+      "live_sha256": "a85e5ae161359e61e82ad3a9e3f1a94ae3752e0bcc86ca32e5a193167a74d0cf",
+      "working_sha256": "a85e5ae161359e61e82ad3a9e3f1a94ae3752e0bcc86ca32e5a193167a74d0cf",
+      "match": true
+    },
+    {
+      "file": "m_vlsit_axi2tlul_wr_rob.sv",
+      "live_sha256": "957290866f9f886c55f3fe8d39603157ac46c9815ae1f075befd94ffbe5c6276",
+      "working_sha256": "957290866f9f886c55f3fe8d39603157ac46c9815ae1f075befd94ffbe5c6276",
+      "match": true
+    },
+    {
+      "file": "m_vlsit_axi2tlul_top.sv",
+      "live_sha256": "cf8023e97dbd86d4297c65c1878853338f880d46c1e951ea7d564098b05845a3",
+      "working_sha256": "cf8023e97dbd86d4297c65c1878853338f880d46c1e951ea7d564098b05845a3",
+      "match": true
+    }
+  ]
+}

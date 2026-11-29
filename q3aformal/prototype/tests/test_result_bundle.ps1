@@ -30,7 +30,7 @@ function Assert-Bundle($Path, $ExpectedCommand, $ExpectedStatus, $ExpectedProper
         $manifest.result.status -ne $ExpectedStatus -or
         $manifest.result.property -ne $ExpectedProperty -or
         $summary.status -ne $ExpectedStatus -or
-        $manifest.model.schema_version -ne 'Q3A-TIR-0.4' -or
+        $manifest.model.schema_version -ne 'Q3A-TIR-0.5' -or
         $manifest.profile.source_set_sha256 -notmatch '^[0-9a-f]{64}$' -or
         $manifest.model.sha256 -notmatch '^[0-9a-f]{64}$' -or
         $manifest.build.executable_sha256 -notmatch '^[0-9a-f]{64}$' -or

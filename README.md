@@ -8,16 +8,18 @@ Q3AFORMAL là công cụ formal verification cho thiết kế RTL ASIC viết b�
 
 | Platform / Hệ điều hành | Distribution / Gói | Waveform viewer / Xem waveform |
 | --- | --- | --- |
-| Windows x64 | [R17 Preview Windows ZIP](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/q3aformal-windows-x64-development-preview-r16.zip), the qualified R16 binary | Native viewer or offline Hypertext Markup Language (HTML) |
-| Ubuntu 24.04 x86-64 | [R17 Preview Linux archive](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/q3aformal-linux-x64.tar.gz) | Offline HTML |
-| macOS 15, Apple silicon (arm64) | GitHub Actions development artifact `q3aformal-macos-arm64` | Offline HTML |
-| macOS 15, Intel (x86-64) | GitHub Actions development artifact `q3aformal-macos-x64` | Offline HTML |
+| Windows x64 | [R17 Preview Windows ZIP](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/q3aformal-windows-x64-development-preview-r16.zip), the qualified R16 binary / bản R16 đã nghiệm thu | Native viewer or offline Hypertext Markup Language (HTML) / GUI native hoặc HTML ngoại tuyến |
+| Ubuntu 24.04 x86-64 | [R17 Preview Linux archive](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/q3aformal-linux-x64.tar.gz) | Offline HTML / HTML ngoại tuyến |
+| macOS 15, Apple silicon (arm64) | GitHub Actions development artifact / Gói phát triển từ GitHub Actions `q3aformal-macos-arm64` | Offline HTML / HTML ngoại tuyến |
+| macOS 15, Intel (x86-64) | GitHub Actions development artifact / Gói phát triển từ GitHub Actions `q3aformal-macos-x64` | Offline HTML / HTML ngoại tuyến |
 
-[R17 Cross-platform Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview) · [Tested macOS packages](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46013581165#artifacts) · [Specification](Q3AFORMAL_SPECIFICATION.md) · [User Guide (Vietnamese)](q3aformal/USER_GUIDE.md)
+[R17 Cross-platform Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview) · [Tested macOS packages](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46013581165#artifacts) · [Specification](Q3AFORMAL_SPECIFICATION.md) · [User Guide (Vietnamese)](q3aformal/USER_GUIDE.md) · [Q3AFORMAL review triage (2026-11-29)](q3aformal/docs/Q3AFORMAL_REVIEW_TRIAGE_2026-11-29.md)
 
 ### Package size and host resources / Dung lượng gói và tài nguyên máy
 
 The figures below describe the published Windows/Linux payloads and small qualification workloads. Proof memory depends on the elaborated design, property, proof depth and solver search; the small-run readings are examples, not a guaranteed memory ceiling or a minimum-RAM specification.
+
+Bảng dùng số liệu gói Windows/Linux đã phát hành và các bài nghiệm thu nhỏ. RAM thực tế phụ thuộc vào mô hình RTL sau elaboration, thuộc tính, độ sâu và quá trình tìm kiếm của bộ giải.
 
 | Platform / Hệ điều hành | Download size / Kích thước tải | Installed files / Dung lượng cài | Archive + install kept / Giữ gói và bản cài | RAM evidence / Số đo RAM |
 | --- | ---: | ---: | ---: | --- |
@@ -43,18 +45,20 @@ Open the standalone GUI with `q3aformal-sourcecheck.exe gui`; it starts with an 
 
 ## Capabilities / Chức năng
 
-| Area | What the tool supports |
+| Area / Hạng mục | What the tool supports / Chức năng |
 | --- | --- |
-| Frontend | Versioned project manifests, ordered source files, include paths, macros, parameters, and property bindings within the published profiles. |
-| Formal engines | Bounded Model Checking (BMC), cover search, k-induction, and Property Directed Reachability (PDR) with the built-in Boolean satisfiability (SAT) solver. |
-| Proof and replay | Standalone Deletion Resolution Asymmetric Tautology (DRAT) checking, source-backed bundle revalidation, and checked counterexample and cover replay. |
-| Subsystem verification | Proof composition, exact synchronous memories with read-old collision semantics, explicit multi-clock event masks, checkpointed batches, and sequential equivalence. |
-| Extended profiles | Four-state logic, finite temporal sequences, sampled-value functions, single-clock liveness with explicit fairness, parameter sweeps, and example Advanced eXtensible Interface 4 Lite (AXI4-Lite) checks. |
-| Debug | Indexed traces, Value Change Dump (VCD) import and export, offline waveform viewing, and a native Windows viewer with source navigation and session persistence. |
+| Frontend | Versioned project manifests, ordered source files, include paths, macros, parameters, and property bindings within the published profiles. / Manifest dự án có phiên bản, thứ tự tệp nguồn, đường dẫn include, macro, tham số và gắn thuộc tính theo profile hỗ trợ. |
+| Formal engines | Bounded Model Checking (BMC), cover search, k-induction, and Property Directed Reachability (PDR) with the built-in Boolean satisfiability (SAT) solver. / Kiểm tra mô hình hữu hạn (BMC), tìm cover, quy nạp k bước và PDR bằng bộ giải SAT tích hợp. |
+| Proof and replay | Standalone Deletion Resolution Asymmetric Tautology (DRAT) checking, source-backed bundle revalidation, and checked counterexample and cover replay. / Kiểm tra DRAT bằng công cụ độc lập, xác minh lại bundle từ nguồn và phát lại phản ví dụ hoặc cover. |
+| Subsystem verification | Proof composition, exact synchronous memories with read-old collision semantics, explicit multi-clock event masks, checkpointed batches, and sequential equivalence. / Chứng minh hợp thành, bộ nhớ đồng bộ đọc giá trị cũ khi trùng địa chỉ, mô hình sự kiện nhiều clock, batch có checkpoint và kiểm tra tương đương tuần tự. |
+| Extended profiles | Four-state logic, finite temporal sequences, sampled-value functions, single-clock liveness with explicit fairness, parameter sweeps, and example Advanced eXtensible Interface 4 Lite (AXI4-Lite) checks. / Logic bốn trạng thái, chuỗi thời gian hữu hạn, hàm lấy mẫu, liveness một clock với điều kiện fairness tường minh, quét tham số và ví dụ AXI4-Lite. |
+| Debug | Indexed traces, Value Change Dump (VCD) import and export, offline waveform viewing, and a native Windows viewer with source navigation and session persistence. / Trace có chỉ mục, nhập/xuất VCD, xem waveform ngoại tuyến và GUI native trên Windows có điều hướng mã nguồn, lưu phiên debug. |
 
-A bounded pass applies to the checked bound. An unbounded proof requires a checked certificate under the recorded assumptions. Start with the [baseline profile](q3aformal/specs/003-phase1-block-mvp/plan.md#supported-phase-1-language-profile) and consult the [extended conformance matrix](q3aformal/specs/005-phase3-profile-expansion/conformance-matrix.md) for accepted syntax and limits.
+A bounded pass applies to the checked bound. An unbounded proof requires a checked certificate under the recorded assumptions. Start with the [baseline profile](q3aformal/specs/003-phase1-block-mvp/plan.md#supported-phase-1-language-profile) and consult the [extended conformance matrix](q3aformal/specs/005-phase3-profile-expansion/conformance-matrix.md) for accepted syntax and limits. The opt-in two-state product profile `Q3A-P0-R0.10` adds packed multiplication, unary reductions, two-state `===`/`!==`, arithmetic right shift, and integral size casts while preserving exact-width port checks. The original `Q3A-P0-R0.9.1` profile remains available unchanged.
 
-The development source also supports packed `typedef` aliases, nominal `enum` types, nested `struct packed` declarations, finite procedural loops, and scoped `automatic` functions and tasks. The event-mask synthesis profile includes fixed-array `foreach`, conditional `break` and `continue`, and typed packed task arguments. Known packed constants, including enum encodings, retain up to 4096 bits. [Development frontend profile](q3aformal/prototype/source/frontend/README.md) · [SystemVerilog compatibility review and real-design results](q3aformal/docs/systemverilog-compatibility-review.md)
+The product proof profile already qualifies packed `typedef`/`enum`/`struct`, package packed types, automatic functions/tasks, finite procedural `for`, and selected generic `always` forms; see the per-construct matrix. Development profiles add separate support for fixed/unpacked arrays, memory, asynchronous-reset event schedules, and four-state values, each through its own commands and limits. The product profile does not imply interface/modport or union support. [Conformance matrix](q3aformal/prototype/corpus/conformance-matrix.csv) · [Development frontend profile](q3aformal/prototype/source/frontend/README.md) · [SystemVerilog compatibility review and real-design results](q3aformal/docs/systemverilog-compatibility-review.md)
+
+Kết quả hữu hạn áp dụng đến độ sâu đã kiểm tra. Proof không giới hạn cần chứng chỉ đã xác minh với các giả định được ghi nhận. Profile sản phẩm hai trạng thái hỗ trợ các cấu trúc packed và một số phép toán, hàm hoặc tiến trình theo ma trận tương thích. Các profile phát triển có lệnh riêng cho bộ nhớ, reset bất đồng bộ và giá trị bốn trạng thái. [Ma trận tương thích](q3aformal/prototype/corpus/conformance-matrix.csv) · [Profile phát triển](q3aformal/prototype/source/frontend/README.md)
 
 ## Install / Cài đặt
 
@@ -64,9 +68,15 @@ The development source also supports packed `typedef` aliases, nominal `enum` ty
 
 The default installation directory is `%LOCALAPPDATA%\Q3AFORMAL` on Windows and `~/.local/opt/q3aformal` on Ubuntu and macOS. Use `--prefix PATH` to choose a new destination or `--assets-dir PATH` to locate the downloads elsewhere. For manual installation, verify the archive against `INSTALL_SHA256SUMS` and extract it to a writable directory. [Installation details](q3aformal/USER_GUIDE.md#3-cài-đặt-và-build)
 
+**Tiếng Việt.** Trên Windows và Ubuntu, tải gói tương ứng cùng `install.py` và `INSTALL_SHA256SUMS`, rồi đặt chúng cùng thư mục. Trên macOS, giải nén artifact GitHub Actions đúng kiến trúc và dùng Python 3 chạy native. Chạy `python install.py` trên Windows hoặc `python3 install.py` trên Ubuntu và macOS. Trình cài tự nhận hệ điều hành và kiến trúc, xác minh SHA-256 rồi giải nén.
+
+Thư mục mặc định là `%LOCALAPPDATA%\Q3AFORMAL` trên Windows và `~/.local/opt/q3aformal` trên Ubuntu/macOS. Dùng `--prefix PATH` để đổi nơi cài hoặc `--assets-dir PATH` để chỉ định nơi tải gói. Khi cài thủ công, kiểm tra SHA-256 với `INSTALL_SHA256SUMS` trước khi giải nén. [Hướng dẫn cài đặt](q3aformal/USER_GUIDE.md#3-cài-đặt-và-build)
+
 ## Quick start / Chạy thử nhanh
 
 Use the default installation directory below, or substitute the path selected with `--prefix` or manual extraction. Choose new output directories when rerunning the examples. `prove` reports `PROVEN` for the safety property and `COVERED` for the cover example. `--verify-bundle` verifies the archived source and witness and reports `Q3A_BUNDLE_STATUS REVALIDATED`.
+
+Dùng thư mục cài mặc định bên dưới hoặc đường dẫn đã chọn khi cài. Khi chạy lại, chọn thư mục đầu ra mới. Ca an toàn trả `PROVEN`, ca cover trả `COVERED` và xác minh bundle thành công trả `Q3A_BUNDLE_STATUS REVALIDATED`.
 
 ### Windows PowerShell
 
@@ -83,7 +93,7 @@ $q3a = '.\prototype\bin\q3aformal-sourcecheck.exe'
 
 To open the standalone GUI without loading a bundle first, run `& $q3a gui` and select **Open bundle** in the window. / Để mở GUI độc lập trước khi có bundle, chạy `& $q3a gui` rồi chọn **Open bundle** trong cửa sổ.
 
-To save an offline waveform page, run `& $q3a debug cover-witness > cover-witness.html` in PowerShell 7.4 or later and open the HTML file in a browser.
+To save an offline waveform page, run `& $q3a debug cover-witness > cover-witness.html` in PowerShell 7.4 or later and open the HTML file in a browser. / Dùng lệnh này trong PowerShell 7.4 trở lên để xuất waveform và mở tệp HTML bằng trình duyệt.
 
 ### Ubuntu and macOS shell
 
@@ -99,6 +109,31 @@ q3a=./prototype/bin/q3aformal-sourcecheck
 ~~~
 
 Open `cover-witness.html` in a browser. On macOS, run `open cover-witness.html`. On a headless machine, copy the file to your workstation. On all three platforms, use `trace view-vcd input.vcd` with the same executable and redirect its output to HTML to view a standalone VCD file.
+
+Mở `cover-witness.html` bằng trình duyệt. Trên macOS có thể chạy `open cover-witness.html`. Nếu chạy trên máy chủ không có giao diện, chép tệp HTML về máy làm việc. Trên cả ba nền tảng, dùng `trace view-vcd input.vcd` và chuyển đầu ra sang HTML để xem tệp VCD riêng.
+
+## AXI2TLUL bridge example / Ví dụ bridge AXI2TLUL
+
+The Advanced eXtensible Interface 4 (AXI4) to TileLink Uncached Lightweight (TL-UL) example runs against the original ten RTL files with separate SystemVerilog Assertions (SVA), reference monitors and project manifests. Use the Event Mask development build for the bridge's asynchronous reset. The example documents the proof, certificate revalidation, cover replay and waveform workflow. Its results apply to the recorded configurations and assumptions.
+
+Ví dụ kiểm chứng bridge AXI4 sang TL-UL trên 10 tệp RTL gốc. Mã SVA, mô hình tham chiếu và manifest dự án được lưu riêng. Ví dụ dùng bản build development có Event Mask để mô hình hóa reset bất đồng bộ và cung cấp đầy đủ lệnh chạy proof, xác minh chứng chỉ, phát lại cover và xem waveform.
+
+| Evidence / Bằng chứng | Result / Kết quả |
+| --- | --- |
+| SVA declarations / Khai báo SVA | 167 assertions, 22 assumptions, 123 covers |
+| Revalidated assertion passes / Ca assertion đạt và đã xác minh lại | 187 unbounded proof cases spanning 84 assertion labels, plus 11 bounded four-state proof cases / 187 ca chứng minh không giới hạn thuộc 84 tên assertion và 11 ca chứng minh bốn trạng thái hữu hạn |
+| Replayed covers / Cover đã phát lại | 185 |
+| Replayed counterexamples / Phản ví dụ đã phát lại | 5. One reset-storage discrepancy under the literal erasure requirement, three out-of-contract read reorder buffer (ROB) cases, and one superseded DREADY checker failure. / Một sai khác nếu hiểu reset phải xóa cả dữ liệu lưu, ba ca ngoài hợp đồng của ROB đọc và một ca checker DREADY cũ đã sửa. |
+
+**Overall status / Kết quả tổng thể.** Verification is partial. The plan records 8 proved items, 7 covered, 19 partial and 1 environment-assumption item. Open scope includes end-to-end read/write accounting under arbitrary interleavings, context lifecycle, longer four-state X/Z checks, general latency and throughput, and sign-off on the refreshed live inputs. The proof-case counts include multiple configurations or models for a property.
+
+Kế hoạch đạt một phần với 8 mục đã chứng minh, 7 mục đạt cover, 19 mục đạt một phần và 1 mục giả định môi trường. Phần còn mở gồm đối soát giao dịch đọc/ghi đầu-cuối khi luồng xen kẽ tùy ý, vòng đời context, kiểm tra X/Z ở độ sâu lớn hơn, độ trễ và thông lượng tổng quát, cùng sign-off cho bộ đầu vào live đã cập nhật. Một thuộc tính có thể có nhiều ca proof trên các cấu hình khác nhau.
+
+[AXI2TLUL example and current status / Ví dụ AXI2TLUL và trạng thái hiện tại](example/README.md) · [Curated three-case demo / Demo ba ca đã tuyển chọn](example/axi2tlul-three-case-demo/README.md)
+
+The source repository retains the [G0-approved archive](example/archive/g0-approved-20261129/) for historical audit and provenance. It is not the current verdict and is not included in the installer or the curated demo ZIP. Raw per-run outputs under `example/results/runs/` are git-ignored.
+
+Repo mã nguồn giữ [archive đã duyệt G0](example/archive/g0-approved-20261129/) để truy vết và kiểm toán lịch sử. Archive không phải verdict hiện tại và không nằm trong bộ cài hay ZIP demo đã tuyển chọn. Dữ liệu chạy thô trong `example/results/runs/` được Git bỏ qua.
 
 ## Projects and results / Dự án và kết quả
 
@@ -118,9 +153,11 @@ The product proof command reports machine-readable outcomes and diagnostics sepa
 
 See the [English command guide](q3aformal/docs/windows-development-preview.md) for memory, multi-clock, four-state, liveness and waveform examples. The [Vietnamese user guide](q3aformal/USER_GUIDE.md) includes additional examples and command options.
 
+Manifest phiên bản 2 khai báo module top, thứ tự tệp SystemVerilog, profile và thuộc tính. Đường dẫn tệp tính từ vị trí manifest. Công cụ xuất kết quả máy đọc được và chẩn đoán riêng. Thư mục bằng chứng có thể chứa mệnh đề truy vấn, chứng chỉ DRAT và định danh mô hình. Bundle giữ snapshot mã nguồn và trace để dựng lại đúng mô hình đã chạy.
+
 ## Windows build from source / Build mã nguồn trên Windows
 
-Use PowerShell 7 and an x64 MinGW-w64 C++ compiler with C++17 support, such as MSYS2 UCRT64 GCC. Put its `g++` and `objdump` executables on your PowerShell path.
+Use PowerShell 7 and an x64 MinGW-w64 C++ compiler with C++17 support, such as MSYS2 UCRT64 GCC. Put its `g++` and `objdump` executables on your PowerShell path. / Dùng PowerShell 7 và trình biên dịch C++17 x64 như MSYS2 UCRT64 GCC. Thêm `g++` và `objdump` vào `PATH`.
 
 ~~~powershell
 Set-Location q3aformal
@@ -129,7 +166,7 @@ Set-Location q3aformal
 .\prototype\bin\q3aformal-sourcecheck.exe --version
 ~~~
 
-The default build enables the baseline profile. To build with the full R16 feature switches, provide a separate output path.
+The default build enables the baseline profile. To build with the full R16 feature switches, provide a separate output path. / Build mặc định bật profile nền. Khi bật đầy đủ tùy chọn của R16, chỉ định tệp đầu ra riêng.
 
 ~~~powershell
 .\prototype\source\source_manager\build.ps1 `
@@ -138,34 +175,37 @@ The default build enables the baseline profile. To build with the full R16 featu
     -EnableDevelopmentLiveness -EnableDevelopmentFourState
 ~~~
 
-The `Development` flag names are part of the build interface. The R16 qualification applies to the exact released executable pair and manifest. An independent rebuild has its own build identity.
+The `Development` flag names are part of the build interface. The R16 qualification applies to the exact released executable pair and manifest. An independent rebuild has its own build identity. / Giữ đúng tên các cờ `Development`. Nghiệm thu R16 áp dụng cho cặp tệp thực thi và manifest đã phát hành. Bản tự build có định danh riêng.
 
 ## Ubuntu and macOS builds from source / Build mã nguồn trên Ubuntu và macOS
 
-Both platforms use CMake 3.20 or later, a C++17 compiler and Python 3. The platform guides cover prerequisites, local packaging and waveform debugging. [Linux build guide](q3aformal/docs/linux.md#build-and-validate) · [macOS build guide](q3aformal/docs/macos.md#build-and-package)
+Both platforms use CMake 3.20 or later, a C++17 compiler and Python 3. The platform guides cover prerequisites, local packaging and waveform debugging. / Ubuntu và macOS cần CMake 3.20 trở lên, trình biên dịch C++17 và Python 3. Hướng dẫn từng nền tảng trình bày cách build, đóng gói và xem waveform. [Linux build guide](q3aformal/docs/linux.md#build-and-validate) · [macOS build guide](q3aformal/docs/macos.md#build-and-package)
 
 ## Re-run qualification on GitHub Actions / Chạy lại kiểm thử trên GitHub Actions
 
-| Workflow | What it verifies | Artifacts |
+| Workflow / Quy trình | What it verifies / Nội dung kiểm thử | Artifacts / Tệp kết quả |
 | --- | --- | --- |
-| [R17 Ubuntu release audit](https://github.com/nguyenquanicd/Q3AFORMAL/actions/workflows/r17-ubuntu-release-audit.yml) | Downloads the published R17 assets, installs on Ubuntu 24.04 x86-64 outside Windows Subsystem for Linux (WSL), verifies the example proofs and renders cover and VCD waveforms. | Verdict, command logs, HTML and input VCD |
-| [macOS CLI qualification](https://github.com/nguyenquanicd/Q3AFORMAL/actions/workflows/macos-cli.yml) | Builds on macOS 15 for Apple silicon and Intel, runs the shared formal regression, installs each package and runs the regression again with the packaged executables. | One installable archive, installer and checksum manifest per architecture |
+| [R17 Ubuntu release audit](https://github.com/nguyenquanicd/Q3AFORMAL/actions/workflows/r17-ubuntu-release-audit.yml) | Downloads the published R17 assets, installs on Ubuntu 24.04 x86-64 outside Windows Subsystem for Linux (WSL), verifies the example proofs and renders cover and VCD waveforms. / Tải và cài gói R17 trên máy ảo Ubuntu ngoài WSL, xác minh proof mẫu và xuất waveform. | Verdict, command logs, HTML and input VCD / Kết quả, log lệnh, HTML và VCD đầu vào |
+| [macOS CLI qualification](https://github.com/nguyenquanicd/Q3AFORMAL/actions/workflows/macos-cli.yml) | Builds on macOS 15 for Apple silicon and Intel, runs the shared formal regression, installs each package and runs the regression again with the packaged executables. / Build cho Apple silicon và Intel, chạy hồi quy trước và sau khi cài gói. | One installable archive, installer and checksum manifest per architecture / Gói cài đặt, trình cài và manifest mã băm cho từng kiến trúc |
 
-With write access to the repository, open a workflow, choose **Run workflow**, select `main` and confirm. Open the run's **Summary** and download the ZIP from **Artifacts** when the run completes. [Ubuntu audit instructions (Vietnamese)](q3aformal/USER_GUIDE.md#kiểm-thử-gói-linux-bằng-github-actions)
+With write access to the repository, open a workflow, choose **Run workflow**, select `main` and confirm. Open the run's **Summary** and download the ZIP from **Artifacts** when the run completes.
+
+Người có quyền ghi vào repository có thể chọn **Run workflow**, chọn nhánh `main` và xác nhận. Khi chạy xong, mở **Summary** và tải ZIP từ **Artifacts**. [Ubuntu audit instructions (Vietnamese)](q3aformal/USER_GUIDE.md#kiểm-thử-gói-linux-bằng-github-actions)
 
 ## Repository layout / Cấu trúc repository
 
-| Path | Contents |
+| Path / Đường dẫn | Contents / Nội dung |
 | --- | --- |
-| [Q3AFORMAL_SPECIFICATION.md](Q3AFORMAL_SPECIFICATION.md) | Product architecture, semantics, requirements and acceptance criteria. |
-| [q3aformal/prototype/source/](q3aformal/prototype/source/) | Project loading, frontend, elaboration, transition lowering, proof search, replay, trace storage and native debug. |
-| [q3aformal/prototype/checker/](q3aformal/prototype/checker/) | Standalone DRAT proof checker and artifact handling. |
-| [q3aformal/prototype/tests/](q3aformal/prototype/tests/) | Product and component regression tests. |
-| [q3aformal/prototype/corpus/](q3aformal/prototype/corpus/) | Source-to-model vectors, language conformance matrices and example RTL. |
-| [q3aformal/prototype/benchmark/](q3aformal/prototype/benchmark/) | Frozen workloads, resource measurement and evidence audit tools. |
-| [q3aformal/specs/](q3aformal/specs/) | Phase plans, semantic reviews and acceptance records. |
-| [q3aformal/scripts/](q3aformal/scripts/) | Build identity and packaging helpers. |
-| [.github/workflows/](.github/workflows/) | Platform builds and release verification workflows. |
+| [Q3AFORMAL_SPECIFICATION.md](Q3AFORMAL_SPECIFICATION.md) | Product architecture, semantics, requirements and acceptance criteria. / Kiến trúc, ngữ nghĩa, yêu cầu và tiêu chí nghiệm thu. |
+| [q3aformal/prototype/source/](q3aformal/prototype/source/) | Project loading, frontend, elaboration, transition lowering, proof search, replay, trace storage and native debug. / Nạp dự án, frontend, elaboration, tạo mô hình chuyển trạng thái, tìm proof, phát lại, lưu trace và GUI debug. |
+| [q3aformal/prototype/checker/](q3aformal/prototype/checker/) | Standalone DRAT proof checker and artifact handling. / Bộ kiểm tra DRAT độc lập và xử lý tệp bằng chứng. |
+| [q3aformal/prototype/tests/](q3aformal/prototype/tests/) | Product and component regression tests. / Kiểm thử hồi quy sản phẩm và thành phần. |
+| [q3aformal/prototype/corpus/](q3aformal/prototype/corpus/) | Source-to-model vectors, language conformance matrices and example RTL. / Bộ kiểm thử chuyển mã nguồn thành mô hình, ma trận tương thích và RTL mẫu. |
+| [q3aformal/prototype/benchmark/](q3aformal/prototype/benchmark/) | Frozen workloads, resource measurement and evidence audit tools. / Bài benchmark cố định, đo tài nguyên và công cụ đối chiếu bằng chứng. |
+| [q3aformal/specs/](q3aformal/specs/) | Phase plans, semantic reviews and acceptance records. / Kế hoạch từng phase, rà soát ngữ nghĩa và hồ sơ nghiệm thu. |
+| [q3aformal/scripts/](q3aformal/scripts/) | Build identity and packaging helpers. / Công cụ tạo định danh bản build và đóng gói. |
+| [example/](example/README.md) | AXI2TLUL RTL, verification plan, proofs and replayed waveforms / RTL, kế hoạch kiểm chứng, proof và waveform AXI2TLUL đã phát lại. |
+| [.github/workflows/](.github/workflows/) | Platform builds and release verification workflows. / Workflow build theo nền tảng và kiểm thử bản phát hành. |
 
 ## Release qualification / Nghiệm thu bản phát hành
 
@@ -175,6 +215,8 @@ R16 closed all four roadmap phases and 20 acceptance criteria in the approved Wi
 
 The macOS 15 development builds passed the shared regression and installer checks on Apple silicon and Intel. [macOS qualification and packages](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46013581165)
 
+**Tiếng Việt.** R17 Preview đạt cả 15 benchmark Phase 2 trên máy ảo Ubuntu 24.04 x86-64 của GitHub Actions ngoài WSL. Thời gian lớn nhất là 704,8 ms và RAM thường trú đỉnh của cây tiến trình là 8,0 MiB. Phạm vi Windows x64 của R16 đạt 20 tiêu chí nghiệm thu qua bốn phase và 119 bộ hồi quy, gồm một lượt chạy lại do gián đoạn bộ nhớ máy. Các bản development cho macOS 15 đã qua hồi quy CLI và kiểm tra trình cài trên Apple silicon và Intel.
+
 ## License / Giấy phép
 
-Q3AFORMAL is licensed under [Apache License 2.0](LICENSE). The GitHub Spec Kit workflow assets retain the [MIT license](q3aformal/.specify/LICENSE). The Windows ZIP includes the applicable compiler runtime notices.
+Q3AFORMAL is licensed under [Apache License 2.0](LICENSE). The GitHub Spec Kit workflow assets retain the [MIT license](q3aformal/.specify/LICENSE). The Windows ZIP includes the applicable compiler runtime notices. / Q3AFORMAL dùng giấy phép Apache 2.0. Tài nguyên GitHub Spec Kit giữ giấy phép MIT. Gói Windows ZIP kèm thông báo giấy phép runtime của trình biên dịch.

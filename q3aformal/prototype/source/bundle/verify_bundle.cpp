@@ -442,7 +442,8 @@ lowering::TIRModule parse_tir_model(const std::string& content) {
     lowering::TIRModule module;
     module.schema_version = root.at("schema_version").string();
     if (module.schema_version != "Q3A-TIR-0.3" &&
-        module.schema_version != "Q3A-TIR-0.4") {
+        module.schema_version != "Q3A-TIR-0.4" &&
+        module.schema_version != "Q3A-TIR-0.5") {
         throw std::runtime_error("bundle T-IR schema is unsupported for replay");
     }
     module.semantic_profile = root.at("semantic_profile").string();
@@ -470,6 +471,15 @@ lowering::TIRModule parse_tir_model(const std::string& content) {
         }
         module.history_guards.push_back(std::move(guard));
     }
+    if (module.schema_version == "Q3A-TIR-0.5") {
+        for (const auto& initial_value : root.at("initial_values").array()) {
+            lowering::TIRInitialValue initial;
+            initial.signal = initial_value.at("signal").string();
+            initial.value = initial_value.at("value").number();
+            initial.location = parse_source_location(initial_value.at("source"));
+            module.initial_values.push_back(std::move(initial));
+        }
+    }
     for (const auto& property_value : root.at("properties").array()) {
         lowering::TIRProperty property;
         property.name = property_value.at("name").string();
@@ -480,7 +490,8 @@ lowering::TIRModule parse_tir_model(const std::string& content) {
             property_value.at("history_guard_delay").number();
         const auto& guard = property_value.at("history_guard_signal");
         if (!guard.is_null()) property.history_guard_signal = guard.string();
-        if (module.schema_version == "Q3A-TIR-0.4") {
+        if (module.schema_version == "Q3A-TIR-0.4" ||
+            module.schema_version == "Q3A-TIR-0.5") {
             property.split_history_guards =
                 property_value.at("split_history_guards").boolean();
             property.antecedent_history_guard_delay =

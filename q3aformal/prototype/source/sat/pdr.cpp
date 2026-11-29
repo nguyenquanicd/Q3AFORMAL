@@ -45,10 +45,55 @@ bool same_sample_cover(const lowering::TIRProperty& property) {
 struct PreparedModel {
     std::optional<lowering::TIRModule> monitored;
     std::uint64_t assumption_horizon = 0;
+    std::string startup_state;
 };
 
+std::string guard_initial_inputs(lowering::TIRModule& model,
+                          const std::vector<lowering::TIRInitialValue>& initial_inputs) {
+    const auto& location = initial_inputs.front().location;
+    std::string state = "__q3a_pdr_started";
+    while (std::any_of(model.signals.begin(), model.signals.end(),
+                       [&](const auto& signal) { return signal.name == state; })) {
+        state += '_';
+    }
+    std::string assumption_name = "__q3a_pdr_initial_inputs";
+    while (std::any_of(model.properties.begin(), model.properties.end(),
+                       [&](const auto& property) { return property.name == assumption_name; })) {
+        assumption_name += '_';
+    }
+    // Retain the raw constraints for the base query. Also make them an
+    // admissibility condition whenever the state still denotes frame zero.
+    model.signals.emplace_back(state, 1, false, "state", location);
+    model.initial_values.push_back({state, 0, location});
+    model.next_state_equations.push_back({
+        state, 1, {"literal", "1'b1", 1, false, location, {}}, location});
+    TypedExpression initial_match;
+    bool first = true;
+    for (const auto& initial : initial_inputs) {
+        TypedExpression match{"signal", initial.signal, 1, false, initial.location, {}};
+        if (initial.value == 0) {
+            match = {"unary", "!", 1, false, initial.location, {std::move(match)}};
+        }
+        if (first) initial_match = std::move(match);
+        else initial_match = {"binary", "&&", 1, false, location,
+                              {std::move(initial_match), std::move(match)}};
+        first = false;
+    }
+    TypedExpression admissible{"binary", "||", 1, false, location,
+        {{"signal", state, 1, false, location, {}}, std::move(initial_match)}};
+    lowering::TIRProperty assumption{};
+    assumption.name = assumption_name;
+    assumption.kind = "assume";
+    assumption.clock = model.clocks.front();
+    assumption.antecedent = {{{0, 1, 1, admissible, location}},
+        {2, 0, 1, {{0, 1, 0, 1, 1, std::move(admissible), location}}}, {1}};
+    assumption.location = location;
+    model.properties.push_back(std::move(assumption));
+    return state;
+}
+
 PreparedModel prepare_model(const lowering::TIRModule& model,
-    const std::string& name, const MemoryBudget& memory) {
+    const std::string& name, const MemoryBudget& memory, bool guard_startup_inputs) {
     const auto target = std::find_if(model.properties.begin(), model.properties.end(),
         [&](const auto& candidate) { return candidate.name == name; });
     if (target == model.properties.end() || (target->kind != "assert" && target->kind != "cover")) {
@@ -62,13 +107,24 @@ PreparedModel prepare_model(const lowering::TIRModule& model,
     const auto needs_assumption_monitor = [](const auto& property) {
         return property.kind == "assume" && lowering::bounded_induction_property_horizon(property) != 0;
     };
-    if (!goal_needs_monitor &&
+    std::vector<lowering::TIRInitialValue> initial_inputs;
+    if (guard_startup_inputs && !model.clocks.empty()) {
+        for (const auto& initial : model.initial_values) {
+            if (std::any_of(model.signals.begin(), model.signals.end(), [&](const auto& signal) {
+                    return signal.name == initial.signal && signal.role == "input" &&
+                           signal.width == 1 && !signal.is_signed && initial.value <= 1;
+                })) {
+                initial_inputs.push_back(initial);
+            }
+        }
+    }
+    if (!goal_needs_monitor && initial_inputs.empty() &&
         std::none_of(model.properties.begin(), model.properties.end(), needs_assumption_monitor)) {
         return {};
     }
 
     memory.check();
-    PreparedModel prepared{model, 0};
+    PreparedModel prepared{model, 0, {}};
     auto& monitored = *prepared.monitored;
     std::size_t generated_signals = 0;
     if (goal_needs_monitor) {
@@ -82,6 +138,7 @@ PreparedModel prepare_model(const lowering::TIRModule& model,
                 lowering::lower_sequence_monitor(monitored, property, generated_signals, kMaximumDepth));
         }
     }
+    if (!initial_inputs.empty()) prepared.startup_state = guard_initial_inputs(monitored, initial_inputs);
     return prepared;
 }
 
@@ -92,8 +149,8 @@ std::size_t bit_index(Literal lit) {
 
 struct Problem {
     Problem(const lowering::TIRModule& original, const std::string& name,
-            const MemoryBudget& memory)
-        : prepared(prepare_model(original, name, memory)), original(original),
+            const MemoryBudget& memory, bool guard_startup_inputs = true)
+        : prepared(prepare_model(original, name, memory, guard_startup_inputs)), original(original),
           model(prepared.monitored ? *prepared.monitored : original), property(name), memory(memory) {
         const auto target = std::find_if(model.properties.begin(), model.properties.end(),
             [&](const auto& candidate) { return candidate.name == name; });
@@ -435,6 +492,10 @@ SearchCone build_search_cone(const Problem& problem) {
     slice.model.parameters = model.parameters;
     slice.model.clocks = model.clocks;
     slice.model.history_guards = model.history_guards;
+    // Frame-zero constraints must survive projection for any retained signal.
+    for (const auto& initial : model.initial_values) {
+        if (cone.count(initial.signal)) slice.model.initial_values.push_back(initial);
+    }
     slice.initially_zero.resize(problem.state_bits);
     for (const auto& property : model.properties) {
         if (property.name == problem.property || property.kind == "assume") {
@@ -690,8 +751,56 @@ private:
     std::optional<std::size_t> feasible_prefix_bound_;
 };
 
+void validate_invariant_signal(const Problem& problem, std::string_view name) {
+    if (name.empty()) return;
+    const auto& signals = problem.original.signals;
+    const auto signal = std::find_if(signals.begin(), signals.end(),
+        [&](const auto& item) { return item.name == name; });
+    if (problem.cover || signal == signals.end() || signal->width != 1 ||
+        name.find_first_of("\r\n") != std::string_view::npos) {
+        throw std::invalid_argument("invariant signal must name a one-bit source signal for an assertion proof");
+    }
+}
+
 void build_obligation(Query& query, const Problem& problem,
-                      const Invariant& invariant, std::size_t id) {
+                      const Invariant& invariant, std::size_t id, std::string_view invariant_signal) {
+    if (!invariant_signal.empty()) {
+        const auto add_predicate = [&](std::size_t frame, bool require) {
+            const auto& signals = query.encoder.frames().at(frame);
+            const auto bit = signals.at(std::string(invariant_signal)).front();
+            const auto& startup = problem.prepared.startup_state;
+            if (startup.empty()) {
+                query.solver.add_clause({require ? bit : -bit});
+                return;
+            }
+            // The pre-start branch denotes the actual initial frame. In
+            // particular, reset history must have its seeded value here.
+            const auto started = signals.at(startup).front();
+            Clause initial;
+            for (const auto& value : problem.model.initial_values) {
+                if (value.signal == startup) continue;
+                const auto literal = signals.at(value.signal).front();
+                initial.push_back(value.value == 0 ? -literal : literal);
+            }
+            for (const auto& guard : problem.model.history_guards) {
+                for (const auto& state : guard.state_chain) {
+                    initial.push_back(-signals.at(state).front());
+                }
+            }
+            query.solver.add_clause({-started, require ? bit : -bit});
+            if (require) {
+                for (const auto literal : initial) query.solver.add_clause({started, literal});
+            } else {
+                for (auto& literal : initial) literal = -literal;
+                initial.push_back(started);
+                query.solver.add_clause(initial);
+            }
+        };
+        if (id != 0) add_predicate(0, true);
+        if (id == 2) query.constrain_target(problem);
+        else add_predicate(id, false);
+        return;
+    }
     if (id == 0) {
         query.violate(invariant, query.current);
     } else if (id == 1) {
@@ -785,18 +894,24 @@ private:
     bool published_ = false;
 };
 
-std::string invariant_header(const Problem& problem, const std::string& digest) {
+std::string invariant_header(const Problem& problem, const std::string& digest,
+                             std::string_view invariant_signal = {}) {
+    if (!invariant_signal.empty()) {
+        return "Q3A_PDR_INVARIANT 2\n" + digest + "\n" + problem.property + "\n" +
+            std::string(invariant_signal) + "\n";
+    }
     return "Q3A_PDR_INVARIANT 1\n" + digest + "\n" + problem.property + "\n";
 }
 
 Invariant read_invariant(const Problem& problem, const std::string& digest,
-                         const std::filesystem::path& path) {
-    WriteLockedInput locked(path);
-    auto& input = locked.stream();
-    auto header = invariant_header(problem, digest);
+                         std::istream& input, std::string_view invariant_signal) {
+    auto header = invariant_header(problem, digest, invariant_signal);
     std::string actual(header.size(), '\0');
     if (!input.read(actual.data(), actual.size()) || actual != header) {
         throw std::runtime_error("PDR certificate model or property identity does not match");
+    }
+    if (!invariant_signal.empty() && input.peek() != std::char_traits<char>::eof()) {
+        throw std::runtime_error("source invariant certificate contains unexpected state clauses");
     }
     Invariant invariant;
     std::size_t literals = 0;
@@ -910,9 +1025,19 @@ Result search(const lowering::TIRModule& model, const std::string& property,
 std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, const std::string& property,
              const Invariant& invariant, const std::filesystem::path& directory,
              const MemoryBudget& memory, std::string_view run_configuration,
-             CertificateLimit* limit) {
+             CertificateLimit* limit, std::string_view invariant_signal) {
     if (limit) *limit = {};
     const Problem problem(model, property, memory);
+    validate_invariant_signal(problem, invariant_signal);
+    if (!invariant_signal.empty()) {
+        Query feasible(problem, true, false, true);
+        const auto status = feasible.solver.solve(proof_limits(problem.model));
+        if (status.status != sat::Status::Satisfiable) {
+            if (limit) *limit = {status.status == sat::Status::Unsatisfiable ?
+                "inconsistent_initial_environment" : "sat_unknown", nullptr};
+            return std::nullopt;
+        }
+    }
     CheckedCertificate certificate{model_hash(problem), {}, {}};
     certificate.obligations.reserve(kObligations.size());
     const auto& digest = certificate.model_sha256;
@@ -923,7 +1048,7 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
         for (std::size_t id = 0; id < kObligations.size(); ++id) {
             Query query(problem, id == 0, id == 1, id != 0, nullptr, nullptr, id == 2);
             obligation = kObligations[id];
-            build_obligation(query, problem, invariant, id);
+            build_obligation(query, problem, invariant, id, invariant_signal);
             const auto prefix = staging.path() / kObligations[id];
             auto cnf_path = prefix;
             cnf_path += ".cnf";
@@ -939,6 +1064,13 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
             std::fstream body(body_path, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
             if (!body) throw std::runtime_error("cannot stage PDR proof records");
             auto limits = proof_limits(problem.model);
+            if (!invariant_signal.empty()) {
+                // Guided checking makes only three proof queries. Give each
+                // more room while retaining memory, time and artifact caps.
+                limits.decisions = 1000000;
+                limits.propagations = 50000000;
+                limits.proof_records = 500000;
+            }
             limits.record_drat_proof = true;
             limits.proof_sink = [&](const auto& clause) {
                 memory.check(clause.size() * sizeof(Literal));
@@ -951,6 +1083,10 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
             const auto proof = query.solver.solve(limits);
             if (proof.status == sat::Status::Unknown) {
                 throw SearchLimit{proof.limit_reason ? proof.limit_reason : "sat_unknown"};
+            }
+            if (!invariant_signal.empty() && proof.status == sat::Status::Satisfiable) {
+                if (limit) *limit = {"invariant_obligation_satisfiable", obligation};
+                return std::nullopt;
             }
             if (proof.status != sat::Status::Unsatisfiable || proof.proof_record_count == 0) {
                 throw std::runtime_error("PDR invariant failed the regenerated proof obligation");
@@ -972,7 +1108,7 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
                 identity.query_kind, identity.query_sha256, sha256_stream(artifact.stream())});
         }
         std::ofstream invariant_out(staging.path() / "invariant.txt", std::ios::binary);
-        invariant_out << invariant_header(problem, digest);
+        invariant_out << invariant_header(problem, digest, invariant_signal);
         for (const auto& clause : invariant) {
             for (const auto lit : clause) invariant_out << lit << ' ';
             invariant_out << "0\n";
@@ -1032,17 +1168,32 @@ std::optional<std::string> certify_group(const lowering::TIRModule& model,
 }
 
 std::optional<CheckedCertificate> verify(const lowering::TIRModule& model, const std::string& property,
-            const std::filesystem::path& directory, const MemoryBudget& memory) {
-    const Problem problem(model, property, memory);
-    CheckedCertificate certificate{model_hash(problem), {}, {}};
-    certificate.obligations.reserve(kObligations.size());
-    const auto& digest = certificate.model_sha256;
+            const std::filesystem::path& directory, const MemoryBudget& memory, std::string_view invariant_signal) {
+    const Problem current(model, property, memory);
+    validate_invariant_signal(current, invariant_signal);
     const auto root = bundle::detail::absolute_windows_file_path(directory);
-    const auto invariant = read_invariant(problem, digest, root / "invariant.txt");
+    WriteLockedInput invariant_input(root / "invariant.txt");
+    auto digest = model_hash(current);
+    std::unique_ptr<Problem> legacy;
+    if (!current.prepared.startup_state.empty() && invariant_signal.empty()) {
+        const auto expected = invariant_header(current, digest);
+        std::string actual(expected.size(), '\0');
+        if (invariant_input.stream().read(actual.data(), actual.size()) && actual != expected) {
+            // Previously emitted certificates used the unsupplemented model.
+            // The full model identity and every obligation are still checked.
+            legacy = std::make_unique<Problem>(model, property, memory, false);
+            digest = model_hash(*legacy);
+        }
+        invariant_input.rewind();
+    }
+    const auto& problem = legacy ? *legacy : current;
+    CheckedCertificate certificate{digest, {}, {}};
+    certificate.obligations.reserve(kObligations.size());
+    const auto invariant = read_invariant(problem, digest, invariant_input.stream(), invariant_signal);
     try {
         for (std::size_t id = 0; id < kObligations.size(); ++id) {
             Query query(problem, id == 0, id == 1, id != 0, nullptr, nullptr, id == 2);
-            build_obligation(query, problem, invariant, id);
+            build_obligation(query, problem, invariant, id, invariant_signal);
             const auto expected = sha256_generated([&](std::ostream& out) { query.solver.write_dimacs(out); });
             auto cnf_path = root / kObligations[id];
             auto proof_path = cnf_path;

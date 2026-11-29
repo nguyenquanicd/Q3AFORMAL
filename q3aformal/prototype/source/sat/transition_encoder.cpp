@@ -73,6 +73,18 @@ void TransitionCnfEncoder::validate() const {
                 "unsupported TIR signal role '" + signal.role + "'");
         }
     }
+    std::unordered_set<std::string> initial_targets;
+    for (const auto& initial : module_.initial_values) {
+        const auto signal = signals.find(initial.signal);
+        if (signal == signals.end() ||
+            (signal->second->role != "input" && !is_state_role(signal->second->role)) ||
+            signal->second->width != 1 || initial.value > 1 ||
+            !initial_targets.insert(initial.signal).second) {
+            throw std::invalid_argument(source_prefix(initial.location) +
+                "T-IR initial value must uniquely constrain a one-bit input or state signal: '" +
+                initial.signal + "'");
+        }
+    }
     for (const auto& guard : module_.history_guards) {
         for (const auto& name : guard.state_chain) {
             const auto signal = signals.find(name);
@@ -943,10 +955,22 @@ void TransitionCnfEncoder::encode(
         frames_.push_back(std::move(signals));
     }
 
-    // The base query starts from the T-IR initial state. An induction step is
-    // intentionally unconstrained at frame zero, including generated history
-    // validity state, so it covers every state satisfying the hypothesis.
+    // Base queries start from T-IR initial values and initialized history
+    // validity. An induction step is intentionally unconstrained at frame
+    // zero, including those initial constraints, so it covers every state
+    // satisfying the induction hypothesis.
     if (initialize_history_validity) {
+        for (const auto& initial : module_.initial_values) {
+            const auto signal = frames_.front().find(initial.signal);
+            // A PDR property cone may omit an unrelated initialized signal.
+            if (signal == frames_.front().end()) continue;
+            if (signal->second.size() != 1 || initial.value > 1) {
+                throw std::invalid_argument("T-IR initial value must constrain a single Boolean bit: '" +
+                                            initial.signal + "'");
+            }
+            const auto literal = signal->second.front();
+            solver_.add_clause({initial.value == 0 ? static_cast<Literal>(-literal) : literal});
+        }
         for (const auto& guard : module_.history_guards) {
             for (const auto& name : guard.state_chain) {
                 solver_.add_clause({static_cast<Literal>(-frames_.front().at(name).front())});

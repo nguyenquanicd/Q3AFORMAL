@@ -1,0 +1,8 @@
+{
+  "ai_generated_artifact": "verification/axi2tlul_sva.sv",
+  "artifact_label": "AI-generated specification-derived checker source; separate from tool-produced result",
+  "independent_human_review": "not_recorded",
+  "used": true,
+  "approval": "G0 approval recorded in verification/G0_SIGNOFF.md",
+  "model": "GPT-6 (Codex)"
+}

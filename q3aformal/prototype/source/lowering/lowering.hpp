@@ -185,8 +185,14 @@ struct TIRHistoryGuard {
     std::vector<std::string> state_chain;
 };
 
+struct TIRInitialValue {
+    std::string signal;
+    std::uint64_t value = 0;
+    frontend::SourceLocation location;
+};
+
 struct TIRModule {
-    std::string schema_version = "Q3A-TIR-0.4";
+    std::string schema_version = "Q3A-TIR-0.5";
     std::string semantic_profile;
     std::string input_hash;
     std::string name;
@@ -194,6 +200,7 @@ struct TIRModule {
     std::vector<TIRConstant> parameters;
     std::vector<std::string> clocks;
     std::vector<TIRHistoryGuard> history_guards;
+    std::vector<TIRInitialValue> initial_values;
     std::vector<TIRProperty> properties;
     std::vector<TIREquation> combinational_equations;
     std::vector<TIREquation> next_state_equations;

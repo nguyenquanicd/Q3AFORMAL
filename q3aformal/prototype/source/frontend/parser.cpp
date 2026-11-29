@@ -1319,7 +1319,10 @@ private:
 
     void parse_module_item() {
         parse_synthesis_attributes();
-        if (!legacy_ports_.empty() && (at("input") || at("output") || at("inout"))) {
+        if (at("default") && look().text == "clocking") {
+            fail(current(), "default clocking declarations are outside the supported profile",
+                 InputDiagnosticKind::Unsupported);
+        } else if (!legacy_ports_.empty() && (at("input") || at("output") || at("inout"))) {
             parse_legacy_port_declaration();
         } else if (at("assign")) {
             current_module_.continuous_assignments.push_back(
@@ -1422,6 +1425,16 @@ private:
         for (auto& argument : parse_subprogram_arguments(name, false)) {
             function.inputs.push_back(std::move(argument.value));
         }
+        std::map<std::string, PackedType> subprogram_types;
+        for (const auto& input : function.inputs) {
+            subprogram_types.emplace(input.name, PackedType{input.type, input.is_signed, input.packed_range,
+                input.enum_type, input.packed_fields, input.additional_packed_ranges});
+        }
+        subprogram_types.emplace(function.result.name, PackedType{function.result.type, function.result.is_signed,
+            function.result.packed_range, function.result.enum_type, function.result.packed_fields,
+            function.result.additional_packed_ranges});
+        auto* previous_subprogram_types = active_subprogram_types_;
+        active_subprogram_types_ = &subprogram_types;
         function_result_ = ExpressionSpan{result_token, result_token + 1};
         function.body.location = location;
         parse_block_declarations(function.body);
@@ -1429,6 +1442,7 @@ private:
             function.body.body.push_back(parse_statement());
         }
         function_result_.reset();
+        active_subprogram_types_ = previous_subprogram_types;
         expect("endfunction");
         if (accept(":")) {
             const auto end_name = expect_identifier("endfunction label");
@@ -1514,11 +1528,20 @@ private:
         TaskSyntax task;
         task.location = name.location;
         task.arguments = parse_subprogram_arguments(name, true);
+        std::map<std::string, PackedType> subprogram_types;
+        for (const auto& argument : task.arguments) {
+            const auto& value = argument.value;
+            subprogram_types.emplace(value.name, PackedType{value.type, value.is_signed, value.packed_range,
+                value.enum_type, value.packed_fields, value.additional_packed_ranges});
+        }
+        auto* previous_subprogram_types = active_subprogram_types_;
+        active_subprogram_types_ = &subprogram_types;
         task.body.location = location;
         parsing_task_ = true;
         parse_block_declarations(task.body);
         while (!at_end() && !at("endtask")) task.body.body.push_back(parse_statement());
         parsing_task_ = false;
+        active_subprogram_types_ = previous_subprogram_types;
         expect("endtask");
         if (accept(":")) {
             const auto end_name = expect_identifier("endtask label");
@@ -1898,6 +1921,16 @@ private:
         while (packed_type_at() || at("int") || at("integer") || at("reg")) {
             auto declarations = parse_signal_declaration(SignalScope::Procedural,
                 function_result_ || parsing_task_ ? &block.body : nullptr);
+            if (active_subprogram_types_) {
+                for (const auto& declaration : declarations) {
+                    if (!declaration.unpacked_range) {
+                        active_subprogram_types_->insert_or_assign(declaration.name,
+                            PackedType{declaration.type, declaration.is_signed, declaration.packed_range,
+                                declaration.enum_type, declaration.packed_fields,
+                                declaration.additional_packed_ranges});
+                    }
+                }
+            }
             block.local_declarations.insert(block.local_declarations.end(),
                 std::make_move_iterator(declarations.begin()),
                 std::make_move_iterator(declarations.end()));
@@ -2003,6 +2036,10 @@ private:
             StatementSyntax empty;
             empty.location = advance().location;
             return empty;
+        }
+        if (at("assert") || at("assume") || at("cover")) {
+            fail(current(), "immediate procedural assertions are outside the supported RTL profile",
+                 InputDiagnosticKind::Unsupported);
         }
         if (parsing_task_ && at("return")) {
             StatementSyntax result;
@@ -2183,6 +2220,10 @@ private:
         expect("(");
         const auto selector = parse_expression_span();
         expect(")");
+        if (accept("inside")) {
+            fail(tokens_[index_ - 1], "case inside item matching is outside the supported profile",
+                 InputDiagnosticKind::Unsupported);
+        }
         StatementSyntax result;
         result.kind = keyword == "casex" ? StatementKind::CaseX :
             keyword == "casez" ? StatementKind::CaseZ : StatementKind::Case;
@@ -2247,15 +2288,25 @@ private:
         expect("posedge");
         const auto clock = current_module_active_ ? expect_identifier("positive-edge clock").text
                                                   : parse_scoped_operand();
-        if (async_reset && (accept("or") || accept(","))) {
+        // SystemVerilog treats commas and 'or' as equivalent event separators.
+        if (at("or") || at(",")) {
+            const auto& separator = advance();
+            if (!async_reset) {
+                fail(separator, "event lists and event qualifiers are outside the single positive-edge profile",
+                     InputDiagnosticKind::Unsupported);
+            }
             const bool active_high = accept("posedge");
             if (!active_high) expect("negedge");
             const auto& reset = expect_identifier("asynchronous reset input");
             if (reset.text == clock) fail(reset, "clock and asynchronous reset must be distinct inputs");
             *async_reset = AsyncResetSyntax{reset.text, active_high};
+            if (at("or") || at(",")) {
+                fail(current(), "sequential processes support one clock and at most one asynchronous reset edge",
+                     InputDiagnosticKind::Unsupported);
+            }
         }
-        if (at("or") || at(",") || at("iff")) {
-            fail(current(), async_reset ? "event-mask processes support only one asynchronous reset edge" :
+        if (at("iff")) {
+            fail(current(), async_reset ? "event qualifiers are outside the supported event-mask process profile" :
                  "event lists and event qualifiers are outside the single positive-edge profile",
                  InputDiagnosticKind::Unsupported);
         }
@@ -2435,9 +2486,16 @@ private:
     void parse_sva_sequence(bool allow_implication) {
         const bool previous = in_sva_;
         in_sva_ = true;
+        if (at("not")) {
+            fail(current(), "SVA property operator 'not' is outside the finite sequence profile",
+                 InputDiagnosticKind::Unsupported);
+        }
         do {
-            if ((profile_ == SyntaxProfile::EventMaskSynthesisDevelopment ||
-                 profile_ == SyntaxProfile::FourStateDevelopment) && accept("##"))
+            // A sequence expression may begin with a delay, including the
+            // consequent of an implication (for example, req |-> ##2 ack).
+            // The lowerer represents a leading delay with an implicit true
+            // match at the delayed sample.
+            if (accept("##"))
                 parse_sva_sequence_delay();
             parse_expression();
             parse_repetition_suffix();
@@ -3039,6 +3097,26 @@ private:
         return name;
     }
 
+    std::optional<PackedType> packed_signal_type(const std::string& name) const {
+        if (active_subprogram_types_) {
+            const auto found = active_subprogram_types_->find(name);
+            if (found != active_subprogram_types_->end()) {
+                return found->second;
+            }
+        }
+        for (const auto& signal : current_module_.signals) {
+            if (signal.name != name || signal.unpacked_range) continue;
+            return PackedType{signal.type, signal.is_signed, signal.packed_range, signal.enum_type,
+                signal.packed_fields, signal.additional_packed_ranges};
+        }
+        for (const auto& port : current_module_.ports) {
+            if (port.name != name || port.unpacked_range) continue;
+            return PackedType{port.type, port.is_signed, port.packed_range, port.enum_type,
+                port.packed_fields, port.additional_packed_ranges};
+        }
+        return std::nullopt;
+    }
+
     void parse_type_width_query() {
         const auto start = index_;
         const auto keyword = expect("$bits");
@@ -3046,9 +3124,25 @@ private:
             fail(keyword, "$bits of a packed type requires module or package scope", InputDiagnosticKind::Unsupported);
         }
         expect("(");
-        const auto type = parse_optional_parameter_type();
+        std::optional<PackedType> expression_type;
+        if (packed_type_at() || integer_signal_at()) {
+            expression_type = parse_optional_parameter_type();
+        } else if ((active_subprogram_types_ || (current_module_active_ && active_package_.empty())) &&
+                   current().kind == TokenKind::Identifier) {
+            const auto& expression_name = advance();
+            expression_type = packed_signal_type(expression_name.text);
+            if (!expression_type) {
+                fail(expression_name, "$bits expression must name a supported packed module signal or port",
+                     InputDiagnosticKind::Unsupported);
+            }
+        } else {
+            fail(current(), "$bits requires a supported packed data type or packed signal expression",
+                 InputDiagnosticKind::Unsupported);
+        }
+        const auto& type = *expression_type;
         if (type.scalar == ScalarType::Untyped) {
-            fail(current(), "$bits requires a supported packed data type", InputDiagnosticKind::Unsupported);
+            fail(current(), "$bits requires a supported packed data type or packed signal expression",
+                 InputDiagnosticKind::Unsupported);
         }
         expect(")");
 
@@ -3083,12 +3177,24 @@ private:
     }
 
     bool parse_size_cast() {
-        if (profile_ != SyntaxProfile::EventMaskSynthesisDevelopment &&
-            profile_ != SyntaxProfile::FourStateDevelopment) return false;
         const auto start = index_;
         auto apostrophe = start + 1;
         if (current().kind == TokenKind::Identifier && look().text == "::" && look(3).text == "'") {
             apostrophe += 2;
+        } else if (current().text == "$bits" && look().text == "(") {
+            std::size_t depth = 0;
+            apostrophe = start + 1;
+            for (; apostrophe < source_end_; ++apostrophe) {
+                if (tokens_[apostrophe].text == "(") ++depth;
+                else if (tokens_[apostrophe].text == ")") {
+                    if (depth == 0) break;
+                    --depth;
+                    if (depth == 0) {
+                        ++apostrophe;
+                        break;
+                    }
+                }
+            }
         } else if (at("(")) {
             std::size_t depth = 1;
             while (apostrophe < source_end_ && depth > 0) {
@@ -3100,6 +3206,12 @@ private:
             return false;
         }
         if (apostrophe >= source_end_ || tokens_[apostrophe].text != "'") return false;
+        if (profile_ != SyntaxProfile::ExpandedReleased &&
+            profile_ != SyntaxProfile::EventMaskSynthesisDevelopment &&
+            profile_ != SyntaxProfile::FourStateDevelopment) {
+            fail(current(), "integral size casts require Q3A-P0-R0.10 or a supporting development profile",
+                 InputDiagnosticKind::Unsupported);
+        }
         const auto prior = in_constant_expression_;
         in_constant_expression_ = true;
         if (accept("(")) {
@@ -3127,6 +3239,13 @@ private:
             const bool multiplicative = token == "*" || token == "/" || token == "%";
             const bool four_state_operator = token == "===" || token == "!==" ||
                 token == "==?" || token == "!=?" || multiplicative || is_shift_operator(token);
+            const bool expanded_shift = token == ">>>" &&
+                profile_ == SyntaxProfile::ExpandedReleased;
+            const bool expanded_multiply = token == "*" &&
+                profile_ == SyntaxProfile::ExpandedReleased;
+            const bool expanded_case_equality =
+                (token == "===" || token == "!==") &&
+                profile_ == SyntaxProfile::ExpandedReleased;
             const bool synthesis_shift = token == ">>>" &&
                 profile_ == SyntaxProfile::EventMaskSynthesisDevelopment;
             const bool synthesis_arithmetic = multiplicative &&
@@ -3136,6 +3255,7 @@ private:
                  profile_ == SyntaxProfile::FourStateDevelopment);
             if (is_unsupported_binary(token) &&
                 !(in_constant_expression_ && multiplicative) &&
+                !expanded_shift && !expanded_multiply && !expanded_case_equality &&
                 !synthesis_shift && !synthesis_arithmetic && !constant_power &&
                 !(allow_case_equality_ && (token == "===" || token == "!==")) &&
                 !(four_state_operator && profile_ == SyntaxProfile::FourStateDevelopment)) {
@@ -3196,6 +3316,7 @@ private:
 
     void parse_unary() {
         if (at("+") || at("-") || at("!") || at("~") ||
+            (profile_ == SyntaxProfile::ExpandedReleased && is_reduction_operator(current().text)) ||
             ((profile_ == SyntaxProfile::FourStateDevelopment || profile_ == SyntaxProfile::EventMaskDevelopment ||
               profile_ == SyntaxProfile::EventMaskSynthesisDevelopment) && is_reduction_operator(current().text))) {
             advance();
@@ -3203,7 +3324,13 @@ private:
             return;
         }
         if (at("~^") || at("^~")) {
-            fail(current(), "reduction XNOR is outside the Phase 0 unary operator subset");
+            fail(current(), "reduction XNOR is outside the Phase 0 unary operator subset",
+                 InputDiagnosticKind::Unsupported);
+        }
+        if (is_reduction_operator(current().text)) {
+            fail(current(), "reduction operator '" + current().text +
+                 "' requires Q3A-P0-R0.10, the event-mask synthesis, or the four-state development profile",
+                 InputDiagnosticKind::Unsupported);
         }
         parse_primary();
     }
@@ -3530,6 +3657,7 @@ private:
     std::size_t packed_struct_depth_ = 0;
     ParsedModule current_module_;
     std::optional<ExpressionSpan> function_result_;
+    std::map<std::string, PackedType>* active_subprogram_types_ = nullptr;
     bool parsing_task_ = false;
     std::map<std::string, LegacyPort> legacy_ports_;
     std::set<std::string> wire_names_;

@@ -1,0 +1,570 @@
+Q3AFORMAL_EVENT_SCHEDULE 2
+model_sha256 58caa67357027c8da4813a2b2d67098e565c81fd464435a8070c4cc9d449d4ad
+property "u_sva.c_distinct_id_write_b_overtakes_incomplete_older"
+kind cover
+frames 17
+candidate 16
+profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT
+domain "i_clk_main" "__q3a_event_i_clk_main"
+state "__q3a_pdr_monitor_0" "i_clk_main"
+state "__q3a_pdr_monitor_10" "i_clk_main"
+state "__q3a_pdr_monitor_12" "i_clk_main"
+state "__q3a_pdr_monitor_14" "i_clk_main"
+state "__q3a_pdr_monitor_16" "i_clk_main"
+state "__q3a_pdr_monitor_18" "i_clk_main"
+state "__q3a_pdr_monitor_2" "i_clk_main"
+state "__q3a_pdr_monitor_20" "i_clk_main"
+state "__q3a_pdr_monitor_22" "i_clk_main"
+state "__q3a_pdr_monitor_24" "i_clk_main"
+state "__q3a_pdr_monitor_26" "i_clk_main"
+state "__q3a_pdr_monitor_28" "i_clk_main"
+state "__q3a_pdr_monitor_30" "i_clk_main"
+state "__q3a_pdr_monitor_32" "i_clk_main"
+state "__q3a_pdr_monitor_34" "i_clk_main"
+state "__q3a_pdr_monitor_36" "i_clk_main"
+state "__q3a_pdr_monitor_38" "i_clk_main"
+state "__q3a_pdr_monitor_39" "i_clk_main"
+state "__q3a_pdr_monitor_4" "i_clk_main"
+state "__q3a_pdr_monitor_40" "i_clk_main"
+state "__q3a_pdr_monitor_42" "i_clk_main"
+state "__q3a_pdr_monitor_44" "i_clk_main"
+state "__q3a_pdr_monitor_46" "i_clk_main"
+state "__q3a_pdr_monitor_48" "i_clk_main"
+state "__q3a_pdr_monitor_49" "i_clk_main"
+state "__q3a_pdr_monitor_50" "i_clk_main"
+state "__q3a_pdr_monitor_52" "i_clk_main"
+state "__q3a_pdr_monitor_53" "i_clk_main"
+state "__q3a_pdr_monitor_54" "i_clk_main"
+state "__q3a_pdr_monitor_55" "i_clk_main"
+state "__q3a_pdr_monitor_57" "i_clk_main"
+state "__q3a_pdr_monitor_58" "i_clk_main"
+state "__q3a_pdr_monitor_59" "i_clk_main"
+state "__q3a_pdr_monitor_6" "i_clk_main"
+state "__q3a_pdr_monitor_60" "i_clk_main"
+state "__q3a_pdr_monitor_62" "i_clk_main"
+state "__q3a_pdr_monitor_63" "i_clk_main"
+state "__q3a_pdr_monitor_64" "i_clk_main"
+state "__q3a_pdr_monitor_65" "i_clk_main"
+state "__q3a_pdr_monitor_67" "i_clk_main"
+state "__q3a_pdr_monitor_69" "i_clk_main"
+state "__q3a_pdr_monitor_71" "i_clk_main"
+state "__q3a_pdr_monitor_73" "i_clk_main"
+state "__q3a_pdr_monitor_75" "i_clk_main"
+state "__q3a_pdr_monitor_77" "i_clk_main"
+state "__q3a_pdr_monitor_79" "i_clk_main"
+state "__q3a_pdr_monitor_8" "i_clk_main"
+state "__q3a_pdr_monitor_80" "i_clk_main"
+state "__q3a_pdr_monitor_82" "i_clk_main"
+state "__q3a_pdr_monitor_84" "i_clk_main"
+state "__q3a_pdr_monitor_86" "i_clk_main"
+state "__q3a_reset_previous_i_rst_n_main" "__q3a_global_event_step"
+state "ar_attributes_seen" "i_clk_main"
+state "ar_attributes_varied" "i_clk_main"
+state "attr_active.__q3a_generated_state_0" "i_clk_main"
+state "attr_active.__q3a_generated_state_47" "i_clk_main"
+state "aw_attributes_seen" "i_clk_main"
+state "aw_attributes_varied" "i_clk_main"
+state "dut.u_ar_skid.reg_cnt" "i_clk_main"
+state "dut.u_ar_skid.reg_data_0" "i_clk_main"
+state "dut.u_ar_skid.reg_data_1" "i_clk_main"
+state "dut.u_ar_skid.reg_ready" "i_clk_main"
+state "dut.u_arb.reg_a_addr" "i_clk_main"
+state "dut.u_arb.reg_a_data" "i_clk_main"
+state "dut.u_arb.reg_a_mask" "i_clk_main"
+state "dut.u_arb.reg_a_opcode" "i_clk_main"
+state "dut.u_arb.reg_a_size" "i_clk_main"
+state "dut.u_arb.reg_a_src" "i_clk_main"
+state "dut.u_arb.reg_a_user" "i_clk_main"
+state "dut.u_arb.reg_a_valid" "i_clk_main"
+state "dut.u_arb.reg_lose" "i_clk_main"
+state "dut.u_arb.reg_prio_wr" "i_clk_main"
+state "dut.u_aw_skid.reg_cnt" "i_clk_main"
+state "dut.u_aw_skid.reg_data_0" "i_clk_main"
+state "dut.u_aw_skid.reg_data_1" "i_clk_main"
+state "dut.u_aw_skid.reg_ready" "i_clk_main"
+state "dut.u_evt.reg_axi_err_rd" "i_clk_main"
+state "dut.u_evt.reg_axi_err_wr" "i_clk_main"
+state "dut.u_evt.reg_bad" "i_clk_main"
+state "dut.u_evt.reg_orphan" "i_clk_main"
+state "dut.u_rd_req.reg_addr" "i_clk_main"
+state "dut.u_rd_req.reg_burst" "i_clk_main"
+state "dut.u_rd_req.reg_first_err" "i_clk_main"
+state "dut.u_rd_req.reg_fsm_rd_current_state" "i_clk_main"
+state "dut.u_rd_req.reg_id" "i_clk_main"
+state "dut.u_rd_req.reg_instr" "i_clk_main"
+state "dut.u_rd_req.reg_left" "i_clk_main"
+state "dut.u_rd_req.reg_len" "i_clk_main"
+state "dut.u_rd_req.reg_size" "i_clk_main"
+state "dut.u_rd_rob.reg_busy" "i_clk_main"
+state "dut.u_rd_rob.reg_ctx_empty" "i_clk_main"
+state "dut.u_rd_rob.reg_ctx_head.__q3a_generated_state_0" "i_clk_main"
+state "dut.u_rd_rob.reg_ctx_head.__q3a_generated_state_2" "i_clk_main"
+state "dut.u_rd_rob.reg_ctx_id.__q3a_generated_state_0" "i_clk_main"
+state "dut.u_rd_rob.reg_ctx_id.__q3a_generated_state_1" "i_clk_main"
+state "dut.u_rd_rob.reg_ctx_tail.__q3a_generated_state_0" "i_clk_main"
+state "dut.u_rd_rob.reg_ctx_tail.__q3a_generated_state_2" "i_clk_main"
+state "dut.u_rd_rob.reg_ctx_valid" "i_clk_main"
+state "dut.u_rd_rob.reg_done" "i_clk_main"
+state "dut.u_rd_rob.reg_err" "i_clk_main"
+state "dut.u_rd_rob.reg_free_cnt" "i_clk_main"
+state "dut.u_rd_rob.reg_gen" "i_clk_main"
+state "dut.u_rd_rob.reg_last" "i_clk_main"
+state "dut.u_rd_rob.reg_nxt_slot" "i_clk_main"
+state "dut.u_rd_rob.reg_pend" "i_clk_main"
+state "dut.u_rd_rob.reg_pf_err" "i_clk_main"
+state "dut.u_rd_rob.reg_pf_gen" "i_clk_main"
+state "dut.u_rd_rob.reg_pf_id" "i_clk_main"
+state "dut.u_rd_rob.reg_pf_last" "i_clk_main"
+state "dut.u_rd_rob.reg_pf_valid" "i_clk_main"
+state "dut.u_rd_rob.reg_r_active" "i_clk_main"
+state "dut.u_rd_rob.reg_r_id" "i_clk_main"
+state "dut.u_rd_rob.reg_rdata" "i_clk_main"
+state "dut.u_rd_rob.reg_rid" "i_clk_main"
+state "dut.u_rd_rob.reg_rlast" "i_clk_main"
+state "dut.u_rd_rob.reg_rr_ptr" "i_clk_main"
+state "dut.u_rd_rob.reg_rresp" "i_clk_main"
+state "dut.u_rd_rob.reg_rvalid" "i_clk_main"
+state "dut.u_rd_rob.reg_slot_id" "i_clk_main"
+state "dut.u_rd_store.gen_array.reg_mem" "i_clk_main"
+state "dut.u_rd_store.gen_array.reg_rd_data" "i_clk_main"
+state "dut.u_rsp_dec.reg_ready" "i_clk_main"
+state "dut.u_w_skid.reg_cnt" "i_clk_main"
+state "dut.u_w_skid.reg_data_0" "i_clk_main"
+state "dut.u_w_skid.reg_data_1" "i_clk_main"
+state "dut.u_w_skid.reg_ready" "i_clk_main"
+state "dut.u_wr_req.reg_addr" "i_clk_main"
+state "dut.u_wr_req.reg_burst" "i_clk_main"
+state "dut.u_wr_req.reg_fsm_wr_current_state" "i_clk_main"
+state "dut.u_wr_req.reg_id" "i_clk_main"
+state "dut.u_wr_req.reg_instr" "i_clk_main"
+state "dut.u_wr_req.reg_left" "i_clk_main"
+state "dut.u_wr_req.reg_len" "i_clk_main"
+state "dut.u_wr_req.reg_size" "i_clk_main"
+state "dut.u_wr_rob.reg_bid" "i_clk_main"
+state "dut.u_wr_rob.reg_bresp" "i_clk_main"
+state "dut.u_wr_rob.reg_busy" "i_clk_main"
+state "dut.u_wr_rob.reg_bvalid" "i_clk_main"
+state "dut.u_wr_rob.reg_ctx_empty" "i_clk_main"
+state "dut.u_wr_rob.reg_ctx_err" "i_clk_main"
+state "dut.u_wr_rob.reg_ctx_head.__q3a_generated_state_0" "i_clk_main"
+state "dut.u_wr_rob.reg_ctx_head.__q3a_generated_state_2" "i_clk_main"
+state "dut.u_wr_rob.reg_ctx_id.__q3a_generated_state_0" "i_clk_main"
+state "dut.u_wr_rob.reg_ctx_id.__q3a_generated_state_1" "i_clk_main"
+state "dut.u_wr_rob.reg_ctx_tail.__q3a_generated_state_0" "i_clk_main"
+state "dut.u_wr_rob.reg_ctx_tail.__q3a_generated_state_2" "i_clk_main"
+state "dut.u_wr_rob.reg_ctx_valid" "i_clk_main"
+state "dut.u_wr_rob.reg_done" "i_clk_main"
+state "dut.u_wr_rob.reg_err" "i_clk_main"
+state "dut.u_wr_rob.reg_free_cnt" "i_clk_main"
+state "dut.u_wr_rob.reg_last" "i_clk_main"
+state "dut.u_wr_rob.reg_nxt_slot" "i_clk_main"
+state "dut.u_wr_rob.reg_pend" "i_clk_main"
+state "dut.u_wr_rob.reg_rr_ptr" "i_clk_main"
+state "dut.u_wr_rob.reg_slot_id" "i_clk_main"
+state "expected_a_mask" "i_clk_main"
+state "expected_a_user" "i_clk_main"
+state "expected_a_wdata" "i_clk_main"
+state "expected_a_write" "i_clk_main"
+state "expected_mask_full" "i_clk_main"
+state "expected_narrow" "i_clk_main"
+state "g_attributes[0].count" "i_clk_main"
+state "g_attributes[0].stored" "i_clk_main"
+state "g_attributes[1].count" "i_clk_main"
+state "g_attributes[1].stored" "i_clk_main"
+state "prev_ar_attributes" "i_clk_main"
+state "prev_aw_attributes" "i_clk_main"
+state "rd_wait_id" "i_clk_main"
+state "rd_wait_seen" "i_clk_main"
+state "reference_a_tag" "i_clk_main"
+state "reference_a_valid" "i_clk_main"
+state "reference_a_write" "i_clk_main"
+state "saved_wstrb" "i_clk_main"
+state "u_sva.__q3a_history_data_0_stage_0" "i_clk_main"
+state "u_sva.__q3a_history_data_10_stage_0" "i_clk_main"
+state "u_sva.__q3a_history_data_11_stage_0" "i_clk_main"
+state "u_sva.__q3a_history_data_12_stage_0" "i_clk_main"
+state "u_sva.__q3a_history_data_1_stage_0" "i_clk_main"
+state "u_sva.__q3a_history_data_2_stage_0" "i_clk_main"
+state "u_sva.__q3a_history_data_3_stage_0" "i_clk_main"
+state "u_sva.__q3a_history_data_4_stage_0" "i_clk_main"
+state "u_sva.__q3a_history_data_5_stage_0" "i_clk_main"
+state "u_sva.__q3a_history_data_6_stage_0" "i_clk_main"
+state "u_sva.__q3a_history_data_7_stage_0" "i_clk_main"
+state "u_sva.__q3a_history_data_8_stage_0" "i_clk_main"
+state "u_sva.__q3a_history_data_9_stage_0" "i_clk_main"
+state "u_sva.__q3a_history_valid_stage_0" "i_clk_main"
+state "u_sva.axi_b_held_payload" "i_clk_main"
+state "u_sva.axi_b_hold_pending" "i_clk_main"
+state "u_sva.axi_r_held_payload" "i_clk_main"
+state "u_sva.axi_r_hold_pending" "i_clk_main"
+state "u_sva.axi_traffic_seen" "i_clk_main"
+state "u_sva.cap_read_released" "i_clk_main"
+state "u_sva.cap_read_released_tag" "i_clk_main"
+state "u_sva.cap_read_waiting" "i_clk_main"
+state "u_sva.cap_write_released" "i_clk_main"
+state "u_sva.cap_write_released_tag" "i_clk_main"
+state "u_sva.cap_write_waiting" "i_clk_main"
+state "u_sva.expected_d_ready" "i_clk_main"
+state "u_sva.later_b_preceded_older_completion" "i_clk_main"
+state "u_sva.orphan_read_data" "i_clk_main"
+state "u_sva.orphan_read_id" "i_clk_main"
+state "u_sva.orphan_read_phase" "i_clk_main"
+state "u_sva.orphan_read_tag" "i_clk_main"
+state "u_sva.orphan_wrong_tag_seen" "i_clk_main"
+state "u_sva.r_burst_active" "i_clk_main"
+state "u_sva.r_burst_id" "i_clk_main"
+state "u_sva.same_a_seen.__q3a_generated_state_0" "i_clk_main"
+state "u_sva.same_a_seen.__q3a_generated_state_1" "i_clk_main"
+state "u_sva.same_a_seen.__q3a_generated_state_2" "i_clk_main"
+state "u_sva.same_address_count" "i_clk_main"
+state "u_sva.same_d_count" "i_clk_main"
+state "u_sva.same_online" "i_clk_main"
+state "u_sva.same_response_stalled" "i_clk_main"
+state "u_sva.same_return_count" "i_clk_main"
+state "u_sva.same_tag.__q3a_generated_state_0" "i_clk_main"
+state "u_sva.same_tag.__q3a_generated_state_3" "i_clk_main"
+state "u_sva.same_tag.__q3a_generated_state_6" "i_clk_main"
+state "u_sva.same_write_count" "i_clk_main"
+state "u_sva.stale_epoch_live" "i_clk_main"
+state "u_sva.stale_release_read" "i_clk_main"
+state "u_sva.stale_release_tag" "i_clk_main"
+state "u_sva.stale_request_read" "i_clk_main"
+state "u_sva.stale_request_tag" "i_clk_main"
+state "u_sva.stale_reset_read" "i_clk_main"
+state "u_sva.stale_reset_tag" "i_clk_main"
+state "u_sva.tag_live.__q3a_generated_state_0" "i_clk_main"
+state "u_sva.tag_live.__q3a_generated_state_1" "i_clk_main"
+state "u_sva.tag_live.__q3a_generated_state_2" "i_clk_main"
+state "u_sva.tag_live.__q3a_generated_state_3" "i_clk_main"
+state "u_sva.tag_live.__q3a_generated_state_4" "i_clk_main"
+state "u_sva.tag_live.__q3a_generated_state_5" "i_clk_main"
+state "u_sva.tag_live.__q3a_generated_state_6" "i_clk_main"
+state "u_sva.tag_live.__q3a_generated_state_7" "i_clk_main"
+state "u_sva.tag_retired.__q3a_generated_state_0" "i_clk_main"
+state "u_sva.tag_retired.__q3a_generated_state_1" "i_clk_main"
+state "u_sva.tag_retired.__q3a_generated_state_2" "i_clk_main"
+state "u_sva.tag_retired.__q3a_generated_state_3" "i_clk_main"
+state "u_sva.tag_retired.__q3a_generated_state_4" "i_clk_main"
+state "u_sva.tag_retired.__q3a_generated_state_5" "i_clk_main"
+state "u_sva.tag_retired.__q3a_generated_state_6" "i_clk_main"
+state "u_sva.tag_retired.__q3a_generated_state_7" "i_clk_main"
+state "u_sva.tl_a_held_payload" "i_clk_main"
+state "u_sva.tl_a_hold_pending" "i_clk_main"
+state "w_ref_count" "i_clk_main"
+state "w_ref_head" "i_clk_main"
+state "w_ref_tail" "i_clk_main"
+state "wr_wait_id" "i_clk_main"
+state "wr_wait_seen" "i_clk_main"
+state "write_external_b_error" "i_clk_main"
+state "write_external_bid" "i_clk_main"
+state "write_external_bvalid" "i_clk_main"
+state "write_external_ctx_error.__q3a_generated_state_0" "i_clk_main"
+state "write_external_ctx_error.__q3a_generated_state_1" "i_clk_main"
+state "write_external_done.__q3a_generated_state_0" "i_clk_main"
+state "write_external_done.__q3a_generated_state_1" "i_clk_main"
+state "write_external_done.__q3a_generated_state_2" "i_clk_main"
+state "write_external_done.__q3a_generated_state_3" "i_clk_main"
+state "write_external_error.__q3a_generated_state_0" "i_clk_main"
+state "write_external_error.__q3a_generated_state_1" "i_clk_main"
+state "write_external_error.__q3a_generated_state_2" "i_clk_main"
+state "write_external_error.__q3a_generated_state_3" "i_clk_main"
+state "write_external_last.__q3a_generated_state_0" "i_clk_main"
+state "write_external_last.__q3a_generated_state_1" "i_clk_main"
+state "write_external_last.__q3a_generated_state_2" "i_clk_main"
+state "write_external_last.__q3a_generated_state_3" "i_clk_main"
+state "write_external_owner.__q3a_generated_state_0" "i_clk_main"
+state "write_external_owner.__q3a_generated_state_1" "i_clk_main"
+state "write_external_owner.__q3a_generated_state_2" "i_clk_main"
+state "write_external_owner.__q3a_generated_state_3" "i_clk_main"
+reset "ar_attributes_seen" "i_rst_n_main" negedge
+reset "ar_attributes_varied" "i_rst_n_main" negedge
+reset "attr_active.__q3a_generated_state_0" "i_rst_n_main" negedge
+reset "attr_active.__q3a_generated_state_47" "i_rst_n_main" negedge
+reset "aw_attributes_seen" "i_rst_n_main" negedge
+reset "aw_attributes_varied" "i_rst_n_main" negedge
+reset "dut.u_ar_skid.reg_cnt" "i_rst_n_main" negedge
+reset "dut.u_ar_skid.reg_ready" "i_rst_n_main" negedge
+reset "dut.u_arb.reg_a_addr" "i_rst_n_main" negedge
+reset "dut.u_arb.reg_a_data" "i_rst_n_main" negedge
+reset "dut.u_arb.reg_a_mask" "i_rst_n_main" negedge
+reset "dut.u_arb.reg_a_opcode" "i_rst_n_main" negedge
+reset "dut.u_arb.reg_a_size" "i_rst_n_main" negedge
+reset "dut.u_arb.reg_a_src" "i_rst_n_main" negedge
+reset "dut.u_arb.reg_a_user" "i_rst_n_main" negedge
+reset "dut.u_arb.reg_a_valid" "i_rst_n_main" negedge
+reset "dut.u_arb.reg_lose" "i_rst_n_main" negedge
+reset "dut.u_arb.reg_prio_wr" "i_rst_n_main" negedge
+reset "dut.u_aw_skid.reg_cnt" "i_rst_n_main" negedge
+reset "dut.u_aw_skid.reg_ready" "i_rst_n_main" negedge
+reset "dut.u_evt.reg_axi_err_rd" "i_rst_n_main" negedge
+reset "dut.u_evt.reg_axi_err_wr" "i_rst_n_main" negedge
+reset "dut.u_evt.reg_bad" "i_rst_n_main" negedge
+reset "dut.u_evt.reg_orphan" "i_rst_n_main" negedge
+reset "dut.u_rd_req.reg_fsm_rd_current_state" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_busy" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_ctx_empty" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_ctx_valid" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_done" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_err" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_free_cnt" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_gen" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_last" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_pend" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_pf_err" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_pf_gen" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_pf_id" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_pf_last" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_pf_valid" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_r_active" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_r_id" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_rdata" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_rid" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_rlast" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_rr_ptr" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_rresp" "i_rst_n_main" negedge
+reset "dut.u_rd_rob.reg_rvalid" "i_rst_n_main" negedge
+reset "dut.u_rsp_dec.reg_ready" "i_rst_n_main" negedge
+reset "dut.u_w_skid.reg_cnt" "i_rst_n_main" negedge
+reset "dut.u_w_skid.reg_ready" "i_rst_n_main" negedge
+reset "dut.u_wr_req.reg_fsm_wr_current_state" "i_rst_n_main" negedge
+reset "dut.u_wr_rob.reg_bid" "i_rst_n_main" negedge
+reset "dut.u_wr_rob.reg_bresp" "i_rst_n_main" negedge
+reset "dut.u_wr_rob.reg_busy" "i_rst_n_main" negedge
+reset "dut.u_wr_rob.reg_bvalid" "i_rst_n_main" negedge
+reset "dut.u_wr_rob.reg_ctx_empty" "i_rst_n_main" negedge
+reset "dut.u_wr_rob.reg_ctx_err" "i_rst_n_main" negedge
+reset "dut.u_wr_rob.reg_ctx_valid" "i_rst_n_main" negedge
+reset "dut.u_wr_rob.reg_done" "i_rst_n_main" negedge
+reset "dut.u_wr_rob.reg_err" "i_rst_n_main" negedge
+reset "dut.u_wr_rob.reg_free_cnt" "i_rst_n_main" negedge
+reset "dut.u_wr_rob.reg_last" "i_rst_n_main" negedge
+reset "dut.u_wr_rob.reg_pend" "i_rst_n_main" negedge
+reset "dut.u_wr_rob.reg_rr_ptr" "i_rst_n_main" negedge
+reset "expected_a_mask" "i_rst_n_main" negedge
+reset "expected_a_user" "i_rst_n_main" negedge
+reset "expected_a_wdata" "i_rst_n_main" negedge
+reset "expected_a_write" "i_rst_n_main" negedge
+reset "expected_mask_full" "i_rst_n_main" negedge
+reset "expected_narrow" "i_rst_n_main" negedge
+reset "g_attributes[0].count" "i_rst_n_main" negedge
+reset "g_attributes[0].stored" "i_rst_n_main" negedge
+reset "g_attributes[1].count" "i_rst_n_main" negedge
+reset "g_attributes[1].stored" "i_rst_n_main" negedge
+reset "prev_ar_attributes" "i_rst_n_main" negedge
+reset "prev_aw_attributes" "i_rst_n_main" negedge
+reset "rd_wait_id" "i_rst_n_main" negedge
+reset "rd_wait_seen" "i_rst_n_main" negedge
+reset "reference_a_tag" "i_rst_n_main" negedge
+reset "reference_a_valid" "i_rst_n_main" negedge
+reset "reference_a_write" "i_rst_n_main" negedge
+reset "saved_wstrb" "i_rst_n_main" negedge
+reset "u_sva.axi_b_held_payload" "i_rst_n_main" negedge
+reset "u_sva.axi_b_hold_pending" "i_rst_n_main" negedge
+reset "u_sva.axi_r_held_payload" "i_rst_n_main" negedge
+reset "u_sva.axi_r_hold_pending" "i_rst_n_main" negedge
+reset "u_sva.axi_traffic_seen" "i_rst_n_main" negedge
+reset "u_sva.cap_read_released" "i_rst_n_main" negedge
+reset "u_sva.cap_read_released_tag" "i_rst_n_main" negedge
+reset "u_sva.cap_read_waiting" "i_rst_n_main" negedge
+reset "u_sva.cap_write_released" "i_rst_n_main" negedge
+reset "u_sva.cap_write_released_tag" "i_rst_n_main" negedge
+reset "u_sva.cap_write_waiting" "i_rst_n_main" negedge
+reset "u_sva.expected_d_ready" "i_rst_n_main" negedge
+reset "u_sva.later_b_preceded_older_completion" "i_rst_n_main" negedge
+reset "u_sva.orphan_read_data" "i_rst_n_main" negedge
+reset "u_sva.orphan_read_id" "i_rst_n_main" negedge
+reset "u_sva.orphan_read_phase" "i_rst_n_main" negedge
+reset "u_sva.orphan_read_tag" "i_rst_n_main" negedge
+reset "u_sva.orphan_wrong_tag_seen" "i_rst_n_main" negedge
+reset "u_sva.r_burst_active" "i_rst_n_main" negedge
+reset "u_sva.r_burst_id" "i_rst_n_main" negedge
+reset "u_sva.same_a_seen.__q3a_generated_state_0" "i_rst_n_main" negedge
+reset "u_sva.same_a_seen.__q3a_generated_state_1" "i_rst_n_main" negedge
+reset "u_sva.same_a_seen.__q3a_generated_state_2" "i_rst_n_main" negedge
+reset "u_sva.same_address_count" "i_rst_n_main" negedge
+reset "u_sva.same_d_count" "i_rst_n_main" negedge
+reset "u_sva.same_online" "i_rst_n_main" negedge
+reset "u_sva.same_response_stalled" "i_rst_n_main" negedge
+reset "u_sva.same_return_count" "i_rst_n_main" negedge
+reset "u_sva.same_tag.__q3a_generated_state_0" "i_rst_n_main" negedge
+reset "u_sva.same_tag.__q3a_generated_state_3" "i_rst_n_main" negedge
+reset "u_sva.same_tag.__q3a_generated_state_6" "i_rst_n_main" negedge
+reset "u_sva.same_write_count" "i_rst_n_main" negedge
+reset "u_sva.stale_epoch_live" "i_rst_n_main" negedge
+reset "u_sva.tag_live.__q3a_generated_state_0" "i_rst_n_main" negedge
+reset "u_sva.tag_live.__q3a_generated_state_1" "i_rst_n_main" negedge
+reset "u_sva.tag_live.__q3a_generated_state_2" "i_rst_n_main" negedge
+reset "u_sva.tag_live.__q3a_generated_state_3" "i_rst_n_main" negedge
+reset "u_sva.tag_live.__q3a_generated_state_4" "i_rst_n_main" negedge
+reset "u_sva.tag_live.__q3a_generated_state_5" "i_rst_n_main" negedge
+reset "u_sva.tag_live.__q3a_generated_state_6" "i_rst_n_main" negedge
+reset "u_sva.tag_live.__q3a_generated_state_7" "i_rst_n_main" negedge
+reset "u_sva.tag_retired.__q3a_generated_state_0" "i_rst_n_main" negedge
+reset "u_sva.tag_retired.__q3a_generated_state_1" "i_rst_n_main" negedge
+reset "u_sva.tag_retired.__q3a_generated_state_2" "i_rst_n_main" negedge
+reset "u_sva.tag_retired.__q3a_generated_state_3" "i_rst_n_main" negedge
+reset "u_sva.tag_retired.__q3a_generated_state_4" "i_rst_n_main" negedge
+reset "u_sva.tag_retired.__q3a_generated_state_5" "i_rst_n_main" negedge
+reset "u_sva.tag_retired.__q3a_generated_state_6" "i_rst_n_main" negedge
+reset "u_sva.tag_retired.__q3a_generated_state_7" "i_rst_n_main" negedge
+reset "u_sva.tl_a_held_payload" "i_rst_n_main" negedge
+reset "u_sva.tl_a_hold_pending" "i_rst_n_main" negedge
+reset "w_ref_count" "i_rst_n_main" negedge
+reset "w_ref_head" "i_rst_n_main" negedge
+reset "w_ref_tail" "i_rst_n_main" negedge
+reset "wr_wait_id" "i_rst_n_main" negedge
+reset "wr_wait_seen" "i_rst_n_main" negedge
+reset "write_external_b_error" "i_rst_n_main" negedge
+reset "write_external_bid" "i_rst_n_main" negedge
+reset "write_external_bvalid" "i_rst_n_main" negedge
+reset "write_external_ctx_error.__q3a_generated_state_0" "i_rst_n_main" negedge
+reset "write_external_ctx_error.__q3a_generated_state_1" "i_rst_n_main" negedge
+reset "write_external_done.__q3a_generated_state_0" "i_rst_n_main" negedge
+reset "write_external_done.__q3a_generated_state_1" "i_rst_n_main" negedge
+reset "write_external_done.__q3a_generated_state_2" "i_rst_n_main" negedge
+reset "write_external_done.__q3a_generated_state_3" "i_rst_n_main" negedge
+reset "write_external_error.__q3a_generated_state_0" "i_rst_n_main" negedge
+reset "write_external_error.__q3a_generated_state_1" "i_rst_n_main" negedge
+reset "write_external_error.__q3a_generated_state_2" "i_rst_n_main" negedge
+reset "write_external_error.__q3a_generated_state_3" "i_rst_n_main" negedge
+reset "write_external_last.__q3a_generated_state_0" "i_rst_n_main" negedge
+reset "write_external_last.__q3a_generated_state_1" "i_rst_n_main" negedge
+reset "write_external_last.__q3a_generated_state_2" "i_rst_n_main" negedge
+reset "write_external_last.__q3a_generated_state_3" "i_rst_n_main" negedge
+reset "write_external_owner.__q3a_generated_state_0" "i_rst_n_main" negedge
+reset "write_external_owner.__q3a_generated_state_1" "i_rst_n_main" negedge
+reset "write_external_owner.__q3a_generated_state_2" "i_rst_n_main" negedge
+reset "write_external_owner.__q3a_generated_state_3" "i_rst_n_main" negedge
+initial "i_rst_n_main" 0
+initial "__q3a_reset_previous_i_rst_n_main" 1
+check "am_proved_slot_allocator_contract" "i_clk_main"
+check "am_write_lineage_retirement_busy" "i_clk_main"
+check "as_a_user_from_accepted_axprot" "i_clk_main"
+check "as_a_write_mask_and_opcode" "i_clk_main"
+check "as_bridge_a_never_reuses_live_tag" "i_clk_main"
+check "as_bridge_d_clears_exactly_its_issued_tag" "i_clk_main"
+check "as_integrated_grants_join_allocation" "i_clk_main"
+check "as_integrated_grants_use_eligible_requests" "i_clk_main"
+check "as_integrated_rd_allocation_gate" "i_clk_main"
+check "as_integrated_rd_context_ids_unique" "i_clk_main"
+check "as_integrated_rd_first_reservation" "i_clk_main"
+check "as_integrated_rd_need_range" "i_clk_main"
+check "as_integrated_rd_pin_has_context" "i_clk_main"
+check "as_integrated_wr_allocation_gate" "i_clk_main"
+check "as_integrated_wr_context_ids_unique" "i_clk_main"
+check "as_integrated_wr_pin_has_context" "i_clk_main"
+check "as_legal_d_epoch_has_no_classification_fault" "i_clk_main"
+check "as_real_allocations_preserve_tl_a_order" "i_clk_main"
+check "as_rob_allocations_follow_accepted_axid" "i_clk_main"
+check "as_tag_pending_is_reserved_or_issued" "i_clk_main"
+check "as_write_b_response_matches_external_completions" "i_clk_main"
+check "as_write_retirement_bypass_matches_external_d" "i_clk_main"
+check "c_ar_ignored_attributes_varied" "i_clk_main"
+check "c_arprot_data" "i_clk_main"
+check "c_arprot_instruction" "i_clk_main"
+check "c_aw_ignored_attributes_varied" "i_clk_main"
+check "c_awprot_data" "i_clk_main"
+check "c_awprot_instruction" "i_clk_main"
+check "c_integrated_eligible_tie" "i_clk_main"
+check "c_integrated_rd_context_wait_resume" "i_clk_main"
+check "c_integrated_wr_context_wait_resume" "i_clk_main"
+check "c_legal_read_d_error_without_classification" "i_clk_main"
+check "c_legal_write_d_error_without_classification" "i_clk_main"
+check "c_read_a_and_write_d_overlap" "i_clk_main"
+check "c_reserved_a_waits_then_issues" "i_clk_main"
+check "c_write_a_and_read_d_overlap" "i_clk_main"
+check "c_wstrb_full" "i_clk_main"
+check "c_wstrb_narrow_full" "i_clk_main"
+check "c_wstrb_narrow_sparse" "i_clk_main"
+check "c_wstrb_narrow_zero" "i_clk_main"
+check "c_wstrb_partial_contiguous" "i_clk_main"
+check "c_wstrb_single_lane" "i_clk_main"
+check "c_wstrb_sparse" "i_clk_main"
+check "c_wstrb_zero" "i_clk_main"
+check "u_sva.am_tag_legal_device" "i_clk_main"
+check "u_sva.as_axi_ar_stable" "i_clk_main"
+check "u_sva.as_axi_aw_stable" "i_clk_main"
+check "u_sva.as_axi_b_hold_reference" "i_clk_main"
+check "u_sva.as_axi_b_stable" "i_clk_main"
+check "u_sva.as_axi_r_hold_reference" "i_clk_main"
+check "u_sva.as_axi_r_stable" "i_clk_main"
+check "u_sva.as_axi_response_encoding" "i_clk_main"
+check "u_sva.as_axi_w_stable" "i_clk_main"
+check "u_sva.as_cap_read_blocks_without_completion" "i_clk_main"
+check "u_sva.as_cap_write_blocks_without_completion" "i_clk_main"
+check "u_sva.as_empty_epoch_no_spurious_orphan" "i_clk_main"
+check "u_sva.as_empty_epoch_orphan_event" "i_clk_main"
+check "u_sva.as_empty_epoch_orphan_no_completion" "i_clk_main"
+check "u_sva.as_orphan_with_live_read_event" "i_clk_main"
+check "u_sva.as_orphan_with_live_read_matching_data" "i_clk_main"
+check "u_sva.as_orphan_with_live_read_no_early_completion" "i_clk_main"
+check "u_sva.as_r_burst_id_locked" "i_clk_main"
+check "u_sva.as_reset_clears_valids" "i_clk_main"
+check "u_sva.as_same_id_known_manager" "i_clk_main"
+check "u_sva.as_same_id_request_set" "i_clk_main"
+check "u_sva.as_same_id_reverse_device" "i_clk_main"
+check "u_sva.as_stale_d_after_reset" "i_clk_main"
+check "u_sva.as_tag_a_encoding" "i_clk_main"
+check "u_sva.as_tag_legal_response_not_orphan" "i_clk_main"
+check "u_sva.as_tag_unique_outstanding" "i_clk_main"
+check "u_sva.as_tl_a_addr_stable" "i_clk_main"
+check "u_sva.as_tl_a_data_stable" "i_clk_main"
+check "u_sva.as_tl_a_hold_reference" "i_clk_main"
+check "u_sva.as_tl_a_mask_stable" "i_clk_main"
+check "u_sva.as_tl_a_opcode_param" "i_clk_main"
+check "u_sva.as_tl_a_opcode_stable" "i_clk_main"
+check "u_sva.as_tl_a_param_stable" "i_clk_main"
+check "u_sva.as_tl_a_size_stable" "i_clk_main"
+check "u_sva.as_tl_a_src_stable" "i_clk_main"
+check "u_sva.as_tl_a_user_stable" "i_clk_main"
+check "u_sva.as_tl_a_valid_stable" "i_clk_main"
+check "u_sva.as_tl_d_first_released_sample_not_ready" "i_clk_main"
+check "u_sva.as_tl_d_ready_matches_schedule" "i_clk_main"
+check "u_sva.as_tl_d_ready_reset_low" "i_clk_main"
+check "u_sva.as_tl_d_ready_second_cycle" "i_clk_main"
+check "u_sva.as_tl_d_ready_sticky" "i_clk_main"
+check "u_sva.as_tl_get_blanked_data" "i_clk_main"
+check "u_sva.as_tl_get_mask" "i_clk_main"
+check "u_sva.as_tl_put_mask_opcode" "i_clk_main"
+check "u_sva.as_tl_size_alignment" "i_clk_main"
+check "u_sva.as_tl_tag_direction" "i_clk_main"
+check "u_sva.as_tl_user_encoding" "i_clk_main"
+check "u_sva.c_axi_ar_accept" "i_clk_main"
+check "u_sva.c_axi_aw_accept" "i_clk_main"
+check "u_sva.c_axi_b_stall" "i_clk_main"
+check "u_sva.c_axi_r_stall" "i_clk_main"
+check "u_sva.c_axi_w_accept" "i_clk_main"
+check "u_sva.c_cap_read_full_with_waiter" "i_clk_main"
+check "u_sva.c_cap_read_reuse_after_full" "i_clk_main"
+check "u_sva.c_cap_write_full_with_waiter" "i_clk_main"
+check "u_sva.c_cap_write_reuse_after_full" "i_clk_main"
+check "u_sva.c_distinct_id_write_b_overtakes_incomplete_older" "i_clk_main"
+check "u_sva.c_empty_epoch_adjacent_orphans" "i_clk_main"
+check "u_sva.c_orphan_with_live_read_event" "i_clk_main"
+check "u_sva.c_orphan_with_live_read_recovery" "i_clk_main"
+check "u_sva.c_reset_release" "i_clk_main"
+check "u_sva.c_stale_read_after_reset" "i_clk_main"
+check "u_sva.c_stale_write_after_reset" "i_clk_main"
+check "u_sva.c_tag_concurrent_read_write" "i_clk_main"
+check "u_sva.c_tag_reuse_after_response" "i_clk_main"
+check "u_sva.c_tl_a_get" "i_clk_main"
+check "u_sva.c_tl_a_put" "i_clk_main"
+check "u_sva.c_tl_a_stall" "i_clk_main"
+check "u_sva.c_tl_d_ready_restart_between_samples" "i_clk_main"
+step 0 0
+step 1 -
+step 2 -
+step 3 -
+step 4 -
+step 5 -
+step 6 1
+step 7 2
+step 8 3
+step 9 4
+step 10 5
+step 11 6
+step 12 7
+step 13 8
+step 14 9
+step 15 10
+step 16 11

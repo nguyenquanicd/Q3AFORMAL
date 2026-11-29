@@ -1,0 +1,1 @@
+"C:\HQuan\102_MyGithub\Q3AFORMAL\q3aformal\prototype\bin\rtlbits-build\q3aformal-sourcecheck.exe" properties .\axi2tlul.q3a

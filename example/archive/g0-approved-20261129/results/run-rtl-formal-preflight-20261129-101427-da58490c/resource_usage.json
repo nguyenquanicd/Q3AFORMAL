@@ -1,0 +1,6 @@
+{
+  "measurement_status": "not_measured",
+  "formal_engine_run": "not_run",
+  "reason": "No PDR/BMC engine launched. Only bounded source/property preflight commands ran; peak working set and disk delta were not sampled.",
+  "memory_policy": "Q3AFORMAL default adaptive memory policy was not exercised by a proof run."
+}

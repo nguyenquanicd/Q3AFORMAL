@@ -1,0 +1,93 @@
+{
+  "archive": "q3aformal-axi2tlul-example.zip",
+  "sha256": "6fd30c661fa46edef332bce5404d3a4bafb5fe0e562cc6d3ca2c9df4cb6bf657",
+  "size_bytes": 4385511,
+  "platform": "Windows x64",
+  "build_id": "b81909deccf241188c45cbb5a2c78ddfea19aec0d212e305cd37bb1ec2a5b4c0",
+  "fresh_extraction": {
+    "pass": {
+      "property": "u_sva.as_tl_a_valid_stable",
+      "status": "PROVEN",
+      "replay": "PROOF_REVALIDATED",
+      "drat_obligations_accepted": 3
+    },
+    "cover": {
+      "property": "u_sva.c_distinct_id_write_b_overtakes_incomplete_older",
+      "status": "COVERED",
+      "replay": "REVALIDATED",
+      "open_assumption": false,
+      "witness_step": 16
+    },
+    "fail": {
+      "property": "as_literal_reset_clears_written_storage",
+      "status": "FAIL",
+      "replay": "REVALIDATED",
+      "open_assumption": false,
+      "witness_step": 14
+    }
+  },
+  "retained_evidence": {
+    "pass": {
+      "property": "u_sva.as_tl_a_valid_stable",
+      "status": "PROVEN",
+      "replay": "PROOF_REVALIDATED",
+      "drat_obligations_accepted": 3
+    },
+    "cover": {
+      "property": "u_sva.c_distinct_id_write_b_overtakes_incomplete_older",
+      "status": "COVERED",
+      "replay": "REVALIDATED",
+      "open_assumption": false,
+      "witness_step": 16
+    },
+    "fail": {
+      "property": "as_literal_reset_clears_written_storage",
+      "status": "FAIL",
+      "replay": "REVALIDATED",
+      "open_assumption": false,
+      "witness_step": 14
+    }
+  },
+  "make_test_and_verify": "passed",
+  "waveform_audit": {
+    "cover": {
+      "b_handshakes": [
+        [
+          12,
+          1,
+          0
+        ],
+        [
+          16,
+          0,
+          2
+        ]
+      ],
+      "D_completions": [
+        [
+          11,
+          512,
+          0
+        ],
+        [
+          13,
+          260,
+          0
+        ],
+        [
+          14,
+          256,
+          1
+        ]
+      ]
+    },
+    "fail": {
+      "write_step": 12,
+      "reset_step": 13,
+      "release_step": 14,
+      "retained_word": "0xffffffff",
+      "outputs_zero": true,
+      "queues_empty": true
+    }
+  }
+}

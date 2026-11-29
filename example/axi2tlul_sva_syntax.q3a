@@ -1,0 +1,7 @@
+Q3AFORMAL_PROJECT 2
+top m_vlsit_axi2tlul_top
+source systemverilog "verification/axi2tlul_sva_stub.sv"
+property_source systemverilog "verification/axi2tlul_sva.sv"
+option profile Q3A-P0-R0.9.1
+option engine bmc
+option depth 2

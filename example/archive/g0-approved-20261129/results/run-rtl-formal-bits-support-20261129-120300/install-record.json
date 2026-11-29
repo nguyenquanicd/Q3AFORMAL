@@ -1,0 +1,8 @@
+{
+  "installed_path": "C:\\HQuan\\Tools\\Q3AFORMAL-R17\\prototype\\bin\\q3aformal-sourcecheck.exe",
+  "backup_path": "C:\\HQuan\\102_MyGithub\\Q3AFORMAL\\example\\results\\runs\\run-rtl-formal-bits-support-20261129-120300\\q3aformal-sourcecheck-before.exe",
+  "previous_sha256": "a9a74daad7c87d67f1b3af912c1a9343a3570f8524ba7252f835c9d35e072d56",
+  "new_sha256": "2e492da735dae9bad142b63aaba58b86cd9499d1b95796799e2d3f4a6ac21b2f",
+  "build_configuration": "-std=c++17 -O2 -Wall -Wextra -Wpedantic -static -municode -DQ3A_ENABLE_DEVELOPMENT_MEMORY -DQ3A_ENABLE_DEVELOPMENT_EVENT_MASK -DQ3A_ENABLE_DEVELOPMENT_SAMPLED_VALUES -DQ3A_ENABLE_DEVELOPMENT_LIVENESS -DQ3A_ENABLE_DEVELOPMENT_FOUR_STATE",
+  "build_id": "642cbd95bdfdded0de2baba9619540152da7a134158c590dee2cf3ebffd80c5e"
+}

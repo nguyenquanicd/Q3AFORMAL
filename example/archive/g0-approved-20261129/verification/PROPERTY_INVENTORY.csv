@@ -1,0 +1,35 @@
+Plan ID,Property / cover ID,Requirement references,Implementation status,Notes
+F-AXI-001,as_axi_aw_stable / as_axi_w_stable / as_axi_ar_stable,REQ-IF-001 / REF-001 A3.2,IMPLEMENTED_SYNTAX_ONLY,Three independent AXI Manager hold assumptions; no DUT proof.
+F-AXI-002,as_axi_r_stable / as_axi_b_stable,REQ-IF-001 / REF-001 A3.2,IMPLEMENTED_SYNTAX_ONLY,Output VALID and full payload stable through stall unless reset aborts.
+F-TL-001,as_tl_a_valid_stable / as_tl_a_*_stable,REQ-IF-004 / REF-002,IMPLEMENTED_SYNTAX_ONLY,VALID and each listed A payload field checked through stall.
+F-TL-002,as_tl_d_ready_reset_low / as_tl_d_ready_second_cycle / as_tl_d_ready_sticky,REQ-IF-006 / ASM-002,PARTIAL_SYNTAX_ONLY,Reset timing/sticky behavior encoded; no proof; no assumption made about D backpressure policy beyond this requirement.
+F-RD-001,,REQ-FUNC-001,NOT_IMPLEMENTED,No ARLEN+1 beat-count model or RLAST transaction tracker.
+F-WR-001,,REQ-FUNC-002 / REQ-FUNC-016,NOT_IMPLEMENTED,No AW/W/TL-D/B completion tracker.
+F-BURST-001,as_tl_size_alignment,REQ-FUNC-003 / REQ-FUNC-004,PARTIAL_SYNTAX_ONLY,Checks TL size range/alignment only; no per-beat INCR/FIXED/WRAP address model.
+F-WSTRB-001,as_tl_get_mask / as_tl_put_mask_opcode,REQ-FUNC-005,PARTIAL_SYNTAX_ONLY,Checks read mask shape and write mask/opcode-region consistency; no WSTRB-to-request transaction correlation.
+F-TAG-001,as_tl_tag_direction,REQ-FUNC-007,PARTIAL_SYNTAX_ONLY,Checks direction bit versus Get/Put opcode; no outstanding-tag uniqueness/reuse lifecycle scoreboard.
+F-ID-001,,REQ-FUNC-009 / REQ-FUNC-010,NOT_IMPLEMENTED,No same-ID ordering or different-ID overtaking scoreboard.
+F-ID-002,,REQ-FUNC-018,NOT_IMPLEMENTED,No active-context uniqueness/capacity tracker.
+F-ID-003,,REQ-FUNC-019 / REQ-FUNC-020,NOT_IMPLEMENTED,No R-burst non-interleave or pinned-context checker.
+F-ARB-001,,REQ-FUNC-013 / REQ-FUNC-014 / ASM-014,NOT_IMPLEMENTED,No mode 0/1/2 arbitration proof; only mode 0 is selected in current manifest.
+F-CAP-001,,REQ-PARAM-003 / REQ-PERF-004,NOT_IMPLEMENTED,No outstanding slot occupancy or full-capacity cover.
+F-ERR-001,,REQ-ERR-001 / REQ-ERR-002,NOT_IMPLEMENTED,No d_error-to-SLVERR/read-data/sticky-write-error checker.
+F-ERR-002,,REQ-ERR-003,NOT_IMPLEMENTED,No illegal burst rejection and response/event checker.
+F-ERR-003,,REQ-ERR-004,NOT_IMPLEMENTED,No wrong-opcode response recovery checker.
+F-ERR-004,,REQ-ERR-005 / REQ-RESET-003 / ASM-004,NOT_IMPLEMENTED,No orphan-source tracker or event cardinality checker.
+F-WLAST-001,,REQ-ERR-006 / REQ-FUNC-015 / ASM-008 / ASM-012,NOT_IMPLEMENTED,No AWLEN/WLAST pairing checker.
+F-USER-001,as_tl_user_encoding,REQ-FUNC-008 / REQ-FUNC-011 / REQ-FUNC-012 / REQ-INT-001,PARTIAL_SYNTAX_ONLY,Checks legal mubi4 encoding and default integrity bits; no AxPROT mapping/invariance tracker.
+F-RESET-001,as_reset_clears_valids,REQ-RESET-001 / REQ-RESET-002,PARTIAL_SYNTAX_ONLY,Checks selected valid/status outputs one sampled cycle after reset; does not check internal outstanding state or async assertion.
+F-RESET-002,,REQ-RESET-003 / REQ-ERR-005 / ASM-004,NOT_IMPLEMENTED,No stale-after-reset D response check.
+F-PERF-001,as_tl_d_ready_second_cycle,REQ-PERF-001 / REQ-PERF-002 / REQ-PERF-003 / REQ-PERF-005,PARTIAL_SYNTAX_ONLY,Only DREADY release timing is encoded; no bounded end-to-end progress/no-bubble proof.
+C-AXI-001,c_axi_ar_accept / c_axi_aw_accept / c_axi_w_accept,REQ-IF-001 / REQ-IF-003,COVER_DECLARED_SYNTAX_ONLY,Simple handshake reachability declarations; DUT covers not run.
+C-TL-001,c_tl_a_stall,REQ-IF-004,COVER_DECLARED_SYNTAX_ONLY,One-sample A stall then handshake; DUT cover not run.
+C-BURST-001,,REQ-FUNC-001 / REQ-FUNC-003 / REQ-FUNC-004,NOT_IMPLEMENTED,No burst-class/size/length boundary covers.
+C-MASK-001,,REQ-FUNC-005,NOT_IMPLEMENTED,No WSTRB shape crosses.
+C-ID-001,,REQ-FUNC-009 / REQ-FUNC-010,NOT_IMPLEMENTED,No distinct-ID reorder covers.
+C-R-001,c_axi_r_stall,REQ-FUNC-019 / REQ-IF-001,COVER_DECLARED_SYNTAX_ONLY,Stall-and-release reachability declaration only.
+C-CAP-001,,REQ-PARAM-003 / REQ-PERF-004,NOT_IMPLEMENTED,No full occupancy cover.
+C-ARB-001,,REQ-FUNC-013 / REQ-FUNC-014,COVER_NOT_IMPLEMENTED,No three-mode separate elaborations.
+C-ERR-001,,REQ-ERR-001 / REQ-ERR-002 / REQ-ERR-003 / REQ-ERR-004 / REQ-ERR-005 / REQ-ERR-006,NOT_IMPLEMENTED,No targeted error profile covers.
+C-RESET-001,c_reset_release,REQ-RESET-001 / REQ-IF-006,COVER_DECLARED_SYNTAX_ONLY,Reset release reachability declaration only.
+C-USER-001,,REQ-FUNC-008 / REQ-FUNC-012 / REQ-INT-001,NOT_IMPLEMENTED,No input-to-output attribute mapping/invariance covers.

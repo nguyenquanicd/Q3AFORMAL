@@ -565,7 +565,9 @@ std::vector<q3a::frontend::SyntaxUnit> parse_project_units(
     using q3a::frontend::SyntaxProfile;
     if (declared_profile == SyntaxProfile::EventMaskSynthesisDevelopment) {
         if (requested_profile != declared_profile) {
-            throw std::invalid_argument("event-mask synthesis profile requires a development event command");
+            throw std::invalid_argument(
+                "event-mask synthesis profile cannot run through prove; use one of the supported development commands: "
+                "dev-check-events, dev-verify-events, dev-gui-events, dev-prove-events, or dev-verify-event-proof");
         }
     } else if (requested_profile && declared_profile != SyntaxProfile::Released) {
         throw std::invalid_argument("the selected command requires a baseline project profile");
@@ -2627,6 +2629,47 @@ int product_prove(int argc, const char* const* argv, std::ostream& output, bool 
     command.job_memory_mib = job_memory_mib;
     std::string property;
     std::optional<ProofStop> stop;
+    std::filesystem::path cancel_file;
+    std::filesystem::path run_record;
+    std::unordered_set<std::string_view> control_options;
+    const auto parse_run_control = [&](std::string_view option, const char* value) {
+        if (!value || !*value || !control_options.insert(option).second) {
+            throw std::invalid_argument("missing or duplicate run-control option");
+        }
+        if (option == "--timeout-ms") {
+            std::uint64_t limit = 0;
+            if (!parse_limit(value, limit) || limit == 0 || limit > 86400000) {
+                throw std::invalid_argument("--timeout-ms must be an integer in 1..86400000");
+            }
+            command.timeout = std::chrono::milliseconds(limit);
+            return;
+        }
+        auto& path = option == "--cancel-file" ? cancel_file : run_record;
+        path = std::filesystem::absolute(std::filesystem::u8path(value)).lexically_normal();
+        if (!std::filesystem::is_directory(q3a::bundle::detail::windows_file_path(path.parent_path()))) {
+            throw std::invalid_argument("run-control path must have an existing parent directory");
+        }
+    };
+    const auto finalize_run_controls = [&] {
+        if (!cancel_file.empty()) {
+            const auto type = control_path_type(cancel_file);
+            if (type != std::filesystem::file_type::not_found && type != std::filesystem::file_type::regular) {
+                throw std::invalid_argument("cancel-file path must name a regular file or an absent file");
+            }
+            if (run_record.empty()) {
+                run_record = cancel_file;
+                run_record += ".result.json";
+            }
+            if (q3a::same_native_path(cancel_file, run_record)) {
+                throw std::invalid_argument("cancel-file and run-record paths must be distinct");
+            }
+        }
+        if (!run_record.empty() && control_path_type(run_record) != std::filesystem::file_type::not_found) {
+            throw std::invalid_argument("run-record output already exists");
+        }
+        command.cancel_file = cancel_file;
+        command.run_record = run_record;
+    };
     const auto invoke = [&](const std::string& engine, std::vector<const char*> options,
                             const q3a::ProjectInput* preloaded,
                             const std::map<std::string, std::string>& overrides = {}) {
@@ -2667,55 +2710,25 @@ int product_prove(int argc, const char* const* argv, std::ostream& output, bool 
     try {
         int position = 3;
         const auto overrides = read_parameter_overrides(argc, argv, position);
-        std::filesystem::path cancel_file;
-        std::filesystem::path run_record;
-        std::unordered_set<std::string_view> control_options;
-        while (position < argc) {
-            const std::string_view option = argv[position];
-            if (option != "--timeout-ms" && option != "--cancel-file" && option != "--run-record") break;
-            if (position + 1 >= argc || !*argv[position + 1] || !control_options.insert(option).second) {
-                throw std::invalid_argument("missing or duplicate run-control option");
-            }
-            const auto* value = argv[position + 1];
-            if (option == "--timeout-ms") {
-                std::uint64_t limit = 0;
-                if (!parse_limit(value, limit) || limit == 0 || limit > 86400000) {
-                    throw std::invalid_argument("--timeout-ms must be an integer in 1..86400000");
-                }
-                command.timeout = std::chrono::milliseconds(limit);
+        std::vector<const char*> remaining;
+        for (auto index = position; index < argc;) {
+            const std::string_view option = argv[index];
+            if (option == "--timeout-ms" || option == "--cancel-file" || option == "--run-record") {
+                if (index + 1 >= argc) throw std::invalid_argument("missing or duplicate run-control option");
+                parse_run_control(option, argv[index + 1]);
+                index += 2;
             } else {
-                auto& path = option == "--cancel-file" ? cancel_file : run_record;
-                path = std::filesystem::absolute(std::filesystem::u8path(value)).lexically_normal();
-                if (!std::filesystem::is_directory(q3a::bundle::detail::windows_file_path(path.parent_path()))) {
-                    throw std::invalid_argument("run-control path must have an existing parent directory");
-                }
-            }
-            position += 2;
-        }
-        if (!cancel_file.empty()) {
-            const auto type = control_path_type(cancel_file);
-            if (type != std::filesystem::file_type::not_found && type != std::filesystem::file_type::regular) {
-                throw std::invalid_argument("cancel-file path must name a regular file or an absent file");
-            }
-            if (run_record.empty()) {
-                run_record = cancel_file;
-                run_record += ".result.json";
-            }
-            if (q3a::same_native_path(cancel_file, run_record)) {
-                throw std::invalid_argument("cancel-file and run-record paths must be distinct");
+                remaining.push_back(argv[index++]);
             }
         }
-        if (!run_record.empty() && control_path_type(run_record) != std::filesystem::file_type::not_found) {
-            throw std::invalid_argument("run-record output already exists");
-        }
-        command.cancel_file = std::move(cancel_file);
-        command.run_record = std::move(run_record);
+        finalize_run_controls();
 
-        if (argc >= position + 4 && std::string_view(argv[position]) == "--engine" &&
-            std::string_view(argv[position + 2]) == "--property") {
-            property = argv[position + 3];
-            invoke(argv[position + 1], {argv + position + 4, argv + argc}, batch_project, overrides);
-        } else if (argc >= position && (argc == position || std::string_view(argv[position]) != "--engine")) {
+        if (remaining.size() >= 4 && std::string_view(remaining[0]) == "--engine" &&
+            std::string_view(remaining[2]) == "--property") {
+            property = remaining[3];
+            invoke(remaining[1], std::vector<const char*>(remaining.begin() + 4, remaining.end()),
+                   batch_project, overrides);
+        } else if (remaining.empty() || std::string_view(remaining[0]) != "--engine") {
             auto project = load_proof_project(std::filesystem::u8path(argv[2]), command);
             q3a::SourceManager::apply_parameter_overrides(project, overrides);
             if (project.default_engine.empty() || project.default_property.empty()) {
@@ -2729,7 +2742,7 @@ int product_prove(int argc, const char* const* argv, std::ostream& output, bool 
             const bool pdr = project.default_engine == "pdr";
             const auto depth = std::to_string(project.default_depth.value_or(pdr ? 32 : 1));
             std::vector<const char*> options{bounded ? "--frames" : pdr ? "--max-depth" : "--k", depth.c_str()};
-            options.insert(options.end(), argv + position, argv + argc);
+            options.insert(options.end(), remaining.begin(), remaining.end());
             invoke(project.default_engine, std::move(options), &project);
         } else {
             throw std::invalid_argument("expected prove <project.q3a> [--parameter NAME VALUE] [--timeout-ms N] [--cancel-file PATH] [--run-record PATH] [--engine <mode> --property <name>] <engine options>");
@@ -3822,6 +3835,44 @@ int development_memory(int argc, const char* const* argv, DevelopmentMemoryMode 
 #endif
 
 #ifdef Q3A_ENABLE_DEVELOPMENT_EVENT_MASK
+void apply_initial_reset_constraints(q3a::lowering::EventMaskModel& model,
+                                     const q3a::ProjectInput& project) {
+    for (const auto& [reset_signal, active_high] : project.initial_resets) {
+        bool reset_found = false;
+        for (const auto& [target, reset] : model.async_resets) {
+            (void)target;
+            if (reset.signal != reset_signal) continue;
+            reset_found = true;
+            if (reset.active_high != active_high) {
+                throw std::invalid_argument("initial_reset polarity does not match RTL asynchronous reset: " +
+                                            reset_signal);
+            }
+        }
+        if (!reset_found) {
+            throw std::invalid_argument("initial_reset signal is not used by a supported asynchronous reset: " +
+                                        reset_signal);
+        }
+        const auto source = std::find_if(model.transition.signals.begin(), model.transition.signals.end(),
+            [&](const auto& signal) { return signal.name == reset_signal; });
+        if (source == model.transition.signals.end() || source->role != "input" || source->width != 1) {
+            throw std::invalid_argument("initial_reset must name a one-bit input: " + reset_signal);
+        }
+        const auto history_name = "__q3a_reset_previous_" + reset_signal;
+        const auto history = std::find_if(model.transition.signals.begin(), model.transition.signals.end(),
+            [&](const auto& signal) { return signal.name == history_name; });
+        if (history == model.transition.signals.end() || history->role != "state" || history->width != 1) {
+            throw std::invalid_argument("initial_reset is missing its asynchronous reset history state: " +
+                                        reset_signal);
+        }
+        model.transition.initial_values.push_back(
+            {reset_signal, active_high ? 1U : 0U, source->location});
+        // Initialize the remembered reset level to the deasserted value. The
+        // first transition then models reset assertion at the initial sample.
+        model.transition.initial_values.push_back(
+            {history_name, active_high ? 0U : 1U, history->location});
+    }
+}
+
 enum class DevelopmentEventMode { Check, Replay, Prove, VerifyProof, Debug };
 
 int development_events(int argc, const char* const* argv, DevelopmentEventMode mode) {
@@ -3863,6 +3914,7 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
         std::size_t maximum_queries = q3a::pdr::kDefaultSearchQueries;
         std::size_t feasibility_bound = 0;
         std::filesystem::path test_session;
+        std::string invariant_signal;
         for (int i = option_start; i < argc; i += 2) {
             const std::string_view option(argv[i]);
             if (i + 1 == argc || !seen.insert(option).second) {
@@ -3874,6 +3926,11 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
             }
             if (debug && option == "--test-session") {
                 test_session = std::filesystem::absolute(std::filesystem::u8path(argv[i + 1]));
+                continue;
+            }
+            if ((proving || mode == DevelopmentEventMode::VerifyProof) && option == "--invariant-signal") {
+                invariant_signal = argv[i + 1];
+                if (invariant_signal.empty()) throw std::invalid_argument("expected a one-bit invariant signal name");
                 continue;
             }
             std::uint64_t value = 0;
@@ -3905,6 +3962,7 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
             project.parameters, profile, input_identity);
         design.allow_undriven_packed = project.allow_undriven_packed;
         auto model = q3a::lowering::lower_free_event_mask(units, design, project.event_cnf_encoding);
+        apply_initial_reset_constraints(model, project);
         for (const auto& range : model.undriven_packed) {
             std::cerr << "Q3A_EVENT_WARNING " << range.location.file << ':'
                       << range.location.line << ':' << range.location.column << ": "
@@ -3994,12 +4052,32 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                 std::filesystem::exists(evidence / "witness.schedule")) {
                 throw std::invalid_argument("proof directory contains witness artifacts");
             }
-            const auto checked = q3a::pdr::verify(model.transition, property, requested_evidence, memory);
+            const auto checked = q3a::pdr::verify(model.transition, property, requested_evidence, memory,
+                invariant_signal);
             if (!checked) return report("RESOURCE_LIMIT", 1, nullptr);
             const auto configuration = q3a::bundle::verify_pdr_run_configuration(requested_evidence, project,
                 model.transition, property, false, *checked, memory, true);
             if (!configuration) throw std::invalid_argument("event proof is missing its run configuration");
             return report("PROOF_REVALIDATED", 0, nullptr, &*checked, &*configuration);
+        }
+        if (proving && !invariant_signal.empty()) {
+            if (seen.count("--max-depth") || seen.count("--max-queries") || seen.count("--feasibility-frames")) {
+                throw std::invalid_argument("--invariant-signal does not use PDR search limits");
+            }
+            set_proof_configuration(control, project, model.transition, *selected, memory,
+                "pdr", maximum_depth, false, maximum_queries, feasibility_bound);
+            stage = "pdr_certificate";
+            q3a::pdr::CertificateLimit limit;
+            const auto certificate = q3a::pdr::certify(model.transition, property, {},
+                requested_evidence, memory, control.run_configuration, &limit, invariant_signal);
+            if (!certificate) {
+                const std::string_view reason = limit.reason ? limit.reason : "";
+                const char* status = "RESOURCE_LIMIT";
+                if (reason == "invariant_obligation_satisfiable") status = "INCONCLUSIVE";
+                else if (reason == "inconsistent_initial_environment") status = "INCONSISTENT";
+                return report(status, 1, nullptr, nullptr, nullptr, limit.reason, limit.obligation);
+            }
+            return report("PROVEN", 0, nullptr, &*certificate, &certificate->run_configuration_sha256);
         }
         if (proving) {
             stage = "pdr_search";
@@ -4628,8 +4706,8 @@ and 3 engine or evidence error. See the User Guide for legacy commands.
            "  dev-check-events PROJECT --property NAME --output-dir DIR --frames N\n"
            "  dev-verify-events PROJECT --property NAME --evidence-dir DIR\n"
            "  dev-gui-events PROJECT --property NAME --evidence-dir DIR\n"
-           "  dev-prove-events PROJECT --property NAME --output-dir DIR [--max-depth N]\n"
-           "  dev-verify-event-proof PROJECT --property NAME --evidence-dir DIR\n";
+           "  dev-prove-events PROJECT --property NAME --output-dir DIR [--max-depth N | --invariant-signal NAME]\n"
+           "  dev-verify-event-proof PROJECT --property NAME --evidence-dir DIR [--invariant-signal NAME]\n";
 #endif
 #ifdef Q3A_ENABLE_DEVELOPMENT_MEMORY
     out << "Development exact-memory profile\n"

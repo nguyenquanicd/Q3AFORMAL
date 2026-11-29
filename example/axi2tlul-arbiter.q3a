@@ -1,0 +1,12 @@
+Q3AFORMAL_PROJECT 2
+top axi2tlul_arbiter_formal
+source systemverilog "design/rtl/m_vlsit_axi2tlul_arb.sv"
+source systemverilog "verification/axi2tlul_arbiter_formal.sv"
+parameter PARA_TL_SRC_W 3
+parameter PARA_NUM_RD 4
+parameter PARA_NUM_WR 4
+parameter PARA_ARB_MODE 0
+parameter PARA_ARB_LIMIT 0
+option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT
+option event_cnf compact-v6
+initial_reset i_rst_n_main active_low

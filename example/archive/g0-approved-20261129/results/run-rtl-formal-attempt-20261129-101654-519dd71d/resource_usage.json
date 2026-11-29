@@ -1,0 +1,7 @@
+{
+  "memory_policy": "No PDR search started; Q3AFORMAL adaptive resource monitor was not exercised.",
+  "formal_engine_launch": "blocked_before_launch",
+  "measurement_status": "not_measured",
+  "disk_delta": "not_measured",
+  "process_peak_working_set": "not_measured"
+}

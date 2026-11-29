@@ -39,6 +39,9 @@ struct ProjectInput {
     std::optional<std::uint64_t> default_depth;
     bool allow_undriven_packed = false;
     std::string event_cnf_encoding;
+    // Explicit frame-zero reset assumptions for the event-mask development profile.
+    // The bool is true for active-high and false for active-low reset.
+    std::map<std::string, bool> initial_resets;
 };
 
 // Hash the resolved project identity in manifest source order.

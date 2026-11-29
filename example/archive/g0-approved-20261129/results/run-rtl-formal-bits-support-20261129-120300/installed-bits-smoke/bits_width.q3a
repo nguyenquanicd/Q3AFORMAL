@@ -1,0 +1,3 @@
+Q3AFORMAL_PROJECT 2
+top bits_width
+source systemverilog "bits_width.sv"

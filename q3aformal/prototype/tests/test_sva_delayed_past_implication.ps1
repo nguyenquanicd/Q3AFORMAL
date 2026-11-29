@@ -9,8 +9,8 @@ if ($LASTEXITCODE -ne 0) {
     throw "Delayed `$past implication fixture did not lower:`n$($loweredText -join "`n")"
 }
 $model = ($loweredText -join "`n") | ConvertFrom-Json
-if ($model.schema_version -ne 'Q3A-TIR-0.4') {
-    throw "Expected split-history T-IR schema 0.4; found '$($model.schema_version)'"
+if ($model.schema_version -ne 'Q3A-TIR-0.5') {
+    throw "Expected T-IR schema 0.5; found '$($model.schema_version)'"
 }
 $assertion = @($model.properties | Where-Object { $_.name -eq 'p_delayed_consequent_past_fails' })
 $cover = @($model.properties | Where-Object { $_.name -eq 'c_delayed_consequent_past_hits' })

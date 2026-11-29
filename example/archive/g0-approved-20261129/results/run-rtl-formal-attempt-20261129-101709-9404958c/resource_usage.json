@@ -1,0 +1,5 @@
+{
+  "measurement_status": "not_measured",
+  "reason": "Source elaboration failed before model construction; no proof search or waveform was generated.",
+  "formal_engine": "not_started_due_to_setup_error"
+}

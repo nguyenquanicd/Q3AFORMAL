@@ -896,7 +896,8 @@ private:
             if (accept("(")) return parse_function_call(token, name);
             auto signal = signals_.find(name);
             const auto constant = constants_.find(name);
-            if (four_state_ && !resolving_destination_ && signal == signals_.end() &&
+            const bool hierarchical_read = four_state_ || (dynamic_packed_reads_ && at("."));
+            if (hierarchical_read && !resolving_destination_ && signal == signals_.end() &&
                 constant == constants_.end() && (at(".") || at("["))) {
                 auto path = name;
                 for (;;) {
@@ -2990,12 +2991,23 @@ TypedExpression lower_packed_process_write(const frontend::StatementSyntax& stat
         if (directly_assigned) directly_assigned->write(destination, signal.width);
         return write_process_destination(std::move(value), signal, destination, previous, location);
     };
-    if (four_state && signal.packed_left_index && signal.packed_right_index &&
-        signal.packed_members.empty() && signal.packed_dimensions.empty() && !signal.enum_type &&
-        span.after_last_token >= span.first_token + 4 &&
-        tokens[span.first_token + 1].text == "[" && tokens[span.after_last_token - 1].text == "]" &&
-        std::none_of(tokens.begin() + span.first_token + 2, tokens.begin() + span.after_last_token - 1,
-            [](const auto& token) { return token.text == ":" || token.text == "+:" || token.text == "-:"; })) {
+    const bool simple_packed = signal.packed_left_index && signal.packed_right_index &&
+        signal.packed_dimensions.empty();
+    const bool whole_array_element = signal.unpacked_array && !signal.packed_dimensions.empty();
+    const auto single_index = [&] {
+        if (span.after_last_token < span.first_token + 4 ||
+            tokens[span.first_token + 1].text != "[") return false;
+        std::size_t depth = 1;
+        for (auto i = span.first_token + 2; i < span.after_last_token; ++i) {
+            const auto& token = tokens[i].text;
+            if (token == "[") ++depth;
+            else if (token == "]" && --depth == 0) return i + 1 == span.after_last_token;
+            else if (token == ":" || token == "+:" || token == "-:") return false;
+        }
+        return false;
+    };
+    if (four_state && (simple_packed || whole_array_element) && signal.packed_members.empty() &&
+        !signal.enum_type && single_index()) {
         ExpressionParser parser(tokens, {span.first_token + 2, span.after_last_token - 1},
             signals, constants, 0, four_state, environment.subprograms, environment.subprogram_expansion);
         auto index = substitute_process_values(parser.parse(), environment);
@@ -3011,29 +3023,36 @@ TypedExpression lower_packed_process_write(const frontend::StatementSyntax& stat
             const auto compare_width = std::max<std::uint64_t>(64, index.width);
             const auto signed_index = index.is_signed;
             convert_context_operand(index, compare_width, signed_index);
-            const auto direction = *signal.packed_left_index >= *signal.packed_right_index ? 1 : -1;
+            const auto bounds = whole_array_element ? signal.packed_dimensions.front().bounds :
+                frontend::PackedBounds{*signal.packed_left_index, *signal.packed_right_index};
+            const auto element_count = frontend::packed_extent(bounds);
+            const auto element_width = signal.width / element_count;
+            const bool element_signed = whole_array_element && signal.packed_dimensions.front().signed_element;
+            const auto direction = bounds.first >= bounds.second ? 1 : -1;
             const auto assigned = statement.compound_operator
-                ? std::optional<TypedExpression>{} : std::optional{right_hand_value(1)};
-            std::vector<TypedExpression> bits;
-            bits.reserve(signal.width);
-            for (auto bit = signal.width; bit > 0; --bit) {
-                const auto offset = bit - 1;
-                const auto position = *signal.packed_right_index + direction * static_cast<std::int64_t>(offset);
-                auto prior = process_slice(previous, offset, 1, location);
+                ? std::optional<TypedExpression>{} : std::optional{right_hand_value(element_width)};
+            std::vector<TypedExpression> elements;
+            elements.reserve(element_count);
+            for (auto element = element_count; element > 0; --element) {
+                const auto lane = element - 1;
+                const auto offset = lane * element_width;
+                const auto position = bounds.second + direction * static_cast<std::int64_t>(lane);
+                auto prior = process_slice(previous, offset, element_width, location);
                 if (!signed_index && position < 0) {
-                    bits.push_back(std::move(prior));
+                    elements.push_back(std::move(prior));
                     continue;
                 }
                 const TypedExpression destination{"constant", std::to_string(position), compare_width,
                     signed_index, location, {}};
+                // An unknown or out-of-range selector writes no element.
                 const TypedExpression selected{"binary", "===", 1, false, location, {index, destination}};
-                auto value = assigned ? *assigned : update_value({offset, 1}, false, std::nullopt);
-                value = resize_assignment(std::move(value), 1, false);
-                bits.push_back(procedural_choice(selected, value, prior, location));
-                environment.record_write(name, {offset, 1}, signal.width);
+                auto value = assigned ? *assigned : update_value({offset, element_width}, element_signed, std::nullopt);
+                value = resize_assignment(std::move(value), element_width, element_signed);
+                elements.push_back(procedural_choice(selected, value, prior, location));
+                environment.record_write(name, {offset, element_width}, signal.width);
             }
             if (directly_assigned && !directly_assigned->whole) directly_assigned->partial_write = true;
-            auto result = process_concatenation(std::move(bits), signal.width, location);
+            auto result = process_concatenation(std::move(elements), signal.width, location);
             convert_context_operand(result, signal.width, signal.is_signed);
             return result;
         }
@@ -6248,7 +6267,7 @@ static TIRModule lower_module(
     // Child equations are flattened later. Make their declared storage visible
     // to procedural and continuous RHS expressions without registering extra inputs or drivers.
     std::map<std::string, TIRSignal> hierarchical_read_signals;
-    if (four_state && !elaborated.top.instances.empty()) {
+    if ((four_state || dynamic_packed_reads) && !elaborated.top.instances.empty()) {
         const auto collect_child_signals = [&](const auto& self, const auto& instances, const std::string& prefix) -> void {
             for (const auto& instance : instances) {
                 const auto scope = prefix + instance.instance_name + ".";
@@ -7945,6 +7964,49 @@ static TIRModule lower_module(
                 }
             }
 
+            // A sequential child output cannot be flattened directly onto its parent
+            // actual: that actual may itself be an output port, which is not a legal
+            // state target in T-IR. Preserve child state in a private hierarchical
+            // signal and model the port connection as a combinational assignment.
+            for (const auto& equation : nested_model.next_state_equations) {
+                const auto formal = std::find_if(instance.ports.begin(), instance.ports.end(),
+                    [&](const elaboration::TypedSignal& port) {
+                        return port.name == equation.target &&
+                            port.direction == frontend::PortDirection::Output;
+                    });
+                if (formal == instance.ports.end()) continue;
+                const auto output = nested_outputs.find(equation.target);
+                if (output == nested_outputs.end() ||
+                    !nested_whole_output_targets.count(output->second)) continue;
+
+                const auto parent_actual = output->second;
+                const auto state_name = instance.instance_name +
+                    ".__state_output." + equation.target;
+                TIRSignal state_signal{state_name, formal->width, formal->is_signed,
+                    "internal", equation.location};
+                state_signal.packed_left_index = formal->packed_left_index;
+                state_signal.packed_right_index = formal->packed_right_index;
+                state_signal.packed_members = formal->packed_members;
+                state_signal.packed_dimensions = formal->packed_dimensions;
+                state_signal.unpacked_array = formal->unpacked_array;
+                state_signal.enum_type = formal->enum_type;
+                if (!signals.emplace(state_name, state_signal).second) {
+                    throw LoweringError(equation.location,
+                        "duplicate nested child state-output proxy '" + state_name + "'");
+                }
+                result.signals.push_back(state_signal);
+                if (!driven_targets.insert(parent_actual).second) {
+                    throw LoweringError(equation.location,
+                        "nested child state output conflicts with another driver for '" +
+                        parent_actual + "'");
+                }
+                nested_outputs[equation.target] = state_name;
+                const TypedExpression state_value{"signal", state_name, formal->width,
+                    formal->is_signed, equation.location, {}};
+                result.combinational_equations.push_back({parent_actual, formal->width,
+                    state_value, equation.location});
+            }
+
             for (const auto& [reset, active_high] : nested_model.four_state_async_resets) {
                 const auto actual = nested_inputs.find(reset);
                 if (actual == nested_inputs.end() || actual->second.kind != "signal" || actual->second.width != 1)
@@ -9242,6 +9304,16 @@ std::string serialize_tir(const TIRModule& module) {
         }
         output += "]}";
     }
+    output += "],\"initial_values\":[";
+    for (std::size_t i = 0; i < module.initial_values.size(); ++i) {
+        if (i != 0) output.push_back(',');
+        const auto& initial = module.initial_values[i];
+        output += "{\"signal\":" + json_string(initial.signal) +
+            ",\"value\":" + std::to_string(initial.value) +
+            ",\"source\":{\"file\":" + json_string(initial.location.file) +
+            ",\"line\":" + std::to_string(initial.location.line) +
+            ",\"column\":" + std::to_string(initial.location.column) + "}}";
+    }
     const auto serialize_sequence = [](const TIRSequence& sequence) {
         std::string serialized = "{\"terms\":[";
         for (std::size_t term_index = 0;
@@ -9331,7 +9403,9 @@ std::string serialize_tir(const TIRModule& module) {
             ? serialize_sequence(*property.consequent) : "null";
         output.push_back('}');
     }
-    output += "],\"initial_state\":\"unconstrained\",\"combinational_equations\":[";
+    output += std::string("],\"initial_state\":\"") +
+        (module.initial_values.empty() ? "unconstrained" : "partially_constrained") +
+        "\",\"combinational_equations\":[";
     for (std::size_t i = 0; i < module.combinational_equations.size(); ++i) {
         if (i != 0) output.push_back(',');
         const auto& equation = module.combinational_equations[i];

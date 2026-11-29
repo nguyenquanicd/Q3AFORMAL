@@ -81,6 +81,9 @@ void write_bindings(std::ostream& output, const lowering::EventMaskModel& model)
         output << "reset " << std::quoted(signal) << ' ' << std::quoted(reset.signal)
                << (reset.active_high ? " posedge\n" : " negedge\n");
     }
+    for (const auto& initial : model.transition.initial_values) {
+        output << "initial " << std::quoted(initial.signal) << ' ' << initial.value << '\n';
+    }
     for (const auto& [property, clock] : model.property_domains) {
         output << "check " << std::quoted(property) << ' ' << std::quoted(clock) << '\n';
     }
@@ -104,7 +107,9 @@ EventWitnessLocation write_schedule(std::ostream& output, const lowering::EventM
             break;
         }
     }
-    output << "Q3AFORMAL_EVENT_SCHEDULE 1\nmodel_sha256 " << model_identity
+    output << "Q3AFORMAL_EVENT_SCHEDULE "
+           << (model.transition.initial_values.empty() ? 1 : 2)
+           << "\nmodel_sha256 " << model_identity
            << "\nproperty " << std::quoted(property.name) << "\nkind " << property.kind
            << "\nframes " << std::to_string(frames.size()) << "\ncandidate " << std::to_string(candidate) << '\n';
     write_bindings(output, model);

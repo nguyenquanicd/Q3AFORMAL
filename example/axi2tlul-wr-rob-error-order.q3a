@@ -1,0 +1,12 @@
+Q3AFORMAL_PROJECT 2
+top axi2tlul_wr_rob_formal
+define Q3A_VERIFY_WRITE_ERROR
+source systemverilog "design/rtl/m_vlsit_axi2tlul_wr_rob.sv"
+source systemverilog "verification/axi2tlul_slot_order_monitor.sv"
+source systemverilog "verification/axi2tlul_wr_rob_formal.sv"
+parameter PARA_NUM_WR 4
+parameter PARA_NUM_ID_WR 2
+parameter PARA_AXI_ID_W 1
+option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT
+option event_cnf compact-v6
+initial_reset i_rst_n_main active_low

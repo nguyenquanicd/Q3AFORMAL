@@ -1,0 +1,4 @@
+1. C:\HQuan\Tools\Q3AFORMAL-R17\prototype\bin\q3aformal-sourcecheck.exe properties axi2tlul_sva_syntax.q3a
+   exit=0; parsed_property_records=35
+2. C:\HQuan\Tools\Q3AFORMAL-R17\prototype\bin\q3aformal-sourcecheck.exe prove axi2tlul.q3a --engine pdr --property as_axi_r_stable --evidence-dir <run>/pdr-certificate --bundle-dir <run>/pdr-bundle --max-depth 128 --timeout-ms 120000
+   exit=2

@@ -1,6 +1,9 @@
+param([string]$ExecutablePath)
+
 $ErrorActionPreference = 'Stop'
 $prototypeRoot = Split-Path -Parent $PSScriptRoot
-$tool = Join-Path $prototypeRoot 'bin/q3aformal-sourcecheck.exe'
+$tool = if ($ExecutablePath) { (Resolve-Path -LiteralPath $ExecutablePath).Path }
+    else { Join-Path $prototypeRoot 'bin/q3aformal-sourcecheck.exe' }
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('q3a-gate-a-' + [guid]::NewGuid().ToString('N'))
 $manifest = Join-Path $scratch 'case.q3a'
 $source = Join-Path $scratch 'case.sv'
@@ -18,7 +21,6 @@ $moduleItems = @{
         'assign y = a; assert property (@(posedge clk) a); assert property (@(posedge clk2) a);'
     )
     'RTL-030' = @(
-        'always @(posedge clk) y <= a;',
         'function logic f(); return a; endfunction',
         'task t(); endtask',
         'union packed {logic a; logic b;} val;',

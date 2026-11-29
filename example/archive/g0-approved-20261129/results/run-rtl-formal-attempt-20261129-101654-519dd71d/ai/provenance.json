@@ -1,0 +1,7 @@
+{
+  "human_review": "No independent engineer review recorded",
+  "used": true,
+  "model": "GPT-6 (Codex)",
+  "ai_generated_artifact": "verification/axi2tlul_sva.sv",
+  "artifact_label": "AI-generated specification-derived checker source; separate from tool-generated results"
+}
