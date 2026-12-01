@@ -8,11 +8,13 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <sys/resource.h>
 #else
 #include <cerrno>
 #include <cstring>
 #include <fstream>
 #include <linux/if_alg.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <system_error>
 #include <unistd.h>
@@ -25,6 +27,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <streambuf>
 #include <utility>
@@ -72,11 +75,18 @@ void require_nt_success(NTSTATUS status, const char* operation) {
 namespace {
 constexpr std::uint64_t kMebibyte = 1024 * 1024;
 
+struct AvailablePhysicalMemory {
+    std::uint64_t bytes = 0;
+    bool measured = false;
+    std::string source = "unavailable";
+};
+
 #ifdef _WIN32
-std::uint64_t available_physical_bytes() {
+AvailablePhysicalMemory available_physical_memory() {
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof(status);
-    return GlobalMemoryStatusEx(&status) ? status.ullAvailPhys : 0;
+    if (!GlobalMemoryStatusEx(&status)) return {};
+    return {status.ullAvailPhys, true, "windows-host"};
 }
 
 bool private_commit_bytes(std::uint64_t& bytes) {
@@ -90,8 +100,19 @@ bool private_commit_bytes(std::uint64_t& bytes) {
     return true;
 }
 
+bool process_peak_resident_memory_bytes_impl(std::uint64_t& bytes) noexcept {
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(),
+            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters))) {
+        return false;
+    }
+    bytes = counters.PeakWorkingSetSize;
+    return true;
+}
+
 #elif defined(__APPLE__)
-std::uint64_t available_physical_bytes() {
+AvailablePhysicalMemory available_physical_memory() {
     const auto host = mach_host_self();
     vm_statistics64_data_t statistics{};
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
@@ -100,8 +121,9 @@ std::uint64_t available_physical_bytes() {
     const auto status = host_statistics64(host, HOST_VM_INFO64,
         reinterpret_cast<host_info64_t>(&statistics), &count);
     mach_port_deallocate(mach_task_self(), host);
-    if (page_status != KERN_SUCCESS || status != KERN_SUCCESS) return 0;
-    return (static_cast<std::uint64_t>(statistics.free_count) + statistics.inactive_count) * page_size;
+    if (page_status != KERN_SUCCESS || status != KERN_SUCCESS) return {};
+    return {(static_cast<std::uint64_t>(statistics.free_count) + statistics.inactive_count) * page_size,
+            true, "macos-host"};
 }
 
 bool private_commit_bytes(std::uint64_t& bytes) {
@@ -112,18 +134,147 @@ bool private_commit_bytes(std::uint64_t& bytes) {
     bytes = info.phys_footprint;
     return true;
 }
+
+bool process_peak_resident_memory_bytes_impl(std::uint64_t& bytes) noexcept {
+    struct rusage usage {};
+    if (getrusage(RUSAGE_SELF, &usage) != 0 || usage.ru_maxrss < 0) return false;
+    // macOS reports ru_maxrss in bytes.
+    bytes = static_cast<std::uint64_t>(usage.ru_maxrss);
+    return true;
+}
+
 #else
-std::uint64_t available_physical_bytes() {
+std::string unescape_mountinfo_path(std::string value) {
+    const std::pair<std::string_view, char> escapes[] = {
+        {"\\040", ' '}, {"\\011", '\t'}, {"\\012", '\n'}, {"\\134", '\\'}};
+    for (const auto& [escape, replacement] : escapes) {
+        std::size_t position = 0;
+        while ((position = value.find(escape, position)) != std::string::npos) {
+            value.replace(position, escape.size(), 1, replacement);
+            ++position;
+        }
+    }
+    return value;
+}
+
+bool cgroup_relative_path(const std::string& root, const std::string& path,
+                          std::filesystem::path& relative) {
+    if (root == "/") {
+        if (path.empty() || path.front() != '/') return false;
+        relative = std::filesystem::path(path.substr(1));
+    } else if (path == root) {
+        relative.clear();
+    } else if (path.size() > root.size() && path.compare(0, root.size(), root) == 0 &&
+               path[root.size()] == '/') {
+        relative = std::filesystem::path(path.substr(root.size() + 1));
+    } else {
+        return false;
+    }
+    for (const auto& component : relative) {
+        if (component == "." || component == "..") return false;
+    }
+    return true;
+}
+
+std::optional<std::pair<std::filesystem::path, std::filesystem::path>> current_cgroup_v2_directory() {
+    std::ifstream cgroup_file("/proc/self/cgroup");
+    std::string cgroup_path, line;
+    while (std::getline(cgroup_file, line)) {
+        if (line.rfind("0::", 0) == 0) {
+            cgroup_path = line.substr(3);
+            break;
+        }
+    }
+    if (cgroup_path.empty()) return std::nullopt;
+
+    std::ifstream mountinfo("/proc/self/mountinfo");
+    while (std::getline(mountinfo, line)) {
+        std::istringstream fields(line);
+        std::vector<std::string> before_separator;
+        std::string field;
+        bool separator_found = false;
+        while (fields >> field) {
+            if (field == "-") {
+                separator_found = true;
+                break;
+            }
+            before_separator.push_back(field);
+        }
+        if (!separator_found || before_separator.size() < 5) continue;
+        std::string filesystem_type;
+        fields >> filesystem_type;
+        if (filesystem_type != "cgroup2") continue;
+
+        const auto root = unescape_mountinfo_path(before_separator[3]);
+        const auto mount = std::filesystem::path(
+            unescape_mountinfo_path(before_separator[4])).lexically_normal();
+        std::filesystem::path relative;
+        if (!cgroup_relative_path(root, cgroup_path, relative)) continue;
+        return std::make_pair(mount, (mount / relative).lexically_normal());
+    }
+    return std::nullopt;
+}
+
+std::optional<std::uint64_t> read_unsigned_file(const std::filesystem::path& path) {
+    std::ifstream file(path);
+    std::string value;
+    if (!(file >> value)) return std::nullopt;
+    std::uint64_t result = 0;
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
+    if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()) return std::nullopt;
+    return result;
+}
+
+std::optional<std::uint64_t> cgroup_v2_available_bytes() {
+    static const auto mapped = current_cgroup_v2_directory();
+    if (!mapped) return std::nullopt;
+    const auto& [mount, current] = *mapped;
+    std::optional<std::uint64_t> available;
+    auto directory = current;
+    for (;;) {
+        std::ifstream limit_file(directory / "memory.max");
+        std::string limit_text;
+        if (limit_file >> limit_text && limit_text != "max") {
+            std::uint64_t limit = 0;
+            const auto parsed = std::from_chars(
+                limit_text.data(), limit_text.data() + limit_text.size(), limit);
+            const auto usage = read_unsigned_file(directory / "memory.current");
+            if (parsed.ec == std::errc{} && parsed.ptr == limit_text.data() + limit_text.size() && usage) {
+                const auto remaining = *usage >= limit ? 0 : limit - *usage;
+                available = available ? std::min(*available, remaining) : remaining;
+            }
+        }
+        if (directory == mount) break;
+        const auto parent = directory.parent_path();
+        if (parent.empty() || parent == directory || parent.string().size() < mount.string().size()) break;
+        directory = parent;
+    }
+    return available;
+}
+
+std::optional<std::uint64_t> host_available_physical_bytes() {
     std::ifstream data("/proc/meminfo");
     std::string key, line;
     while (data >> key) {
         if (key == "MemAvailable:") {
             std::uint64_t kib = 0;
-            return data >> kib ? kib * 1024 : 0;
+            if (!(data >> kib)) return std::nullopt;
+            return kib * 1024;
         }
         std::getline(data, line);
     }
-    return 0;
+    return std::nullopt;
+}
+
+AvailablePhysicalMemory available_physical_memory() {
+    const auto host_available = host_available_physical_bytes();
+    const auto cgroup_available = cgroup_v2_available_bytes();
+    if (host_available && cgroup_available) {
+        return {std::min(*host_available, *cgroup_available), true, "linux-host-and-cgroup-v2"};
+    }
+    if (host_available) return {*host_available, true, "linux-host"};
+    if (cgroup_available) return {*cgroup_available, true, "linux-cgroup-v2"};
+    return {};
 }
 
 bool private_commit_bytes(std::uint64_t& bytes) {
@@ -142,12 +293,26 @@ bool private_commit_bytes(std::uint64_t& bytes) {
     }
     return false;
 }
+
+bool process_peak_resident_memory_bytes_impl(std::uint64_t& bytes) noexcept {
+    struct rusage usage {};
+    if (getrusage(RUSAGE_SELF, &usage) != 0 || usage.ru_maxrss < 0) return false;
+    // Linux reports ru_maxrss in KiB.
+    const auto kib = static_cast<std::uint64_t>(usage.ru_maxrss);
+    if (kib > std::numeric_limits<std::uint64_t>::max() / 1024) return false;
+    bytes = kib * 1024;
+    return true;
+}
 #endif
 
 bool exceeds_budget(std::uint64_t used, std::uint64_t pending, std::uint64_t limit) {
     return used > limit || pending > limit - used;
 }
 } // namespace
+
+bool process_peak_resident_memory_bytes(std::uint64_t& bytes) noexcept {
+    return process_peak_resident_memory_bytes_impl(bytes);
+}
 
 #ifdef _WIN32
 int run_utf8_command_line(int argc, wchar_t** argv, int (*entry)(int, char**)) {
@@ -199,23 +364,34 @@ std::filesystem::path current_executable_path() {
 #endif
 
 bool can_reserve_physical_memory(std::uint64_t reservation_bytes, std::uint64_t reserve_bytes) {
-    const auto available = available_physical_bytes();
-    return available != 0 && !exceeds_budget(reserve_bytes, reservation_bytes, available);
+    const auto available = available_physical_memory();
+    return available.measured && !exceeds_budget(reserve_bytes, reservation_bytes, available.bytes);
 }
 
 MemoryBudget::MemoryBudget(std::function<void()> checkpoint, std::uint64_t private_limit_mib)
     : checkpoint_(std::move(checkpoint)) {
-    const auto available = available_physical_bytes();
+    const auto availability = available_physical_memory();
+    const auto available = availability.bytes;
+    available_at_start_ = available;
+    available_memory_source_ = availability.source;
     std::uint64_t baseline = 0;
     const bool has_private_counter = private_commit_bytes(baseline);
-    if (available != 0) {
+    if (has_private_counter) private_baseline_ = baseline;
+    if (availability.measured) {
         available_reserve_ = std::min(512 * kMebibyte, available / 4);
         if (has_private_counter) {
             const auto allowance = available / 2;
-            private_limit_ = baseline + std::min(allowance,
+            host_private_limit_ = baseline + std::min(allowance,
                 std::numeric_limits<std::uint64_t>::max() - baseline);
         }
     }
+    private_limit_ = host_private_limit_;
+    const auto apply_configured_limit = [&](std::uint64_t limit_bytes) {
+        configured_private_limit_ = configured_private_limit_ == 0
+            ? limit_bytes : std::min(configured_private_limit_, limit_bytes);
+        private_limit_ = private_limit_ == 0
+            ? limit_bytes : std::min(private_limit_, limit_bytes);
+    };
     if (const auto* configured = std::getenv("Q3A_MEMORY_LIMIT_MIB")) {
         const std::string setting(configured);
         std::uint64_t limit_mib = 0;
@@ -228,7 +404,7 @@ MemoryBudget::MemoryBudget(std::function<void()> checkpoint, std::uint64_t priva
             throw std::runtime_error("cannot monitor process private memory for Q3A_MEMORY_LIMIT_MIB");
         }
         const auto limit_bytes = limit_mib * kMebibyte;
-        private_limit_ = private_limit_ == 0 ? limit_bytes : std::min(private_limit_, limit_bytes);
+        apply_configured_limit(limit_bytes);
     }
     if (private_limit_mib != 0) {
         if (private_limit_mib > std::numeric_limits<std::uint64_t>::max() / kMebibyte) {
@@ -238,7 +414,7 @@ MemoryBudget::MemoryBudget(std::function<void()> checkpoint, std::uint64_t priva
             throw std::runtime_error("cannot monitor process private memory for the proof job");
         }
         const auto limit_bytes = private_limit_mib * kMebibyte;
-        private_limit_ = private_limit_ == 0 ? limit_bytes : std::min(private_limit_, limit_bytes);
+        apply_configured_limit(limit_bytes);
     }
     if (const auto* configured = std::getenv("Q3A_MEMORY_RESERVE_MIB")) {
         const std::string setting(configured);
@@ -250,7 +426,7 @@ MemoryBudget::MemoryBudget(std::function<void()> checkpoint, std::uint64_t priva
             throw std::invalid_argument(
                 "Q3A_MEMORY_RESERVE_MIB must be a positive integer in MiB");
         }
-        if (available == 0) {
+        if (!availability.measured) {
             throw std::runtime_error(
                 "cannot monitor available physical memory for Q3A_MEMORY_RESERVE_MIB");
         }
@@ -268,15 +444,25 @@ void MemoryBudget::check(std::uint64_t pending_bytes) const {
         if (exceeds_budget(used, pending_bytes, private_limit_)) {
             throw MemoryBudgetExceeded("process private memory budget reached (used=" +
                 std::to_string(used) + " pending=" + std::to_string(pending_bytes) +
-                " limit=" + std::to_string(private_limit_) + " bytes)");
+                " limit=" + std::to_string(private_limit_) + " bytes; configured_limit=" +
+                std::to_string(configured_private_limit_) + " bytes; host_limit=" +
+                std::to_string(host_private_limit_) + " bytes; baseline=" +
+                std::to_string(private_baseline_) + " bytes; available_at_start=" +
+                std::to_string(available_at_start_) + " bytes)");
         }
     }
     if (available_reserve_ != 0) {
-        const auto available = available_physical_bytes();
-        if (exceeds_budget(available_reserve_, pending_bytes, available)) {
+        const auto availability = available_physical_memory();
+        const auto available = availability.bytes;
+        if (!availability.measured || exceeds_budget(available_reserve_, pending_bytes, available)) {
             throw MemoryBudgetExceeded("available physical memory reserve reached (available=" +
                 std::to_string(available) + " pending=" + std::to_string(pending_bytes) +
-                " reserve=" + std::to_string(available_reserve_) + " bytes)");
+                " reserve=" + std::to_string(available_reserve_) + " bytes; effective_private_limit=" +
+                std::to_string(private_limit_) + " bytes; configured_private_limit=" +
+                std::to_string(configured_private_limit_) + " bytes; host_private_limit=" +
+                std::to_string(host_private_limit_) + " bytes; baseline=" +
+                std::to_string(private_baseline_) + " bytes; available_at_start=" +
+                std::to_string(available_at_start_) + " bytes)");
         }
     }
 }

@@ -30,6 +30,7 @@ struct UnpackedMemoryShape {
     std::uint64_t element_width;
     bool element_signed;
     bool descending = false;
+    std::optional<frontend::PackedBounds> element_packed_bounds = std::nullopt;
 };
 
 struct TIRSignal {
@@ -187,8 +188,19 @@ struct TIRHistoryGuard {
 
 struct TIRInitialValue {
     std::string signal;
-    std::uint64_t value = 0;
+    PackedValue value{1, 0};
     frontend::SourceLocation location;
+
+    TIRInitialValue() = default;
+    TIRInitialValue(std::string signal_name, std::uint64_t bit_value,
+                    frontend::SourceLocation source)
+        : signal(std::move(signal_name)), value(1, bit_value), location(std::move(source)) {
+        if (bit_value > 1) throw std::invalid_argument("one-bit T-IR initial value must be zero or one");
+    }
+    TIRInitialValue(std::string signal_name, PackedValue packed_value,
+                    frontend::SourceLocation source)
+        : signal(std::move(signal_name)), value(std::move(packed_value)),
+          location(std::move(source)) {}
 };
 
 struct TIRModule {

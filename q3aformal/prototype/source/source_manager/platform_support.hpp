@@ -4,8 +4,8 @@
 #include <filesystem>
 #include <functional>
 #include <iosfwd>
-#include <stdexcept>
 #include <string>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 
@@ -24,6 +24,7 @@ std::filesystem::path current_executable_path();
 #endif
 
 bool can_reserve_physical_memory(std::uint64_t reservation_bytes, std::uint64_t reserve_bytes);
+bool process_peak_resident_memory_bytes(std::uint64_t& bytes) noexcept;
 
 class MemoryBudgetExceeded : public std::runtime_error {
 public:
@@ -36,11 +37,21 @@ public:
                           std::uint64_t private_limit_mib = 0);
     void check(std::uint64_t pending_bytes = 0) const;
     std::uint64_t private_limit_bytes() const noexcept { return private_limit_; }
+    std::uint64_t configured_private_limit_bytes() const noexcept { return configured_private_limit_; }
+    std::uint64_t host_private_limit_bytes() const noexcept { return host_private_limit_; }
+    std::uint64_t private_baseline_bytes() const noexcept { return private_baseline_; }
+    std::uint64_t available_at_start_bytes() const noexcept { return available_at_start_; }
+    const std::string& available_memory_source() const noexcept { return available_memory_source_; }
     std::uint64_t physical_reserve_bytes() const noexcept { return available_reserve_; }
 
 private:
     std::function<void()> checkpoint_;
     std::uint64_t private_limit_ = 0;
+    std::uint64_t configured_private_limit_ = 0;
+    std::uint64_t host_private_limit_ = 0;
+    std::uint64_t private_baseline_ = 0;
+    std::uint64_t available_at_start_ = 0;
+    std::string available_memory_source_ = "host";
     std::uint64_t available_reserve_ = 0;
 };
 

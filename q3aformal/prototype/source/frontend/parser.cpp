@@ -947,6 +947,7 @@ private:
         }
         add_module_package_members();
         if (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment) infer_implicit_wires();
+        expand_wildcard_port_connections();
         validate_wire_drivers();
         validate_enum_storage();
         const auto check_type_conflicts = [this](const auto& declarations) {
@@ -1187,6 +1188,45 @@ private:
         for (const auto& assignment : current_module_.continuous_assignments) from_bare(assignment.lvalue);
     }
 
+    void expand_wildcard_port_connections() {
+        using VisibleName = std::pair<std::string, SourceLocation>;
+        const auto expand = [&](InstanceSyntax& instance, const std::vector<VisibleName>& visible) {
+            if (!instance.wildcard_port_connection) return;
+            std::set<std::string> connected;
+            for (const auto& connection : instance.port_connections) {
+                if (connection.formal_name) connected.insert(*connection.formal_name);
+            }
+            for (const auto& [name, location] : visible) {
+                if (!connected.insert(name).second) continue;
+                const auto span = append_tokens({Token{TokenKind::Identifier, name, location}});
+                PortConnectionSyntax connection;
+                connection.formal_name = name;
+                connection.actual = span;
+                connection.location = instance.location;
+                connection.wildcard_expansion = true;
+                instance.port_connections.push_back(std::move(connection));
+            }
+        };
+        std::vector<VisibleName> module_names;
+        for (const auto& port : current_module_.ports) module_names.emplace_back(port.name, port.location);
+        for (const auto& signal : current_module_.signals) module_names.emplace_back(signal.name, signal.location);
+        for (auto& instance : current_module_.instances) expand(instance, module_names);
+        const auto visit = [&](const auto& self, GenerateSyntax& item,
+                               std::vector<VisibleName> visible) -> void {
+            if (!item.variable.empty()) visible.emplace_back(item.variable, item.location);
+            for (const auto& declaration : item.declarations) {
+                visible.emplace_back(declaration.name, declaration.location);
+            }
+            for (const auto& constant : item.constants) {
+                visible.emplace_back(constant.name, constant.location);
+            }
+            if (item.instance) expand(*item.instance, visible);
+            for (auto& child : item.body) self(self, child, visible);
+            for (auto& child : item.else_body) self(self, child, visible);
+        };
+        for (auto& item : current_module_.generate_items) visit(visit, item, module_names);
+    }
+
     void validate_wire_drivers() const {
         if (wire_names_.empty()) return;
         const auto check = [&](const auto& self, const StatementSyntax& statement,
@@ -1328,7 +1368,8 @@ private:
             current_module_.continuous_assignments.push_back(
                 parse_continuous_assignment());
         } else if (profile_ == SyntaxProfile::FourStateDevelopment && at("always_ff") &&
-                   look().text == "@" && look(2).text == "(" && look(3).text == "negedge") {
+                   look().text == "@" && look(2).text == "(" && look(3).text == "negedge" &&
+                   look(5).text != "or" && look(5).text != ",") {
             parse_falling_edge_display();
         } else if (at("always_comb") || at("always_ff") || at("always") || at("always_latch")) {
             current_module_.processes.push_back(parse_process());
@@ -1365,6 +1406,10 @@ private:
             parse_typedef();
         } else if (at("import")) {
             parse_type_import();
+        } else if (at("real") || at("realtime")) {
+            fail(current(), "unsupported type '" + current().text +
+                 "' (simulation-only); define the synthesis view, for example VLSIT_SYNTHESIS",
+                 InputDiagnosticKind::Unsupported);
         } else if (packed_type_at() || integer_signal_at() || at("wire") || at("reg")) {
             auto declarations = parse_signal_declaration(SignalScope::Module);
             if (current_module_active_) {
@@ -1759,12 +1804,20 @@ private:
 
     std::vector<SignalSyntax> parse_signal_declaration(SignalScope scope = SignalScope::Procedural,
         std::vector<StatementSyntax>* automatic_initializers = nullptr) {
+        if (at("real") || at("realtime")) {
+            fail(current(), "unsupported type '" + current().text +
+                 "' (simulation-only); define the synthesis view, for example VLSIT_SYNTHESIS",
+                 InputDiagnosticKind::Unsupported);
+        }
         const bool module_scope = scope == SignalScope::Module;
         const bool generate_aggregates = scope == SignalScope::Generate &&
             (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment ||
              profile_ == SyntaxProfile::FourStateDevelopment);
         const bool procedural_synthesis = scope == SignalScope::Procedural &&
             profile_ == SyntaxProfile::EventMaskSynthesisDevelopment;
+        const bool procedural_aggregates = scope == SignalScope::Procedural &&
+            (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment ||
+             profile_ == SyntaxProfile::FourStateDevelopment);
         std::vector<SignalSyntax> declarations;
         const bool wire = module_scope && accept("wire");
         const bool reg = !wire && accept("reg");
@@ -1811,7 +1864,7 @@ private:
                 port->second.redeclared_reg = reg;
                 continue;
             }
-            if (generate_aggregates ||
+            if (generate_aggregates || procedural_aggregates ||
                 (module_scope && profile_ == SyntaxProfile::FourStateDevelopment)) {
                 declaration.unpacked_range = parse_array_range();
             } else if (module_scope && (profile_ == SyntaxProfile::ExactMemoryDevelopment ||
@@ -1842,7 +1895,9 @@ private:
         const auto location = current().location;
         expect("assign");
         const auto lvalue_first = index_;
-        parse_lvalue(true);
+        std::vector<ExpressionSpan> concatenated_targets;
+        if (at("{")) parse_procedural_destination(concatenated_targets);
+        else parse_lvalue(true);
         const ExpressionSpan lvalue{lvalue_first, index_};
         expect("=");
         const auto& name = tokens_[lvalue_first].text;
@@ -1857,7 +1912,8 @@ private:
         inout_driver_expression_ = false;
         if (pending) pending_inout_literals_.emplace_back(legacy->second.index, expression);
         expect(";");
-        return ContinuousAssignmentSyntax{lvalue, expression, location, false, std::move(assignment_pattern)};
+        return ContinuousAssignmentSyntax{lvalue, expression, location, false,
+            std::move(assignment_pattern), std::move(concatenated_targets)};
     }
 
     void parse_lvalue(bool allow_four_state_indexed = false) {
@@ -1975,10 +2031,18 @@ private:
             if (declared_signed) accept("signed");
         }
         const auto variable = expect_identifier("loop variable");
+        const auto previous_local_types = active_local_types_;
+        if (declares_variable) {
+            active_local_types_.insert_or_assign(variable.text,
+                PackedType{ScalarType::Integer, declared_signed, std::nullopt, std::nullopt, {}, {}});
+        }
         expect("=");
         const auto initial = parse_expression_span();
         expect(";");
-        const auto condition = parse_expression_span();
+        // Loop bounds are evaluated by the bounded procedural-loop expander.
+        // Parse them in the constant-expression context so legal constant
+        // operators such as ** are accepted consistently with declaration ranges.
+        const auto condition = parse_constant_expression_span();
         expect(";");
         const auto update = parse_loop_update(variable, "procedural for must update its own loop variable");
         expect(")");
@@ -1990,6 +2054,7 @@ private:
         ++procedural_loop_depth_;
         result.body.push_back(parse_statement());
         --procedural_loop_depth_;
+        active_local_types_ = previous_local_types;
         return result;
     }
 
@@ -2235,7 +2300,8 @@ private:
             item.location = current().location;
             if (accept("default")) {
                 item.is_default = true;
-                expect(":");
+                // IEEE 1800 permits the colon after default to be omitted.
+                accept(":");
             } else {
                 const auto previous = case_pattern_;
                 case_pattern_ = keyword == "case" ? std::string{} : keyword;
@@ -2283,7 +2349,10 @@ private:
         expect("@");
         expect("(");
         if (at("negedge")) {
-            fail(current(), "expected 'posedge', found 'negedge'", InputDiagnosticKind::Unsupported);
+            const auto edge = advance();
+            const auto clock = expect_identifier("negative-edge clock");
+            fail(edge, "unsupported: falling-edge clock '" + clock.text + "' (RTL-024)",
+                 InputDiagnosticKind::Unsupported);
         }
         expect("posedge");
         const auto clock = current_module_active_ ? expect_identifier("positive-edge clock").text
@@ -3043,21 +3112,31 @@ private:
         expect("(");
         if (!at(")")) {
             do {
+                if (accept(".")) {
+                    if (!accept("*")) {
+                        const auto name_index = index_;
+                        PortConnectionSyntax connection;
+                        connection.location = current().location;
+                        connection.formal_name = expect_identifier("named port connection").text;
+                        if (at(",") || at(")")) {
+                            connection.actual = {name_index, name_index + 1};
+                        } else {
+                            expect("(");
+                            connection.actual = at(")") ? ExpressionSpan{index_, index_} : parse_expression_span();
+                            expect(")");
+                        }
+                        instance.port_connections.push_back(std::move(connection));
+                        continue;
+                    }
+                    if (instance.wildcard_port_connection) {
+                        fail(tokens_[index_ - 1], "duplicate wildcard port connection");
+                    }
+                    instance.wildcard_port_connection = true;
+                    continue;
+                }
                 PortConnectionSyntax connection;
                 connection.location = current().location;
-                if (accept(".")) {
-                    const auto name_index = index_;
-                    connection.formal_name = expect_identifier("named port connection").text;
-                    if (at(",") || at(")")) {
-                        connection.actual = {name_index, name_index + 1};
-                    } else {
-                        expect("(");
-                        connection.actual = at(")") ? ExpressionSpan{index_, index_} : parse_expression_span();
-                        expect(")");
-                    }
-                } else {
-                    connection.actual = (at(",") || at(")")) ? ExpressionSpan{index_, index_} : parse_expression_span();
-                }
+                connection.actual = (at(",") || at(")")) ? ExpressionSpan{index_, index_} : parse_expression_span();
                 instance.port_connections.push_back(std::move(connection));
             } while (accept(","));
         }
@@ -3098,6 +3177,8 @@ private:
     }
 
     std::optional<PackedType> packed_signal_type(const std::string& name) const {
+        const auto local = active_local_types_.find(name);
+        if (local != active_local_types_.end()) return local->second;
         if (active_subprogram_types_) {
             const auto found = active_subprogram_types_->find(name);
             if (found != active_subprogram_types_->end()) {
@@ -3113,6 +3194,14 @@ private:
             if (port.name != name || port.unpacked_range) continue;
             return PackedType{port.type, port.is_signed, port.packed_range, port.enum_type,
                 port.packed_fields, port.additional_packed_ranges};
+        }
+        for (const auto* declarations : {&current_module_.localparams, &current_module_.parameters}) {
+            for (const auto& parameter : *declarations) {
+                if (parameter.name == name && parameter.type != ScalarType::Untyped) {
+                    return PackedType{parameter.type, parameter.is_signed, parameter.packed_range,
+                        parameter.enum_type, parameter.packed_fields, parameter.additional_packed_ranges};
+                }
+            }
         }
         return std::nullopt;
     }
@@ -3658,6 +3747,7 @@ private:
     ParsedModule current_module_;
     std::optional<ExpressionSpan> function_result_;
     std::map<std::string, PackedType>* active_subprogram_types_ = nullptr;
+    std::map<std::string, PackedType> active_local_types_;
     bool parsing_task_ = false;
     std::map<std::string, LegacyPort> legacy_ports_;
     std::set<std::string> wire_names_;

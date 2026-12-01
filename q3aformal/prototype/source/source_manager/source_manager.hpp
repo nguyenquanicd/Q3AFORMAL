@@ -42,6 +42,8 @@ struct ProjectInput {
     // Explicit frame-zero reset assumptions for the event-mask development profile.
     // The bool is true for active-high and false for active-low reset.
     std::map<std::string, bool> initial_resets;
+    // Explicit frame-zero packed values for sequential state signals (manifest v2).
+    std::map<std::string, std::string> initial_state_values;
 };
 
 // Hash the resolved project identity in manifest source order.

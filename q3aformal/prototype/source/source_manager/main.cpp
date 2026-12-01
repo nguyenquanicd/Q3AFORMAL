@@ -82,6 +82,16 @@ pid_t gBatchCoordinator = 0;
 #endif
 
 enum class ProofExit { Conclusive = 0, Inconclusive = 1, SetupError = 2, EngineError = 3 };
+constexpr std::uint64_t kCompactBmcClauseStorageTransitionThreshold = 5;
+constexpr std::uint64_t kCompactBmcFrameAliasTransitionThreshold = 8;
+
+bool use_compact_bmc_clause_storage(std::uint64_t transitions) {
+    return transitions >= kCompactBmcClauseStorageTransitionThreshold;
+}
+
+bool use_compact_bmc_frame_aliasing(std::uint64_t transitions) {
+    return transitions >= kCompactBmcFrameAliasTransitionThreshold;
+}
 
 // A run-control signal bypasses component error translators and unwinds staged evidence.
 enum class ProofStop { Timeout, CancelFile, CtrlC, CtrlBreak, ControlError };
@@ -659,6 +669,47 @@ int elaborate_and_report(const q3a::ProjectInput& project) {
     return 1;
 }
 
+q3a::lowering::PackedValue parse_initial_packed_value(std::string text, std::size_t width) {
+    unsigned base = 10;
+    if (text.rfind("0x", 0) == 0 || text.rfind("0X", 0) == 0) {
+        base = 16;
+        text.erase(0, 2);
+    } else if (text.rfind("0b", 0) == 0 || text.rfind("0B", 0) == 0) {
+        base = 2;
+        text.erase(0, 2);
+    } else if (text.rfind("0o", 0) == 0 || text.rfind("0O", 0) == 0) {
+        base = 8;
+        text.erase(0, 2);
+    }
+    if (text.empty()) throw std::invalid_argument("initial value has no digits");
+    return q3a::lowering::PackedValue::parse_unsigned(width, text, base);
+}
+
+void apply_initial_state_constraints(q3a::lowering::TIRModule& model,
+                                     const q3a::ProjectInput& project) {
+    for (const auto& [name, text] : project.initial_state_values) {
+        const auto signal = std::find_if(model.signals.begin(), model.signals.end(),
+            [&](const auto& candidate) { return candidate.name == name; });
+        const auto state = std::find_if(model.next_state_equations.begin(), model.next_state_equations.end(),
+            [&](const auto& equation) { return equation.target == name; });
+        if (signal == model.signals.end() || state == model.next_state_equations.end() ||
+            signal->width != state->target_width) {
+            throw std::invalid_argument("initial directive must name a sequential state signal: " + name);
+        }
+        if (std::any_of(model.initial_values.begin(), model.initial_values.end(),
+                [&](const auto& item) { return item.signal == name; })) {
+            throw std::invalid_argument("initial value conflicts with another frame-zero constraint: " + name);
+        }
+        try {
+            model.initial_values.emplace_back(name,
+                parse_initial_packed_value(text, static_cast<std::size_t>(signal->width)), signal->location);
+        } catch (const std::exception& error) {
+            throw std::invalid_argument("initial value for '" + name + "' is invalid for width " +
+                std::to_string(signal->width) + ": " + error.what());
+        }
+    }
+}
+
 q3a::lowering::TIRModule lower_project_tir(const q3a::ProjectInput& project,
                                            std::vector<q3a::elaboration::TypedSignal>* ports = nullptr) {
     if (project.profile_id == q3a::frontend::kFourStateProfile) {
@@ -670,7 +721,9 @@ q3a::lowering::TIRModule lower_project_tir(const q3a::ProjectInput& project,
         units, project.top_module, project.parameters,
         project.profile_id, project.input_hash);
     if (ports) *ports = elaborated.top.ports;
-    return q3a::lowering::lower_continuous_assignments(units, elaborated);
+    auto model = q3a::lowering::lower_continuous_assignments(units, elaborated);
+    apply_initial_state_constraints(model, project);
+    return model;
 }
 
 int lower_and_report(const q3a::ProjectInput& project) {
@@ -706,14 +759,14 @@ int transition_cnf_project(const q3a::ProjectInput& project,
                   << " frames=" << (transition_count + 1)
                   << " input_sha256=" << lowered.input_hash << '\n';
         for (std::size_t frame = 0; frame < encoder.frames().size(); ++frame) {
-            for (const auto& signal : encoder.frames()[frame]) {
-                for (std::size_t bit = 0; bit < signal.second.size(); ++bit) {
+            encoder.frames()[frame].for_each([&](const auto& name, const auto& bits) {
+                for (std::size_t bit = 0; bit < bits.size(); ++bit) {
                     std::cout << "c q3a_signal frame=" << frame
-                              << " name=" << signal.first
+                              << " name=" << name
                               << " bit=" << bit
-                              << " var=" << signal.second[bit] << '\n';
+                              << " var=" << bits[bit] << '\n';
                 }
-            }
+            });
         }
         solver.write_dimacs(std::cout);
         return std::cout ? 0 : 1;
@@ -1032,10 +1085,10 @@ int prove_inductive_project(const q3a::ProjectInput& project,
                 replay_trace.reserve(encoder.frames().size());
                 for (std::size_t frame = 0; frame < encoder.frames().size(); ++frame) {
                     q3a::replay::Frame decoded_frame;
-                    for (const auto& signal : encoder.frames()[frame]) {
-                        q3a::lowering::PackedValue value(signal.second.size(), 0);
-                        for (std::size_t bit = 0; bit < signal.second.size(); ++bit) {
-                            const auto literal = signal.second[bit];
+                    encoder.frames()[frame].for_each([&](const auto& name, const auto& bits) {
+                        q3a::lowering::PackedValue value(bits.size(), 0);
+                        for (std::size_t bit = 0; bit < bits.size(); ++bit) {
+                            const auto literal = bits[bit];
                             const auto variable = static_cast<std::size_t>(
                                 literal < 0 ? -static_cast<std::int64_t>(literal) : literal);
                             if (sat_result.assignment[variable] < 0) {
@@ -1047,8 +1100,8 @@ int prove_inductive_project(const q3a::ProjectInput& project,
                                 value.set_bit(bit);
                             }
                         }
-                        decoded_frame.emplace(signal.first, value);
-                    }
+                        decoded_frame.emplace(name, value);
+                    });
                     replay_trace.push_back(std::move(decoded_frame));
                 }
                 const auto obligation = base ? q3a::replay::InductionObligation::Base
@@ -1661,9 +1714,10 @@ int bounded_check_project(const q3a::ProjectInput& project,
         command.enter_stage("bounded_query");
         q3a::sat::Solver solver([&memory_budget](std::uint64_t pending) {
             memory_budget.check(pending);
-        });
+        }, use_compact_bmc_clause_storage(transition_count));
         q3a::sat::TransitionCnfEncoder encoder(solver, lowered);
-        encoder.encode(transition_count);
+        encoder.encode(transition_count, true,
+            use_compact_bmc_frame_aliasing(transition_count));
         encoder.constrain_assumptions();
         q3a::sat::TransitionCnfEncoder::AssertionQuery assertion_query;
         q3a::sat::TransitionCnfEncoder::CoverQuery cover_query;
@@ -1743,7 +1797,18 @@ int bounded_check_project(const q3a::ProjectInput& project,
 
         solver.add_clause(is_cover ? cover_query.hit_literals :
             assertion_query.violation_literals);
-        const auto result = solver.solve_incremental();
+        auto result = solver.solve_incremental();
+        const auto query_variable_count = solver.variable_count();
+        const auto query_clause_count = solver.clause_count();
+        const bool satisfiable = result.status == q3a::sat::Status::Satisfiable;
+        const bool bundle_will_be_written =
+            (!bundle_directory.empty() && (!activation || satisfiable)) ||
+            (save_default_witness && satisfiable);
+        if (result.status != q3a::sat::Status::Satisfiable) {
+            std::vector<std::int8_t>().swap(result.assignment);
+            encoder.release_frame_storage();
+        }
+        if (!bundle_will_be_written) solver.release_clause_storage();
         memory_budget.check();
         std::vector<q3a::replay::Frame> decoded_trace;
         std::size_t candidate_frame = 0;
@@ -1772,21 +1837,31 @@ int bounded_check_project(const q3a::ProjectInput& project,
             }
             decoded_trace.resize(encoder.frames().size());
             for (std::size_t frame = 0; frame < encoder.frames().size(); ++frame) {
-                for (const auto& signal : encoder.frames()[frame]) {
-                    q3a::lowering::PackedValue value(signal.second.size(), 0);
-                    for (std::size_t bit = 0; bit < signal.second.size(); ++bit) {
-                        const auto variable = static_cast<std::size_t>(signal.second[bit]);
+                bool unassigned_signal = false;
+                encoder.frames()[frame].for_each([&](const auto& name, const auto& bits) {
+                    q3a::lowering::PackedValue value(bits.size(), 0);
+                    for (std::size_t bit = 0; bit < bits.size(); ++bit) {
+                        const auto variable = static_cast<std::size_t>(bits[bit]);
                         if (result.assignment[variable] < 0) {
-                            std::cerr << "Q3A_BMC_REPLAY_ERROR SAT model left a signal bit unassigned\n";
-                            return command.finish(1, ProofExit::EngineError, "ENGINE_ERROR");
+                            unassigned_signal = true;
+                            return;
                         }
                         if (result.assignment[variable] != 0) {
                             value.set_bit(bit);
                         }
                     }
-                    decoded_trace[frame].emplace(signal.first, value);
+                    decoded_trace[frame].emplace(name, value);
+                });
+                if (unassigned_signal) {
+                    std::cerr << "Q3A_BMC_REPLAY_ERROR SAT model left a signal bit unassigned\n";
+                    return command.finish(1, ProofExit::EngineError, "ENGINE_ERROR");
                 }
             }
+            // The replay trace now owns the decoded values; retaining the
+            // solver's one-byte-per-variable assignment would duplicate data
+            // throughout replay, waveform export, and bundle publication.
+            std::vector<std::int8_t>().swap(result.assignment);
+            encoder.release_frame_storage();
             command.completed("bounded_query_decided");
             command.enter_stage("witness_replay");
             const auto replay_view = proof_replay_view(decoded_trace, command);
@@ -1833,9 +1908,7 @@ int bounded_check_project(const q3a::ProjectInput& project,
             if (result.status == q3a::sat::Status::Unsatisfiable) command.completed("bounded_query_decided");
             command.check_control(true);
         }
-        const bool satisfiable = result.status == q3a::sat::Status::Satisfiable;
-        if ((!bundle_directory.empty() && (!activation || satisfiable)) ||
-            (save_default_witness && satisfiable)) {
+        if (bundle_will_be_written) {
             q3a::bundle::RunBundleRequest request;
             request.output_directory = bundle_directory.empty()
                 ? default_witness_directory() : bundle_directory;
@@ -1896,14 +1969,15 @@ int bounded_check_project(const q3a::ProjectInput& project,
                     [&](std::ostream& output) { copy_evidence_to_stream(html_output, output); }});
             }
             q3a::bundle::write_result_bundle(project, request);
+            solver.release_clause_storage();
             written_bundle = request.output_directory;
         }
         command.progress << "Q3A_BMC_STATUS " << status << '\n'
                   << "Q3A_BMC_PROPERTY " << std::quoted(property_name) << '\n'
                   << "Q3A_BMC_BOUND transitions=" << transition_count
                   << " frames=" << (transition_count + 1) << '\n'
-                  << "Q3A_BMC_STATS variables=" << solver.variable_count()
-                  << " clauses=" << solver.clause_count()
+                  << "Q3A_BMC_STATS variables=" << query_variable_count
+                  << " clauses=" << query_clause_count
                   << " decisions=" << result.decisions
                   << " propagations=" << result.propagations
                   << " conflicts=" << result.conflicts
@@ -2316,8 +2390,21 @@ void set_proof_configuration(ProofCommand& command, const q3a::ProjectInput& pro
                << ",\"maximum_search_queries\":" << *maximum_search_queries
                << ",\"minimum_feasibility_bound\":" << minimum_feasibility_bound;
     }
+    std::uint64_t peak_resident_bytes = 0;
+    const bool peak_resident_measured = q3a::process_peak_resident_memory_bytes(peak_resident_bytes);
     limits << ",\"search_private_limit_bytes\":" << memory.private_limit_bytes()
-           << ",\"search_physical_reserve_bytes\":" << memory.physical_reserve_bytes();
+           << ",\"search_configured_private_limit_bytes\":"
+           << memory.configured_private_limit_bytes()
+           << ",\"search_host_private_limit_bytes\":" << memory.host_private_limit_bytes()
+           << ",\"search_private_baseline_bytes\":" << memory.private_baseline_bytes()
+           << ",\"search_available_at_start_bytes\":" << memory.available_at_start_bytes()
+           << ",\"search_available_memory_source\":" << std::quoted(memory.available_memory_source())
+           << ",\"search_physical_reserve_bytes\":" << memory.physical_reserve_bytes()
+           << ",\"process_peak_resident_memory_bytes\":" << peak_resident_bytes
+           << ",\"process_peak_resident_memory_measured\":"
+           << (peak_resident_measured ? "true" : "false")
+           << ",\"search_private_limit_policy\":\"min(configured, baseline + available_at_start / 2)\""
+           << ",\"search_physical_reserve_policy\":\"min(512 MiB, available_at_start / 4)\"";
     const auto resolved_limits = limits.str();
     out << "{\"engine\":" << std::quoted(engine)
         << ",\"build_id\":" << std::quoted(q3a::build_info::kBuildId)
@@ -3217,7 +3304,13 @@ void run_parallel_batch(std::vector<ParallelBatchJob>& jobs, ParallelBatchLimits
         }
         while (next < jobs.size() && active.size() < limits.workers) {
             if (cancelled_now(true)) { cancelled = true; break; }
-            const auto reservation = (active.size() + 1) * limits.worker_mib * mib;
+            // Current host/cgroup availability already includes memory in use
+            // by active children. Reserve the new child's full cap once here;
+            // each running worker's own MemoryBudget checks its future growth.
+            if (limits.worker_mib > std::numeric_limits<std::uint64_t>::max() / mib) {
+                throw std::invalid_argument("batch worker memory limit overflows byte accounting");
+            }
+            const auto reservation = limits.worker_mib * mib;
             if (!q3a::can_reserve_physical_memory(reservation, budget.physical_reserve_bytes())) {
                 if (!active.empty()) break;
                 finish(jobs[next++], 1, "RESOURCE_LIMIT");
@@ -3880,33 +3973,55 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
     const bool proving = mode == DevelopmentEventMode::Prove;
     const bool debug = mode == DevelopmentEventMode::Debug;
     const bool reopen = debug || mode == DevelopmentEventMode::Replay || mode == DevelopmentEventMode::VerifyProof;
+    std::optional<q3a::MemoryBudget> resource_budget;
     const char* stage = "setup";
-    const auto emit_stop_detail = [&](const char* reason, const char* obligation) {
+    const auto emit_stop_detail = [&](const char* reason, const char* obligation,
+                                      const std::string* detail = nullptr) {
         if ((!proving && !bounded) || !reason) return;
         std::cout << ",\"stop_detail\":{\"stage\":" << std::quoted(stage)
                   << ",\"reason\":" << std::quoted(reason);
         if (obligation) std::cout << ",\"obligation\":" << std::quoted(obligation);
+        if (detail && !detail->empty()) {
+            std::cout << ",\"detail\":" << q3a::bundle::json_string(*detail);
+        }
         std::cout << '}';
+    };
+    const auto emit_resource_budget = [&](std::ostream& out) {
+        if (!resource_budget) return;
+        const auto& memory = *resource_budget;
+        std::uint64_t peak_resident_bytes = 0;
+        const bool peak_resident_measured = q3a::process_peak_resident_memory_bytes(peak_resident_bytes);
+        out << ",\"resource_limits\":{\"search_private_limit_bytes\":"
+            << memory.private_limit_bytes()
+            << ",\"search_configured_private_limit_bytes\":"
+            << memory.configured_private_limit_bytes()
+            << ",\"search_host_private_limit_bytes\":" << memory.host_private_limit_bytes()
+            << ",\"search_private_baseline_bytes\":" << memory.private_baseline_bytes()
+            << ",\"search_available_at_start_bytes\":" << memory.available_at_start_bytes()
+            << ",\"search_available_memory_source\":" << std::quoted(memory.available_memory_source())
+            << ",\"search_physical_reserve_bytes\":" << memory.physical_reserve_bytes()
+            << ",\"process_peak_resident_memory_bytes\":" << peak_resident_bytes
+            << ",\"process_peak_resident_memory_measured\":"
+            << (peak_resident_measured ? "true" : "false")
+            << ",\"search_private_limit_policy\":\"min(configured, baseline + available_at_start / 2)\""
+            << ",\"search_physical_reserve_policy\":\"min(512 MiB, available_at_start / 4)\"}";
     };
     const auto plain = [&](const char* status, int code, const char* reason = nullptr) {
         std::cout << "{\"schema_version\":1,\"status\":" << std::quoted(status)
                   << ",\"exit_code\":" << code;
+        emit_resource_budget(std::cout);
         emit_stop_detail(reason, nullptr);
         std::cout << "}\n";
         return code;
     };
     try {
         const auto directory_option = reopen ? "--evidence-dir" : "--output-dir";
-        const int option_start = bounded ? 9 : 7;
-        if (argc < option_start || std::string_view(argv[3]) != "--property" ||
-            std::string_view(argv[5]) != directory_option ||
-            (bounded && std::string_view(argv[7]) != "--frames")) {
-            throw std::invalid_argument("expected PROJECT --property NAME and an event evidence directory; checking also takes --frames N");
-        }
         std::uint64_t steps = 0;
-        if (bounded && (!parse_limit(argv[8], steps) || steps > 10000)) {
-            throw std::invalid_argument("event window transition count must be in 0..10000");
-        }
+        std::string property;
+        std::string evidence_path;
+        bool have_property = false;
+        bool have_evidence_path = false;
+        bool have_frames = false;
         ProofCommand control(true);
         control.console_control = install_console_control();
         std::set<std::string_view> seen;
@@ -3915,10 +4030,32 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
         std::size_t feasibility_bound = 0;
         std::filesystem::path test_session;
         std::string invariant_signal;
-        for (int i = option_start; i < argc; i += 2) {
+        // All event-command switches are parsed as name/value pairs after the
+        // project path. Do not make --property, evidence paths, frames, or
+        // resource limits depend on one fixed ordering.
+        for (int i = 3; i < argc; i += 2) {
             const std::string_view option(argv[i]);
             if (i + 1 == argc || !seen.insert(option).second) {
                 throw std::invalid_argument("event command option has no value or is repeated");
+            }
+            if (option == "--property") {
+                property = argv[i + 1];
+                if (property.empty()) throw std::invalid_argument("expected a nonempty property name");
+                have_property = true;
+                continue;
+            }
+            if (option == directory_option) {
+                evidence_path = argv[i + 1];
+                if (evidence_path.empty()) throw std::invalid_argument("expected a nonempty event evidence path");
+                have_evidence_path = true;
+                continue;
+            }
+            if (bounded && option == "--frames") {
+                if (!parse_limit(argv[i + 1], steps) || steps > 10000) {
+                    throw std::invalid_argument("event window transition count must be in 0..10000");
+                }
+                have_frames = true;
+                continue;
             }
             if (option == "--cancel-file") {
                 control.cancel_file = std::filesystem::absolute(std::filesystem::u8path(argv[i + 1]));
@@ -3947,7 +4084,11 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                 feasibility_bound = static_cast<std::size_t>(value);
             } else throw std::invalid_argument("invalid event command limit");
         }
-        const auto memory = control.budget();
+        if (!have_property || !have_evidence_path || (bounded && !have_frames)) {
+            throw std::invalid_argument("expected PROJECT, --property NAME, and the command evidence path; checking also takes --frames N");
+        }
+        resource_budget.emplace(control.budget());
+        const auto& memory = *resource_budget;
         memory.check();
         stage = "source_model";
         const auto project = load_proof_project(std::filesystem::u8path(argv[2]), control);
@@ -3962,6 +4103,17 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
             project.parameters, profile, input_identity);
         design.allow_undriven_packed = project.allow_undriven_packed;
         auto model = q3a::lowering::lower_free_event_mask(units, design, project.event_cnf_encoding);
+        if (bounded && steps >= kCompactBmcClauseStorageTransitionThreshold &&
+            model.transition.cnf_encoding.empty()) {
+            // Long event-mask BMC runs can otherwise emit many duplicate
+            // Tseitin gates across wide arithmetic and mux cones. The compact
+            // encoding is a SAT-equivalent representation (with bounded
+            // caches); keep short queries and explicit manifest choices on
+            // their requested encoding. Record the selected version in the
+            // result and run identity through the model itself.
+            model.transition.cnf_encoding = "compact-v6";
+        }
+        apply_initial_state_constraints(model.transition, project);
         apply_initial_reset_constraints(model, project);
         for (const auto& range : model.undriven_packed) {
             std::cerr << "Q3A_EVENT_WARNING " << range.location.file << ':'
@@ -3969,13 +4121,13 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                       << range.signal << " packed offsets " << range.offset << ".."
                       << range.offset + range.width - 1 << " are unconstrained (" << range.input << ")\n";
         }
-        const std::string property = argv[4];
-        const auto requested_evidence = std::filesystem::u8path(argv[6]);
+        const auto requested_evidence = std::filesystem::u8path(evidence_path);
         const auto evidence = q3a::bundle::detail::absolute_windows_file_path(requested_evidence);
         const auto report = [&](const char* status, int code, const q3a::trace::EventWitnessLocation* witness,
                                 const q3a::pdr::CheckedCertificate* certificate = nullptr,
                                 const std::string* configuration_hash = nullptr,
-                                const char* reason = nullptr, const char* obligation = nullptr) {
+                                const char* reason = nullptr, const char* obligation = nullptr,
+                                const std::string* detail = nullptr) {
             using q3a::bundle::json_string;
             std::cout << "{\"schema_version\":1,\"status\":" << std::quoted(status)
                       << ",\"exit_code\":" << code << ",\"profile\":" << json_string(profile)
@@ -4023,7 +4175,8 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                           << ",\"domain_sample\":" << witness->domain_sample
                           << ",\"open_assumption\":" << (witness->open_assumption ? "true" : "false");
             }
-            emit_stop_detail(reason, obligation);
+            emit_resource_budget(std::cout);
+            emit_stop_detail(reason, obligation, detail);
             std::cout << "}\n";
             return code;
         };
@@ -4043,14 +4196,36 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
 
         const auto selected = std::find_if(model.transition.properties.begin(), model.transition.properties.end(),
             [&](const auto& item) { return item.name == property; });
-        if (selected == model.transition.properties.end() ||
-            (selected->kind != "assert" && selected->kind != "cover")) {
-            throw std::invalid_argument("event check requires a named assertion or cover");
+        if (selected == model.transition.properties.end()) {
+            throw std::invalid_argument("unknown event assertion or cover '" + property +
+                "'; property names are relative to the elaborated top (for example, c.chk, without the top prefix)");
+        }
+        if (selected->kind != "assert" && selected->kind != "cover") {
+            throw std::invalid_argument("event check target '" + property + "' is not a named assertion or cover");
         }
         if (mode == DevelopmentEventMode::VerifyProof) {
             if (std::filesystem::exists(evidence / "witness.q3t") ||
                 std::filesystem::exists(evidence / "witness.schedule")) {
                 throw std::invalid_argument("proof directory contains witness artifacts");
+            }
+            if (selected->kind == "cover" && model.transition.cnf_encoding.empty()) {
+                // Prefer the compact-v1 cover encoding for newly generated
+                // certificates, while still reopening legacy unencoded cover
+                // proofs if the compact identity does not match.
+                auto compact_model = model.transition;
+                compact_model.cnf_encoding = "compact-v1";
+                const auto compact_checked = q3a::pdr::verify(compact_model, property,
+                    requested_evidence, memory, invariant_signal);
+                if (compact_checked) {
+                    const auto configuration = q3a::bundle::verify_pdr_run_configuration(
+                        requested_evidence, project, compact_model, property, false,
+                        *compact_checked, memory, true);
+                    if (!configuration) {
+                        throw std::invalid_argument("event proof is missing its run configuration");
+                    }
+                    model.transition.cnf_encoding = "compact-v1";
+                    return report("PROOF_REVALIDATED", 0, nullptr, &*compact_checked, &*configuration);
+                }
             }
             const auto checked = q3a::pdr::verify(model.transition, property, requested_evidence, memory,
                 invariant_signal);
@@ -4060,6 +4235,55 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
             if (!configuration) throw std::invalid_argument("event proof is missing its run configuration");
             return report("PROOF_REVALIDATED", 0, nullptr, &*checked, &*configuration);
         }
+        if (proving && selected->kind == "cover" && model.transition.cnf_encoding.empty()) {
+            // Cover PDR uses compact-v1 by default: Boolean gate sharing and
+            // deterministic SAT restarts substantially reduce search effort
+            // on reset-rooted temporal goals. The encoding is part of the TIR
+            // and certificate identity; explicit manifest choices still win.
+            model.transition.cnf_encoding = "compact-v1";
+        }
+        const auto publish_bounded_witness = [&](q3a::sat::TransitionCnfEncoder& encoder,
+                                                 const std::vector<std::int8_t>& assignment,
+                                                 std::size_t witness_frame,
+                                                 bool expected_open_assumption) {
+            std::vector<q3a::replay::Frame> frames(encoder.frames().size());
+            for (std::size_t frame = 0; frame < frames.size(); ++frame) {
+                memory.check();
+                encoder.frames()[frame].for_each([&](const auto& name, const auto& bits) {
+                    q3a::lowering::PackedValue value(bits.size(), 0);
+                    for (std::size_t bit = 0; bit < bits.size(); ++bit) {
+                        const auto literal = static_cast<std::int64_t>(bits[bit]);
+                        const auto assigned = assignment.at(
+                            static_cast<std::size_t>(literal < 0 ? -literal : literal));
+                        if (assigned < 0) throw std::runtime_error("event witness has an unassigned bit");
+                        if ((literal > 0) == (assigned == 1)) value.set_bit(bit);
+                    }
+                    frames[frame].emplace(name, value);
+                });
+            }
+            encoder.release_frame_storage();
+            std::error_code evidence_error;
+            if (std::filesystem::exists(evidence, evidence_error)) {
+                if (evidence_error || !std::filesystem::is_directory(evidence, evidence_error) || evidence_error ||
+                    std::filesystem::directory_iterator(evidence, evidence_error) !=
+                        std::filesystem::directory_iterator{} || evidence_error) {
+                    throw std::invalid_argument("event witness output directory must be empty");
+                }
+            } else if (evidence_error || !std::filesystem::create_directory(evidence, evidence_error) ||
+                       evidence_error) {
+                throw std::invalid_argument("cannot create event witness output directory");
+            }
+            std::ofstream indexed(evidence / "witness.q3t", std::ios::binary);
+            std::ofstream schedule(evidence / "witness.schedule", std::ios::binary);
+            const auto location = q3a::trace::write_event_witness(indexed, schedule, model, property,
+                frames, witness_frame, memory);
+            indexed.close();
+            schedule.close();
+            if (!indexed || !schedule || location.open_assumption != expected_open_assumption) {
+                throw std::runtime_error("event witness publication or assumption replay failed");
+            }
+            return location;
+        };
         if (proving && !invariant_signal.empty()) {
             if (seen.count("--max-depth") || seen.count("--max-queries") || seen.count("--feasibility-frames")) {
                 throw std::invalid_argument("--invariant-signal does not use PDR search limits");
@@ -4075,11 +4299,54 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                 const char* status = "RESOURCE_LIMIT";
                 if (reason == "invariant_obligation_satisfiable") status = "INCONCLUSIVE";
                 else if (reason == "inconsistent_initial_environment") status = "INCONSISTENT";
-                return report(status, 1, nullptr, nullptr, nullptr, limit.reason, limit.obligation);
+                return report(status, 1, nullptr, nullptr, nullptr, limit.reason, limit.obligation,
+                    &limit.detail);
             }
             return report("PROVEN", 0, nullptr, &*certificate, &certificate->run_configuration_sha256);
         }
         if (proving) {
+            // A short bounded query quickly returns reachable covers with a
+            // replay-checked witness. A miss is inconclusive and PDR remains
+            // responsible for proving that a cover is unreachable.
+            if (selected->kind == "cover") {
+                bool seed_witness_found = false;
+                try {
+                    const auto seed_depth = std::min<std::size_t>(maximum_depth, 4);
+                    stage = "cover_seed_encode";
+                    q3a::sat::Solver seed_solver(
+                        [&](std::uint64_t bytes) { memory.check(bytes); },
+                        use_compact_bmc_clause_storage(seed_depth));
+                    q3a::sat::TransitionCnfEncoder seed_encoder(seed_solver, model.transition);
+                    seed_encoder.encode(seed_depth, true, use_compact_bmc_frame_aliasing(seed_depth));
+                    seed_encoder.constrain_assumptions();
+                    stage = "cover_seed_search";
+                    auto seed_result = q3a::sat::classify_event_window(
+                        model, property, seed_encoder, seed_solver);
+                    if (seed_result.outcome == q3a::sat::EventWindowOutcome::Witness) {
+                        seed_witness_found = true;
+                        stage = "cover_seed_replay";
+                        const auto witness_frame = seed_result.witness_frame.value();
+                        const auto expected_open_assumption = seed_result.witness_has_open_assumption;
+                        auto assignment = std::move(seed_result.assignment);
+                        seed_solver.release_clause_storage();
+                        const auto location = publish_bounded_witness(seed_encoder, assignment,
+                            witness_frame, expected_open_assumption);
+                        std::vector<std::int8_t>().swap(assignment);
+                        if (location.open_assumption) {
+                            return report("WITNESS_PENDING_ASSUMPTION", 1, &location);
+                        }
+                        return report("COVERED", 0, &location);
+                    }
+                } catch (const q3a::MemoryBudgetExceeded&) {
+                    // A resource-limited optimization must not prevent the
+                    // configured PDR engine from attempting the requested proof.
+                    if (seed_witness_found) throw;
+                } catch (const std::bad_alloc&) {
+                    // Release the bounded-query temporaries and let PDR report
+                    // its own outcome under the active host memory policy.
+                    if (seed_witness_found) throw;
+                }
+            }
             stage = "pdr_search";
             const auto proof = q3a::pdr::search(model.transition, property, maximum_depth,
                 maximum_queries, memory, feasibility_bound);
@@ -4092,7 +4359,8 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                 const auto certificate = q3a::pdr::certify(model.transition, property, proof.invariant,
                     requested_evidence, memory, control.run_configuration, &limit);
                 if (!certificate) {
-                    return report("RESOURCE_LIMIT", 1, nullptr, nullptr, nullptr, limit.reason, limit.obligation);
+                    return report("RESOURCE_LIMIT", 1, nullptr, nullptr, nullptr, limit.reason,
+                        limit.obligation, &limit.detail);
                 }
                 return report(selected->kind == "cover" ? "UNREACHABLE" : "PROVEN", 0, nullptr,
                     &*certificate, &certificate->run_configuration_sha256);
@@ -4110,12 +4378,18 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
         stage = "bounded_encode";
         constexpr std::uint64_t compact_window_threshold = 128;
         const bool compact_window = bounded && steps >= compact_window_threshold;
-        q3a::sat::Solver solver([&](std::uint64_t bytes) { memory.check(bytes); }, compact_window);
+        const bool compact_sat_storage = (bounded || proving) &&
+            (use_compact_bmc_clause_storage(steps) || compact_window);
+        q3a::sat::Solver solver([&](std::uint64_t bytes) { memory.check(bytes); }, compact_sat_storage);
         q3a::sat::TransitionCnfEncoder encoder(solver, model.transition);
-        encoder.encode(steps, true, compact_window);
+        const bool compact_frames = compact_window ||
+            (bounded && use_compact_bmc_frame_aliasing(steps));
+        encoder.encode(steps, true, compact_frames);
         encoder.constrain_assumptions();
         stage = "bounded_search";
-        const auto result = q3a::sat::classify_event_window(model, property, encoder, solver);
+        q3a::sat::Limits event_limits;
+        event_limits.restart_search = bounded && steps >= kCompactBmcClauseStorageTransitionThreshold;
+        auto result = q3a::sat::classify_event_window(model, property, encoder, solver, event_limits);
         using q3a::sat::EventWindowOutcome;
         if (proving && result.outcome != EventWindowOutcome::Witness) {
             return report("INCONCLUSIVE", 1, nullptr);
@@ -4128,32 +4402,15 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
         case EventWindowOutcome::Witness: break;
         }
         stage = "bounded_replay";
-        std::vector<q3a::replay::Frame> frames(encoder.frames().size());
-        for (std::size_t frame = 0; frame < frames.size(); ++frame) {
-            memory.check();
-            for (const auto& [name, bits] : encoder.frames()[frame]) {
-                q3a::lowering::PackedValue value(bits.size(), 0);
-                for (std::size_t bit = 0; bit < bits.size(); ++bit) {
-                    const auto literal = static_cast<std::int64_t>(bits[bit]);
-                    const auto assignment = result.assignment.at(static_cast<std::size_t>(literal < 0 ? -literal : literal));
-                    if (assignment < 0) throw std::runtime_error("event witness has an unassigned bit");
-                    if ((literal > 0) == (assignment == 1)) value.set_bit(bit);
-                }
-                frames[frame].emplace(name, value);
-            }
-        }
-        if (!std::filesystem::create_directory(evidence)) {
-            throw std::invalid_argument("event witness requires an unused evidence directory");
-        }
-        std::ofstream indexed(evidence / "witness.q3t", std::ios::binary);
-        std::ofstream schedule(evidence / "witness.schedule", std::ios::binary);
-        const auto location = q3a::trace::write_event_witness(indexed, schedule, model, property,
-            frames, result.witness_frame.value(), memory);
-        indexed.close();
-        schedule.close();
-        if (!indexed || !schedule || location.open_assumption != result.witness_has_open_assumption) {
-            throw std::runtime_error("event witness publication or assumption replay failed");
-        }
+        // Event replay and witness publication consume the decoded frame map,
+        // not the SAT assignment vector.
+        const auto witness_frame = result.witness_frame.value();
+        const auto expected_open_assumption = result.witness_has_open_assumption;
+        auto assignment = std::move(result.assignment);
+        solver.release_clause_storage();
+        const auto location = publish_bounded_witness(encoder, assignment, witness_frame,
+            expected_open_assumption);
+        std::vector<std::int8_t>().swap(assignment);
         if (location.open_assumption) return report("WITNESS_PENDING_ASSUMPTION", 1, &location);
         return report(selected->kind == "cover" ? "COVERED" : "FAIL", 0, &location);
     } catch (ProofStop stop) {

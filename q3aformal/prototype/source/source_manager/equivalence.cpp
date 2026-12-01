@@ -346,13 +346,13 @@ std::optional<Witness> find_witness(const Product& product, const char* property
     witness.trace.resize(encoder.frames().size());
     for (std::size_t t = 0; t < witness.trace.size(); ++t) {
         memory.check();
-        for (const auto& [name, bits] : encoder.frames()[t]) {
+        encoder.frames()[t].for_each([&](const auto& name, const auto& bits) {
             lowering::PackedValue value(bits.size(), 0);
             for (std::size_t i = 0; i < bits.size(); ++i) {
                 if (literal_value(bits[i], result)) value.set_bit(i);
             }
             witness.trace[t].emplace(name, value);
-        }
+        });
     }
     for (std::size_t i = 0; i < query.violation_literals.size(); ++i) {
         if (literal_value(query.violation_literals[i], result)) {

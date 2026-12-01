@@ -82,7 +82,8 @@ void write_bindings(std::ostream& output, const lowering::EventMaskModel& model)
                << (reset.active_high ? " posedge\n" : " negedge\n");
     }
     for (const auto& initial : model.transition.initial_values) {
-        output << "initial " << std::quoted(initial.signal) << ' ' << initial.value << '\n';
+        output << "initial " << std::quoted(initial.signal) << ' '
+               << "0x" << initial.value.hex() << '\n';
     }
     for (const auto& [property, clock] : model.property_domains) {
         output << "check " << std::quoted(property) << ' ' << std::quoted(clock) << '\n';

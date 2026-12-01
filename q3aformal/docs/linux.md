@@ -60,4 +60,4 @@ The initial build passed the command-line regression on Ubuntu 24.04 x86-64 unde
 
 The installer selected and installed the correct package on Windows and Linux. For the bundled pipeline, the three PDR query files in Conjunctive Normal Form (CNF) matched the Windows R16 output byte for byte. Linux also recompiled the archived source and replayed a cover witness produced on Windows.
 
-Broader Linux distribution and performance qualification remains open. The Linux build uses the system memory figures reported by `/proc`. Deployments with container memory quotas should configure a proof budget using `Q3A_MEMORY_LIMIT_MIB` and set an appropriate worker limit for parallel jobs.
+Broader Linux distribution and performance qualification remains open. Available memory is constrained by both host `MemAvailable` and readable finite cgroup v2 quotas, including ancestor limits. Run records expose whether the host measurement, cgroup v2, or both supplied the available-memory figure. If cgroup metadata cannot be read, the tool reports and falls back to host memory; deployments can still set `Q3A_MEMORY_LIMIT_MIB` and an appropriate worker limit for parallel jobs.

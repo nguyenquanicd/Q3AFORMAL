@@ -475,7 +475,23 @@ lowering::TIRModule parse_tir_model(const std::string& content) {
         for (const auto& initial_value : root.at("initial_values").array()) {
             lowering::TIRInitialValue initial;
             initial.signal = initial_value.at("signal").string();
-            initial.value = initial_value.at("value").number();
+            const auto signal = std::find_if(module.signals.begin(), module.signals.end(),
+                [&](const auto& candidate) { return candidate.name == initial.signal; });
+            if (signal == module.signals.end()) {
+                throw std::runtime_error("bundle initial value references an unknown signal");
+            }
+            const auto& serialized_value = initial_value.at("value");
+            if (const auto* number = std::get_if<std::uint64_t>(&serialized_value.data)) {
+                initial.value = lowering::PackedValue::parse_unsigned(
+                    static_cast<std::size_t>(signal->width), std::to_string(*number), 10);
+            } else {
+                const auto& digits = serialized_value.string();
+                if (digits.rfind("0x", 0) != 0) {
+                    throw std::runtime_error("bundle initial value string must use a 0x hexadecimal prefix");
+                }
+                initial.value = lowering::PackedValue::parse_unsigned(
+                    static_cast<std::size_t>(signal->width), digits.substr(2), 16);
+            }
             initial.location = parse_source_location(initial_value.at("source"));
             module.initial_values.push_back(std::move(initial));
         }

@@ -61,7 +61,14 @@ public:
         : memory_check_(std::move(memory_check)), compact_storage_(compact_storage) {}
 
     std::uint32_t new_variable();
+    // Keep the memory preflight before lvalue copies, while allowing rvalue
+    // callers to transfer consumed clause buffers without another copy.
     void add_clause(const std::vector<Literal>& literals);
+    void add_clause(std::vector<Literal>&& literals);
+    // Check a known upcoming allocation before its container is resized.
+    void preflight_memory(std::uint64_t pending_bytes) const {
+        if (memory_check_) memory_check_(pending_bytes);
+    }
     // Assumptions are temporary unit literals for this solve call only.
     Result solve(const Limits& limits = {},
                  const std::vector<Literal>& assumptions = {}) const;
@@ -70,7 +77,11 @@ public:
     Result solve_incremental();
 
     // Apply one temporary disjunction without making a copy of the base CNF.
-    Result solve_with_temporary_clause(const std::vector<Literal>& literals);
+    Result solve_with_temporary_clause(const std::vector<Literal>& literals,
+                                       const Limits& limits = {});
+    // Drop all permanent and retained clauses after the final query or after
+    // optional DIMACS publication. Invalidates every variable and clause ID.
+    void release_clause_storage() noexcept;
 
     std::uint32_t variable_count() const noexcept { return variable_count_; }
     std::size_t clause_count() const noexcept {
@@ -82,8 +93,9 @@ private:
     Result solve_internal(const Limits& limits, const std::vector<Literal>& assumptions,
                           std::vector<std::vector<Literal>>* retained) const;
     std::size_t permanent_clause_count() const noexcept {
-        return compact_storage_ ? compact_clause_locations_.size() : clause_offsets_.size();
+        return compact_storage_ ? compact_clause_page_indices_.size() : clause_offsets_.size();
     }
+    void add_clause_owned(std::vector<Literal> literals);
     std::pair<const Literal*, const Literal*> permanent_clause(std::size_t index) const noexcept;
     void append_compact_clause(const std::vector<Literal>& literals);
     void poll_memory(std::uint64_t pending_bytes = 0) const;
@@ -95,9 +107,11 @@ private:
     std::vector<std::vector<Literal>> retained_clauses_;
     std::function<void(std::uint64_t)> memory_check_;
     bool compact_storage_ = false;
-    // Each compact location packs a page index and an offset within that page.
+    // Split compact clause locations into a 32-bit page index and a 16-bit
+    // in-page offset, saving two bytes per clause versus a packed uint64_t.
     // Clauses stay contiguous and never straddle page boundaries.
-    std::deque<std::uint64_t> compact_clause_locations_;
+    std::deque<std::uint32_t> compact_clause_page_indices_;
+    std::deque<std::uint16_t> compact_clause_offsets_;
     std::vector<std::vector<Literal>> compact_clause_pages_;
     mutable std::uint32_t memory_operations_ = 0;
 };

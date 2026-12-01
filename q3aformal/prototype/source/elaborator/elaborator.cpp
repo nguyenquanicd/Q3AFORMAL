@@ -1238,7 +1238,11 @@ std::uint64_t packed_width(const std::optional<std::pair<std::int64_t, std::int6
     const auto distance = left >= right ? unsigned_left - unsigned_right
                                         : unsigned_right - unsigned_left;
     if (distance >= lowering::PackedValue::max_width) {
-        throw ElaborationError(location, "packed range width exceeds the packed profile limit");
+        const auto width_text = distance == std::numeric_limits<std::uint64_t>::max()
+            ? std::string("greater than ") + std::to_string(distance)
+            : std::to_string(distance + 1);
+        throw ElaborationError(location, "packed range width " + width_text + " exceeds the " +
+            std::to_string(lowering::PackedValue::max_width) + "-bit packed profile limit");
     }
     return distance + 1;
 }
@@ -2212,8 +2216,8 @@ void elaborate_direct_instances(
         auto child_environment = resolve_instance_parameters(
             *child, *child_unit, instance, connection_tokens,
             connection_environment, connection_constant_types, child_types);
-        const bool has_named = !instance.port_connections.empty() &&
-            instance.port_connections.front().formal_name.has_value();
+        const bool has_named = instance.wildcard_port_connection ||
+            (!instance.port_connections.empty() && instance.port_connections.front().formal_name.has_value());
         std::map<std::string, const frontend::PortConnectionSyntax*> named;
         std::vector<const frontend::PortConnectionSyntax*> positional;
         for (const auto& connection : instance.port_connections) {
@@ -2237,6 +2241,7 @@ void elaborate_direct_instances(
                     return port.name == item.first;
                 });
             if (!formal_exists) {
+                if (item.second->wildcard_expansion) continue;
                 throw ElaborationError(item.second->location,
                     "instance '" + instance_path +
                     "' references unknown port '" + item.first + "'");

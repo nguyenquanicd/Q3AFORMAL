@@ -29,15 +29,17 @@ private:
 // allocated on first reference, in deterministic expression traversal order.
 class TirBitBlaster {
 public:
+    using SignalVariables = std::map<std::string, std::vector<Literal>>;
+
     explicit TirBitBlaster(Solver& solver, bool compact = false, bool runtime_logical_shifts = false,
                            bool canonical_parity = false)
         : solver_(solver), compact_(compact), runtime_logical_shifts_(runtime_logical_shifts),
           canonical_parity_(canonical_parity) {}
 
-    std::vector<Literal> encode_signal(const std::string& name,
-                                       std::uint64_t width,
-                                       bool is_signed,
-                                       frontend::SourceLocation location = {});
+    const std::vector<Literal>& encode_signal(const std::string& name,
+                                              std::uint64_t width,
+                                              bool is_signed,
+                                              frontend::SourceLocation location = {});
     std::vector<Literal> encode_bits(const lowering::TypedExpression& expression);
     Literal encode_predicate(const lowering::TypedExpression& expression);
     void require_true(const lowering::TypedExpression& expression);
@@ -45,7 +47,7 @@ public:
     void bind_combinational_signal(const std::string& name, std::vector<Literal> bits);
     void release_gate_caches();
 
-    const std::map<std::string, std::vector<Literal>>& signal_variables() const noexcept {
+    const SignalVariables& signal_variables() const noexcept {
         return signal_variables_;
     }
 
@@ -93,7 +95,7 @@ private:
     bool compact_;
     bool runtime_logical_shifts_;
     bool canonical_parity_;
-    std::map<std::string, std::vector<Literal>> signal_variables_;
+    SignalVariables signal_variables_;
     std::unordered_map<std::uint64_t, Literal> and_gates_;
     std::unordered_map<std::uint64_t, Literal> xor_gates_;
     std::unordered_map<Literal, std::array<Literal, 2>> xor_operands_;

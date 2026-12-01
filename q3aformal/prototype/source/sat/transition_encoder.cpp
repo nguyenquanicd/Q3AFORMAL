@@ -2,12 +2,12 @@
 #include "../lowering/packed_value.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <functional>
 #include <limits>
-#include <set>
 #include <stdexcept>
 #include <unordered_map>
-#include <unordered_set>
+#include <utility>
 
 namespace q3a::sat {
 
@@ -46,10 +46,6 @@ std::string source_prefix(const frontend::SourceLocation& location) {
 TransitionCnfEncoder::TransitionCnfEncoder(
     Solver& solver, const lowering::TIRModule& module)
     : solver_(solver), module_(module) {
-    validate();
-}
-
-void TransitionCnfEncoder::validate() const {
     if (module_.semantic_profile == frontend::kFourStateProfile) {
         throw std::invalid_argument("four-state models require the development evaluator");
     }
@@ -57,43 +53,111 @@ void TransitionCnfEncoder::validate() const {
         throw std::invalid_argument(
             "transition CNF supports exactly one synchronous clock domain");
     }
-    std::unordered_map<std::string, const lowering::TIRSignal*> signals;
     for (const auto& signal : module_.signals) {
-        if (signal.name.empty() || signal.width == 0 || signal.width > lowering::PackedValue::max_width) {
+        if (signal.name.empty() || signal.width == 0 ||
+            signal.width > lowering::PackedValue::max_width) {
             throw std::invalid_argument(source_prefix(signal.location) +
                 "signal has an empty name or width outside the packed profile: " + signal.name);
-        }
-        if (!signals.emplace(signal.name, &signal).second) {
-            throw std::invalid_argument(source_prefix(signal.location) +
-                "duplicate TIR signal: " + signal.name);
         }
         if (signal.role != "input" && signal.role != "output" &&
             signal.role != "internal" && !is_state_role(signal.role)) {
             throw std::invalid_argument(source_prefix(signal.location) +
-                "unsupported TIR signal role '" + signal.role + "'");
+                "unsupported T-IR signal role '" + signal.role + "'");
         }
     }
-    std::unordered_set<std::string> initial_targets;
+    constexpr std::uint64_t index_estimate_bytes_per_signal = 64;
+    const auto signal_count = static_cast<std::uint64_t>(module_.signals.size());
+    if (signal_count > std::numeric_limits<std::uint64_t>::max() /
+            index_estimate_bytes_per_signal) {
+        throw std::length_error("transition signal-index estimate overflows byte accounting");
+    }
+    solver_.preflight_memory(signal_count * index_estimate_bytes_per_signal);
+    signal_indices_.reserve(module_.signals.size());
+    for (std::size_t index = 0; index < module_.signals.size(); ++index) {
+        const auto& signal = module_.signals[index];
+        if (!signal_indices_.emplace(signal.name, index).second) {
+            throw std::invalid_argument(source_prefix(signal.location) +
+                "duplicate TIR signal: " + signal.name);
+        }
+    }
+    validate();
+}
+
+void TransitionCnfEncoder::release_frame_storage() noexcept {
+    std::vector<FrameSignals>().swap(frames_);
+    std::vector<std::unique_ptr<TirBitBlaster>>().swap(bitblasters_);
+    decltype(signal_indices_)().swap(signal_indices_);
+}
+
+TransitionCnfEncoder::FrameSignals::FrameSignals(
+    const std::vector<lowering::TIRSignal>& signals,
+    const std::unordered_map<std::string_view, std::size_t>& indices,
+    const TirBitBlaster::SignalVariables& values)
+    : signals_(&signals), indices_(&indices), values_(&values) {}
+
+TransitionCnfEncoder::LiteralView TransitionCnfEncoder::FrameSignals::at(
+    std::string_view name) const {
+    const auto found = indices_->find(name);
+    if (found == indices_->end()) throw std::out_of_range("encoded frame has no signal '" + std::string(name) + "'");
+    return at_index(found->second);
+}
+
+TransitionCnfEncoder::LiteralView TransitionCnfEncoder::FrameSignals::at_index(
+    std::size_t signal_index) const {
+    if (signal_index >= signals_->size()) {
+        throw std::out_of_range("encoded frame omits signal index " + std::to_string(signal_index));
+    }
+    const auto found = values_->find(signals_->at(signal_index).name);
+    if (found == values_->end()) {
+        throw std::out_of_range("encoded frame omits signal '" +
+            signals_->at(signal_index).name + "'");
+    }
+    return LiteralView(found->second.data(), found->second.size());
+}
+
+bool TransitionCnfEncoder::FrameSignals::contains(std::string_view name) const {
+    const auto found = indices_->find(name);
+    if (found == indices_->end()) return false;
+    return values_->find(signals_->at(found->second).name) != values_->end();
+}
+
+void TransitionCnfEncoder::validate() const {
+    constexpr std::uint8_t kInitialValue = 1U << 0;
+    constexpr std::uint8_t kCombinationalDriver = 1U << 1;
+    constexpr std::uint8_t kNextStateDriver = 1U << 2;
+    solver_.preflight_memory(static_cast<std::uint64_t>(module_.signals.size()));
+    std::vector<std::uint8_t> signal_flags(module_.signals.size(), 0);
+
     for (const auto& initial : module_.initial_values) {
-        const auto signal = signals.find(initial.signal);
-        if (signal == signals.end() ||
-            (signal->second->role != "input" && !is_state_role(signal->second->role)) ||
-            signal->second->width != 1 || initial.value > 1 ||
-            !initial_targets.insert(initial.signal).second) {
+        const auto found = signal_indices_.find(initial.signal);
+        if (found == signal_indices_.end()) {
             throw std::invalid_argument(source_prefix(initial.location) +
-                "T-IR initial value must uniquely constrain a one-bit input or state signal: '" +
+                "T-IR initial value must uniquely constrain an input or state signal at its declared width: '" +
                 initial.signal + "'");
         }
+        const auto index = found->second;
+        const auto& signal = module_.signals[index];
+        if ((signal.role != "input" && !is_state_role(signal.role)) ||
+            initial.value.width() != signal.width || !initial.value.fits(signal.width) ||
+            (signal_flags[index] & kInitialValue) != 0) {
+            throw std::invalid_argument(source_prefix(initial.location) +
+                "T-IR initial value must uniquely constrain an input or state signal at its declared width: '" +
+                initial.signal + "'");
+        }
+        signal_flags[index] |= kInitialValue;
     }
+
     for (const auto& guard : module_.history_guards) {
         for (const auto& name : guard.state_chain) {
-            const auto signal = signals.find(name);
-            if (signal == signals.end() ||
-                signal->second->role != "history_valid" ||
-                signal->second->width != 1) {
+            const auto found = signal_indices_.find(name);
+            if (found == signal_indices_.end()) {
                 throw std::invalid_argument(
-                    "history guard references a missing or invalid one-bit state: '" +
-                    name + "'");
+                    "history guard references a missing or invalid one-bit state: '" + name + "'");
+            }
+            const auto& signal = module_.signals[found->second];
+            if (signal.role != "history_valid" || signal.width != 1) {
+                throw std::invalid_argument(
+                    "history guard references a missing or invalid one-bit state: '" + name + "'");
             }
         }
     }
@@ -101,78 +165,78 @@ void TransitionCnfEncoder::validate() const {
     const std::function<void(const lowering::TypedExpression&)> validate_expression =
         [&](const lowering::TypedExpression& expression) {
             if (expression.kind == "signal") {
-                const auto signal = signals.find(expression.value);
-                if (signal == signals.end()) {
+                const auto found = signal_indices_.find(expression.value);
+                if (found == signal_indices_.end()) {
                     throw std::invalid_argument(source_prefix(expression.location) +
-                        "T-IR expression references unknown signal '" +
-                        expression.value + "'");
+                        "T-IR expression references unknown signal '" + expression.value + "'");
                 }
-                if (expression.width != signal->second->width ||
-                    expression.is_signed != signal->second->is_signed) {
+                const auto& signal = module_.signals[found->second];
+                if (expression.width != signal.width || expression.is_signed != signal.is_signed) {
                     throw std::invalid_argument(source_prefix(expression.location) +
-                        "T-IR expression type disagrees with signal '" +
-                        expression.value + "'");
+                        "T-IR expression type disagrees with signal '" + expression.value + "'");
                 }
             }
-            for (const auto& operand : expression.operands) {
-                validate_expression(operand);
-            }
+            for (const auto& operand : expression.operands) validate_expression(operand);
         };
 
-    std::unordered_set<std::string> comb_targets;
     for (const auto& equation : module_.combinational_equations) {
-        const auto target = signals.find(equation.target);
-        if (target == signals.end()) {
+        const auto found = signal_indices_.find(equation.target);
+        if (found == signal_indices_.end()) {
             throw std::invalid_argument(source_prefix(equation.location) +
                 "combinational equation targets unknown signal '" + equation.target + "'");
         }
-        if (target->second->role == "input" || is_state_role(target->second->role)) {
+        const auto index = found->second;
+        const auto& target = module_.signals[index];
+        if (target.role == "input" || is_state_role(target.role)) {
             throw std::invalid_argument(source_prefix(equation.location) +
-                "combinational equation cannot drive " + target->second->role +
+                "combinational equation cannot drive " + target.role +
                 " signal '" + equation.target + "'");
         }
-        if (!comb_targets.insert(equation.target).second) {
+        if ((signal_flags[index] & kCombinationalDriver) != 0) {
             throw std::invalid_argument(source_prefix(equation.location) +
                 "multiple combinational drivers for '" + equation.target + "'");
         }
-        if (equation.target_width != target->second->width ||
-            equation.expression.width != target->second->width) {
+        if (equation.target_width != target.width || equation.expression.width != target.width) {
             throw std::invalid_argument(source_prefix(equation.location) +
                 "combinational equation width mismatch for '" + equation.target + "'");
         }
+        signal_flags[index] |= kCombinationalDriver;
         validate_expression(equation.expression);
     }
 
-    std::unordered_set<std::string> next_targets;
     for (const auto& equation : module_.next_state_equations) {
-        const auto target = signals.find(equation.target);
-        if (target == signals.end()) {
+        const auto found = signal_indices_.find(equation.target);
+        if (found == signal_indices_.end()) {
             throw std::invalid_argument(source_prefix(equation.location) +
                 "next-state equation targets unknown signal '" + equation.target + "'");
         }
-        if (!is_state_role(target->second->role)) {
+        const auto index = found->second;
+        const auto& target = module_.signals[index];
+        if (!is_state_role(target.role)) {
             throw std::invalid_argument(source_prefix(equation.location) +
                 "next-state equation target is not state: '" + equation.target + "'");
         }
-        if (!next_targets.insert(equation.target).second) {
+        if ((signal_flags[index] & kNextStateDriver) != 0) {
             throw std::invalid_argument(source_prefix(equation.location) +
                 "multiple next-state drivers for '" + equation.target + "'");
         }
-        if (equation.target_width != target->second->width ||
-            equation.expression.width != target->second->width) {
+        if (equation.target_width != target.width || equation.expression.width != target.width) {
             throw std::invalid_argument(source_prefix(equation.location) +
                 "next-state equation width mismatch for '" + equation.target + "'");
         }
+        signal_flags[index] |= kNextStateDriver;
         validate_expression(equation.expression);
     }
 
-    for (const auto& signal : module_.signals) {
-        if (is_state_role(signal.role) && next_targets.count(signal.name) == 0) {
+    for (std::size_t index = 0; index < module_.signals.size(); ++index) {
+        const auto& signal = module_.signals[index];
+        const auto flags = signal_flags[index];
+        if (is_state_role(signal.role) && (flags & kNextStateDriver) == 0) {
             throw std::invalid_argument(source_prefix(signal.location) +
                 "state signal has no next-state equation: '" + signal.name + "'");
         }
-        if (signal.role == "output" && comb_targets.count(signal.name) == 0 &&
-            next_targets.count(signal.name) == 0) {
+        if (signal.role == "output" &&
+            (flags & (kCombinationalDriver | kNextStateDriver)) == 0) {
             throw std::invalid_argument(source_prefix(signal.location) +
                 "output has no driver in the lowered transition model: '" + signal.name + "'");
         }
@@ -180,7 +244,7 @@ void TransitionCnfEncoder::validate() const {
 }
 
 void TransitionCnfEncoder::equate(
-    const std::vector<Literal>& left,
+    LiteralView left,
     const std::vector<Literal>& right,
     const lowering::TIREquation& equation) {
     if (left.size() != right.size()) {
@@ -206,8 +270,8 @@ void TransitionCnfEncoder::validate_property_clock_and_guard(
              &lowering::antecedent_history_guard(property),
              &lowering::consequent_history_guard(property)}) {
         if (guard_name->empty()) continue;
-        const auto found = frames_.front().find(*guard_name);
-        if (found == frames_.front().end() || found->second.size() != 1) {
+        if (!frames_.front().contains(*guard_name) ||
+            frames_.front().at(*guard_name).size() != 1) {
             throw std::invalid_argument(source_prefix(property.location) +
                 "property history guard is missing or is not one bit");
         }
@@ -217,14 +281,14 @@ void TransitionCnfEncoder::validate_property_clock_and_guard(
 void TransitionCnfEncoder::validate_property_expression(
     const lowering::TypedExpression& expression) const {
     if (expression.kind == "signal" || expression.kind == "history_ref") {
-        const auto signal = std::find_if(
-            module_.signals.begin(), module_.signals.end(),
-            [&](const lowering::TIRSignal& candidate) {
-                return candidate.name == expression.value;
-            });
-        if (signal == module_.signals.end() ||
-            signal->width != expression.width ||
-            signal->is_signed != expression.is_signed) {
+        const auto found = signal_indices_.find(expression.value);
+        if (found == signal_indices_.end()) {
+            throw std::invalid_argument(source_prefix(expression.location) +
+                "property references missing or type-mismatched signal '" +
+                expression.value + "'");
+        }
+        const auto& signal = module_.signals[found->second];
+        if (signal.width != expression.width || signal.is_signed != expression.is_signed) {
             throw std::invalid_argument(source_prefix(expression.location) +
                 "property references missing or type-mismatched signal '" +
                 expression.value + "'");
@@ -925,31 +989,77 @@ void TransitionCnfEncoder::encode(
         throw std::invalid_argument("transition count exceeds safety limit 10000");
     }
     const auto frame_count = static_cast<std::size_t>(transition_count + 1);
-    bitblasters_.clear();
     frames_.clear();
-    bitblasters_.reserve(frame_count);
-    frames_.reserve(frame_count);
-
+    bitblasters_.clear();
+    constexpr auto max_bytes = std::numeric_limits<std::uint64_t>::max();
+    constexpr auto per_frame_metadata_bytes = sizeof(FrameSignals) +
+        sizeof(std::unique_ptr<TirBitBlaster>) + sizeof(TirBitBlaster);
     const bool canonical_parity = module_.cnf_encoding == "compact-v2" ||
         module_.cnf_encoding == "compact-v3" || module_.cnf_encoding == "compact-v4" ||
         module_.cnf_encoding == "compact-v5" || module_.cnf_encoding == "compact-v6";
-    const bool compact_frames = compact_bounded_frames && canonical_parity;
-    std::set<std::string> combinational_targets;
-    std::set<std::string> next_state_targets;
+    const bool compact_frames = compact_bounded_frames;
+    constexpr std::uint8_t kCombinationalTarget = 1U << 0;
+    constexpr std::uint8_t kNextStateTarget = 1U << 1;
+    std::vector<std::uint8_t> compact_target_flags;
     if (compact_frames) {
-        for (const auto& equation : module_.combinational_equations) combinational_targets.insert(equation.target);
-        for (const auto& equation : module_.next_state_equations) next_state_targets.insert(equation.target);
+        solver_.preflight_memory(static_cast<std::uint64_t>(module_.signals.size()));
+        compact_target_flags.assign(module_.signals.size(), 0);
+        for (const auto& equation : module_.combinational_equations) {
+            const auto found = signal_indices_.find(equation.target);
+            if (found != signal_indices_.end()) {
+                compact_target_flags[found->second] |= kCombinationalTarget;
+            }
+        }
+        for (const auto& equation : module_.next_state_equations) {
+            const auto found = signal_indices_.find(equation.target);
+            if (found != signal_indices_.end()) {
+                compact_target_flags[found->second] |= kNextStateTarget;
+            }
+        }
     }
+    // Signal values live only in each bit-blaster's ordered signal cache. FrameSignals
+    // is a non-owning view, so charge the cache payload and a conservative map-node,
+    // string-allocation and vector-allocation overhead before any frame is built.
+    constexpr std::uint64_t signal_entry_overhead_bytes = 160;
+    std::uint64_t signal_cache_bytes = 0;
+    for (const auto& signal : module_.signals) {
+        const auto name_bytes = static_cast<std::uint64_t>(signal.name.size());
+        const auto literal_count = static_cast<std::uint64_t>(signal.width);
+        if (name_bytes > max_bytes - signal_entry_overhead_bytes ||
+            literal_count > (max_bytes - signal_entry_overhead_bytes - name_bytes) /
+                sizeof(Literal)) {
+            throw std::length_error("transition signal-cache estimate overflows byte accounting");
+        }
+        const auto entry_bytes = signal_entry_overhead_bytes + name_bytes +
+            literal_count * sizeof(Literal);
+        if (entry_bytes > max_bytes - signal_cache_bytes) {
+            throw std::length_error("transition signal-cache estimate overflows byte accounting");
+        }
+        signal_cache_bytes += entry_bytes;
+    }
+    if (signal_cache_bytes > max_bytes - per_frame_metadata_bytes) {
+        throw std::length_error("transition frame storage estimate overflows byte accounting");
+    }
+    const auto per_frame_bytes = signal_cache_bytes + per_frame_metadata_bytes;
+    if (frame_count > max_bytes / per_frame_bytes) {
+        throw std::length_error("transition frame storage estimate overflows byte accounting");
+    }
+    solver_.preflight_memory(static_cast<std::uint64_t>(frame_count) * per_frame_bytes);
+    bitblasters_.reserve(frame_count);
+    frames_.reserve(frame_count);
     for (std::size_t frame = 0; frame < frame_count; ++frame) {
         auto bitblaster = std::make_unique<TirBitBlaster>(solver_, !module_.cnf_encoding.empty(),
             module_.semantic_profile == frontend::kEventMaskSynthesisProfile, canonical_parity);
-        std::map<std::string, std::vector<Literal>> signals;
-        for (const auto& signal : module_.signals) {
-            if (combinational_targets.count(signal.name) || (frame != 0 && next_state_targets.count(signal.name))) {
+        FrameSignals signals(module_.signals, signal_indices_, bitblaster->signal_variables());
+        for (std::size_t signal_index = 0; signal_index < module_.signals.size(); ++signal_index) {
+            const auto& signal = module_.signals[signal_index];
+            std::uint8_t flags = 0;
+            if (!compact_target_flags.empty()) flags = compact_target_flags[signal_index];
+            if ((flags & kCombinationalTarget) != 0 ||
+                (frame != 0 && (flags & kNextStateTarget) != 0)) {
                 continue;
             }
-            signals.emplace(signal.name, bitblaster->encode_signal(
-                signal.name, signal.width, signal.is_signed, signal.location));
+            bitblaster->encode_signal(signal.name, signal.width, signal.is_signed, signal.location);
         }
         bitblasters_.push_back(std::move(bitblaster));
         frames_.push_back(std::move(signals));
@@ -961,15 +1071,18 @@ void TransitionCnfEncoder::encode(
     // satisfying the induction hypothesis.
     if (initialize_history_validity) {
         for (const auto& initial : module_.initial_values) {
-            const auto signal = frames_.front().find(initial.signal);
             // A PDR property cone may omit an unrelated initialized signal.
-            if (signal == frames_.front().end()) continue;
-            if (signal->second.size() != 1 || initial.value > 1) {
-                throw std::invalid_argument("T-IR initial value must constrain a single Boolean bit: '" +
+            if (!frames_.front().contains(initial.signal)) continue;
+            const auto& signal = frames_.front().at(initial.signal);
+            if (signal.size() != initial.value.width()) {
+                throw std::invalid_argument("T-IR initial value width does not match signal '" +
                                             initial.signal + "'");
             }
-            const auto literal = signal->second.front();
-            solver_.add_clause({initial.value == 0 ? static_cast<Literal>(-literal) : literal});
+            for (std::size_t bit = 0; bit < signal.size(); ++bit) {
+                const auto literal = signal[bit];
+                solver_.add_clause({initial.value.bit(bit) ? literal :
+                    static_cast<Literal>(-literal)});
+            }
         }
         for (const auto& guard : module_.history_guards) {
             for (const auto& name : guard.state_chain) {
@@ -980,39 +1093,119 @@ void TransitionCnfEncoder::encode(
 
     // Continuous equations hold within each sample frame.
     std::vector<const lowering::TIREquation*> equation_order;
-    equation_order.reserve(module_.combinational_equations.size());
-    if (canonical_parity) {
+    if ((canonical_parity || compact_frames) &&
+        !module_.combinational_equations.empty()) {
         const auto& equations = module_.combinational_equations;
-        std::map<std::string, std::size_t> drivers;
-        for (std::size_t i = 0; i < equations.size(); ++i) drivers.emplace(equations[i].target, i);
-        std::vector<std::vector<std::size_t>> consumers(equations.size());
-        std::vector<std::size_t> unencoded_dependencies(equations.size());
-        std::vector<std::size_t> ready;
+        constexpr auto max_bytes = std::numeric_limits<std::uint64_t>::max();
+        constexpr auto per_equation_bytes = 5 * sizeof(std::size_t) +
+            sizeof(std::uint8_t) + sizeof(const lowering::TIREquation*);
+        const auto signal_count = static_cast<std::uint64_t>(module_.signals.size());
+        const auto equation_count = static_cast<std::uint64_t>(equations.size());
+        if (signal_count > max_bytes / sizeof(std::size_t)) {
+            throw std::length_error("combinational dependency estimate overflows byte accounting");
+        }
+        const auto driver_bytes = signal_count * sizeof(std::size_t);
+        if (equation_count > (max_bytes - sizeof(std::size_t)) / per_equation_bytes) {
+            throw std::length_error("combinational dependency estimate overflows byte accounting");
+        }
+        const auto equation_bytes = equation_count * per_equation_bytes + sizeof(std::size_t);
+        if (driver_bytes > max_bytes - equation_bytes) {
+            throw std::length_error("combinational dependency estimate overflows byte accounting");
+        }
+        solver_.preflight_memory(driver_bytes + equation_bytes);
+        equation_order.reserve(equations.size());
+        constexpr auto no_driver = std::numeric_limits<std::size_t>::max();
+        std::vector<std::size_t> drivers(module_.signals.size(), no_driver);
         for (std::size_t i = 0; i < equations.size(); ++i) {
-            std::set<std::size_t> dependencies;
+            const auto found = signal_indices_.find(equations[i].target);
+            if (found != signal_indices_.end()) drivers[found->second] = i;
+        }
+        std::vector<std::size_t> unencoded_dependencies(equations.size());
+        std::vector<std::size_t> consumer_counts(equations.size(), 0);
+        std::vector<std::uint8_t> dependency_marks(equations.size(), 0);
+        std::vector<std::size_t> ready;
+        ready.reserve(equations.size());
+        std::vector<std::size_t> dependencies;
+        dependencies.reserve(equations.size());
+        const auto append_dependency = [&](std::size_t driver) {
+            if (dependency_marks[driver] == 0) {
+                dependency_marks[driver] = 1;
+                dependencies.push_back(driver);
+            }
+        };
+        for (std::size_t i = 0; i < equations.size(); ++i) {
+            dependencies.clear();
             const auto visit_operands = [&](const auto& walk, const lowering::TypedExpression& expression) -> void {
                 if (expression.kind == "signal" || expression.kind == "history_ref") {
-                    const auto driver = drivers.find(expression.value);
-                    if (driver != drivers.end()) dependencies.insert(driver->second);
+                    const auto signal = signal_indices_.find(expression.value);
+                    if (signal != signal_indices_.end()) {
+                        const auto driver = drivers[signal->second];
+                        if (driver != no_driver) append_dependency(driver);
+                    }
                 }
                 for (const auto& operand : expression.operands) walk(walk, operand);
             };
             visit_operands(visit_operands, equations[i].expression);
+            std::sort(dependencies.begin(), dependencies.end());
             unencoded_dependencies[i] = dependencies.size();
-            for (const auto driver : dependencies) consumers[driver].push_back(i);
+            for (const auto driver : dependencies) ++consumer_counts[driver];
             if (dependencies.empty()) ready.push_back(i);
+            for (const auto driver : dependencies) dependency_marks[driver] = 0;
+        }
+
+        std::vector<std::size_t> consumer_offsets(equations.size() + 1, 0);
+        std::size_t edge_count = 0;
+        for (std::size_t driver = 0; driver < equations.size(); ++driver) {
+            if (consumer_counts[driver] > std::numeric_limits<std::size_t>::max() - edge_count) {
+                throw std::length_error("combinational dependency edge count overflows size_t");
+            }
+            consumer_offsets[driver] = edge_count;
+            edge_count += consumer_counts[driver];
+            consumer_counts[driver] = consumer_offsets[driver];
+        }
+        consumer_offsets.back() = edge_count;
+        if (edge_count > max_bytes / sizeof(std::size_t)) {
+            throw std::length_error("combinational dependency edge storage overflows byte accounting");
+        }
+        const auto edge_bytes = static_cast<std::uint64_t>(edge_count) * sizeof(std::size_t);
+        const auto offset_bytes = equation_count + 1 > max_bytes / sizeof(std::size_t)
+            ? max_bytes
+            : (equation_count + 1) * sizeof(std::size_t);
+        if (offset_bytes == max_bytes || edge_bytes > max_bytes - offset_bytes) {
+            throw std::length_error("combinational dependency storage overflows byte accounting");
+        }
+        solver_.preflight_memory(edge_bytes);
+        std::vector<std::size_t> consumers(edge_count);
+        for (std::size_t i = 0; i < equations.size(); ++i) {
+            dependencies.clear();
+            const auto visit_operands = [&](const auto& walk, const lowering::TypedExpression& expression) -> void {
+                if (expression.kind == "signal" || expression.kind == "history_ref") {
+                    const auto signal = signal_indices_.find(expression.value);
+                    if (signal != signal_indices_.end()) {
+                        const auto driver = drivers[signal->second];
+                        if (driver != no_driver) append_dependency(driver);
+                    }
+                }
+                for (const auto& operand : expression.operands) walk(walk, operand);
+            };
+            visit_operands(visit_operands, equations[i].expression);
+            std::sort(dependencies.begin(), dependencies.end());
+            for (const auto driver : dependencies) consumers[consumer_counts[driver]++] = i;
+            for (const auto driver : dependencies) dependency_marks[driver] = 0;
         }
         for (std::size_t i = 0; i < ready.size(); ++i) {
             const auto current = ready[i];
             equation_order.push_back(&equations[current]);
-            for (const auto consumer : consumers[current]) {
+            for (auto edge = consumer_offsets[current]; edge < consumer_offsets[current + 1]; ++edge) {
+                const auto consumer = consumers[edge];
                 if (--unencoded_dependencies[consumer] == 0) ready.push_back(consumer);
             }
         }
         if (equation_order.size() != equations.size()) {
             throw std::invalid_argument("combinational dependencies contain a cycle");
         }
-    } else {
+    } else if (!canonical_parity) {
+        equation_order.reserve(module_.combinational_equations.size());
         for (const auto& equation : module_.combinational_equations) equation_order.push_back(&equation);
     }
     const auto bind_frame_value = [&](std::size_t frame, const lowering::TIREquation& equation,
@@ -1022,7 +1215,10 @@ void TransitionCnfEncoder::encode(
                 "bit-blasted equation width mismatch for '" + equation.target + "'");
         }
         // Keep each named value for trace decoding, including negated literals.
-        frames_[frame].emplace(equation.target, rhs);
+        const auto target = signal_indices_.find(equation.target);
+        if (target == signal_indices_.end()) {
+            throw std::logic_error("validated transition target is missing from the signal index");
+        }
         bitblasters_[frame]->bind_combinational_signal(equation.target, std::move(rhs));
     };
     const auto encode_next_state = [&](std::size_t frame) {

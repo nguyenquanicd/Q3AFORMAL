@@ -13,7 +13,7 @@ Q3AFORMAL là công cụ formal verification cho thiết kế RTL ASIC viết b�
 | macOS 15, Apple silicon (arm64) | GitHub Actions development artifact / Gói phát triển từ GitHub Actions `q3aformal-macos-arm64` | Offline HTML / HTML ngoại tuyến |
 | macOS 15, Intel (x86-64) | GitHub Actions development artifact / Gói phát triển từ GitHub Actions `q3aformal-macos-x64` | Offline HTML / HTML ngoại tuyến |
 
-[R17 Cross-platform Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview) · [Tested macOS packages](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46013581165#artifacts) · [Specification](Q3AFORMAL_SPECIFICATION.md) · [User Guide (Vietnamese)](q3aformal/USER_GUIDE.md) · [Q3AFORMAL review triage (2026-11-29)](q3aformal/docs/Q3AFORMAL_REVIEW_TRIAGE_2026-11-29.md)
+[R17 Cross-platform Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview) · [Tested macOS packages](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46013581165#artifacts) · [Specification](Q3AFORMAL_SPECIFICATION.md) · [User Guide / Hướng dẫn sử dụng (English and Vietnamese)](q3aformal/USER_GUIDE.md) · [Q3AFORMAL review triage (2026-11-29)](q3aformal/docs/Q3AFORMAL_REVIEW_TRIAGE_2026-11-29.md)
 
 ### Package size and host resources / Dung lượng gói và tài nguyên máy
 

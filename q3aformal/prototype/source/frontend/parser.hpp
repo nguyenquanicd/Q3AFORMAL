@@ -214,6 +214,7 @@ struct PortConnectionSyntax {
     std::optional<std::string> formal_name;
     ExpressionSpan actual;
     SourceLocation location;
+    bool wildcard_expansion = false;
 };
 
 struct InstanceSyntax {
@@ -222,6 +223,7 @@ struct InstanceSyntax {
     SourceLocation location;
     std::vector<ParameterOverrideSyntax> parameter_overrides;
     std::vector<PortConnectionSyntax> port_connections;
+    bool wildcard_port_connection = false;
 };
 
 struct BindSyntax {
@@ -237,6 +239,7 @@ struct ContinuousAssignmentSyntax {
     SourceLocation location;
     bool nonblocking = false;
     std::vector<AssignmentPatternEntry> assignment_pattern{};
+    std::vector<ExpressionSpan> concatenated_targets{};
 };
 
 enum class StatementKind {

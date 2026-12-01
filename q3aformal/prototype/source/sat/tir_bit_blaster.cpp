@@ -452,6 +452,10 @@ std::vector<Literal>& TirBitBlaster::signal_bits(
     if (!bits.empty() && bits.size() != expression.width) {
         fail(expression, "one signal name was encountered with inconsistent widths");
     }
+    if (bits.empty()) {
+        solver_.preflight_memory(expression.width * sizeof(Literal));
+        bits.reserve(static_cast<std::size_t>(expression.width));
+    }
     while (bits.size() < expression.width) {
         bits.push_back(static_cast<Literal>(solver_.new_variable()));
     }
@@ -939,12 +943,12 @@ std::vector<Literal> TirBitBlaster::encode_bits(
     return encode(expression);
 }
 
-std::vector<Literal> TirBitBlaster::encode_signal(
+const std::vector<Literal>& TirBitBlaster::encode_signal(
     const std::string& name, std::uint64_t width, bool is_signed,
     frontend::SourceLocation location) {
     const lowering::TypedExpression signal{
         "signal", name, width, is_signed, std::move(location), {}};
-    return encode(signal);
+    return signal_bits(signal);
 }
 
 void TirBitBlaster::bind_combinational_signal(const std::string& name, std::vector<Literal> bits) {

@@ -54,6 +54,15 @@ std::filesystem::path relative_include_path(const std::string& text) {
     return normalized;
 }
 
+std::filesystem::path relative_include_request(const std::string& text) {
+    const auto path = std::filesystem::u8path(text);
+    if (text.empty() || text.find(':') != std::string::npos || text.find('\0') != std::string::npos ||
+        path.has_root_path()) {
+        throw std::invalid_argument("include path must be relative");
+    }
+    return path.lexically_normal();
+}
+
 std::string trim(const std::string& input) {
     const auto first = input.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) {
@@ -91,6 +100,11 @@ std::string canonical_input_text(const ProjectInput& project) {
         canonical << "R\n";
         append_field('N', signal);
         append_field('V', active_high ? "active_high" : "active_low");
+    }
+    for (const auto& [signal, value] : project.initial_state_values) {
+        canonical << "J\n";
+        append_field('N', signal);
+        append_field('V', value);
     }
     for (const auto& parameter : project.parameters) {
         canonical << "A\n";
@@ -207,12 +221,13 @@ void preprocess_project_includes(ProjectInput& project, const HeaderReader& read
     const auto resolve = [&](const frontend::SourceLocation& at, const std::string& requested)
         -> std::optional<frontend::Preprocessor::Include> {
         try {
-            const auto relative = relative_include_path(requested);
+            const auto relative = relative_include_request(requested);
             std::vector<std::filesystem::path> roots{std::filesystem::u8path(at.file).parent_path()};
             for (const auto& configured : project.include_dirs) roots.push_back(relative_include_path(configured));
             for (const auto& root : roots) {
                 if (checkpoint) checkpoint();
                 const auto key = (root / relative).lexically_normal().generic_u8string();
+                if (key == ".." || key.rfind("../", 0) == 0) continue;
                 auto found = header_indexes.find(key);
                 if (found == header_indexes.end()) {
                     const auto listed = std::find_if(project.sources.begin(), project.sources.end(),
@@ -263,6 +278,11 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
     }
 
     const auto project_root = canonical_manifest.parent_path();
+    struct AllowedSourceRoot {
+        std::filesystem::path physical;
+        std::string virtual_prefix;
+    };
+    std::vector<AllowedSourceRoot> allowed_source_roots;
     WriteLockedInput manifest_file(bundle::detail::windows_file_path(canonical_manifest));
     auto& manifest = manifest_file.stream();
     ProjectInput project;
@@ -276,6 +296,7 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
     std::set<std::string> seen_options;
     bool header_seen = false;
     bool top_seen = false;
+    bool source_seen = false;
     std::size_t line_number = 0;
     std::string line;
 
@@ -341,6 +362,21 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
             continue;
         }
 
+        if (directive == "initial") {
+            std::string signal;
+            std::string value;
+            if (project.manifest_version != 2 || !(row >> signal >> value) ||
+                !is_identifier(signal) || value.empty()) {
+                manifest_error(canonical_manifest, line_number,
+                    "initial syntax is: initial STATE_SIGNAL VALUE (project version 2; VALUE is unsigned decimal, 0b..., or 0x...)");
+            }
+            ensure_no_extra(row, canonical_manifest, line_number);
+            if (!project.initial_state_values.emplace(signal, value).second) {
+                manifest_error(canonical_manifest, line_number, "duplicate initial state signal: " + signal);
+            }
+            continue;
+        }
+
         if (directive == "parameter") {
             std::string name;
             std::string value;
@@ -377,6 +413,43 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
             continue;
         }
 
+        if (project.manifest_version == 2 && directive == "source_root") {
+            if (source_seen) {
+                manifest_error(canonical_manifest, line_number,
+                    "source_root declarations must appear before source declarations");
+            }
+            row >> std::ws;
+            std::string path_text;
+            if (row.peek() != '"' || !(row >> std::quoted(path_text)) || path_text.empty()) {
+                manifest_error(canonical_manifest, line_number,
+                    "source_root requires a quoted relative directory");
+            }
+            ensure_no_extra(row, canonical_manifest, line_number);
+            const auto requested = std::filesystem::u8path(path_text);
+            if (requested.has_root_path() || path_text.find(':') != std::string::npos ||
+                path_text.find('\0') != std::string::npos) {
+                manifest_error(canonical_manifest, line_number,
+                    "source_root must be a relative directory path");
+            }
+            std::error_code root_error;
+            const auto resolved = std::filesystem::canonical(project_root / requested, root_error);
+            if (root_error || !std::filesystem::is_directory(resolved, root_error) || root_error) {
+                manifest_error(canonical_manifest, line_number,
+                    "cannot resolve source_root '" + path_text + "' as a directory");
+            }
+            if (std::any_of(allowed_source_roots.begin(), allowed_source_roots.end(),
+                    [&](const auto& root) { return root.physical == resolved; })) {
+                manifest_error(canonical_manifest, line_number,
+                    "duplicate source_root: " + path_text);
+            }
+            if (!is_within_root(project_root, resolved)) {
+                const auto virtual_prefix = "q3a_external/" +
+                    std::to_string(allowed_source_roots.size());
+                allowed_source_roots.push_back({resolved, virtual_prefix});
+            }
+            continue;
+        }
+
         if (project.manifest_version == 2 && directive == "define") {
             std::string name;
             std::string value;
@@ -384,8 +457,12 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
                 manifest_error(canonical_manifest, line_number, "define requires a macro identifier");
             }
             std::getline(row, value);
-            if (!project.macros.emplace(name, trim(value)).second) {
-                manifest_error(canonical_manifest, line_number, "duplicate macro: " + name);
+            value = trim(value);
+            const auto [existing, inserted] = project.macros.emplace(name, value);
+            if (!inserted && existing->second != value) {
+                manifest_error(canonical_manifest, line_number,
+                    "conflicting redefinition of macro '" + name + "' (first value '" +
+                    existing->second + "', new value '" + value + "')");
             }
             continue;
         }
@@ -428,6 +505,7 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
         }
 
         if (directive == "source" || (project.manifest_version == 2 && directive == "property_source")) {
+            source_seen = true;
             if (project.manifest_version == 2) {
                 std::string language;
                 if (!(row >> language) || language != "systemverilog") {
@@ -452,14 +530,11 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
                                line_number,
                                "source paths must be relative to the manifest");
             }
-            for (const auto& component : requested) {
-                if (component == "..") {
-                    manifest_error(canonical_manifest,
-                                   line_number,
-                                   "source path may not contain '..'");
-                }
+            if (project.manifest_version == 1 && std::any_of(requested.begin(), requested.end(),
+                    [](const auto& component) { return component == ".."; })) {
+                manifest_error(canonical_manifest, line_number,
+                    "version 1 source paths may not contain '..'");
             }
-
             const auto resolved =
                 std::filesystem::canonical(project_root / requested, error);
             if (error) {
@@ -468,18 +543,24 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
                                "cannot resolve source '" + path_text +
                                    "': " + error.message());
             }
-            if (!is_within_root(project_root, resolved)) {
-                manifest_error(canonical_manifest,
-                               line_number,
-                               "source resolves outside the project root");
-            }
             if (!std::filesystem::is_regular_file(resolved, error) || error) {
                 manifest_error(canonical_manifest,
                                line_number,
                                "source is not a regular file: " + path_text);
             }
 
-            const auto relative = relative_path_utf8(project_root, resolved);
+            std::string relative;
+            if (is_within_root(project_root, resolved)) {
+                relative = relative_path_utf8(project_root, resolved);
+            } else {
+                const auto root = std::find_if(allowed_source_roots.begin(), allowed_source_roots.end(),
+                    [&](const auto& candidate) { return is_within_root(candidate.physical, resolved); });
+                if (root == allowed_source_roots.end()) {
+                    manifest_error(canonical_manifest, line_number,
+                        "source resolves outside the project root and declared source_root directories");
+                }
+                relative = root->virtual_prefix + "/" + relative_path_utf8(root->physical, resolved);
+            }
             if (!seen_relative_paths.insert(relative).second) {
                 manifest_error(canonical_manifest,
                                line_number,
@@ -542,13 +623,29 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
 
     preprocess_project_includes(project, [&](const std::string& path)
         -> std::optional<std::vector<std::uint8_t>> {
-        const auto candidate = project_root / relative_include_path(path);
+        const auto safe_relative = relative_include_path(path);
+        auto physical_root = project_root;
+        auto physical_relative = safe_relative;
+        for (const auto& root : allowed_source_roots) {
+            const auto prefix = std::filesystem::u8path(root.virtual_prefix);
+            auto candidate_prefix = prefix.begin();
+            auto path_prefix = safe_relative.begin();
+            for (; candidate_prefix != prefix.end() && path_prefix != safe_relative.end() &&
+                   *candidate_prefix == *path_prefix; ++candidate_prefix, ++path_prefix) {}
+            if (candidate_prefix == prefix.end()) {
+                physical_root = root.physical;
+                physical_relative.clear();
+                for (; path_prefix != safe_relative.end(); ++path_prefix) physical_relative /= *path_prefix;
+                break;
+            }
+        }
+        const auto candidate = physical_root / physical_relative;
         std::error_code header_error;
         const auto resolved = std::filesystem::canonical(candidate, header_error);
         if (header_error == std::errc::no_such_file_or_directory) return std::nullopt;
         if (header_error) throw std::runtime_error("cannot resolve include '" + path + "': " + header_error.message());
-        if (!is_within_root(project_root, resolved)) {
-            throw std::invalid_argument("include resolves outside the project root: " + path);
+        if (!is_within_root(physical_root, resolved)) {
+            throw std::invalid_argument("include resolves outside its declared source root: " + path);
         }
         if (!std::filesystem::is_regular_file(resolved, header_error) || header_error) {
             throw std::runtime_error("include is not a regular file: " + path);

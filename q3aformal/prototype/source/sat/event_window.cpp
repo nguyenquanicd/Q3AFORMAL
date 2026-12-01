@@ -14,7 +14,8 @@ bool holds(Literal literal, const std::vector<std::int8_t>& assignment) {
 } // namespace
 
 EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
-    const std::string& property, TransitionCnfEncoder& encoder, Solver& solver) {
+    const std::string& property, TransitionCnfEncoder& encoder, Solver& solver,
+    const Limits& limits) {
     const auto& properties = model.transition.properties;
     const auto target = std::find_if(properties.begin(), properties.end(),
         [&](const auto& check) { return check.name == property; });
@@ -24,7 +25,7 @@ EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
     }
 
     EventWindowResult result;
-    const auto feasible = solver.solve().status;
+    const auto feasible = solver.solve(limits).status;
     if (feasible != Status::Satisfiable) {
         if (feasible == Status::Unsatisfiable) result.outcome = EventWindowOutcome::Inconsistent;
         return result;
@@ -50,7 +51,7 @@ EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
         }
     }
     if (!candidates.empty()) {
-        auto answer = solver.solve_with_temporary_clause(candidates);
+        auto answer = solver.solve_with_temporary_clause(candidates, limits);
         if (answer.status == Status::Unknown) return result;
         if (answer.status == Status::Satisfiable) {
             const auto first = std::find_if(candidates.begin(), candidates.end(),
@@ -69,7 +70,7 @@ EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
     if (pending_assumptions.empty()) {
         result.outcome = EventWindowOutcome::Complete;
     } else {
-        const auto boundary = solver.solve_with_temporary_clause(pending_assumptions).status;
+        const auto boundary = solver.solve_with_temporary_clause(pending_assumptions, limits).status;
         if (boundary == Status::Satisfiable) result.outcome = EventWindowOutcome::Incomplete;
         if (boundary == Status::Unsatisfiable) result.outcome = EventWindowOutcome::Complete;
     }

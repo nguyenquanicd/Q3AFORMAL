@@ -3,9 +3,11 @@
 #include "tir_bit_blaster.hpp"
 
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 namespace q3a::sat {
@@ -14,6 +16,54 @@ namespace q3a::sat {
 // module. Frame zero has unconstrained state, matching the Phase 0 contract.
 class TransitionCnfEncoder {
 public:
+    class LiteralView {
+    public:
+        using const_iterator = const Literal*;
+        LiteralView(const Literal* data, std::size_t size) : data_(data), size_(size) {}
+        const_iterator begin() const noexcept { return data_; }
+        const_iterator end() const noexcept { return size_ == 0 ? data_ : data_ + size_; }
+        std::size_t size() const noexcept { return size_; }
+        bool empty() const noexcept { return size_ == 0; }
+        Literal front() const noexcept { return data_[0]; }
+        Literal at(std::size_t index) const {
+            if (index >= size_) throw std::out_of_range("literal view index is out of range");
+            return data_[index];
+        }
+        Literal operator[](std::size_t index) const noexcept { return data_[index]; }
+
+    private:
+        const Literal* data_ = nullptr;
+        std::size_t size_ = 0;
+    };
+
+    // Non-owning view; the heap-allocated bit-blaster must outlive this frame.
+    class FrameSignals {
+    public:
+        using const_iterator = TirBitBlaster::SignalVariables::const_iterator;
+        LiteralView at(std::string_view name) const;
+        LiteralView at_index(std::size_t signal_index) const;
+        bool contains(std::string_view name) const;
+        std::size_t size() const noexcept { return values_->size(); }
+        const_iterator begin() const noexcept { return values_->begin(); }
+        const_iterator end() const noexcept { return values_->end(); }
+
+        template <typename Function>
+        void for_each(Function&& function) const {
+            for (const auto& [name, bits] : *values_) {
+                function(name, LiteralView(bits.data(), bits.size()));
+            }
+        }
+
+    private:
+        friend class TransitionCnfEncoder;
+        FrameSignals(const std::vector<lowering::TIRSignal>& signals,
+                     const std::unordered_map<std::string_view, std::size_t>& indices,
+                     const TirBitBlaster::SignalVariables& values);
+        const std::vector<lowering::TIRSignal>* signals_ = nullptr;
+        const std::unordered_map<std::string_view, std::size_t>* indices_ = nullptr;
+        const TirBitBlaster::SignalVariables* values_ = nullptr;
+    };
+
     struct AssertionQuery {
         std::vector<Literal> violation_literals;
         std::vector<std::size_t> violation_frames;
@@ -34,6 +84,10 @@ public:
     // Proof obligations retain their canonical variable and clause order.
     void encode(std::uint64_t transition_count, bool initialize_history_validity = true,
                 bool compact_bounded_frames = false);
+    // Release frame values, bit-blaster caches, and signal indices after a
+    // bounded witness has been fully decoded. No further property query may
+    // be encoded after this call.
+    void release_frame_storage() noexcept;
     void constrain_assumptions();
     // Induction limits temporal assumptions to complete obligations inside
     // its proof window; the BMC overload retains boundary-incomplete checks.
@@ -67,7 +121,7 @@ public:
         const lowering::TIRProperty& property, std::uint64_t depth, bool base);
     CoverQuery add_cover_hit(const std::string& property_name);
 
-    const std::vector<std::map<std::string, std::vector<Literal>>>& frames() const {
+    const std::vector<FrameSignals>& frames() const {
         return frames_;
     }
 
@@ -94,14 +148,15 @@ private:
         std::uint64_t& predicate_budget);
     Literal make_and(Literal left, Literal right);
     Literal make_or(Literal left, Literal right);
-    void equate(const std::vector<Literal>& left,
+    void equate(LiteralView left,
                 const std::vector<Literal>& right,
                 const lowering::TIREquation& equation);
 
     Solver& solver_;
     const lowering::TIRModule& module_;
+    std::unordered_map<std::string_view, std::size_t> signal_indices_;
     std::vector<std::unique_ptr<TirBitBlaster>> bitblasters_;
-    std::vector<std::map<std::string, std::vector<Literal>>> frames_;
+    std::vector<FrameSignals> frames_;
     bool assumptions_boundary_incomplete_ = false;
 };
 

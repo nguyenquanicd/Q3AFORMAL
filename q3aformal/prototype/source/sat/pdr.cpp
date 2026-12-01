@@ -12,6 +12,7 @@
 #include <charconv>
 #include <chrono>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -64,14 +65,14 @@ std::string guard_initial_inputs(lowering::TIRModule& model,
     // Retain the raw constraints for the base query. Also make them an
     // admissibility condition whenever the state still denotes frame zero.
     model.signals.emplace_back(state, 1, false, "state", location);
-    model.initial_values.push_back({state, 0, location});
+    model.initial_values.emplace_back(state, 0, location);
     model.next_state_equations.push_back({
         state, 1, {"literal", "1'b1", 1, false, location, {}}, location});
     TypedExpression initial_match;
     bool first = true;
     for (const auto& initial : initial_inputs) {
         TypedExpression match{"signal", initial.signal, 1, false, initial.location, {}};
-        if (initial.value == 0) {
+        if (!initial.value.bit(0)) {
             match = {"unary", "!", 1, false, initial.location, {std::move(match)}};
         }
         if (first) initial_match = std::move(match);
@@ -112,7 +113,7 @@ PreparedModel prepare_model(const lowering::TIRModule& model,
         for (const auto& initial : model.initial_values) {
             if (std::any_of(model.signals.begin(), model.signals.end(), [&](const auto& signal) {
                     return signal.name == initial.signal && signal.role == "input" &&
-                           signal.width == 1 && !signal.is_signed && initial.value <= 1;
+                           signal.width == 1 && !signal.is_signed && initial.value.width() == 1;
                 })) {
                 initial_inputs.push_back(initial);
             }
@@ -453,10 +454,7 @@ SearchCone build_search_cone(const Problem& problem) {
     }
     std::vector<std::string_view> pending(model.clocks.begin(), model.clocks.end());
     std::unordered_set<std::string_view> initially_zero;
-    for (const auto& guard : model.history_guards) {
-        pending.insert(pending.end(), guard.state_chain.begin(), guard.state_chain.end());
-        initially_zero.insert(guard.state_chain.begin(), guard.state_chain.end());
-    }
+    std::vector<bool> retained_history_guards(model.history_guards.size(), false);
     for (const auto& property : model.properties) {
         if (property.name != problem.property && property.kind != "assume") continue;
         const auto add_sequence = [&](const auto& sequence) {
@@ -476,12 +474,29 @@ SearchCone build_search_cone(const Problem& problem) {
     }
     if (bit_demand) bit_demand->propagate();
     std::unordered_set<std::string_view> cone;
-    while (!pending.empty()) {
-        const auto name = pending.back();
-        pending.pop_back();
-        if (!cone.insert(name).second) continue;
-        const auto producer = drivers.find(name);
-        if (producer != drivers.end()) append_references(*producer->second, pending);
+    for (;;) {
+        while (!pending.empty()) {
+            const auto name = pending.back();
+            pending.pop_back();
+            if (!cone.insert(name).second) continue;
+            const auto producer = drivers.find(name);
+            if (producer != drivers.end()) append_references(*producer->second, pending);
+        }
+        bool added_history = false;
+        for (std::size_t index = 0; index < model.history_guards.size(); ++index) {
+            const auto& guard = model.history_guards[index];
+            const bool referenced = cone.count(guard.valid_signal) != 0 ||
+                std::any_of(guard.state_chain.begin(), guard.state_chain.end(),
+                    [&](const auto& state) { return cone.count(state) != 0; });
+            if (!referenced || retained_history_guards[index]) continue;
+            retained_history_guards[index] = true;
+            pending.push_back(guard.clock);
+            pending.push_back(guard.valid_signal);
+            pending.insert(pending.end(), guard.state_chain.begin(), guard.state_chain.end());
+            initially_zero.insert(guard.state_chain.begin(), guard.state_chain.end());
+            added_history = true;
+        }
+        if (pending.empty() && !added_history) break;
     }
     SearchCone slice;
     slice.model.schema_version = model.schema_version;
@@ -491,7 +506,12 @@ SearchCone build_search_cone(const Problem& problem) {
     slice.model.name = model.name;
     slice.model.parameters = model.parameters;
     slice.model.clocks = model.clocks;
-    slice.model.history_guards = model.history_guards;
+    for (std::size_t index = 0; index < model.history_guards.size(); ++index) {
+        if (retained_history_guards[index]) {
+            slice.model.history_guards.push_back(model.history_guards[index]);
+        }
+    }
+    slice.model.four_state_async_resets = model.four_state_async_resets;
     // Frame-zero constraints must survive projection for any retained signal.
     for (const auto& initial : model.initial_values) {
         if (cone.count(initial.signal)) slice.model.initial_values.push_back(initial);
@@ -532,7 +552,156 @@ SearchCone build_search_cone(const Problem& problem) {
     return slice;
 }
 
-struct SearchLimit { const char* reason; };
+void validate_property_cone(const Problem& problem, const SearchCone& cone) {
+    const auto& full = problem.model;
+    const auto& projected = cone.model;
+    std::unordered_set<std::string_view> retained;
+    for (const auto& signal : projected.signals) {
+        const auto original = std::find_if(full.signals.begin(), full.signals.end(),
+            [&](const auto& candidate) { return candidate.name == signal.name; });
+        lowering::TIRModule original_module, projected_module;
+        if (original != full.signals.end()) original_module.signals.push_back(*original);
+        projected_module.signals.push_back(signal);
+        if (original == full.signals.end() ||
+            lowering::serialize_tir(original_module) != lowering::serialize_tir(projected_module) ||
+            !retained.insert(signal.name).second) {
+            throw std::logic_error("PDR property cone contains a missing, altered, or duplicate signal");
+        }
+    }
+
+    const auto collect_references = [](const auto& self, const TypedExpression& expression,
+                                        std::unordered_set<std::string_view>& references) -> void {
+        if (expression.kind == "signal" || expression.kind == "history_ref") {
+            references.insert(expression.value);
+        }
+        for (const auto& operand : expression.operands) self(self, operand, references);
+    };
+    const auto require_references_retained = [&](const TypedExpression& expression) {
+        std::unordered_set<std::string_view> references;
+        collect_references(collect_references, expression, references);
+        for (const auto reference : references) {
+            if (!retained.count(reference)) {
+                throw std::logic_error("PDR property cone omits referenced signal '" +
+                    std::string(reference) + "'");
+            }
+        }
+    };
+    const auto find_equation = [](const auto& equations, std::string_view target)
+        -> const lowering::TIREquation* {
+        const auto found = std::find_if(equations.begin(), equations.end(),
+            [&](const auto& equation) { return equation.target == target; });
+        return found == equations.end() ? nullptr : &*found;
+    };
+    const auto validate_equations = [&](const auto& full_equations, const auto& cone_equations) {
+        for (const auto& equation : cone_equations) {
+            const auto* original = find_equation(full_equations, equation.target);
+            if (original == nullptr || original->target_width != equation.target_width ||
+                lowering::expression_semantic_key(original->expression) !=
+                    lowering::expression_semantic_key(equation.expression)) {
+                throw std::logic_error("PDR property cone altered equation '" + equation.target + "'");
+            }
+            require_references_retained(equation.expression);
+        }
+        for (const auto& signal : projected.signals) {
+            const auto* original = find_equation(full_equations, signal.name);
+            if (original != nullptr && find_equation(cone_equations, signal.name) == nullptr) {
+                throw std::logic_error("PDR property cone omits driver for retained signal '" + signal.name + "'");
+            }
+        }
+    };
+    validate_equations(full.combinational_equations, projected.combinational_equations);
+    validate_equations(full.next_state_equations, projected.next_state_equations);
+
+    std::size_t expected_properties = 0;
+    for (const auto& property : full.properties) {
+        if (property.name != problem.property && property.kind != "assume") continue;
+        ++expected_properties;
+        const auto match = std::find_if(projected.properties.begin(), projected.properties.end(),
+            [&](const auto& candidate) { return candidate.name == property.name; });
+        lowering::TIRModule original_property, projected_property;
+        original_property.properties.push_back(property);
+        if (match != projected.properties.end()) projected_property.properties.push_back(*match);
+        if (match == projected.properties.end() ||
+            lowering::serialize_tir(original_property) != lowering::serialize_tir(projected_property)) {
+            throw std::logic_error("PDR property cone omitted or altered property '" + property.name + "'");
+        }
+        const auto validate_sequence = [&](const lowering::TIRSequence& sequence) {
+            for (const auto& term : sequence.terms) require_references_retained(term.predicate);
+            for (const auto& edge : sequence.automaton.transitions) {
+                require_references_retained(edge.predicate);
+            }
+        };
+        validate_sequence(property.antecedent);
+        if (property.consequent) validate_sequence(*property.consequent);
+        if (property.disable_iff) require_references_retained(*property.disable_iff);
+        for (const auto* guard : {&property.history_guard_signal,
+                &lowering::antecedent_history_guard(property),
+                &lowering::consequent_history_guard(property)}) {
+            if (!guard->empty() && !retained.count(*guard)) {
+                throw std::logic_error("PDR property cone omits history guard '" + *guard + "'");
+            }
+        }
+    }
+    if (projected.properties.size() != expected_properties) {
+        throw std::logic_error("PDR property cone contains unrelated or duplicate properties");
+    }
+    if (projected.clocks != full.clocks ||
+        projected.four_state_async_resets != full.four_state_async_resets) {
+        throw std::logic_error("PDR property cone altered clock, history, or asynchronous-reset metadata");
+    }
+    for (const auto& clock : full.clocks) {
+        const auto clock_signal = std::find_if(full.signals.begin(), full.signals.end(),
+            [&](const auto& signal) { return signal.name == clock; });
+        if (clock_signal != full.signals.end() && !retained.count(clock)) {
+            throw std::logic_error("PDR property cone omits clock signal '" + clock + "'");
+        }
+    }
+    for (const auto& guard : full.history_guards) {
+        const bool relevant = retained.count(guard.valid_signal) != 0 ||
+            std::any_of(guard.state_chain.begin(), guard.state_chain.end(),
+                [&](const auto& state) { return retained.count(state) != 0; });
+        const auto projected_guard = std::find_if(projected.history_guards.begin(),
+            projected.history_guards.end(), [&](const auto& candidate) {
+                return candidate.clock == guard.clock && candidate.delay == guard.delay &&
+                    candidate.valid_signal == guard.valid_signal &&
+                    candidate.state_chain == guard.state_chain;
+            });
+        if (relevant != (projected_guard != projected.history_guards.end())) {
+            throw std::logic_error(relevant
+                ? "PDR property cone omits a relevant history guard"
+                : "PDR property cone retains an unrelated history guard");
+        }
+        if (!relevant) continue;
+        const auto clock_signal = std::find_if(full.signals.begin(), full.signals.end(),
+            [&](const auto& signal) { return signal.name == guard.clock; });
+        if (clock_signal != full.signals.end() && !retained.count(guard.clock)) {
+            throw std::logic_error("PDR property cone omits history-guard clock signal '" + guard.clock + "'");
+        }
+        if (!retained.count(guard.valid_signal)) {
+            throw std::logic_error("PDR property cone omits history-valid signal '" + guard.valid_signal + "'");
+        }
+        for (const auto& state : guard.state_chain) {
+            if (!retained.count(state)) throw std::logic_error("PDR property cone omits history state");
+        }
+    }
+    for (const auto& initial : full.initial_values) {
+        const auto present = std::find_if(projected.initial_values.begin(), projected.initial_values.end(),
+            [&](const auto& candidate) { return candidate.signal == initial.signal && candidate.value == initial.value; });
+        if (retained.count(initial.signal) && present == projected.initial_values.end()) {
+            throw std::logic_error("PDR property cone omits an initial constraint");
+        }
+        if (present != projected.initial_values.end() && !retained.count(initial.signal)) {
+            throw std::logic_error("PDR property cone retains an unrelated initial constraint");
+        }
+    }
+}
+
+struct SearchLimit {
+    const char* reason;
+    std::string detail;
+    explicit SearchLimit(const char* why, std::string message = {})
+        : reason(why), detail(std::move(message)) {}
+};
 
 sat::Limits proof_limits(const lowering::TIRModule& model) {
     sat::Limits limits;
@@ -779,8 +948,11 @@ void build_obligation(Query& query, const Problem& problem,
             Clause initial;
             for (const auto& value : problem.model.initial_values) {
                 if (value.signal == startup) continue;
-                const auto literal = signals.at(value.signal).front();
-                initial.push_back(value.value == 0 ? -literal : literal);
+                const auto& bits = signals.at(value.signal);
+                for (std::size_t bit_index = 0; bit_index < bits.size(); ++bit_index) {
+                    const auto literal = bits[bit_index];
+                    initial.push_back(value.value.bit(bit_index) ? literal : -literal);
+                }
             }
             for (const auto& guard : problem.model.history_guards) {
                 for (const auto& state : guard.state_chain) {
@@ -895,17 +1067,23 @@ private:
 };
 
 std::string invariant_header(const Problem& problem, const std::string& digest,
-                             std::string_view invariant_signal = {}) {
+                             std::string_view invariant_signal = {},
+                             bool property_cone = false) {
     if (!invariant_signal.empty()) {
         return "Q3A_PDR_INVARIANT 2\n" + digest + "\n" + problem.property + "\n" +
             std::string(invariant_signal) + "\n";
+    }
+    if (property_cone) {
+        return "Q3A_PDR_INVARIANT 3\n" + digest + "\n" + problem.property +
+            "\nproperty-cone-v1\n";
     }
     return "Q3A_PDR_INVARIANT 1\n" + digest + "\n" + problem.property + "\n";
 }
 
 Invariant read_invariant(const Problem& problem, const std::string& digest,
-                         std::istream& input, std::string_view invariant_signal) {
-    auto header = invariant_header(problem, digest, invariant_signal);
+                         std::istream& input, std::string_view invariant_signal,
+                         bool property_cone = false) {
+    auto header = invariant_header(problem, digest, invariant_signal, property_cone);
     std::string actual(header.size(), '\0');
     if (!input.read(actual.data(), actual.size()) || actual != header) {
         throw std::runtime_error("PDR certificate model or property identity does not match");
@@ -959,13 +1137,27 @@ checker::ArtifactMetadata metadata(std::size_t id, const std::string& model,
 
 checker::CheckerLimits checker_limits(const MemoryBudget& memory) {
     checker::CheckerLimits limits;
+    // PDR certificate CNFs can exceed the checker's conservative standalone
+    // variable ceiling. This call site always supplies MemoryBudget, and the
+    // checker estimates the assignment/watch storage and checks that budget
+    // before allocating it in rup(). Keep the signed DRAT literal format as
+    // the hard representational ceiling; let the active host/job budget decide
+    // whether a particular proof is safe to check.
+    limits.maximum_variables = static_cast<std::uint32_t>(
+        std::numeric_limits<Literal>::max());
+    // PDR can emit larger CNFs than the standalone checker defaults. The
+    // clause/literal parser polls MemoryBudget while growing its vectors; the
+    // watch-list representation imposes the additional clause ceiling.
+    limits.maximum_cnf_clauses =
+        std::numeric_limits<std::uint32_t>::max() / 2;
+    limits.maximum_cnf_literals = std::numeric_limits<std::uint64_t>::max();
     limits.check_memory = [&memory](std::uint64_t pending) { memory.check(pending); };
     return limits;
 }
 
 void check_result(const checker::CheckResult& result) {
     if (result.accepted) return;
-    if (result.resource_limited) throw SearchLimit{"proof_checker"};
+    if (result.resource_limited) throw SearchLimit{"proof_checker", result.message};
     throw std::runtime_error("independent PDR DRAT check failed: " + result.message);
 }
 
@@ -1041,12 +1233,21 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
     CheckedCertificate certificate{model_hash(problem), {}, {}};
     certificate.obligations.reserve(kObligations.size());
     const auto& digest = certificate.model_sha256;
+    const bool use_property_cone = invariant_signal.empty();
+    std::optional<SearchCone> certificate_cone;
+    if (use_property_cone) {
+        certificate_cone.emplace(build_search_cone(problem));
+        validate_property_cone(problem, *certificate_cone);
+    }
     CertificateStaging staging(directory);
     const auto body_path = staging.path() / "proof-body.tmp";
     const char* obligation = nullptr;
     try {
         for (std::size_t id = 0; id < kObligations.size(); ++id) {
-            Query query(problem, id == 0, id == 1, id != 0, nullptr, nullptr, id == 2);
+            Query query(problem, id == 0, id == 1, id != 0,
+                certificate_cone ? &certificate_cone->model : nullptr,
+                certificate_cone ? &certificate_cone->encoded_positions : nullptr,
+                id == 2);
             obligation = kObligations[id];
             build_obligation(query, problem, invariant, id, invariant_signal);
             const auto prefix = staging.path() / kObligations[id];
@@ -1063,7 +1264,7 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
 
             std::fstream body(body_path, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
             if (!body) throw std::runtime_error("cannot stage PDR proof records");
-            auto limits = proof_limits(problem.model);
+            auto limits = proof_limits(certificate_cone ? certificate_cone->model : problem.model);
             if (!invariant_signal.empty()) {
                 // Guided checking makes only three proof queries. Give each
                 // more room while retaining memory, time and artifact caps.
@@ -1108,7 +1309,7 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
                 identity.query_kind, identity.query_sha256, sha256_stream(artifact.stream())});
         }
         std::ofstream invariant_out(staging.path() / "invariant.txt", std::ios::binary);
-        invariant_out << invariant_header(problem, digest, invariant_signal);
+        invariant_out << invariant_header(problem, digest, invariant_signal, use_property_cone);
         for (const auto& clause : invariant) {
             for (const auto lit : clause) invariant_out << lit << ' ';
             invariant_out << "0\n";
@@ -1135,7 +1336,7 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
         staging.publish();
         return certificate;
     } catch (const SearchLimit& failure) {
-        if (limit) *limit = {failure.reason, obligation};
+        if (limit) *limit = {failure.reason, obligation, failure.detail};
         return std::nullopt;
     }
 }
@@ -1174,8 +1375,13 @@ std::optional<CheckedCertificate> verify(const lowering::TIRModule& model, const
     const auto root = bundle::detail::absolute_windows_file_path(directory);
     WriteLockedInput invariant_input(root / "invariant.txt");
     auto digest = model_hash(current);
+    std::string invariant_version;
+    std::getline(invariant_input.stream(), invariant_version);
+    invariant_input.rewind();
+    const bool use_property_cone = invariant_version == "Q3A_PDR_INVARIANT 3" &&
+        invariant_signal.empty();
     std::unique_ptr<Problem> legacy;
-    if (!current.prepared.startup_state.empty() && invariant_signal.empty()) {
+    if (!use_property_cone && !current.prepared.startup_state.empty() && invariant_signal.empty()) {
         const auto expected = invariant_header(current, digest);
         std::string actual(expected.size(), '\0');
         if (invariant_input.stream().read(actual.data(), actual.size()) && actual != expected) {
@@ -1187,12 +1393,21 @@ std::optional<CheckedCertificate> verify(const lowering::TIRModule& model, const
         invariant_input.rewind();
     }
     const auto& problem = legacy ? *legacy : current;
+    std::optional<SearchCone> certificate_cone;
+    if (use_property_cone) {
+        certificate_cone.emplace(build_search_cone(problem));
+        validate_property_cone(problem, *certificate_cone);
+    }
     CheckedCertificate certificate{digest, {}, {}};
     certificate.obligations.reserve(kObligations.size());
-    const auto invariant = read_invariant(problem, digest, invariant_input.stream(), invariant_signal);
+    const auto invariant = read_invariant(problem, digest, invariant_input.stream(),
+        invariant_signal, use_property_cone);
     try {
         for (std::size_t id = 0; id < kObligations.size(); ++id) {
-            Query query(problem, id == 0, id == 1, id != 0, nullptr, nullptr, id == 2);
+            Query query(problem, id == 0, id == 1, id != 0,
+                certificate_cone ? &certificate_cone->model : nullptr,
+                certificate_cone ? &certificate_cone->encoded_positions : nullptr,
+                id == 2);
             build_obligation(query, problem, invariant, id, invariant_signal);
             const auto expected = sha256_generated([&](std::ostream& out) { query.solver.write_dimacs(out); });
             auto cnf_path = root / kObligations[id];

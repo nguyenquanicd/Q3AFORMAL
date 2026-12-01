@@ -56,6 +56,10 @@ Version 2 event-mask synthesis manifests can select `option event_cnf compact-v1
 
 The event-mask synthesis profile accepts implicit scalar wires at bare instance actuals and continuous assignment destinations. Inferred wires require a driver, and connections still require exact widths.
 
+Module and static generate-scope instances accept SystemVerilog wildcard port connections (`.*`) when each child port has a same-named visible parent port, signal, generate declaration, constant, or loop variable. Explicit named connections may be combined with `.*`; explicit connections take precedence. Wildcard expansion is checked with the normal exact-width and direction rules. Any child port without a same-named visible parent declaration remains an error.
+
+In the event-mask synthesis development profile, a top-level inline SVA property can read a flattened child internal signal using a static path such as `u_child.state_q`. The reference resolves against the elaborated hierarchy and remains read-only. A module-target bound checker is also supported when it has input-only ports and its property is selected by the elaborated instance path, for example `u_dut.u_chk.a_bind`. Standalone property sources still cannot resolve hierarchical references.
+
 A combinational `case` without a default retains the incoming procedural value when no label matches. An ordinary two-state `case` can omit the default when its distinct constant labels cover the complete comparison domain. Labels can use constant packed concatenations. Definite-assignment checks still reject incomplete paths.
 
 ## Pure automatic functions

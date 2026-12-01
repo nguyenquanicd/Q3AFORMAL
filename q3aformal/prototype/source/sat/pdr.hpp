@@ -10,6 +10,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace q3a::pdr {
@@ -60,6 +61,10 @@ struct CheckedCertificate {
 struct CertificateLimit {
     const char* reason = nullptr;
     const char* obligation = nullptr;
+    std::string detail;
+    CertificateLimit() = default;
+    CertificateLimit(const char* why, const char* item, std::string message = {})
+        : reason(why), obligation(item), detail(std::move(message)) {}
 };
 
 // A certificate identity is returned only after all checks and publication succeed.

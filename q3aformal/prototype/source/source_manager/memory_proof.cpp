@@ -114,10 +114,10 @@ void publish_range_trace(const std::filesystem::path& destination, const lowerin
     std::filesystem::remove(stage, ignored);
 }
 
-replay::Frame decode_frame(const std::map<std::string, std::vector<sat::Literal>>& encoded,
+replay::Frame decode_frame(const sat::TransitionCnfEncoder::FrameSignals& encoded,
                           const sat::Result& solved) {
     replay::Frame frame;
-    for (const auto& [name, bits] : encoded) {
+    encoded.for_each([&](const auto& name, const auto& bits) {
         lowering::PackedValue value(bits.size(), 0);
         for (std::size_t bit = 0; bit < bits.size(); ++bit) {
             const auto literal = static_cast<std::int64_t>(bits[bit]);
@@ -126,7 +126,7 @@ replay::Frame decode_frame(const std::map<std::string, std::vector<sat::Literal>
             if ((literal > 0) == (assignment != 0)) value.set_bit(bit);
         }
         frame.emplace(name, value);
-    }
+    });
     return frame;
 }
 
@@ -149,7 +149,8 @@ ActivationCheck check_activation(const lowering::TIRModule& model, const std::st
         if (solved.status == sat::Status::Unknown) return {ActivationStatus::Unknown, bound};
     }
     std::vector<replay::Frame> frames;
-    for (const auto& encoded : encoder.frames()) {
+    for (std::size_t index = 0; index < encoder.frames().size(); ++index) {
+        const auto& encoded = encoder.frames()[index];
         memory.check(encoded.size() * 128);
         frames.push_back(decode_frame(encoded, solved));
     }
@@ -184,7 +185,8 @@ std::optional<RangeWitness> replay_first_invalid(const lowering::TIRModule& mode
 
     const auto properties = range_properties(model);
     std::vector<replay::Frame> prefix;
-    for (const auto& encoded : encoder.frames()) {
+    for (std::size_t index = 0; index < encoder.frames().size(); ++index) {
+        const auto& encoded = encoder.frames()[index];
         memory.check();
         const auto& frame = prefix.emplace_back(decode_frame(encoded, solved));
         if (invalid_accesses(properties, frame).empty()) continue;
