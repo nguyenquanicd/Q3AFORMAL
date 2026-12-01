@@ -1,6 +1,12 @@
-# Q3AFORMAL R17 Preview User Guide / Hướng dẫn sử dụng
+# Q3AFORMAL User Guide / Hướng dẫn sử dụng
 
 ## 1. Mục đích và trạng thái hiện tại
+
+**R151 source build / Bản build mã nguồn R151.** This guide also covers the Windows development build used to close the verified functional fixes. The launch, installation and qualification records for packaged builds refer to the indicated release. Q3A-05 and performance benchmarking remain open for R151.
+
+Hướng dẫn này cũng áp dụng cho bản development Windows R151 dùng để chốt các bản sửa chức năng đã xác minh. Phần tải, cài gói và nghiệm thu áp dụng cho phiên bản được ghi rõ. Q3A-05 và benchmark hiệu năng của R151 để lại cho đợt sau.
+
+**Contents / Mục lục** · [Install / Cài đặt](#3-cài-đặt-và-build) · [Examples and waveform / Ví dụ và waveform](#chạy-thử-và-xem-waveform) · [Source build / Build mã nguồn](#build-từ-mã-nguồn) · [Project inputs / Đầu vào](#4-chuẩn-bị-project-rtl) · [Commands / Lệnh](#5-các-lệnh-chạy) · [Results and exit codes / Kết quả và mã thoát](#8-output-và-exit-code)
 
 Q3AFORMAL R17 Preview có gói cho Ubuntu 24.04 x86-64 và Windows x64. Gói Windows là bản R16 đã nghiệm thu Phase 0 đến Phase 3 theo phạm vi Windows. Gói Linux đã qua hồi quy dòng lệnh và 15 lượt benchmark Phase 2 trên máy ảo Ubuntu 24.04 ngoài Windows Subsystem for Linux (WSL). Các gói CLI macOS 15 cho Apple silicon và Intel được cung cấp dưới dạng development artifacts trong GitHub Actions. [Release R17 Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview) · [Nghiệm thu Linux](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46002227798) · [Nghiệm thu Windows R16](evidence/r16/release-acceptance.json) · [Gói macOS](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46013581165#artifacts)
 
@@ -8,11 +14,11 @@ Q3AFORMAL R17 Preview có gói cho Ubuntu 24.04 x86-64 và Windows x64. Gói Win
 
 Bắt đầu tại [Cài đặt](#3-cài-đặt-và-build) và [Chạy thử và xem waveform](#chạy-thử-và-xem-waveform). Các ví dụ chuyên sâu dùng cú pháp PowerShell. Trên Linux, dùng `./prototype/bin/q3aformal-sourcecheck` với các lệnh dòng lệnh tương ứng.
 
-**English.** Start with [installation](../README.md) and the cross-platform quick start in the repository [README](../README.md). The detailed command reference in this guide is Vietnamese; updated package-resource and native-GUI sections include English translations.
+**English.** Start with installation and the proof, cover and waveform examples in this guide. Commands written as PowerShell examples use the same CLI subcommands on Ubuntu and macOS. The repository README summarizes the platform packages, resource measurements and AXI2TLUL example. [Q3AFORMAL README](../README.md)
 
 Q3AFormal đọc mã RTL SystemVerilog và thuộc tính SystemVerilog Assertions (SVA) trong phạm vi một clock cạnh lên và dữ liệu hai giá trị. Ba chế độ kiểm chứng gồm Bounded Model Checking (BMC), k-induction và Property Directed Reachability (PDR). Công cụ phát lại phản ví dụ và cover witness trước khi công bố. Chứng minh k-induction và PDR đi kèm bằng chứng Deletion Resolution Asymmetric Tautology (DRAT). Các giới hạn ngữ nghĩa và giới hạn riêng từng engine nằm trong hồ sơ Phase 1. [Phạm vi Phase 1](specs/003-phase1-block-mvp/plan.md#supported-phase-1-language-profile)
 
-Profile `Q3A-P0-R0.9.1` đã hỗ trợ một phần các cấu trúc mà review liệt kê là thiếu: packed `typedef`/`enum`/`struct`, package types/constants, automatic functions/tasks, finite procedural `for`, `always @*`/`always @(*)` đủ sensitivity và `always @(posedge clk)`. Đây là subset đã có proof/replay regression; interface, union, class, general memory và reset bất đồng bộ không được suy ra là hỗ trợ. Profile tùy chọn `Q3A-P0-R0.10` mở rộng phép toán hai giá trị với phép nhân packed, bảy phép reduction, `===`/`!==`, dịch phải số học `>>>` và size cast nguyên như `4'(data)`. Cổng module vẫn phải khớp chính xác độ rộng. Do profile này không chứa X/Z, case equality có cùng kết quả với `==`/`!=`; profile này không thêm reset bất đồng bộ hay hỗ trợ nhiều clock. Khai báo `option profile Q3A-P0-R0.10` trong manifest phiên bản 2 để chọn nó. Profile R0.9.1 cũ vẫn giữ nguyên giới hạn toán tử. [Ma trận cơ sở và phần mở rộng](prototype/corpus/conformance-matrix.csv) · [Ma trận bổ sung Phase 1](prototype/corpus/phase1-conformance-additions.csv) · [Chi tiết frontend](prototype/source/frontend/README.md)
+Profile `Q3A-P0-R0.9.1` đã hỗ trợ một phần các cấu trúc mà review liệt kê là thiếu: packed `typedef`/`enum`/`struct`, package types/constants, automatic functions/tasks, finite procedural `for`, `always @*`/`always @(*)` đủ sensitivity và `always @(posedge clk)`. Đây là subset đã có proof/replay regression; interface, union, class, general memory và reset bất đồng bộ vẫn nằm ngoài profile R0.9.1. Profile tùy chọn `Q3A-P0-R0.10` mở rộng phép toán hai giá trị với phép nhân, chia `/` lấy dư `%` và lũy thừa nguyên `**` trên dữ liệu packed, bảy phép reduction, `===`/`!==`, dịch logic `<<` và `>>`, dịch số học `<<<` và `>>>` với số bit dịch hằng hoặc runtime, và size cast nguyên như `4'(data)`. `$bits(packet.header.tag)` và `$bits(bank[i].header.tag)` trả về độ rộng khai báo của trường packed lồng nhau và có thể dùng để đặt độ rộng ép kiểu. Giá trị của `i` không ảnh hưởng đến độ rộng. Trong khối `generate`, truy vấn đọc độ rộng theo phạm vi khai báo của toán hạng, kể cả khi khối bên trong khai báo tham số trùng tên. Quy tắc này cũng áp dụng cho `$bits(bus_t)` và độ rộng của phép ép kiểu `bus_t'(value)`. R0.10 cũng hỗ trợ packed union không gắn tag với các trường cùng độ rộng, trong phạm vi phép chọn và phép gán packed của product. R0.10 đọc được phần tử packed theo chỉ số runtime và lát cắt `+:` hoặc `-:` có độ rộng cố định. Khi phép đọc với chỉ số hằng hoặc runtime vượt biên, các bit trong biên giữ giá trị và các bit ngoài biên được mô hình hóa bằng giá trị hai trạng thái tự do. R0.10 cũng hỗ trợ ghi cả phần tử, struct lồng nhau hoặc một trường trong mảng packed struct qua chỉ số runtime, ví dụ `bank[index] <= value` hoặc `bank[index].field <= data`. Khi ghi toàn bộ trường `enum`, giá trị gán phải cùng kiểu `enum`. Có thể ép kiểu tường minh bằng `mode_t'(bits)` trong phạm vi module hoặc package. Có thể dùng assignment pattern theo vị trí, theo tên trường, với `default` hoặc pattern lồng nhau trong phép gán thủ tục đơn và lệnh `assign` liên tục. Khi `assign` ghi một phần tử, chỉ số đích phải là hằng. Các khối tổ hợp có thể ghi những trường không chồng lấn của cùng một packed struct nếu tổng các phép ghi bao phủ mọi bit. Chỉ vùng được chọn thay đổi. Nếu chỉ số vượt biên, giá trị trước đó được giữ lại. Phép chia có dấu làm tròn về 0, số dư khác 0 mang dấu của số bị chia. Khi mẫu số bằng 0, kết quả nhận giá trị tự do theo độ rộng biểu thức. Lũy thừa nguyên dùng độ rộng đã xác định của cơ số và giữ nguyên kiểu của số mũ. Cổng module vẫn phải khớp chính xác độ rộng. Do profile này không chứa X/Z, case equality có cùng kết quả với `==`/`!=`; profile này không thêm reset bất đồng bộ hay hỗ trợ nhiều clock. Khai báo `option profile Q3A-P0-R0.10` trong manifest phiên bản 2 để chọn nó. Profile R0.9.1 cũ vẫn giữ nguyên giới hạn toán tử. [Ma trận cơ sở và phần mở rộng](prototype/corpus/conformance-matrix.csv) · [Ma trận bổ sung Phase 1](prototype/corpus/phase1-conformance-additions.csv) · [Chi tiết frontend](prototype/source/frontend/README.md)
 
 ### Độ rộng và dấu của hằng số
 
@@ -31,7 +37,9 @@ Manifest phiên bản 2 nhận `define NAME [TOKENS]` để đặt macro dạng 
 
 Khai báo tệp monitor và tệp `bind` bằng `property_source systemverilog "PATH"`. Dùng `bind leaf monitor u_checks (clk, data);` để gắn monitor vào mọi instance của module `leaf`. Dùng `bind top.g_lane[1].u_leaf monitor u_checks (clk, data);` để gắn vào đúng một instance. Monitor chỉ có cổng input và các cổng phải khớp độ rộng. Khi chạy `--property`, dùng tên thuộc tính sau elaboration, chẳng hạn `g_lane[1].u_leaf.u_checks.p_valid`.
 
-Tệp SVA độc lập cũng dùng `property_source systemverilog "PATH"`. Có thể tham chiếu đường dẫn tương đối từ module top hoặc chỉ rõ `$root.<top>.`. Ví dụ, assertion trong tệp riêng có thể đọc tín hiệu nội bộ của lane 1.
+Tệp SVA độc lập cũng dùng `property_source systemverilog "PATH"`. Có thể tham chiếu đường dẫn tương đối từ module top hoặc chỉ rõ `$root.<top>.`. Ví dụ, assertion trong tệp riêng có thể đọc tín hiệu nội bộ của lane 1. Trong profile Event Mask, các thuộc tính trong cùng tệp có thể dùng clock khác nhau. Mỗi thuộc tính lấy mẫu và cập nhật lịch sử theo clock của chính nó.
+
+**English.** A standalone SVA file can reference a static path relative to the selected top or use `$root.<top>.`. In the Event Mask profile, properties in the same file can use different clocks. Each property samples and updates its history on its own clock.
 
 ```systemverilog
 p_valid: assert property (@(posedge $root.top.clk)
@@ -82,7 +90,7 @@ Với assertion, `properties[].vacuity` ghi riêng khả năng kích hoạt và 
 
 Để kiểm tra riêng khả năng kích hoạt của một assertion, thêm `--check-activation` với engine PDR. Kết quả `ACTIVATION_UNREACHABLE` đi cùng chứng chỉ DRAT riêng và vacuity `DETECTED` trong phạm vi mô hình đã kiểm tra. `ACTIVATION_REACHED` cho biết công cụ đã phát lại một vết có đủ cửa sổ đánh giá. Dùng `--bundle-dir` để lưu waveform và `debug` để xem waveform cùng assertion gốc. Nếu hết độ sâu mà chưa kết luận, công cụ trả `UNKNOWN`. Khi mở lại chứng chỉ kích hoạt, dùng cùng tùy chọn. [Lệnh mẫu và phạm vi](specs/003-phase1-block-mvp/plan.md#feasibility-and-vacuity)
 
-Đặt `--timeout-ms N` sau manifest và các tùy chọn `--parameter`; có thể đặt trước hoặc sau `--engine`, `--property` và tùy chọn riêng của engine. `N` là số nguyên từ 1 đến 86.400.000 mili giây. Khi một điểm kiểm tra phát hiện đã hết thời gian, lệnh trả `TIMEOUT`, mã thoát `1` và các trường `timeout_ms`, `elapsed_ms` và `timeout_stage`. Thời gian nạp đầu vào của lệnh `prove` được tính vào ngân sách. Công cụ kiểm tra thời hạn khi đọc danh sách tệp và xử lý các tệp nguồn, kể cả header. Một thao tác đọc, phân tích hoặc xuất bằng chứng có thể tiếp tục đến điểm kiểm tra kế tiếp hoặc tới khi hoàn thành thao tác xuất đã bắt đầu. Đây là thời hạn của lượt chứng minh, không phải cơ chế buộc tiến trình dừng đúng mili giây chỉ định.
+Đặt `--timeout-ms N`, `--cancel-file PATH`, `--run-record PATH` và `--parameter NAME VALUE` ở bất kỳ vị trí nào sau manifest của lệnh `prove`. Mỗi cờ phải đứng liền với đối số của nó. `N` là số nguyên từ 1 đến 86.400.000 mili giây. Khi một điểm kiểm tra phát hiện đã hết thời gian, lệnh trả `TIMEOUT`, mã thoát `1` và các trường `timeout_ms`, `elapsed_ms` và `timeout_stage`. Thời gian nạp đầu vào của lệnh `prove` được tính vào ngân sách. Công cụ kiểm tra thời hạn khi đọc danh sách tệp và xử lý các tệp nguồn, kể cả header. Một thao tác đọc, phân tích hoặc xuất bằng chứng có thể tiếp tục đến điểm kiểm tra kế tiếp hoặc tới khi hoàn thành thao tác xuất đã bắt đầu. Đây là thời hạn của lượt chứng minh, không phải cơ chế buộc tiến trình dừng đúng mili giây chỉ định.
 
 Để hủy một lượt `prove` hoặc `prove-batch` trong terminal Windows, nhấn `Ctrl+C` hoặc `Ctrl+Break`. Q3AFORMAL dừng tại điểm kiểm tra và trả `CANCELLED` với mã thoát `1`. Với `prove`, tùy chọn `--run-record PATH` lưu kết quả JSON tại đường dẫn đã chọn, gồm nguyên nhân dừng và các bước đã hoàn tất. Khi chưa chọn đường dẫn, Q3AFORMAL tạo tệp `q3a-cancelled-<pid>-<id>.json` trong thư mục hiện tại và ghi vị trí vào standard error. Với `prove-batch`, nếu hủy khi đang nạp dự án chung, `batch.json` ghi `cancellation_stage: source_loading` và đánh dấu toàn bộ công việc là `NOT_RUN`. Nếu đã bắt đầu một công việc, công cụ lưu bản ghi của công việc đó và đánh dấu các công việc chưa chạy là `NOT_RUN`.
 
@@ -426,7 +434,25 @@ Workflow tải lại gói R17 Preview công khai, cài vào thư mục mới tr�
 
 ### Build từ mã nguồn
 
-Để build trên Windows, dùng PowerShell 7 và MinGW-w64 hỗ trợ C++17. Từ thư mục `q3aformal` trong repo, chạy `.\prototype\source\source_manager\build.ps1` và `.\prototype\checker\build.ps1`. Nếu `g++.exe` nằm ngoài `PATH`, truyền tùy chọn `-Compiler '<path-to-g++.exe>'`. Để build và chạy hồi quy trên Linux, dùng CMake 3.20 trở lên, trình biên dịch C++17 và Python 3. [Build trên Windows](../README.md#windows-build-from-source) · [Build trên Linux](docs/linux.md#build-and-validate)
+Use PowerShell 7 and an x64 MinGW-w64 C++17 compiler on Windows. Add `g++` and `objdump` to `PATH`. If needed, pass `-Compiler '<path-to-g++.exe>'` to the build scripts. Run the following from the repository root. / Trên Windows, dùng PowerShell 7 và trình biên dịch MinGW-w64 x64 hỗ trợ C++17. Thêm `g++` và `objdump` vào `PATH`. Nếu cần, truyền `-Compiler '<path-to-g++.exe>'` vào script. Chạy từ thư mục gốc của repo.
+
+~~~powershell
+Set-Location q3aformal
+.\prototype\source\source_manager\build.ps1
+.\prototype\checker\build.ps1
+.\prototype\bin\q3aformal-sourcecheck.exe --version
+~~~
+
+Use a separate executable for a build that enables the development profiles. The command below enables the Event Mask profile used by the AXI2TLUL example, along with the other development profiles shown. / Dùng tệp thực thi riêng cho bản bật các profile phát triển. Lệnh dưới đây bật Event Mask cho ví dụ AXI2TLUL và các profile phát triển được liệt kê.
+
+~~~powershell
+.\prototype\source\source_manager\build.ps1 `
+    -Output build\development\q3aformal-sourcecheck.exe `
+    -EnableDevelopmentMemory -EnableDevelopmentEventMask -EnableDevelopmentSampledValues `
+    -EnableDevelopmentLiveness -EnableDevelopmentFourState
+~~~
+
+A source build has its own build identity. Ubuntu and macOS use CMake 3.20 or later, a C++17 compiler and Python 3. / Bản tự build có định danh riêng. Trên Ubuntu và macOS, dùng CMake 3.20 trở lên, trình biên dịch C++17 và Python 3. [Ubuntu build / Build trên Ubuntu](docs/linux.md#build-and-validate) · [macOS build / Build trên macOS](docs/macos.md#build-and-package) · [AXI2TLUL example / Ví dụ AXI2TLUL](../example/README.md)
 
 ### macOS 15 trên Apple silicon và Intel
 
@@ -444,21 +470,25 @@ Thêm `--diagnose-range` khi chạy `dev-prove-memory` để yêu cầu tìm v�
 
 Bản build riêng với `-EnableDevelopmentEventMask` cung cấp `dev-check-events` và `dev-verify-events`. Các lệnh lấy manifest dự án, tên thuộc tính, thư mục lưu bằng chứng và giới hạn số bước toàn cục khi chạy kiểm tra. Trace ghi cả bước toàn cục lẫn mẫu riêng theo miền clock. Thêm hai lệnh `dev-prove-events` và `dev-verify-event-proof` để chứng minh an toàn theo mô hình cạnh đã chọn và xác minh lại chứng chỉ. Công cụ giữ trạng thái chưa kết luận khi trace vẫn còn nghĩa vụ giả định. [Cách build và chạy thử](specs/004-phase2-subsystem/multi-clock-scheduling-review.md#development-event-commands)
 
+Với bản build bật event-mask synthesis, dùng `q3aformal-sourcecheck properties project.q3a --json` để xem tên property sau elaboration, vị trí nguồn và miền clock gốc. Dùng tên đó cho `dev-check-events` hoặc `dev-prove-events`. Truyền cùng `--parameter NAME VALUE` khi cần liệt kê theo một cấu hình cụ thể.
+
+With a build that enables event-mask synthesis, run `q3aformal-sourcecheck properties project.q3a --json` to get the elaborated property names, source locations, and original clock domains. Pass those names to `dev-check-events` or `dev-prove-events`. Use the same `--parameter NAME VALUE` overrides when listing a particular configuration.
+
 Với cover, `dev-prove-events` thử tìm witness hữu hạn qua tối đa bốn transition trước khi chạy PDR. Nếu tìm được, tool phát hành witness và xác minh lại từ RTL. Nếu không tìm được hoặc bounded query chạm giới hạn tài nguyên, tool chuyển sang PDR; kết quả bounded miss không được xem là chứng minh unreachable.
 
 For cover properties, `dev-prove-events` first searches for a finite witness through at most four transitions. A found witness is published and revalidated from RTL. If the bounded query misses or reaches a resource limit, the command proceeds to PDR; a bounded miss is never treated as proof of unreachability.
 
-**Phạm vi sản phẩm.** Event-mask synthesis profile là profile phát triển thử nghiệm, không phải giao diện sản phẩm đã phát hành. Nó chỉ chạy qua các lệnh `dev-*` được build cùng profile; các lệnh sản phẩm `properties`, `prove` và `prove-batch` hiện không nhận profile này. Không có kế hoạch phát hành qua giao diện sản phẩm được cam kết trong bản này.
+**Phạm vi R151.** Bản development có Event Mask hỗ trợ liệt kê thuộc tính bằng cả `properties` và `properties --json`. Chạy proof và xác minh lại bằng các lệnh `dev-*` tương ứng. Phạm vi này yêu cầu build với `-EnableDevelopmentEventMask`. Profile vẫn ở trạng thái development đối với `prove` và `prove-batch`.
 
-**Product scope.** The event-mask synthesis profile is experimental development functionality, not a released product interface. It is available only through the `dev-*` commands in a build that enables the profile; product commands `properties`, `prove` and `prove-batch` do not accept it. This version makes no commitment to promote the profile to the product interface.
+**R151 scope.** The Event Mask development build supports property discovery through both `properties` and `properties --json`. Use the corresponding `dev-*` commands for proof and revalidation. This workflow requires `-EnableDevelopmentEventMask`. The profile remains in development for `prove` and `prove-batch`.
 
 Với thiết kế có reset bất đồng bộ, manifest phiên bản 2 có thể khai báo `initial_reset i_rst_n_main active_low` (hoặc `active_high` theo RTL). Khai báo này chỉ hợp lệ với event-mask synthesis development profile và reset input một bit được RTL dùng thực sự. Nó giả định reset đang được assert tại frame 0; công cụ khởi tạo mức reset trước đó ở trạng thái deassert để transition đầu tiên mô phỏng sự kiện assert reset. Trạng thái RTL vẫn tự do tại frame 0; các property chức năng cần dùng `disable iff` hoặc kiểm tra sau reset theo đúng contract. Không có giả định reset nào được thêm tự động.
 
 Manifest phiên bản 2 cũng hỗ trợ `initial STATE_SIGNAL VALUE` để ràng buộc rõ trạng thái tuần tự tại frame 0 cho các engine BMC, induction và PDR. Giá trị là số unsigned thập phân hoặc có tiền tố `0b`, `0o`, `0x`, và phải vừa độ rộng tín hiệu. Ví dụ `initial fifo_count 0x7` đặt thanh ghi đếm 3 bit bằng 7. Directive này chỉ ràng buộc trạng thái đầu, không thay đổi RTL và không tự suy ra reset. Tên tín hiệu phải là trạng thái tuần tự trong model; input, tín hiệu tổ hợp, tên không tồn tại, khai báo lặp và giá trị tràn độ rộng đều bị từ chối. Ràng buộc được ghi trong model identity và được kiểm tra lại khi mở bundle.
 
-**Việt.** Trong profile Event Mask và Four-State Development, cả `always` và `always_ff` đều nhận `@(posedge clk, negedge rst_n)` và `@(posedge clk or negedge rst_n)`. Mỗi process có một cạnh lên clock và tối đa một cạnh reset bất đồng bộ. Nếu reset active-high, dùng `posedge rst` và điều kiện ngoài cùng `if (rst)`. Reset có thể cập nhật thanh ghi giữa hai cạnh lên clock. Dùng `dev-check-events` hoặc `dev-prove-events` với profile Event Mask. Với mô hình Four-State lấy mẫu tại cạnh clock, dùng `dev-prove-four-state --assume-binary-async-reset` để mô hình hóa reset nhị phân, kể cả xung reset giữa hai mẫu.
+**Việt.** Trong profile Event Mask và Four-State Development, cả `always` và `always_ff` đều nhận `@(posedge clk, negedge rst_n)` và `@(posedge clk or negedge rst_n)`. Mỗi process có một cạnh clock và tối đa một cạnh reset bất đồng bộ. Profile Four-State lấy mẫu chấp nhận `posedge` hoặc `negedge` chung cho RTL và các thuộc tính trên một clock. Nếu trộn hai cạnh, công cụ từ chối. Nếu reset active-high, dùng `posedge rst` và điều kiện ngoài cùng `if (rst)`. Reset có thể cập nhật thanh ghi giữa hai mẫu clock. Dùng `dev-check-events` hoặc `dev-prove-events` với profile Event Mask. Với mô hình Four-State lấy mẫu tại cạnh clock, dùng `dev-prove-four-state --assume-binary-async-reset` để mô hình hóa reset nhị phân, kể cả xung reset giữa hai mẫu. Dùng lại `--assume-binary-async-reset` khi mở chứng chỉ bằng `dev-verify-four-state`.
 
-**English.** In the Event Mask and Four-State development profiles, both `always` and `always_ff` accept `@(posedge clk, negedge rst_n)` and `@(posedge clk or negedge rst_n)`. Each process has one rising clock edge and at most one asynchronous reset edge. For active-high reset, use `posedge rst` with the outer guard `if (rst)`. Reset can update registers between rising clock edges. Use `dev-check-events` or `dev-prove-events` for the Event Mask profile. In sampled Four-State, use `dev-prove-four-state --assume-binary-async-reset` to model binary resets, including pulses between clock samples.
+**English.** In the Event Mask and Four-State development profiles, both `always` and `always_ff` accept `@(posedge clk, negedge rst_n)` and `@(posedge clk or negedge rst_n)`. Each process has one clock edge and at most one asynchronous reset edge. For active-high reset, use `posedge rst` with the outer guard `if (rst)`. The sampled Four-State development profile accepts a single common `posedge` or `negedge` clock for all RTL processes and properties. It rejects a mixture of edges. Reset can update registers between clock samples. Use `dev-check-events` or `dev-prove-events` for the Event Mask profile. In sampled Four-State, use `dev-prove-four-state --assume-binary-async-reset` to model binary resets, including pulses between clock samples. Use the same `--assume-binary-async-reset` option when reopening the certificate with `dev-verify-four-state`.
 
 **Việt.** Với một assertion Event Mask, dùng `--invariant-signal NAME` để kiểm tra quy nạp một biểu thức Boolean được đặt tên bằng tín hiệu một bit trong mã nguồn. Công cụ kiểm tra khởi tạo, bảo toàn qua mỗi bước và hệ quả an toàn. Nếu một nghĩa vụ có nghiệm, kết quả là `INCONCLUSIVE` và không có chứng thư mới. Truyền cùng tên tín hiệu khi xác minh lại.
 
@@ -473,11 +503,58 @@ For an asynchronous-reset design, a version 2 manifest may declare `initial_rese
 
 A version 2 manifest can also constrain sequential state directly at frame zero with `initial STATE_SIGNAL VALUE`; this applies to bounded model checking, induction, and PDR. Use an unsigned decimal value or a `0b`, `0o`, or `0x` binary, octal, or hexadecimal value that fits the signal width, for example `initial fifo_count 0x7` for a 3-bit counter. This directive constrains only the initial state, preserves the RTL transition relation, and does not imply reset. The signal must be a sequential state variable in the lowered model. Inputs, combinational signals, unknown names, duplicate constraints, and out-of-range values are rejected. The value is included in model identity and source-backed bundle verification.
 
+Với profile sản phẩm một clock, thêm `reset rst_n active_low cycles 2` vào manifest phiên bản 2 để bắt đầu chứng minh từ trạng thái sau hai cạnh reset. Có thể khai báo nhiều đầu vào reset, mỗi đầu vào giữ mức assert từ đầu trong 1 đến 32 cạnh. Reset có thời lượng ngắn hơn sẽ nhả trước khi chuỗi kết thúc. Cấu hình lượt chạy ghi lại các khai báo này.
+
+For a single-clock product profile, add `reset rst_n active_low cycles 2` to a version 2 manifest to start the proof from the states reachable after two reset edges. Multiple reset inputs may have durations of 1 to 32 edges. All start asserted and shorter resets release during the remaining edges. Assertions and assumptions start at frame zero after the reset sequence. The run configuration records each reset declaration.
+
+Với event-mask synthesis development profile, khai báo miền cho từng reset bằng `reset SIGNAL active_low|active_high cycles N clock DOMAIN`. Thêm một dòng `reset_step` cho mỗi bước khởi tạo. Liệt kê các miền trên cùng một dòng để tạo cạnh đồng thời, hoặc dùng `reset_step none` cho một bước không có cạnh clock. Dùng `DOMAIN:fall` cho cạnh xuống. Mỗi reset giữ mức assert đến hết số cạnh đã khai báo của miền tương ứng. Thuộc tính bắt đầu lấy mẫu ở frame 0 sau bước khởi tạo cuối cùng. Các khai báo này được ghi vào cấu hình lần chạy và không dùng chung với `initial_reset`.
+
+In the event-mask synthesis development profile, use `reset SIGNAL active_low|active_high cycles N clock DOMAIN` to assign a clock domain to each reset. Add one `reset_step` line per startup step. List domains on the same line to schedule simultaneous edges, use `reset_step none` for a step without clock edges, and use `DOMAIN:fall` for a falling edge. Each reset stays asserted through its specified number of domain edges. Property sampling starts at frame zero after the last startup step. The run configuration records these directives, which cannot be combined with `initial_reset`.
+
+```text
+reset src_rst_n active_low cycles 1 clock src_clk
+reset dst_rst active_high cycles 2 clock dst_clk
+reset_step src_clk dst_clk
+reset_step dst_clk
+```
+
+Trong profile phát triển event-mask synthesis, thêm `input_domain i_ack clk_dst` vào manifest phiên bản 2 để giữ đầu vào dữ liệu `i_ack` ổn định giữa các cạnh của `clk_dst`. Trước cạnh đầu tiên, giá trị giữ là tự do. Tại bước có cạnh của miền đã khai báo, giá trị mới có thể được lấy mẫu bởi mọi miền cùng có cạnh. Clock, tín hiệu dùng để tạo clock và reset bất đồng bộ không dùng directive này.
+
+In the event-mask synthesis development profile, add `input_domain i_ack clk_dst` to a version 2 manifest to hold data input `i_ack` between edges of `clk_dst`. Before the first edge, the held value is unconstrained. On a step with an edge in the declared domain, every domain with a simultaneous edge can sample the new value. Clock signals, clock dependencies, and asynchronous resets are ineligible.
+
+Các lệnh `dev-*-events` hỗ trợ process RTL theo cạnh xuống, ví dụ `always_ff @(negedge clk or negedge rst_n)`. Có thể dùng dấu phẩy thay cho `or`. Khi mô hình có process cạnh xuống, các sự kiện clock được tính từ mức clock hiện tại và mức ở bước trước. Trace hiển thị cạnh xuống dưới tên miền `negedge clk`. Các assertion vẫn dùng `posedge` trong phạm vi này.
+
+The event commands support falling-edge RTL processes such as `always_ff @(negedge clk or negedge rst_n)`. A comma can separate the two events. When the design contains a falling-edge process, Q3AFORMAL derives clock events from consecutive clock levels. The trace lists the falling edge under a domain name such as `negedge clk`. Assertion sampling remains rising-edge in this profile.
+
+Với `dev-check-events`, công cụ tự chọn mã hóa XOR `compact-v7` cho 4 đến 7 bước và `compact-v8` từ 8 bước. Manifest có thể chọn rõ mã hóa bằng `option event_cnf compact-v7` hoặc `option event_cnf compact-v8`. Tốc độ phụ thuộc vào cấu trúc RTL và độ sâu. Kết quả `BOUNDED_INCOMPLETE` cho biết còn nghĩa vụ ở cuối cửa sổ.
+
+With `dev-check-events`, Q3AFORMAL selects XOR encoding `compact-v7` for four through seven steps and `compact-v8` from eight steps. A manifest can select an encoding explicitly with `option event_cnf compact-v7` or `option event_cnf compact-v8`. Search cost depends on the RTL structure and bound. A `BOUNDED_INCOMPLETE` result means obligations remain open at the window boundary.
+
 Để mở trace đa clock trong giao diện Windows, dùng bản build phát triển và chạy lệnh dưới đây với đúng manifest và tên thuộc tính của lần tạo trace. Giao diện kiểm tra trace trước khi mở và hiển thị bước toàn cục, mẫu riêng của từng clock hoặc trạng thái không có cạnh ở bước đang chọn.
 
 ```powershell
 & $exe dev-gui-events project.q3a --property c_hit --evidence-dir event-witness
 ```
+
+Trace gốc `witness.q3t` cũng lưu các thanh ghi của checker đã được đưa vào mô hình. Dùng tên phân cấp tính từ top, ví dụ `u.mon.m_d`, để đọc giá trị bằng lệnh sau.
+
+The native `witness.q3t` trace includes checker registers present in the lowered model. Use the signal's hierarchical name relative to the top, such as `u.mon.m_d`, to read its values.
+
+```powershell
+& $exe trace window event-witness/witness.q3t --first 0 --last 0 --signal u.mon.m_d
+```
+
+Để xem bằng trình waveform khác, chạy lệnh dưới đây trong PowerShell 7. Lệnh xác minh lại witness từ source rồi xuất Value Change Dump (VCD) gồm các tín hiệu RTL và checker. Giữ `witness.q3t` và `witness.schedule` để xác minh lại bằng chứng formal.
+
+Use the following command in PowerShell 7 to export a source-replayed event witness as a Value Change Dump (VCD) with both RTL and checker signals. Keep `witness.q3t` and `witness.schedule` for formal evidence revalidation.
+
+```powershell
+& $exe dev-export-event-vcd project.q3a --property c_hit --evidence-dir event-witness > event-witness.vcd
+```
+
+Đọc lại file bằng `trace import-vcd event-witness.vcd --q3a-roundtrip` để kiểm tra cấu trúc waveform. File VCD nhập lại dùng để hiển thị và có `formal_evidence: false`.
+
+Use `trace import-vcd event-witness.vcd --q3a-roundtrip` to check the imported waveform structure. The imported VCD is for display and has `formal_evidence: false`.
 
 ## 4. Chuẩn bị project RTL
 
@@ -515,6 +592,28 @@ Quy tắc manifest:
 - Input hiện tại là Verilog/SystemVerilog trong subset parser hỗ trợ. Manifest phiên bản 2 dùng được object-like macro và include với đường dẫn tương đối. VHDL và các cấu trúc SystemVerilog ngoài profile còn ngoài phạm vi.
 
 Có thể dùng manifest mẫu trong repository: `prototype/counter4.q3a`.
+
+### Nạp filelist RTL / Load an RTL filelist
+
+Dùng manifest phiên bản 2 nếu dự án đã có danh sách nguồn `.f`. Trong ví dụ dưới đây, `rtl/files.f` nằm cạnh `rtl/top.sv` và thư mục `rtl/include`.
+
+Use a version 2 manifest when the project already has a `.f` source list. In this example, `rtl/files.f` sits alongside `rtl/top.sv` and the `rtl/include` directory.
+
+```text
+Q3AFORMAL_PROJECT 2
+top my_top
+filelist "rtl/files.f"
+```
+
+```text
++incdir+include
++define+DATA_WIDTH="(8 + 8)"
+top.sv
+```
+
+Filelist khai báo trực tiếp và filelist nạp qua `-F` tìm các mục theo thư mục chứa chính filelist. Với `-f`, các mục tính từ thư mục chứa manifest. Khai báo `source_root` trước `filelist` nếu nguồn nằm ở thư mục dùng chung. Thêm `-y ./lib` để tìm module theo tên tệp. Có thể chọn thứ tự hậu tố bằng `+libext+.sv+.v`. Tệp khai báo trực tiếp được ưu tiên. Khai báo package trực tiếp theo thứ tự biên dịch.
+
+A directly declared filelist and a list loaded through `-F` resolve entries relative to their own directory. A list loaded through `-f` resolves entries from the manifest directory. Declare `source_root` before `filelist` for shared sources. Add `-y ./lib` for module lookup by filename. Use `+libext+.sv+.v` to set suffix order. Explicit source files take precedence. List packages explicitly in compilation order. [Filelist and manifest syntax](prototype/source/source_manager/README.md#manifest-format)
 
 ## 5. Các lệnh chạy
 
@@ -599,7 +698,7 @@ Output gồm comment `c q3a_transition_cnf`, các dòng `c q3a_signal` ánh xạ
 & $q3a --sat-dimacs .\transition.cnf --assume <signed-literal> --assume <signed-literal>
 ```
 
-Lệnh này chỉ sinh transition relation. Nó chưa thêm query từ `assert property`, assume môi trường, hoặc cover. Vì vậy SAT/UNSAT của file relation tự nó không phải kết quả formal verification cho property RTL. Hiện giới hạn transition depth là 10,000; bit-blaster có giới hạn packed width nội bộ 4,096 bit. Giới hạn này không đồng nghĩa mọi expression RTL 4,096 bit đều được hỗ trợ: chỉ các toán tử, phép chọn và sizing đã được implement mới hợp lệ. Profile cơ sở dùng một clock domain.
+Lệnh này chỉ sinh transition relation. Nó chưa thêm query từ `assert property`, assume môi trường, hoặc cover. Vì vậy SAT/UNSAT của file relation tự nó không phải kết quả formal verification cho property RTL. Hiện giới hạn transition depth là 10,000; bit-blaster có giới hạn packed width nội bộ 8.192 bit cho các toán tử, phép chọn và quy tắc sizing được hỗ trợ. Mảng bộ nhớ trong profile event-mask có giới hạn riêng là 64 phần tử và 4.096 bit. Profile cơ sở dùng một clock domain.
 
 ### 5.7 Chạy bounded check cho assertion
 
@@ -868,7 +967,9 @@ Assumptions chỉ có hiệu lực trong một lần gọi. Solver chưa giữ l
 
 ## 8. Output và exit code
 
-Các lệnh ghi kết quả thông thường ra standard output và diagnostic ra standard error. Dùng `q3aformal-sourcecheck.exe --help` để tra các lệnh sản phẩm và `q3aformal-sourcecheck.exe --version` để lấy JSON gồm mã build, bộ biên dịch, cờ build và định danh bộ kiểm tra DRAT.
+Các lệnh ghi kết quả thông thường ra standard output và diagnostic ra standard error. Dùng `q3aformal-sourcecheck.exe --help` để tra các lệnh sản phẩm và `q3aformal-sourcecheck.exe --version` để lấy JSON gồm mã build, bộ biên dịch, cờ build và định danh bộ kiểm tra DRAT. `version` lấy từ tag đúng tại commit khi có, hoặc là `development`. `source_commit` ghi commit lúc build và `source_dirty` cho biết checkout có thay đổi nguồn hay không. Khi build từ bản lưu mã nguồn không có Git, hai trường nguồn có thể là `null`.
+
+The `--version` command also reports `version`, `source_commit`, and `source_dirty`. The version comes from an exact checkout tag when available and otherwise reads `development`. The source fields identify the build checkout and whether it contained source changes. They can be `null` for a build from an exported source archive.
 
 Các lệnh sản phẩm `prove` và `prove-batch` dùng mã thoát ổn định:
 
@@ -879,7 +980,21 @@ Các lệnh sản phẩm `prove` và `prove-batch` dùng mã thoát ổn định
 | `2` | Đầu vào, cú pháp, cấu hình hoặc feature ngoài profile không hợp lệ/không được hỗ trợ. Xem JSON `status` và `diagnostics` để phân biệt. |
 | `3` | Lỗi engine, checker hoặc ghi evidence. |
 
-Các lệnh legacy như `--parse-project`, `--elaborate-project`, `properties`, `--bmc` và `--prove-inductive` giữ mã thoát lịch sử riêng theo từng lệnh. Ví dụ, lỗi parse từ `--parse-project`/`--elaborate-project` có thể trả `1`, trong khi lỗi `properties` trả `2`. Không dùng các mã legacy để suy ra trạng thái của `prove`; với CI, ưu tiên `prove` và đọc cả `status` lẫn `exit_code` trong JSON. `BOUNDED_PASS` trả `1` có chủ đích vì chỉ loại trừ lỗi trong bound, không phải proof không giới hạn.
+Các lệnh kiểm tra dự án có chế độ JSON dùng cho CI. Thêm `--json` ở cuối lệnh để nhận một đối tượng có `status` và `exit_code`. Lỗi RTL giữ vị trí tệp, dòng và cột nếu có.
+
+Project inspection supports a JSON mode for automation. Append `--json` to request one result with `status` and `exit_code`. RTL diagnostics carry a source file, line, and column when available.
+
+```text
+q3aformal-sourcecheck --parse-project project.q3a --json
+q3aformal-sourcecheck --elaborate-project project.q3a --json
+q3aformal-sourcecheck properties project.q3a --json
+```
+
+Các trạng thái thành công là `PARSED`, `ELABORATED` và `PROPERTIES`, với mã thoát `0`. CI dùng mã `2` để nhận biết lỗi đầu vào, rồi đọc `SETUP_ERROR`, `UNSUPPORTED` hoặc `ELABORATION_ERROR` để xác định nguyên nhân.
+
+Successful inspection returns `PARSED`, `ELABORATED`, or `PROPERTIES` with exit code `0`. Exit code `2` identifies an input problem. Read `SETUP_ERROR`, `UNSUPPORTED`, or `ELABORATION_ERROR` to distinguish the cause.
+
+Các lệnh legacy như `--parse-project`, `--elaborate-project`, `properties`, `--bmc` và `--prove-inductive` giữ mã thoát lịch sử riêng theo từng lệnh khi gọi theo cú pháp cũ. Ví dụ, lỗi parse từ `--parse-project`/`--elaborate-project` có thể trả `1`, trong khi lỗi `properties` trả `2`. Không dùng các mã legacy để suy ra trạng thái của `prove`; với CI, ưu tiên `prove` và đọc cả `status` lẫn `exit_code` trong JSON. `BOUNDED_PASS` trả `1` có chủ đích vì chỉ loại trừ lỗi trong bound, không phải proof không giới hạn.
 
 Trường JSON `status` chi tiết hơn mã thoát và có thể là trạng thái theo operation/engine, gồm `BOUNDED_FAIL`, `BOUNDED_COVER_MISS`, `INCONSISTENT_MODEL_OR_ASSUMPTIONS`, `NOT_<k>_INDUCTIVE`, `ACTIVATION_REACHED` và `ACTIVATION_UNREACHABLE`. Các trạng thái activation mô tả khả năng kích hoạt property, không thay cho kết quả an toàn của property. Đọc cùng `properties[]`, `certificate`, `bundle_dir` và phạm vi/bound trước khi phân loại kết quả.
 
@@ -888,7 +1003,7 @@ Trường JSON `status` chi tiết hơn mã thoát và có thể là trạng th�
 - Q3AFormal chứng minh được thuộc tính RTL xuyên suốt từ mã nguồn đến chứng chỉ DRAT trong phạm vi một clock và mô hình hai giá trị đã công bố. [Phạm vi Phase 1](specs/003-phase1-block-mvp/plan.md#supported-phase-1-language-profile).
 - Parser, elaborator và lowerer chỉ hỗ trợ các subset được mô tả trong [conformance matrix](prototype/corpus/conformance-matrix.csv) và [lowering guide](prototype/source/lowering/README.md). `logic`/`bit` declarations không khởi tạo trong active scoped static generate blocks có hỗ trợ tập trung ở SM-036; generated local parameters, declaration initializers, declarations ngoài scoped generate blocks, dynamic/indexed child output selects và expression-valued output actuals chưa được hỗ trợ. Constant direction-matched child output part-selects có exact width và complete parent-bus coverage được hỗ trợ: SM-037 kiểm tra output tuần tự, SM-038 kiểm tra output tổ hợp qua hierarchy trực tiếp và qua wrapper.
 - Transition CNF chỉ bao gồm các phương trình của T-IR đã lower thành công; BMC hỗ trợ scalar properties, standalone linear sequence assertions, linear implication automata và bounded scalar/sequence/implication cover goals. Có thể dùng phép lặp liên tiếp với số lần dương hoặc khoảng dương trên chuỗi nhiều bước thuộc profile, ví dụ `(a ##1 b)[*2:3]`. Từng engine áp dụng giới hạn mở rộng chuỗi riêng. Replay độc lập chỉ bao phủ cùng expression/property subset; đây chưa phải implementation đầy đủ semantics SVA.
-- T-IR bit-blaster có giới hạn packed width nội bộ 4,096 bit trong operator subset tại [SAT core README](prototype/source/sat/README.md). Giới hạn kích thước nội bộ không bảo đảm mọi RTL expression có độ rộng đó đều được hỗ trợ. Với các toán tử đã triển khai, toán hạng khác độ rộng được mở rộng đến độ rộng kết quả; chỉ sign-extend khi cả hai toán hạng signed, ngược lại zero-extend. Đây là hỗ trợ có giới hạn, chưa phải tuân thủ đầy đủ quy tắc sizing của IEEE 1800.
+- T-IR bit-blaster có giới hạn packed width nội bộ 8.192 bit trong operator subset tại [SAT core README](prototype/source/sat/README.md). Giới hạn kích thước nội bộ không bảo đảm mọi RTL expression có độ rộng đó đều được hỗ trợ. Với các toán tử đã triển khai, toán hạng khác độ rộng được mở rộng đến độ rộng kết quả; chỉ sign-extend khi cả hai toán hạng signed, ngược lại zero-extend. Đây là hỗ trợ có giới hạn, chưa phải tuân thủ đầy đủ quy tắc sizing của IEEE 1800.
 - Hằng 64 bit không dấu giữ nguyên toàn bộ mẫu bit khi xuất mô hình, giải bài toán và phát lại phản ví dụ. Mô hình JSON ghi giá trị theo dấu của khai báo, nên `64'hffff_ffff_ffff_ffff` được ghi là `18446744073709551615` khi không dấu và `-1` khi có dấu.
 - BMC dùng lại một tập giới hạn các mệnh đề SAT đã học từ truy vấn khả thi khi thêm mục tiêu thuộc tính. Bộ giải dựng lại watch và trail cho từng lượt. PDR có thể tự tìm invariant và kiểm tra ba nghĩa vụ DRAT trong phạm vi SVA hữu hạn. Cam kết bao phủ toàn bộ RTL/SVA cần thêm bằng chứng. K-induction lưu proof log từ CDCL và xác nhận bằng DRAT checker độc lập; phạm vi induction hiện có scalar predicates, same-sample sequences, standalone scalar assertion sequence và assertion implication sequence với fixed delay, finite bounded delay range, cùng positive bounded repetition. Assumptions được hỗ trợ với finite bounded delay range tại complete proof-window starts; Khoảng trễ vô hạn nằm ngoài phạm vi hiện tại. DRAT checker kiểm tra các nghĩa vụ CNF được tạo cho mô hình RTL/SVA đã hỗ trợ. VCD chỉ biểu diễn bounded T-IR sample frames; replay hiện có chỉ kiểm tra bounded scalar, linear implication và scalar/sequence/nonvacuous implication-cover subset; full vacuity coverage counters are not represented.
 - Không diễn giải `Q3A_SYNTAX_OK`, `Q3A_ELABORATED`, JSON T-IR hợp lệ hoặc `SAT` của file DIMACS riêng lẻ thành bằng chứng thiết kế RTL đúng.

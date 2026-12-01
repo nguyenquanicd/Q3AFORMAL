@@ -4,6 +4,12 @@ Q3AFORMAL verifies application-specific integrated circuit (ASIC) register-trans
 
 Q3AFORMAL là công cụ formal verification cho thiết kế RTL ASIC viết bằng SystemVerilog. Tool kiểm tra các thuộc tính SystemVerilog Assertions (SVA) trong profile được hỗ trợ, tạo chứng minh có thể kiểm tra độc lập, và phát lại counterexample/cover witness từ source.
 
+## Version and documentation / Phiên bản và tài liệu
+
+- **R151** is the Windows source-build closeout for the verified functional fixes. Both Windows CLI builds passed regression, all 191 product lowering comparisons matched, and existing event certificates and witnesses revalidated. Q3A-05 and performance benchmarking remain open. / R151 chốt các bản sửa chức năng đã xác minh trên Windows. Cả hai bản CLI qua hồi quy, 191 phép đối chiếu mô hình đều khớp, và các chứng chỉ cùng witness theo lịch sự kiện đã được xác minh lại. Q3A-05 và benchmark hiệu năng để lại cho đợt sau.
+- **R17 Preview** is the packaged Windows and Ubuntu release listed below. The macOS downloads are development artifacts from GitHub Actions. The platform and resource measurements apply to the builds identified in each row. / R17 Preview là bản đóng gói cho Windows và Ubuntu trong bảng bên dưới. Gói macOS là artifact phát triển từ GitHub Actions. Kết quả theo nền tảng và số đo tài nguyên áp dụng cho bản build được ghi ở từng dòng.
+- **User Guide / Hướng dẫn sử dụng** covers installation, source builds, command options, proof and witness revalidation, waveform debugging, and result interpretation. / Hướng dẫn gồm cài đặt, build từ mã nguồn, tùy chọn lệnh, xác minh lại proof và witness, debug waveform và đọc kết quả. [User Guide / Hướng dẫn sử dụng](q3aformal/USER_GUIDE.md)
+
 ## Platforms and downloads / Nền tảng và gói tải
 
 | Platform / Hệ điều hành | Distribution / Gói | Waveform viewer / Xem waveform |
@@ -31,11 +37,7 @@ The archive-plus-install figures are a storage floor for keeping both the downlo
 
 Dung lượng “tải gói + cài đặt” là mức sàn nếu giữ lại cả archive và thư mục đã cài; chưa tính chứng cứ, source snapshot, witness bundle và waveform. Q3AFORMAL không có một mức RAM tối thiểu áp dụng cho mọi thiết kế RTL. Gói thực thi nhỏ, nhưng các proof lớn có thể cần nhiều bộ nhớ hơn các ví dụ đi kèm. Qualification trên Secure Ibex từng dùng ngân sách tìm kiếm 4 GiB cho mỗi thuộc tính; đây là giới hạn cấu hình, không có nghĩa mỗi lượt dùng hết 4 GiB. Với proof lớn, hãy giảm số thuộc tính chạy song song và dành đủ RAM trống cho mô hình cùng quá trình tìm kiếm. Tool báo trạng thái giới hạn tài nguyên nếu chạm ngân sách đã cấu hình.
 
-The native Windows GUI can start without a bundle. Select **Open bundle** to choose and verify a witness bundle from inside the window; the existing `gui <bundle-directory>` command still opens a specific bundle directly. Drag the vertical and horizontal splitters to resize the panels. Use **View → Full Screen** or `F11` to enter fullscreen, and press `Esc` or `F11` to return. **Help → About Q3AFORMAL** shows the English origin, development version/build ID, authors, and a clickable GitHub repository link. Linux and macOS users can generate an offline HTML waveform page.
-
-GUI native trên Windows có thể khởi chạy độc lập, không cần bundle. Chọn **Open bundle** trong cửa sổ để chọn và xác minh witness bundle; lệnh `gui <bundle-directory>` cũ vẫn dùng để mở thẳng một bundle. Kéo thanh chia dọc/ngang để đổi kích thước panel. Chọn **View → Full Screen** hoặc nhấn `F11` để bật fullscreen; nhấn `Esc` hoặc `F11` để trở lại. **Help → About Q3AFORMAL** hiển thị bằng tiếng Anh thông tin nguồn gốc, phiên bản/build ID, tác giả và liên kết GitHub có thể bấm. Người dùng Linux và macOS có thể tạo trang waveform HTML chạy ngoại tuyến.
-
-Open the standalone GUI with `q3aformal-sourcecheck.exe gui`; it starts with an empty workspace and lets you load a bundle later. Drag either splitter to resize panels, press `F11` for fullscreen, and use **Help → About Q3AFORMAL** for product information. / Chạy GUI độc lập bằng `q3aformal-sourcecheck.exe gui`; cửa sổ mở ở trạng thái trống và cho phép nạp bundle sau. Kéo các thanh chia để chỉnh panel, nhấn `F11` để bật fullscreen, và mở **Help → About Q3AFORMAL** để xem thông tin tool.
+On a Windows build with the standalone debugger, run `q3aformal-sourcecheck.exe gui`, then select **Open bundle**. Drag the panel dividers to resize them and press `F11` for full screen. Use the offline HTML viewer on Ubuntu or macOS. / Với bản Windows có GUI độc lập, chạy `q3aformal-sourcecheck.exe gui`, rồi chọn **Open bundle**. Kéo thanh chia để đổi kích thước các khung và nhấn `F11` để mở toàn màn hình. Trên Ubuntu hoặc macOS, dùng trình xem HTML ngoại tuyến. [Waveform debugging / Debug waveform](q3aformal/USER_GUIDE.md#chạy-thử-và-xem-waveform)
 
 ![Illustrative layout of the Q3AFORMAL native Windows waveform debugger](q3aformal/docs/images/native-debug-gui.svg)
 
@@ -56,7 +58,7 @@ Open the standalone GUI with `q3aformal-sourcecheck.exe gui`; it starts with an 
 
 A bounded pass applies to the checked bound. An unbounded proof requires a checked certificate under the recorded assumptions. Start with the [baseline profile](q3aformal/specs/003-phase1-block-mvp/plan.md#supported-phase-1-language-profile) and consult the [extended conformance matrix](q3aformal/specs/005-phase3-profile-expansion/conformance-matrix.md) for accepted syntax and limits. The opt-in two-state product profile `Q3A-P0-R0.10` adds packed multiplication, unary reductions, two-state `===`/`!==`, arithmetic right shift, and integral size casts while preserving exact-width port checks. The original `Q3A-P0-R0.9.1` profile remains available unchanged.
 
-The product proof profile already qualifies packed `typedef`/`enum`/`struct`, package packed types, automatic functions/tasks, finite procedural `for`, and selected generic `always` forms; see the per-construct matrix. Development profiles add separate support for fixed/unpacked arrays, memory, asynchronous-reset event schedules, and four-state values, each through its own commands and limits. The product profile does not imply interface/modport or union support. [Conformance matrix](q3aformal/prototype/corpus/conformance-matrix.csv) · [Development frontend profile](q3aformal/prototype/source/frontend/README.md) · [SystemVerilog compatibility review and real-design results](q3aformal/docs/systemverilog-compatibility-review.md)
+The product proof profile already qualifies packed `typedef`/`enum`/`struct`, package packed types, automatic functions/tasks, finite procedural `for`, and selected generic `always` forms; see the per-construct matrix. Development profiles add separate support for fixed/unpacked arrays, memory, asynchronous-reset event schedules, and four-state values, each through its own commands and limits. The opt-in profile also supports untagged packed unions with equal-width members within its packed selection and assignment rules. Interface and modport support remains outside this profile. [Conformance matrix](q3aformal/prototype/corpus/conformance-matrix.csv) · [Development frontend profile](q3aformal/prototype/source/frontend/README.md) · [SystemVerilog compatibility review and real-design results](q3aformal/docs/systemverilog-compatibility-review.md)
 
 Kết quả hữu hạn áp dụng đến độ sâu đã kiểm tra. Proof không giới hạn cần chứng chỉ đã xác minh với các giả định được ghi nhận. Profile sản phẩm hai trạng thái hỗ trợ các cấu trúc packed và một số phép toán, hàm hoặc tiến trình theo ma trận tương thích. Các profile phát triển có lệnh riêng cho bộ nhớ, reset bất đồng bộ và giá trị bốn trạng thái. [Ma trận tương thích](q3aformal/prototype/corpus/conformance-matrix.csv) · [Profile phát triển](q3aformal/prototype/source/frontend/README.md)
 
@@ -151,35 +153,17 @@ option property p_safe
 
 The product proof command reports machine-readable outcomes and diagnostics separately. Evidence directories can contain query clauses, DRAT proofs and model identities. Witness bundles also contain the archived source, replay values and indexed trace. Recording a source snapshot makes it possible to reopen the exact model behind a result.
 
-See the [English command guide](q3aformal/docs/windows-development-preview.md) for memory, multi-clock, four-state, liveness and waveform examples. The [Vietnamese user guide](q3aformal/USER_GUIDE.md) includes additional examples and command options.
+The User Guide covers the manifest, command options, development profiles and waveform examples. / Xem User Guide về manifest, tùy chọn lệnh, profile phát triển và ví dụ waveform. [Project setup / Chuẩn bị dự án](q3aformal/USER_GUIDE.md#4-chuẩn-bị-project-rtl)
 
 Manifest phiên bản 2 khai báo module top, thứ tự tệp SystemVerilog, profile và thuộc tính. Đường dẫn tệp tính từ vị trí manifest. Công cụ xuất kết quả máy đọc được và chẩn đoán riêng. Thư mục bằng chứng có thể chứa mệnh đề truy vấn, chứng chỉ DRAT và định danh mô hình. Bundle giữ snapshot mã nguồn và trace để dựng lại đúng mô hình đã chạy.
 
 ## Windows build from source / Build mã nguồn trên Windows
 
-Use PowerShell 7 and an x64 MinGW-w64 C++ compiler with C++17 support, such as MSYS2 UCRT64 GCC. Put its `g++` and `objdump` executables on your PowerShell path. / Dùng PowerShell 7 và trình biên dịch C++17 x64 như MSYS2 UCRT64 GCC. Thêm `g++` và `objdump` vào `PATH`.
-
-~~~powershell
-Set-Location q3aformal
-.\prototype\source\source_manager\build.ps1
-.\prototype\checker\build.ps1
-.\prototype\bin\q3aformal-sourcecheck.exe --version
-~~~
-
-The default build enables the baseline profile. To build with the full R16 feature switches, provide a separate output path. / Build mặc định bật profile nền. Khi bật đầy đủ tùy chọn của R16, chỉ định tệp đầu ra riêng.
-
-~~~powershell
-.\prototype\source\source_manager\build.ps1 `
-    -Output build\r16\q3aformal-sourcecheck.exe `
-    -EnableDevelopmentMemory -EnableDevelopmentEventMask -EnableDevelopmentSampledValues `
-    -EnableDevelopmentLiveness -EnableDevelopmentFourState
-~~~
-
-The `Development` flag names are part of the build interface. The R16 qualification applies to the exact released executable pair and manifest. An independent rebuild has its own build identity. / Giữ đúng tên các cờ `Development`. Nghiệm thu R16 áp dụng cho cặp tệp thực thi và manifest đã phát hành. Bản tự build có định danh riêng.
+The User Guide includes the baseline build and the switches for development features. / User Guide có lệnh build cơ bản và các cờ bật tính năng phát triển. [Source build instructions / Hướng dẫn build từ mã nguồn](q3aformal/USER_GUIDE.md#build-từ-mã-nguồn)
 
 ## Ubuntu and macOS builds from source / Build mã nguồn trên Ubuntu và macOS
 
-Both platforms use CMake 3.20 or later, a C++17 compiler and Python 3. The platform guides cover prerequisites, local packaging and waveform debugging. / Ubuntu và macOS cần CMake 3.20 trở lên, trình biên dịch C++17 và Python 3. Hướng dẫn từng nền tảng trình bày cách build, đóng gói và xem waveform. [Linux build guide](q3aformal/docs/linux.md#build-and-validate) · [macOS build guide](q3aformal/docs/macos.md#build-and-package)
+See the platform prerequisites and build links in the User Guide. / Xem các yêu cầu môi trường và quy trình build theo nền tảng trong User Guide. [Source build instructions / Hướng dẫn build từ mã nguồn](q3aformal/USER_GUIDE.md#build-từ-mã-nguồn)
 
 ## Re-run qualification on GitHub Actions / Chạy lại kiểm thử trên GitHub Actions
 
@@ -190,7 +174,7 @@ Both platforms use CMake 3.20 or later, a C++17 compiler and Python 3. The platf
 
 With write access to the repository, open a workflow, choose **Run workflow**, select `main` and confirm. Open the run's **Summary** and download the ZIP from **Artifacts** when the run completes.
 
-Người có quyền ghi vào repository có thể chọn **Run workflow**, chọn nhánh `main` và xác nhận. Khi chạy xong, mở **Summary** và tải ZIP từ **Artifacts**. [Ubuntu audit instructions (Vietnamese)](q3aformal/USER_GUIDE.md#kiểm-thử-gói-linux-bằng-github-actions)
+Người có quyền ghi vào repository có thể chọn **Run workflow**, chọn nhánh `main` và xác nhận. Khi chạy xong, mở **Summary** và tải ZIP từ **Artifacts**. [Ubuntu audit instructions / Hướng dẫn kiểm thử Ubuntu](q3aformal/USER_GUIDE.md#kiểm-thử-gói-linux-bằng-github-actions)
 
 ## Repository layout / Cấu trúc repository
 
