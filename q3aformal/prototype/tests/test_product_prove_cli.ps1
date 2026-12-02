@@ -92,7 +92,8 @@ try {
     if ($identity.schema_version -ne 1 -or $identity.tool -cne 'q3aformal-sourcecheck' -or
         $identity.build_id -cnotmatch '^[0-9a-f]{64}$' -or !$identity.compiler -or
         $identity.build_configuration -notmatch '(^| )-std=c\+\+17( |$)' -or
-        $identity.checker_id -cne 'q3a-drat-checker-0.2' -or $identity.proof_artifact_schema -ne 2) {
+        $identity.checker_id -cne 'q3a-drat-checker-0.2' -or $identity.proof_artifact_schema -ne 2 -or
+        $identity.pdr_invariant_schema -ne 3) {
         throw 'Product version lost its build or proof checker identity.'
     }
     foreach ($flag in '--help','--version') {
@@ -208,6 +209,59 @@ try {
         Pop-Location
     }
     'PASS default witness persistence and source-backed replay for BMC, k-induction and PDR'
+
+    @'
+module startup_counter(input logic clk, input logic rst_n);
+    logic [3:0] q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) q <= 4'd0;
+        else q <= q + 4'd1;
+    end
+    a_limit: assert property (@(posedge clk) q < 4'd8);
+    a_width: assert property (@(posedge clk) q <= 4'd15);
+    c_limit: cover property (@(posedge clk) q == 4'd8);
+    c_impossible: cover property (@(posedge clk) q < 4'd8 && q == 4'd8);
+endmodule
+'@ | Set-Content -LiteralPath (Join-Path $scratch.FullName 'startup-counter.sv')
+    $startup = Join-Path $scratch.FullName 'startup-counter.q3a'
+    @'
+Q3AFORMAL_PROJECT 2
+top startup_counter
+source systemverilog "startup-counter.sv"
+option profile Q3A-P0-R0.10
+reset rst_n active_low cycles 2
+'@ | Set-Content -LiteralPath $startup
+
+    foreach ($case in @(
+        @{ Engine = 'bmc'; Bound = '7'; Property = 'a_limit'; Status = 'BOUNDED_PASS'; Code = 1 },
+        @{ Engine = 'bmc'; Bound = '8'; Property = 'a_limit'; Status = 'BOUNDED_FAIL'; Code = 0 },
+        @{ Engine = 'bmc'; Bound = '8'; Property = 'a_width'; Status = 'BOUNDED_PASS'; Code = 1 },
+        @{ Engine = 'bmc'; Bound = '8'; Property = 'c_limit'; Status = 'COVERED'; Code = 0 },
+        @{ Engine = 'bmc'; Bound = '8'; Property = 'c_impossible'; Status = 'BOUNDED_COVER_MISS'; Code = 1 },
+        @{ Engine = 'pdr'; Bound = '12'; Property = 'a_limit'; Status = 'FAIL'; Code = 0 },
+        @{ Engine = 'pdr'; Bound = '12'; Property = 'c_limit'; Status = 'COVERED'; Code = 0 }
+    )) {
+        $id = "startup-$($case.Engine)-$($case.Bound)-$($case.Property)"
+        $bundle = Join-Path $scratch.FullName "$id-bundle"
+        $engineOptions = if ($case.Engine -eq 'bmc') {
+            @('--frames', $case.Bound)
+        } else {
+            @('--max-depth', $case.Bound, '--evidence-dir', (Join-Path $scratch.FullName "$id-proof"))
+        }
+        Check-Prove $id $case.Code $case.Status $case.Property (
+            @($startup, '--engine', $case.Engine, '--property', $case.Property) +
+            $engineOptions + @('--bundle-dir', $bundle))
+        $checked = @(& $exe --verify-bundle $bundle --require-source-model 2> $stderr)
+        if ($LASTEXITCODE -ne 0 -or $checked -cnotcontains 'Q3A_BUNDLE_STATUS REVALIDATED') {
+            throw "$id bundle did not revalidate from source. $checked $(Get-Content $stderr -Raw)"
+        }
+        if ($case.Status -in 'BOUNDED_FAIL', 'FAIL', 'COVERED') {
+            $page = (& $exe debug $bundle 2> $stderr) -join [char]10
+            if ($LASTEXITCODE -ne 0 -or $page -notmatch '<!doctype html>') {
+                throw "$id could not render the verified witness. $(Get-Content $stderr -Raw)"
+            }
+        }
+    }
 
     Check-Prove 'checked DRAT proof' 0 'PROVEN' 'p_wraps_to_zero' @(
         $counter, '--engine', 'induction', '--property', 'p_wraps_to_zero', '--output-prefix', $proof)
