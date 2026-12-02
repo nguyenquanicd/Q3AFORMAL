@@ -1,6 +1,6 @@
 # Four-state expression qualification
 
-This Phase 3 component evaluates already sized SystemVerilog packed integral expressions over `0`, `1`, unknown (`X`), and high impedance (`Z`). The concrete evaluator stores two packed planes using 64-bit limbs. The symbolic encoder represents each bit by two Boolean Satisfiability (SAT) literals. Both distinguish all four symbols. Packed words can contain 1 to 4096 bits. The same width applies to witness replay and Value Change Dump (VCD) export. The caller resolves SystemVerilog context sizing and signedness before evaluation.
+This Phase 3 component evaluates already sized SystemVerilog packed integral expressions over `0`, `1`, unknown (`X`), and high impedance (`Z`). The concrete evaluator stores two packed planes using 64-bit limbs. The symbolic encoder represents each bit by two Boolean Satisfiability (SAT) literals. Both distinguish all four symbols. Packed words can contain 1 to 8192 bits. The same width applies to witness replay and Value Change Dump (VCD) export. The caller resolves SystemVerilog context sizing and signedness before evaluation.
 
 | Operation | Concrete evaluation | SAT encoding |
 | --- | --- | --- |
@@ -120,7 +120,7 @@ A bounded certificate uses query kind `four-state-sampled-sva`. It can be checke
 
 ## Select a property in a child instance
 
-Development source builds after revision 12 support reusable, module-local named properties without formal arguments. Reference the whole property by its name or with empty parentheses. A property can refer to another named property in the same module, including a declaration that appears later. Use a single explicit positive-edge sampling clock at the check or in the referenced declarations. Multiple explicit clocks in the chain must name the same signal. The check retains its assertion, assumption, or coverage kind and its own source location. Predicate locations come from the original declarations.
+Development source builds after revision 12 support reusable, module-local named properties without formal arguments. Reference the whole property by its name or with empty parentheses. A property can refer to another named property in the same module, including a declaration that appears later. Declare a single sampling clock and edge at the check or in the referenced declarations. Explicit clocks in the chain must name the same signal and edge. The check retains its assertion, assumption, or coverage kind and its own source location. Predicate locations come from the original declarations.
 
 ```systemverilog
 property ready_next;
@@ -182,7 +182,7 @@ A witness is replayed against the RTL and all completed assumption obligations. 
 
 ## Use sampled history
 
-The four-state assertion and assumption profile accepts `$past(signal)`, `$past(signal, N)`, `$stable`, `$changed`, `$rose`, and `$fell`. The sampled argument is a declared packed `logic` signal or a constant select of one. The delay is an elaboration-time integer from 1 to 128. All operations use the property's positive-edge sampling clock.
+The four-state assertion and assumption profile accepts `$past(signal)`, `$past(signal, N)`, `$stable`, `$changed`, `$rose`, and `$fell`. The sampled argument is a declared packed `logic` signal or a constant select of one. The delay is an elaboration-time integer from 1 to 128. All operations use the property's declared sampling edge. A sampled design can consistently use either `posedge` or `negedge` on one clock. The profile rejects a mixture of edges because its transition relation represents one common sample per cycle.
 
 Before a requested prior sample exists, history returns the default sampled value of the supported uninitialized logic operand, `X` in every bit. The checker still evaluates the assertion or assumption at these early samples. Once history is available, both value planes are preserved. Stability compares every bit, including `X` and `Z`. Rising and falling tests use the least significant bit and detect a change to `1` or `0`, including a change from `X` or `Z`. [IEEE Std 1800-2017, sections 16.5.1 and 16.9.3](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf)
 

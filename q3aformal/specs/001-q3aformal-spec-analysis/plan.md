@@ -4,7 +4,7 @@
 Assess the supplied Q3AFormal technical specification for internal consistency, semantic precision, completeness, traceability, proof-evidence boundaries, feasibility gates, and testable acceptance criteria. Produce a requirements-quality checklist and a separate findings report.
 
 ## Input Baseline
-- Reviewed source: `../../../Q3AFORMAL_SPECIFICATION.md`
+- Original source location at the time of review: `../../../Q3AFORMAL_SPECIFICATION.md`
 - Snapshot: `inputs/Q3AFORMAL_SPECIFICATION.md`
 - Source specification revision: 0.8
 - Scope: sections 1–20, including the RTL/SVA profile, reset and assumption semantics, proof evidence, run bundles, roadmap, and acceptance criteria.

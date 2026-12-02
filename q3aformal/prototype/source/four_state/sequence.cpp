@@ -63,7 +63,7 @@ SequenceExpansion expand_sequence(const lowering::TIRSequence& sequence,
 }
 
 std::vector<bool> matched_ends(const lowering::TIRSequence& sequence,
-                               const std::vector<Frame>& trace, std::size_t start,
+                               const SampledTrace& trace, std::size_t start,
                                const MemoryBudget& budget) {
     std::vector<bool> matches(trace.size(), false);
     for (const auto& path : lowering::sequence_paths(sequence)) {

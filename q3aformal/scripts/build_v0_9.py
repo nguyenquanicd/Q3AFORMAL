@@ -2,7 +2,7 @@ from pathlib import Path
 import hashlib
 
 root = Path(__file__).resolve().parents[2]
-source = root / "Q3AFORMAL_SPECIFICATION.md"
+source = root / "q3aformal/specs/002-phase0-feasibility/inputs/Q3AFORMAL_SPECIFICATION_v0.8.md"
 out = root / "q3aformal/specs/002-phase0-feasibility/proposed/Q3AFORMAL_SPECIFICATION_v0.9.md"
 s = source.read_text(encoding="utf-8")
 

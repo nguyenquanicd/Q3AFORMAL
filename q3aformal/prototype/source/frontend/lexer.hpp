@@ -14,6 +14,23 @@ inline bool is_shift_operator(std::string_view op) {
     return op == "<<" || op == ">>" || op == "<<<" || op == ">>>";
 }
 
+inline int binary_operator_precedence(std::string_view op) {
+    if (op == "||") return 1;
+    if (op == "&&") return 2;
+    if (op == "|") return 3;
+    if (op == "^" || op == "~^" || op == "^~") return 4;
+    if (op == "&") return 5;
+    if (op == "==" || op == "!=" || op == "===" || op == "!==" ||
+        op == "==?" || op == "!=?") return 6;
+    if (op == "<" || op == "<=" || op == ">" || op == ">=" || op == "inside") return 7;
+    if (is_shift_operator(op)) return 8;
+    if (op == "+" || op == "-") return 9;
+    if (op == "*" || op == "/" || op == "%") return 10;
+    if (op == "**") return 11;
+    return -1;
+}
+
+
 inline bool is_reduction_operator(std::string_view op) {
     return op == "&" || op == "|" || op == "^" || op == "~&" || op == "~|" || op == "~^" || op == "^~";
 }
@@ -28,10 +45,13 @@ struct SourceLocation {
     std::size_t byte_offset = 0;
 };
 
+struct PortSyntax;
+
 struct PackedCastType {
     std::string width_constant;
     std::optional<std::string> enum_type;
     bool is_signed = false;
+    std::shared_ptr<const PortSyntax> aggregate_type{};
 };
 
 struct AssignmentPatternSyntax;

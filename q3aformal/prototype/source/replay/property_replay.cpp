@@ -214,12 +214,31 @@ PackedValue evaluate(
     const auto left = evaluate(left_expression, frame);
     const auto right = evaluate(right_expression, frame);
     const auto& op = expression.value;
-    if (op == "<<" || op == ">>" || op == ">>>") {
+    if (frontend::is_shift_operator(op)) {
         const bool sign_fill = op == ">>>" && left_expression.is_signed && left.bit(left_expression.width - 1);
         const auto distance = right.fits(64) ? right.to_uint64() : left_expression.width;
-        return left.shifted(std::min(distance, left_expression.width), op == "<<", sign_fill).resized(width);
+        return left.shifted(std::min(distance, left_expression.width), op.front() == '<', sign_fill).resized(width);
     }
-    if (op == "+" || op == "-" || op == "*") {
+    if (op == "**") {
+        const PackedValue one(width, 1);
+        if (right_expression.is_signed && right.bit(right.width() - 1)) {
+            if (left == one) return one;
+            if (expression.is_signed && left == PackedValue::all_ones(width))
+                return right.bit(0) ? left : one;
+            // The product model supplies a separate free value for zero
+            // raised to a negative exponent.
+            return PackedValue(width, 0);
+        }
+        auto result = one;
+        auto factor = left;
+        for (std::size_t bit = 0; bit < right.width() && !right.fits(bit); ++bit) {
+            if (right.bit(bit)) result = result.multiply(factor);
+            if (!result.any() || right.fits(bit + 1)) break;
+            factor = factor.multiply(factor);
+        }
+        return result;
+    }
+    if (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") {
         const auto result_width = std::max(left_expression.width,
                                            right_expression.width);
         if (expression.width != result_width) {
@@ -229,6 +248,14 @@ PackedValue evaluate(
             left_expression.is_signed && right_expression.is_signed;
         const auto lhs = left.resized(result_width, sign_extend);
         const auto rhs = right.resized(result_width, sign_extend);
+        if (op == "/" || op == "%") {
+            if (rhs.any()) return lhs.quotient_or_remainder(rhs, op == "%", sign_extend);
+            // The product lowers division by zero to a free value. This is
+            // the restoring divider's raw result on the unselected branch.
+            if (op == "%") return lhs;
+            return sign_extend && lhs.bit(result_width - 1) ? PackedValue(result_width, 1) :
+                PackedValue::all_ones(result_width);
+        }
         return op == "*" ? lhs.multiply(rhs) : lhs.add(rhs, op == "-");
     }
     if (op == "&&") return truth(left) && truth(right) ? 1 : 0;
@@ -658,30 +685,29 @@ Result validate_bounded_cover(
     return validate_bounded_cover_view(module, FrameView(trace), property_name, candidate_frame);
 }
 
-Result validate_bounded_counterexample_view(
-    const lowering::TIRModule& module,
-    const FrameView& trace,
-    const std::string& property_name,
-    std::size_t candidate_frame) {
+static Result validate_bounded_property_view(const lowering::TIRModule& module, const FrameView& trace,
+    const std::string& property_name, std::size_t candidate_frame, bool cover) {
     try {
         const auto trace_result = validate_decoded_trace(module, trace);
         if (!trace_result.validated) return trace_result;
         if (candidate_frame >= trace.size()) {
             return {false, "candidate frame is outside the decoded trace"};
         }
-        const auto property = std::find_if(
-            module.properties.begin(), module.properties.end(),
-            [&](const lowering::TIRProperty& candidate) {
-                return candidate.name == property_name && candidate.kind == "assert";
-            });
+        const auto kind = cover ? "cover" : "assert";
+        const auto property = std::find_if(module.properties.begin(), module.properties.end(),
+            [&](const auto& candidate) { return candidate.name == property_name && candidate.kind == kind; });
         if (property == module.properties.end()) {
-            return {false, "assertion property disappeared before replay"};
+            return {false, cover ? "cover property disappeared before replay" :
+                "assertion property disappeared before replay"};
         }
-        if (!assertion_fails_at(*property, trace, candidate_frame)) {
-            return {false, "decoded trace does not violate the selected assertion at its candidate frame"};
+        const auto matches = cover ? cover_matches_at(*property, trace, candidate_frame) :
+            assertion_fails_at(*property, trace, candidate_frame);
+        if (!matches) {
+            return {false, cover ? "decoded trace does not reach the selected cover goal at its candidate frame" :
+                "decoded trace does not violate the selected assertion at its candidate frame"};
         }
-        return {true, "transition equations, assumptions, and assertion failure replayed",
-                has_open_boundary(module, *property)};
+        return {true, cover ? "transition equations, assumptions, and cover goal replayed" :
+            "transition equations, assumptions, and assertion failure replayed", has_open_boundary(module, *property)};
     } catch (const MemoryBudgetExceeded&) {
         throw;
     } catch (const std::bad_alloc&) {
@@ -691,37 +717,14 @@ Result validate_bounded_counterexample_view(
     }
 }
 
-Result validate_bounded_cover_view(
-    const lowering::TIRModule& module,
-    const FrameView& trace,
-    const std::string& property_name,
-    std::size_t candidate_frame) {
-    try {
-        const auto trace_result = validate_decoded_trace(module, trace);
-        if (!trace_result.validated) return trace_result;
-        if (candidate_frame >= trace.size()) {
-            return {false, "candidate frame is outside the decoded trace"};
-        }
-        const auto property = std::find_if(
-            module.properties.begin(), module.properties.end(),
-            [&](const lowering::TIRProperty& candidate) {
-                return candidate.name == property_name && candidate.kind == "cover";
-            });
-        if (property == module.properties.end()) {
-            return {false, "cover property disappeared before replay"};
-        }
-        if (!cover_matches_at(*property, trace, candidate_frame)) {
-            return {false, "decoded trace does not reach the selected cover goal at its candidate frame"};
-        }
-        return {true, "transition equations, assumptions, and cover goal replayed",
-                has_open_boundary(module, *property)};
-    } catch (const MemoryBudgetExceeded&) {
-        throw;
-    } catch (const std::bad_alloc&) {
-        throw;
-    } catch (const std::exception& error) {
-        return {false, error.what()};
-    }
+Result validate_bounded_counterexample_view(const lowering::TIRModule& module, const FrameView& trace,
+    const std::string& property_name, std::size_t candidate_frame) {
+    return validate_bounded_property_view(module, trace, property_name, candidate_frame, false);
+}
+
+Result validate_bounded_cover_view(const lowering::TIRModule& module, const FrameView& trace,
+    const std::string& property_name, std::size_t candidate_frame) {
+    return validate_bounded_property_view(module, trace, property_name, candidate_frame, true);
 }
 
 InductionReplayResult validate_induction_countermodel(

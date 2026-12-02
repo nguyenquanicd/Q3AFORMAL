@@ -23,10 +23,11 @@ struct TypedExpression {
 
 // Stable recursive key used to compare typed expression structures in T-IR.
 std::string expression_semantic_key(const TypedExpression& expression);
+bool packed_index_has_controlling_constant(const TypedExpression& expression);
 
 struct UnpackedMemoryShape {
-    std::uint64_t first;
-    std::uint64_t last;
+    std::int64_t first;
+    std::int64_t last;
     std::uint64_t element_width;
     bool element_signed;
     bool descending = false;
@@ -89,6 +90,8 @@ struct TIREquation {
     std::uint64_t target_width = 0;
     TypedExpression expression;
     frontend::SourceLocation location;
+    bool falling_edge = false;
+    std::optional<frontend::AsyncResetSyntax> four_state_async_reset{};
 };
 
 struct TIRSequenceTerm {
@@ -160,6 +163,7 @@ struct TIRProperty {
     std::optional<TIRSequence> consequent;
     frontend::SourceLocation location;
     std::optional<TypedExpression> disable_iff = std::nullopt;
+    bool falling_edge = false;
 };
 
 inline bool is_eventual_response(const TIRProperty& property) {
@@ -218,6 +222,12 @@ struct TIRModule {
     std::vector<TIREquation> next_state_equations;
     std::string cnf_encoding;
     std::map<std::string, bool> four_state_async_resets;
+    bool four_state_falling_edge = false;
+    bool four_state_rising_edge_used = false;
+
+    bool four_state_mixed_edges() const {
+        return four_state_falling_edge && four_state_rising_edge_used;
+    }
 };
 
 inline std::string four_state_reset_marker(const std::string& reset) {

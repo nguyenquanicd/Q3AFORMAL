@@ -3,6 +3,7 @@
 #include "unsized_based_literal.hpp"
 #include "event_mask_source.hpp"
 #include "../frontend/decimal_literal.hpp"
+#include "json_string.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -12,6 +13,7 @@
 #include <map>
 #include <set>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -25,39 +27,15 @@ bool contains_indexed_part_select(const std::vector<frontend::Token>& tokens, fr
     return false;
 }
 
-std::string json_string(const std::string& value) {
-    std::string result = "\"";
-    for (const unsigned char ch : value) {
-        switch (ch) {
-        case '"': result += "\\\""; break;
-        case '\\': result += "\\\\"; break;
-        case '\b': result += "\\b"; break;
-        case '\f': result += "\\f"; break;
-        case '\n': result += "\\n"; break;
-        case '\r': result += "\\r"; break;
-        case '\t': result += "\\t"; break;
-        default:
-            if (ch < 0x20) {
-                static constexpr char hex[] = "0123456789abcdef";
-                result += "\\u00";
-                result.push_back(hex[ch >> 4]);
-                result.push_back(hex[ch & 0x0f]);
-            } else {
-                result.push_back(static_cast<char>(ch));
-            }
-        }
-    }
-    result.push_back('"');
-    return result;
-}
+using q3a::quote_json_string;
 
 std::string serialize_expression(const TypedExpression& expression) {
-    std::string output = "{\"kind\":" + json_string(expression.kind) +
-        ",\"value\":" + json_string(expression.value) +
+    std::string output = "{\"kind\":" + quote_json_string(expression.kind) +
+        ",\"value\":" + quote_json_string(expression.value) +
         ",\"width\":" + std::to_string(expression.width) +
         ",\"signed\":" + (expression.is_signed ? "true" : "false") +
         ",\"source\":{" +
-        "\"file\":" + json_string(expression.location.file) +
+        "\"file\":" + quote_json_string(expression.location.file) +
         ",\"line\":" + std::to_string(expression.location.line) +
         ",\"column\":" + std::to_string(expression.location.column) + "}" +
         ",\"operands\":[";
@@ -123,9 +101,9 @@ void apply_decimal_evaluation_width(TypedExpression& expression,
     }
 }
 
-bool is_shift(const TypedExpression& expression) {
+bool has_self_determined_right_operand(const TypedExpression& expression) {
     return expression.kind == "binary" && expression.operands.size() == 2 &&
-        frontend::is_shift_operator(expression.value);
+        (frontend::is_shift_operator(expression.value) || expression.value == "**");
 }
 
 bool is_conditional(const TypedExpression& expression) {
@@ -141,7 +119,7 @@ bool is_comparison(const TypedExpression& expression) {
 }
 
 bool has_context_operands(const TypedExpression& expression) {
-    return is_context_operator(expression) || is_shift(expression) ||
+    return is_context_operator(expression) || has_self_determined_right_operand(expression) ||
         is_conditional(expression);
 }
 
@@ -172,9 +150,9 @@ void normalize_expression_context(TypedExpression& expression);
 
 void propagate_context_type(TypedExpression& expression, std::uint64_t width,
                             bool is_signed) {
-    // The shift count and the conditional predicate have their own type.
+    // Shift counts, exponents, and conditional predicates have their own type.
     const std::size_t first = is_conditional(expression) ? 1 : 0;
-    const auto end = is_shift(expression)
+    const auto end = has_self_determined_right_operand(expression)
         ? std::size_t{1} : expression.operands.size();
     std::uint64_t operand_width = 0;
     bool operands_signed = true;
@@ -258,22 +236,6 @@ TypedExpression lower_boolean_condition(TypedExpression expression) {
         {std::move(expression), std::move(zero)}};
 }
 
-int operator_precedence(const std::string& op) {
-    if (op == "||") return 1;
-    if (op == "&&") return 2;
-    if (op == "|") return 3;
-    if (op == "^" || op == "~^" || op == "^~") return 4;
-    if (op == "&") return 5;
-    if (op == "==" || op == "!=" || op == "===" || op == "!==" ||
-        op == "==?" || op == "!=?") return 6;
-    if (op == "<" || op == "<=" || op == ">" || op == ">=" || op == "inside") return 7;
-    if (frontend::is_shift_operator(op)) return 8;
-    if (op == "+" || op == "-") return 9;
-    if (op == "*" || op == "/" || op == "%") return 10;
-    if (op == "**") return 11;
-    return -1;
-}
-
 struct GeneratedFunction {
     const frontend::FunctionSyntax& syntax;
     std::string_view scope_path;
@@ -292,6 +254,7 @@ struct SubprogramScope {
     PackedReadEncoding packed_reads = PackedReadEncoding::Legacy;
     const GeneratedFunctions* generated_functions = nullptr;
     std::string_view generate_path{};
+    std::string_view packed_read_instance{};
 };
 
 struct SubprogramExpansion {
@@ -319,15 +282,23 @@ TypedExpression lower_function_body(
 TypedExpression process_slice(const TypedExpression& value, std::uint64_t offset,
                               std::uint64_t width, const frontend::SourceLocation& location);
 
-TypedExpression memory_index_matches(const TypedExpression& address, std::uint64_t element,
+TypedExpression memory_index_matches(const TypedExpression& address, std::int64_t element,
                                      const frontend::SourceLocation& location) {
     const auto positive_bits = address.width - static_cast<std::uint64_t>(address.is_signed);
-    if (positive_bits < 64 && (element >> positive_bits) != 0) {
-        return {"literal", "1'b0", 1, false, location, {}};
-    }
+    const bool representable = element < 0
+        ? address.is_signed && (address.width >= 64 || element >= -(std::int64_t{1} << positive_bits))
+        : positive_bits >= 64 || (static_cast<std::uint64_t>(element) >> positive_bits) == 0;
+    if (!representable) return {"literal", "1'b0", 1, false, location, {}};
+    const auto index = element < 0
+        ? elaboration::packed_literal_text(PackedValue(64, static_cast<std::uint64_t>(element)).resized(address.width, true))
+        : std::to_string(element);
     return {"binary", "==", 1, false, location,
-        {address, {"constant", std::to_string(element), address.width, address.is_signed, location, {}}}};
+        {address, {"constant", index, address.width, address.is_signed, location, {}}}};
 }
+
+// Source-only types for complete call and cast expressions. The lowered T-IR
+// remains unchanged. Capture types only when an array pattern needs them.
+using AggregateExpressionTypes = std::map<std::pair<std::size_t, std::size_t>, TIRSignal>;
 
 class ExpressionParser {
 public:
@@ -369,7 +340,8 @@ public:
         return expression;
     }
 
-    TypedExpression parse(bool assignment = false) {
+    TypedExpression parse(bool assignment = false, AggregateExpressionTypes* aggregate_types = nullptr) {
+        aggregate_types_ = aggregate_types;
         auto expression = parse_raw(assignment);
         if (assignment) {
             apply_assignment_context(expression, context_width_);
@@ -406,6 +378,16 @@ public:
         expression.operands.clear();
     }
 
+    TypedExpression read_indexed_range(TypedExpression storage, TypedExpression index,
+            const frontend::PackedBounds& bounds, const frontend::IndexedPartSelect& selection,
+            std::uint64_t stride, const frontend::SourceLocation& location) const {
+        if (four_state_) {
+            return lower_four_state_indexed_read(std::move(storage), std::move(index), bounds, selection,
+                location, stride);
+        }
+        return lower_variable_indexed_part(storage, std::move(index), bounds, selection, location, stride);
+    }
+
     TypedExpression parse_packed_destination(const char* enum_selection_diagnostic) {
         enum_selection_diagnostic_ = enum_selection_diagnostic;
         resolving_destination_ = true;
@@ -416,6 +398,36 @@ public:
     std::int64_t evaluate_constant_integer(
         const TypedExpression& expression) const {
         return constant_integer(expression);
+    }
+
+    static bool has_controlling_constant(const TypedExpression& expression) {
+        if (expression.kind != "binary") return false;
+        const auto& op = expression.value;
+        if (op != "&" && op != "|" && op != "&&" && op != "||") return false;
+        return std::any_of(expression.operands.begin(), expression.operands.end(), [&](const auto& operand) {
+            if (operand.kind == "signal" || operand.kind == "packed_invalid" ||
+                operand.kind == "packed_indexed_read") return false;
+            try {
+                const auto value = evaluate_bound_bits(operand);
+                if (op == "&&" || op == "||") return value.any() == (op == "||");
+                const auto bits = value.resized(expression.width, expression.is_signed);
+                return op == "&" ? !bits.any() : bits == PackedValue::all_ones(expression.width);
+            } catch (const LoweringError&) {
+                return false;
+            }
+        });
+    }
+
+    static bool try_fold_static_arithmetic(TypedExpression& expression) {
+        try {
+            const auto value = evaluate_bound_bits(expression);
+            expression.kind = "constant";
+            expression.value = elaboration::packed_literal_text(value, expression.is_signed);
+            expression.operands.clear();
+            return true;
+        } catch (const LoweringError&) {
+            return false;
+        }
     }
 
     static std::optional<bool> constant_truth(const TypedExpression& expression) {
@@ -471,22 +483,22 @@ private:
         auto left = parse_unary(concat_member);
         for (;;) {
             const auto op = index_ < end_ ? current().text : std::string{};
-            const auto precedence = operator_precedence(op);
+            const auto precedence = frontend::binary_operator_precedence(op);
             if (precedence < minimum_precedence) break;
             const auto op_token = advance();
             if (op == "inside") {
                 left = parse_membership(std::move(left), op_token.location);
                 continue;
             }
-            auto right = parse_expression(precedence + (op == "**" ? 0 : 1));
+            auto right = parse_expression(precedence + 1);
             const bool predicate = op == "&&" || op == "||" || op == "==" ||
                 op == "!=" || op == "===" || op == "!==" ||
                 op == "==?" || op == "!=?" ||
                 op == "<" || op == "<=" || op == ">" || op == ">=";
-            const bool shift = frontend::is_shift_operator(op);
+            const bool left_typed = frontend::is_shift_operator(op) || op == "**";
             const auto width = predicate ? std::uint64_t{1}
-                : (shift ? left.width : std::max(left.width, right.width));
-            const auto is_signed = shift ? left.is_signed
+                : (left_typed ? left.width : std::max(left.width, right.width));
+            const auto is_signed = left_typed ? left.is_signed
                 : (!predicate && left.is_signed && right.is_signed);
             left = TypedExpression{"binary", op, width, is_signed,
                 op_token.location, {std::move(left), std::move(right)}};
@@ -593,33 +605,24 @@ public:
             ExpressionParser bound(tokens, span, no_signals, constants, 0);
             return bound.evaluate_constant_integer(bound.parse());
         });
-        bool unpacked_array = false;
-        if (declaration.unpacked_range) {
-            ExpressionParser left(tokens, declaration.unpacked_range->left, no_signals, constants, 0);
-            ExpressionParser right(tokens, declaration.unpacked_range->right, no_signals, constants, 0);
-            const frontend::PackedBounds bounds{left.evaluate_constant_integer(left.parse()),
-                right.evaluate_constant_integer(right.parse())};
-            const auto count = frontend::packed_extent(bounds);
-            constexpr std::uint64_t local_array_bit_limit = 4096;
-            if (type.width == 0 || count == 0 || count > local_array_bit_limit / type.width) {
-                throw LoweringError(declaration.location,
-                    "unpacked subprogram local exceeds the 4096-bit packed profile limit",
-                    frontend::InputDiagnosticKind::Unsupported);
-            }
-            type.width *= count;
-            type.packed_dimensions.insert(type.packed_dimensions.begin(), {bounds, type.is_signed});
-            type.is_signed = false;
-            unpacked_array = true;
-        }
+        const auto bind_enum = [&](std::optional<std::string>& id) {
+            if (!id || id->compare(0, frontend::generate_enum_prefix.size(), frontend::generate_enum_prefix) != 0)
+                return;
+            const auto binding = constants.find(*id);
+            if (binding != constants.end()) id = binding->second.enum_type;
+        };
+        bind_enum(type.enum_type);
+        for (auto& member : type.packed_members) bind_enum(member.second.enum_type);
         return {type.name, type.width, type.is_signed, "function", type.location,
             type.packed_left_index, type.packed_right_index, std::move(type.packed_members),
-            std::move(type.packed_dimensions), unpacked_array, std::move(type.enum_type)};
+            std::move(type.packed_dimensions), type.unpacked_array, std::move(type.enum_type)};
     }
 
     static TypedExpression subprogram_boundary(TypedExpression expression, const TIRSignal& type) {
         const auto location = expression.location;
         // A call/argument has its declared type even when the caller widens the surrounding expression.
-        return {"assignment_resize", "assignment", type.width, type.is_signed, location, {std::move(expression)}};
+        return {"assignment_resize", "assignment", type.width, type.is_signed, location,
+            {std::move(expression)}, type.enum_type};
     }
 
 private:
@@ -632,7 +635,7 @@ private:
         for (const auto& operand : expression.operands) reject_nested_streaming(operand);
     }
 
-    TypedExpression parse_function_call(const frontend::Token& token, const std::string& name) {
+    TypedExpression parse_function_call(const frontend::Token& token, const std::string& name, std::size_t start) {
         auto lookup = name;
         if (subprograms_ && !subprograms_->package_name.empty() && name.find("::") == std::string::npos) {
             lookup = std::string(subprograms_->package_name) + "::" + name;
@@ -718,6 +721,8 @@ private:
         expansion.charge(body, token.location);
         expansion.active.erase(identity);
         body.location = token.location;
+        if (aggregate_types_ && !type.packed_members.empty())
+            aggregate_types_->emplace(std::make_pair(start, index_), type);
         return subprogram_boundary(std::move(body), type);
     }
 
@@ -725,7 +730,33 @@ private:
         const auto diagnostic = std::exchange(enum_selection_diagnostic_, nullptr);
         auto index = parse_expression();
         enum_selection_diagnostic_ = diagnostic;
+        const auto contains_power = [&](const auto& self, const TypedExpression& value) -> bool {
+            return (value.kind == "binary" && value.value == "**") ||
+                std::any_of(value.operands.begin(), value.operands.end(),
+                    [&](const auto& operand) { return self(self, operand); });
+        };
+        if (contains_power(contains_power, index)) {
+            normalize_expression_context(index);
+            fold_selector_power(index);
+        }
         return index;
+    }
+
+    static void fold_selector_power(TypedExpression& expression) {
+        for (auto& operand : expression.operands) fold_selector_power(operand);
+        if (expression.kind != "binary" || expression.value != "**") return;
+        const auto value = [&] {
+            try {
+                return evaluate_bound_bits(expression);
+            } catch (const LoweringError& error) {
+                throw LoweringError(expression.location,
+                    std::string("indexed exponentiation requires a known constant result: ") + error.what(),
+                    frontend::InputDiagnosticKind::Unsupported);
+            }
+        }();
+        expression.kind = "constant";
+        expression.value = std::to_string(expression.width) + "'h" + value.hex();
+        expression.operands.clear();
     }
 
     std::optional<frontend::IndexedPartSelect> parse_indexed_part_select() {
@@ -894,7 +925,8 @@ private:
                 return TypedExpression{"binary", "&&", 1, false, token.location,
                                        {std::move(high), std::move(inverted)}};
             }
-            auto position = index_ - 1;
+            const auto start = index_ - 1;
+            auto position = start;
             auto name = frontend::read_scoped_name(tokens_, position, end_);
             index_ = position;
             if (const auto& cast = token.packed_cast) {
@@ -909,10 +941,15 @@ private:
                 const auto width = static_cast<std::uint64_t>(descriptor->second.value);
                 apply_decimal_evaluation_width(operand, width);
                 apply_assignment_context(operand, width);
+                if (aggregate_types_ && cast->aggregate_type) {
+                    auto type = subprogram_value_type(*cast->aggregate_type, tokens_, constants_, four_state_);
+                    if (type.width != width) throw LoweringError(token.location, "packed cast layout disagrees with its width");
+                    aggregate_types_->emplace(std::make_pair(start, index_), std::move(type));
+                }
                 return {"assignment_resize", "assignment", width, cast->is_signed, token.location,
                     {std::move(operand)}, descriptor->second.enum_type ? descriptor->second.enum_type : cast->enum_type};
             }
-            if (accept("(")) return parse_function_call(token, name);
+            if (accept("(")) return parse_function_call(token, name, start);
             auto signal = signals_.find(name);
             const auto constant = constants_.find(name);
             const bool hierarchical_read = four_state_ || (dynamic_packed_reads_ && at("."));
@@ -995,7 +1032,7 @@ private:
                 auto selected = lower_packed_dimensions(std::move(expression), dimensions,
                     member ? member->offset : 0, storage_width, unpacked_array,
                     constant != constants_.end() && !member && signal == signals_.end()
-                        ? constant->second.array_elements.get() : nullptr);
+                        ? constant->second.array_elements.get() : nullptr, member.has_value());
                 if (enum_storage && !(unpacked_array && !member && selected.single_index)) {
                     throw LoweringError(token.location, enum_selection_diagnostic_);
                 }
@@ -1039,23 +1076,17 @@ private:
                     throw LoweringError(select_location,
                         "expected ']' after select expression");
                 }
+                const auto select_storage = [&] {
+                    return member ? typed_packed_slice(expression, member->offset, member->width,
+                        member->is_signed, select_location) : expression;
+                };
                 const auto indexed_read = [&] {
-                    if (member) {
-                        throw LoweringError(select_location, "packed struct field requires a constant bit or part select",
+                    if (member && resolving_destination_) {
+                        throw LoweringError(select_location, "packed struct field destination requires a constant select",
                             frontend::InputDiagnosticKind::Unsupported);
                     }
-                    normalize_expression_context(index);
-                    const auto bound = [&](std::int64_t value) {
-                        return TypedExpression{"constant", std::to_string(value), 64, true,
-                            select_location, {}};
-                    };
-                    if (index_ < end_ && current().text == "[") {
-                        throw LoweringError(select_location, "nested variable selects are outside the four-state subset");
-                    }
-                    return TypedExpression{indexed ? "indexed_part" : "indexed_bit",
-                        indexed ? (indexed->increasing ? "+:" : "-:") : "packed",
-                        indexed ? static_cast<std::uint64_t>(indexed->count) : 1, false, select_location,
-                        {std::move(expression), std::move(index), bound(bounds->first), bound(bounds->second)}};
+                    return lower_four_state_indexed_read(select_storage(), std::move(index),
+                        *bounds, indexed, select_location);
                 };
                 if (four_state_ && indexed && !resolving_destination_) return indexed_read();
                 frontend::PackedSelection selected{};
@@ -1066,13 +1097,30 @@ private:
                         frontend::resolve_packed_select(*bounds, width, first, last);
                 } catch (const LoweringError&) {
                     if (four_state_ && !part_select) return indexed_read();
-                    if (dynamic_packed_reads_ && !part_select && !member)
-                        return lower_variable_packed_bit(expression, std::move(index), *bounds, select_location);
+                    if (runtime_packed_reads() && indexed && !resolving_destination_)
+                        return lower_variable_indexed_part(select_storage(), std::move(index), *bounds,
+                            *indexed, select_location);
+                    if (runtime_packed_reads() && !part_select && (!member || !resolving_destination_))
+                        return lower_variable_packed_bit(select_storage(), std::move(index), *bounds, select_location);
                     throw;
                 } catch (const std::invalid_argument& error) {
+                    if (packed_reads_ == PackedReadEncoding::Product && !resolving_destination_) {
+                        const auto base = constant_integer(index);
+                        if (last) return lower_fixed_range_read(select_storage(), *bounds, base, *last, select_location);
+                        return lower_static_indexed_read(select_storage(), *bounds, base,
+                            indexed.value_or(frontend::IndexedPartSelect{true, 1}), select_location, 1);
+                    }
+                    if ((four_state_ || dynamic_packed_reads_) && member && last && !resolving_destination_) {
+                        return lower_fixed_range_read(select_storage(), *bounds,
+                            constant_integer(index), *last, select_location);
+                    }
+                    if (dynamic_packed_reads_ && member && indexed && !resolving_destination_) {
+                        return lower_variable_indexed_part(select_storage(), std::move(index), *bounds,
+                            *indexed, select_location);
+                    }
                     if (four_state_ && !part_select) return indexed_read();
-                    if (dynamic_packed_reads_ && !part_select && !member)
-                        return lower_variable_packed_bit(expression, std::move(index), *bounds, select_location);
+                    if (dynamic_packed_reads_ && !part_select && (!member || !resolving_destination_))
+                        return lower_variable_packed_bit(select_storage(), std::move(index), *bounds, select_location);
                     throw LoweringError(select_location, error.what());
                 }
                 if (constant_vector) {
@@ -1196,6 +1244,60 @@ private:
         return reordered;
     }
 
+    TypedExpression lower_fixed_range_read(TypedExpression storage,
+            const frontend::PackedBounds& bounds, std::int64_t first, std::int64_t last,
+            const frontend::SourceLocation& location, std::uint64_t stride = 1) const {
+        if ((bounds.first >= bounds.second && first < last) ||
+            (bounds.first < bounds.second && first > last)) {
+            throw LoweringError(location, "part-select direction must match the declared packed range");
+        }
+        const auto low = std::min(first, last);
+        const auto high = std::max(first, last);
+        const auto distance = static_cast<std::uint64_t>(high) - static_cast<std::uint64_t>(low);
+        if (distance >= PackedValue::max_width / stride) {
+            throw LoweringError(location, "fixed part-select width exceeds the packed profile limit",
+                                frontend::InputDiagnosticKind::Unsupported);
+        }
+        const frontend::IndexedPartSelect range{true, static_cast<std::int64_t>(distance + 1)};
+        if (packed_reads_ == PackedReadEncoding::Product)
+            return lower_static_indexed_read(storage, bounds, low, range, location, stride);
+        TypedExpression base{"constant", std::to_string(low), 64, true, location, {}};
+        return read_indexed_range(std::move(storage), std::move(base), bounds, range, stride, location);
+    }
+
+    TypedExpression lower_static_indexed_read(const TypedExpression& storage,
+            const frontend::PackedBounds& bounds, std::int64_t base, const frontend::IndexedPartSelect& range,
+            const frontend::SourceLocation& location, std::uint64_t stride) const {
+        const auto count = static_cast<std::uint64_t>(range.count);
+        const auto span = range.count - 1;
+        const bool descending = bounds.first >= bounds.second;
+        const auto [low, high] = std::minmax(bounds.first, bounds.second);
+        std::uint64_t first_lane = 0, first_bit = 0, overlap = 0;
+        for (std::uint64_t lane = 0; lane < count; ++lane) {
+            const auto from_low = static_cast<std::int64_t>(descending ? lane : count - 1 - lane);
+            const auto delta = from_low - (range.increasing ? 0 : span);
+            if ((delta > 0 && base > std::numeric_limits<std::int64_t>::max() - delta) ||
+                (delta < 0 && base < std::numeric_limits<std::int64_t>::min() - delta)) continue;
+            const auto label = base + delta;
+            if (label < low || label > high) continue;
+            if (overlap++ == 0) {
+                first_lane = lane;
+                first_bit = (descending ? label - bounds.second : bounds.second - label) * stride;
+            }
+        }
+        const auto invalid = [&](std::uint64_t from, std::uint64_t length) {
+            const auto key = invalid_packed_key(location) + ":" + std::to_string(base) + ":" + std::to_string(from);
+            return TypedExpression{"packed_invalid", key, length * stride, false, location, {}};
+        };
+        if (!overlap) return invalid(0, count);
+        std::vector<TypedExpression> parts;
+        const auto end = first_lane + overlap;
+        if (end < count) parts.push_back(invalid(end, count - end));
+        parts.push_back(typed_packed_slice(storage, first_bit, overlap * stride, false, location));
+        if (first_lane) parts.push_back(invalid(0, first_lane));
+        return {"concatenation", "{}", count * stride, false, location, std::move(parts)};
+    }
+
     struct PackedElementSelection {
         TypedExpression expression;
         bool complete_element;
@@ -1241,10 +1343,10 @@ private:
                 selected.expression.enum_type = field.enum_type;
             } else if (!field.dimensions.empty()) {
                 selected = lower_packed_dimensions(std::move(selected.expression),
-                    field.dimensions, relative_offset, field.width);
+                    field.dimensions, relative_offset, field.width, false, nullptr, true);
             } else if (field.bounds) {
                 selected = lower_packed_dimensions(std::move(selected.expression),
-                    {{*field.bounds, false}}, relative_offset, field.width);
+                    {{*field.bounds, false}}, relative_offset, field.width, false, nullptr, true);
             } else {
                 throw LoweringError(location, "select requires a field with declared packed bounds");
             }
@@ -1256,10 +1358,33 @@ private:
         return {"constant", elaboration::packed_literal_text(bits), bits.width(), false, location, {}};
     }
 
+    TypedExpression lower_four_state_indexed_read(TypedExpression storage, TypedExpression index,
+            const frontend::PackedBounds& bounds, const std::optional<frontend::IndexedPartSelect>& selection,
+            const frontend::SourceLocation& location, std::uint64_t stride = 1) const {
+        if (index_ < end_ && current().text == "[") {
+            throw LoweringError(location, "nested variable selects are outside the four-state subset");
+        }
+        normalize_expression_context(index);
+        const auto bound = [&](std::int64_t label) {
+            return TypedExpression{"constant", std::to_string(label), 64, true, location, {}};
+        };
+        const auto count = selection ? static_cast<std::uint64_t>(selection->count) : 1;
+        if (count > PackedValue::max_width / stride) {
+            throw LoweringError(location, "indexed part-select width exceeds the packed profile limit",
+                                frontend::InputDiagnosticKind::Unsupported);
+        }
+        TypedExpression result{selection ? "indexed_part" : "indexed_bit",
+            selection ? (selection->increasing ? "+:" : "-:") : "packed",
+            count * stride, false, location,
+            {std::move(storage), std::move(index), bound(bounds.first), bound(bounds.second)}};
+        if (stride > 1) result.operands.push_back(bound(static_cast<std::int64_t>(stride)));
+        return result;
+    }
+
     PackedElementSelection lower_packed_dimensions(TypedExpression storage,
             const std::vector<frontend::PackedDimension>& dimensions, std::uint64_t offset,
             std::uint64_t width, bool unpacked_array = false,
-            const std::vector<PackedValue>* table = nullptr) {
+            const std::vector<PackedValue>* table = nullptr, bool member_field = false) {
         const auto initial_location = current().location;
         auto dimension = dimensions.begin();
         bool selected_range = false;
@@ -1285,13 +1410,20 @@ private:
                 throw LoweringError(location, "a packed dimension range must be the final selection");
             }
             const bool four_state_element = four_state_ && !resolving_destination_ && !selected_range;
+            const auto* elements = dimension == dimensions.begin() ? table : nullptr;
+            const bool indexed_vector = indexed && !elements && !resolving_destination_;
             std::optional<std::int64_t> first;
             try {
                 first = constant_integer(index);
             } catch (const LoweringError&) {
-                if (!four_state_element && (!dynamic_packed_reads_ || selected_range)) throw;
+                if (!four_state_element && !(indexed_vector && four_state_) &&
+                    (!runtime_packed_reads() || (selected_range && !indexed_vector))) throw;
             }
-            const auto* elements = dimension == dimensions.begin() ? table : nullptr;
+            if (!first && indexed_vector) {
+                auto result = read_indexed_range(process_slice(storage, offset, width, location), std::move(index),
+                    dimension->bounds, *indexed, stride, location);
+                return {std::move(result), false};
+            }
             if (!first) {
                 auto selected = elements ? storage : process_slice(storage, offset, width, location);
                 if (four_state_element) {
@@ -1321,6 +1453,32 @@ private:
                 }
                 width = selected.width * stride;
             } catch (const std::invalid_argument& error) {
+                if (packed_reads_ == PackedReadEncoding::Product && !resolving_destination_ &&
+                    !unpacked_array && !elements) {
+                    if (indexed && static_cast<std::uint64_t>(indexed->count) > PackedValue::max_width / stride) {
+                        throw LoweringError(location, "indexed part-select width exceeds the packed profile limit",
+                            frontend::InputDiagnosticKind::Unsupported);
+                    }
+                    const auto selected = process_slice(storage, offset, width, location);
+                    if (last) {
+                        return {lower_fixed_range_read(selected, dimension->bounds, *first, *last, location, stride), false};
+                    }
+                    auto value = lower_static_indexed_read(selected, dimension->bounds, *first,
+                        indexed.value_or(frontend::IndexedPartSelect{true, 1}), location, stride);
+                    if (indexed) return {std::move(value), false};
+                    storage = std::move(value);
+                    offset = 0;
+                    width = stride;
+                    continue;
+                }
+                if ((four_state_ || dynamic_packed_reads_) && member_field && last && !resolving_destination_) {
+                    return {lower_fixed_range_read(process_slice(storage, offset, width, location),
+                        dimension->bounds, *first, *last, location, stride), false};
+                }
+                if (indexed_vector && (four_state_ || (dynamic_packed_reads_ && member_field))) {
+                    return {read_indexed_range(process_slice(storage, offset, width, location),
+                        std::move(index), dimension->bounds, *indexed, stride, location), false};
+                }
                 if (four_state_element) {
                     storage = {"literal", "'x", stride, is_signed, location, {}};
                     offset = 0;
@@ -1344,6 +1502,17 @@ private:
     TypedExpression lower_variable_packed_bit(const TypedExpression& storage, TypedExpression index,
             const frontend::PackedBounds& bounds, const frontend::SourceLocation& location,
             std::uint64_t element_width = 1, const std::vector<PackedValue>* table = nullptr) const {
+        if (packed_reads_ != PackedReadEncoding::Product)
+            return lower_known_packed_index(storage, std::move(index), bounds, location, element_width, table);
+        auto selected = lower_known_packed_index(storage, index, bounds, location, element_width, table);
+        // The flattened combinational drivers are needed to check a named index.
+        return {"packed_indexed_read", invalid_packed_key(location) + ":unknown-index", element_width,
+            false, location, {std::move(index), std::move(selected)}};
+    }
+
+    TypedExpression lower_known_packed_index(const TypedExpression& storage, TypedExpression index,
+            const frontend::PackedBounds& bounds, const frontend::SourceLocation& location,
+            std::uint64_t element_width, const std::vector<PackedValue>* table) const {
         normalize_expression_context(index);
         const auto [lower, upper] = std::minmax(bounds.first, bounds.second);
         // An exact unsigned selector covers every element in this range.
@@ -1389,7 +1558,7 @@ private:
             std::vector<TypedExpression> identity{index};
             if (!table) identity.push_back(storage);
             return TypedExpression{"packed_invalid",
-                location.file + ":" + std::to_string(index_), element_width, false, location, std::move(identity)};
+                invalid_packed_key(location), element_width, false, location, std::move(identity)};
         };
         if (first > last) return invalid();
 
@@ -1438,14 +1607,56 @@ private:
         return value;
     }
 
+    TypedExpression lower_variable_indexed_part(const TypedExpression& storage, TypedExpression base,
+            const frontend::PackedBounds& bounds, const frontend::IndexedPartSelect& selection,
+            const frontend::SourceLocation& location, std::uint64_t stride = 1) const {
+        if (index_ < end_ && current().text == "[") {
+            throw LoweringError(location, "nested runtime indexed part-selects are outside this profile",
+                frontend::InputDiagnosticKind::Unsupported);
+        }
+        const auto width = static_cast<std::uint64_t>(selection.count);
+        if (width > PackedValue::max_width / stride) {
+            throw LoweringError(location, "indexed part-select width exceeds the packed profile limit",
+                frontend::InputDiagnosticKind::Unsupported);
+        }
+        normalize_expression_context(base);
+        if (width == 1) return lower_variable_packed_bit(storage, std::move(base), bounds, location, stride);
+        // Keep label arithmetic independent of the width and signedness of the
+        // base expression. A label just outside either end must not wrap back.
+        if (base.width > PackedValue::max_width - 2) {
+            throw LoweringError(location, "runtime indexed part-select base leaves no room for widened index arithmetic",
+                frontend::InputDiagnosticKind::Unsupported);
+        }
+        std::uint64_t span_bits = 0;
+        for (auto span = width - 1; span != 0; span >>= 1) ++span_bits;
+        const auto arithmetic_width = std::max(base.width, span_bits) + 2;
+        base = resize_assignment(std::move(base), arithmetic_width, true);
+        std::vector<TypedExpression> bits;
+        bits.reserve(width);
+        const bool descending = bounds.first >= bounds.second;
+        for (auto bit = width; bit > 0; --bit) {
+            const auto from_low_label = static_cast<std::int64_t>(descending ? bit - 1 : width - bit);
+            const auto delta = from_low_label - (selection.increasing ? 0 : static_cast<std::int64_t>(width - 1));
+            auto label = base;
+            if (delta != 0) {
+                label = {"binary", "+", arithmetic_width, true, location,
+                    {base, {"constant", std::to_string(delta), arithmetic_width, true, location, {}}}};
+            }
+            // Each out-of-range bit uses the same unconstrained semantics as
+            // a variable bit read. In-range bits remain determined by storage.
+            bits.push_back(lower_variable_packed_bit(storage, std::move(label), bounds, location, stride));
+        }
+        return {"concatenation", "{}", width * stride, false, location, std::move(bits)};
+    }
+
     TypedExpression parse_memory_read(const TypedExpression& storage, const UnpackedMemoryShape& shape) {
         const auto source_index = index_;
         if (!accept("[")) fail("unpacked memory access requires an element index");
-        auto address = parse_expression();
+        auto address = parse_select_index();
         if (!accept("]")) fail("expected ']' after memory element index");
         normalize_expression_context(address);
         const auto& location = storage.location;
-        const auto read = [&](std::uint64_t element) {
+        const auto read = [&](std::int64_t element) {
             auto value = process_slice(storage, (element - shape.first) * shape.element_width,
                                        shape.element_width, location);
             value.is_signed = shape.element_signed;
@@ -1454,11 +1665,13 @@ private:
         auto fallback = TypedExpression{"memory_invalid", storage.value + "." + std::to_string(source_index),
             shape.element_width, shape.element_signed, location, {address}};
         if (!try_memory_constant(address, shape, fallback, read)) {
-            for (auto element = shape.first; element <= shape.last; ++element) {
+            for (auto element = shape.first;; ++element) {
                 const auto enable = memory_index_matches(address, element, location);
-                if (enable.kind == "literal") continue;
-                fallback = {"conditional", "?:", shape.element_width, shape.element_signed, location,
-                    {enable, read(element), std::move(fallback)}};
+                if (enable.kind != "literal") {
+                    fallback = {"conditional", "?:", shape.element_width, shape.element_signed, location,
+                        {enable, read(element), std::move(fallback)}};
+                }
+                if (element == shape.last) break;
             }
         }
         if (accept("[")) {
@@ -1468,24 +1681,36 @@ private:
                     "packed select requires a declared packed vector element",
                     frontend::InputDiagnosticKind::Unsupported);
             }
-            const auto first = constant_integer(parse_select_index());
+            auto index = parse_select_index();
             std::optional<std::int64_t> last;
             if (accept(":")) last = constant_integer(parse_select_index());
             const auto indexed = last ? std::nullopt : parse_indexed_part_select();
             if (!accept("]")) {
                 throw LoweringError(select_location, "expected ']' after packed memory-element select");
             }
-            frontend::PackedSelection selected{};
+            std::int64_t first;
             try {
-                selected = indexed
-                    ? frontend::resolve_indexed_part_select(*shape.element_packed_bounds,
-                        shape.element_width, first, *indexed)
-                    : frontend::resolve_packed_select(*shape.element_packed_bounds,
-                        shape.element_width, first, last);
-            } catch (const std::invalid_argument& error) {
-                throw LoweringError(select_location, error.what());
+                first = constant_integer(index);
+            } catch (const LoweringError&) {
+                if (last || !runtime_packed_reads()) throw;
+                return lower_variable_indexed_part(fallback, std::move(index), *shape.element_packed_bounds,
+                    indexed.value_or(frontend::IndexedPartSelect{true, 1}), select_location);
             }
-            fallback = process_slice(fallback, selected.offset, selected.width, select_location);
+            const auto& bounds = *shape.element_packed_bounds;
+            try {
+                const auto selected = indexed
+                    ? frontend::resolve_indexed_part_select(bounds, shape.element_width, first, *indexed)
+                    : frontend::resolve_packed_select(bounds, shape.element_width, first, last);
+                fallback = process_slice(fallback, selected.offset, selected.width, select_location);
+            } catch (const std::invalid_argument& error) {
+                if (!runtime_packed_reads()) throw LoweringError(select_location, error.what());
+                if (last) {
+                    fallback = lower_fixed_range_read(std::move(fallback), bounds, first, *last, select_location);
+                } else {
+                    fallback = lower_static_indexed_read(fallback, bounds, first,
+                        indexed.value_or(frontend::IndexedPartSelect{true, 1}), select_location, 1);
+                }
+            }
         }
         if (at("[")) {
             throw LoweringError(current().location,
@@ -1504,8 +1729,7 @@ private:
         } catch (const LoweringError&) {
             return false;
         }
-        const auto element = static_cast<std::uint64_t>(index);
-        if (index >= 0 && element >= shape.first && element <= shape.last) fallback = read(element);
+        if (index >= shape.first && index <= shape.last) fallback = read(index);
         return true;
     }
 
@@ -1585,7 +1809,7 @@ private:
                 return result(order >= 0);
             }
             const auto a = operand_bits(left);
-            if (is_shift(expression)) {
+            if (frontend::is_shift_operator(op)) {
                 const auto distance = evaluate_bound_bits(right);
                 if (op != ">>>" && right.is_signed && distance.bit(right.width - 1)) {
                     throw LoweringError(right.location, "negative constant shift distances are unsupported");
@@ -1594,22 +1818,30 @@ private:
                 const auto count = distance.fits(64) ? std::min(distance.to_uint64(), width) : width;
                 return a.shifted(count, op.front() == '<', sign_fill);
             }
-            const auto b = operand_bits(right);
-            if (op == "+" || op == "-") return a.add(b, op == "-");
-            if (op == "*") return a.multiply(b);
             if (op == "**") {
                 const auto exponent = evaluate_bound_bits(right);
+                const PackedValue one(width, 1);
                 if (right.is_signed && exponent.bit(exponent.width() - 1)) {
-                    throw LoweringError(right.location, "negative exponent in constant loop expression");
+                    if (!a.any()) throw LoweringError(right.location, "zero raised to a negative exponent is unknown");
+                    if (a == one) return one;
+                    if (expression.is_signed && a == PackedValue::all_ones(width)) return exponent.bit(0) ? a : one;
+                    return PackedValue(width, 0);
                 }
-                auto result_value = PackedValue(width, 1);
+                auto result_value = one;
                 auto base = a;
-                for (std::size_t bit = 0; bit < exponent.width(); ++bit) {
-                    if (exponent.bit(bit)) result_value = result_value.multiply(base);
-                    if (bit + 1 < exponent.width()) base = base.multiply(base);
+                for (std::size_t bit = 0; bit < exponent.width() && base != one; ++bit) {
+                    if (exponent.bit(bit)) {
+                        result_value = result_value.multiply(base);
+                        if (!result_value.any()) break;
+                    }
+                    if (exponent.fits(bit + 1)) break;
+                    base = base.multiply(base);
                 }
                 return result_value;
             }
+            const auto b = operand_bits(right);
+            if (op == "+" || op == "-") return a.add(b, op == "-");
+            if (op == "*") return a.multiply(b);
             if (op == "/" || op == "%") {
                 if (!b.any()) throw LoweringError(expression.location, "division by zero in constant bound");
                 return a.quotient_or_remainder(b, op == "%", expression.is_signed);
@@ -1667,6 +1899,17 @@ private:
         throw LoweringError(expression.location, "constant bound exceeds the signed 64-bit index range");
     }
 
+    bool runtime_packed_reads() const {
+        return dynamic_packed_reads_ || (packed_reads_ == PackedReadEncoding::Product && !resolving_destination_);
+    }
+
+    std::string invalid_packed_key(const frontend::SourceLocation& location) const {
+        const auto source = location.file + ":" + std::to_string(index_);
+        if (packed_reads_ == PackedReadEncoding::Product && subprograms_ && !subprograms_->packed_read_instance.empty())
+            return std::string(subprograms_->packed_read_instance) + "." + source;
+        return source;
+    }
+
     const std::vector<frontend::Token>& tokens_;
     std::size_t index_;
     std::size_t end_;
@@ -1682,6 +1925,7 @@ private:
     bool has_streaming_pack_ = false;
     bool resolving_destination_ = false;
     const char* enum_selection_diagnostic_ = nullptr;
+    AggregateExpressionTypes* aggregate_types_ = nullptr;
 };
 
 bool task_supplies_argument(const frontend::TaskCallSyntax& call, std::size_t index) {
@@ -1723,7 +1967,8 @@ const frontend::Token& task_destination_token(const std::vector<frontend::Token>
 void collect_process_targets(const frontend::StatementSyntax& statement,
     const std::vector<frontend::Token>& tokens, std::set<std::string>& targets,
     const SubprogramScope& scope, std::set<std::string> locals = {},
-    std::set<std::string>* active_tasks = nullptr, std::set<std::string> readonly = {});
+    std::set<std::string>* active_tasks = nullptr, std::set<std::string> readonly = {},
+    std::set<std::string>* module_counters = nullptr);
 
 std::set<std::string> collect_task_effects(const frontend::TaskSyntax& task,
     const frontend::TaskCallSyntax& call, const frontend::SourceLocation& location,
@@ -1745,7 +1990,8 @@ std::set<std::string> collect_task_effects(const frontend::TaskSyntax& task,
 void collect_process_targets(const frontend::StatementSyntax& statement,
     const std::vector<frontend::Token>& tokens, std::set<std::string>& targets,
     const SubprogramScope& scope, std::set<std::string> locals,
-    std::set<std::string>* active_tasks, std::set<std::string> readonly) {
+    std::set<std::string>* active_tasks, std::set<std::string> readonly,
+    std::set<std::string>* module_counters) {
     for (const auto& declaration : statement.local_declarations) locals.insert(declaration.name);
     if (statement.foreach_loop) {
         for (const auto& index : statement.foreach_loop->indices) {
@@ -1790,14 +2036,20 @@ void collect_process_targets(const frontend::StatementSyntax& statement,
             }
             targets.insert(effect);
         }
-    } else if (active_tasks && statement.loop && !statement.loop->declares_variable &&
-               !locals.count(statement.loop->variable)) {
-        throw LoweringError(statement.location, "a task loop counter must be local to the task",
-                            frontend::InputDiagnosticKind::Unsupported);
+    } else if (statement.loop && !statement.loop->declares_variable && !locals.count(statement.loop->variable)) {
+        const auto& name = statement.loop->variable;
+        if (active_tasks || readonly.count(name)) {
+            throw LoweringError(statement.location, "for loop counter must be writable and local to the task or loop",
+                frontend::InputDiagnosticKind::Unsupported);
+        }
+        if (module_counters && statement.loop->allow_module_counter) {
+            targets.insert(name);
+            module_counters->insert(name);
+        }
     }
     const auto collect = [&](const auto& statements) {
         for (const auto& child : statements) {
-            collect_process_targets(child, tokens, targets, scope, locals, active_tasks, readonly);
+            collect_process_targets(child, tokens, targets, scope, locals, active_tasks, readonly, module_counters);
         }
     };
     collect(statement.body);
@@ -2024,10 +2276,15 @@ TIRConstant expand_procedural_for(const frontend::StatementSyntax& statement,
         throw LoweringError(statement.location, "procedural loop variable shadows an existing name",
             frontend::InputDiagnosticKind::Unsupported);
     }
-    if (!loop.declares_variable && (variable == signals.end() || variable->second.role != "local" ||
+    const bool module_counter = variable != signals.end() && !subprogram && loop.allow_module_counter &&
+        (variable->second.role == "internal" || variable->second.role == "output" ||
+         variable->second.role == "state") && !variable->second.unpacked_array &&
+        !variable->second.unpacked_memory && !variable->second.enum_type;
+    if (!loop.declares_variable && (variable == signals.end() ||
+        (variable->second.role != "local" && !module_counter) ||
         variable->second.width != 32 || (!loop.allow_unsigned && !variable->second.is_signed))) {
-        throw LoweringError(statement.location, loop.allow_unsigned ?
-            "procedural for requires a block-local 32-bit counter" :
+        throw LoweringError(statement.location, loop.allow_module_counter ?
+            "procedural for requires a writable 32-bit integral counter" :
             "procedural for requires a block-local signed 32-bit counter",
             frontend::InputDiagnosticKind::Unsupported);
     }
@@ -2450,10 +2707,16 @@ void store_loop_counter(const frontend::StatementSyntax& statement, const TIRCon
                         CombinationalEnvironment& environment) {
     const auto& loop = *statement.loop;
     if (loop.declares_variable) return;
-    environment.values.at(loop.variable) = TypedExpression{"constant",
+    const auto value = environment.values.find(loop.variable);
+    if (value == environment.values.end()) {
+        throw LoweringError(statement.location, "module loop counter is outside this procedural context: " + loop.variable,
+            frontend::InputDiagnosticKind::Unsupported);
+    }
+    value->second = TypedExpression{"constant",
         elaboration::integral_value_text(counter.value, counter.is_signed), counter.width, counter.is_signed,
         statement.location, {}};
     environment.assigned.at(loop.variable).write({0, counter.width}, counter.width);
+    environment.record_write(loop.variable, {0, counter.width}, counter.width);
 }
 
 void reject_body_loop_write(const std::string& name, const std::map<std::string, TIRConstant>& constants,
@@ -2524,10 +2787,10 @@ TypedExpression lower_process_expression(
     const std::map<std::string, TIRConstant>& constants,
     const CombinationalEnvironment& environment,
     std::uint64_t context_width,
-    bool assignment, bool four_state) {
+    bool assignment, bool four_state, AggregateExpressionTypes* aggregate_types = nullptr) {
     auto expression = ExpressionParser(tokens, span, signals, constants,
         context_width, four_state, environment.subprograms, environment.subprogram_expansion,
-        false, environment.compact_loop_reads).parse(assignment);
+        false, environment.compact_loop_reads).parse(assignment, aggregate_types);
     return substitute_process_values(expression, environment);
 }
 
@@ -2750,113 +3013,107 @@ void with_procedural_locals(const frontend::StatementSyntax& block,
     }
 }
 
-TypedExpression lower_whole_array_value(const TIRSignal& destination,
-    const std::vector<frontend::Token>& tokens, frontend::ExpressionSpan span,
-    const std::map<std::string, TIRSignal>& signals, const std::map<std::string, TIRConstant>& constants,
-    const frontend::SourceLocation& location) {
-    while (span.after_last_token > span.first_token + 1 &&
-           tokens[span.first_token].text == "(" && tokens[span.after_last_token - 1].text == ")") {
-        ++span.first_token;
-        --span.after_last_token;
-    }
-    if (span.first_token < span.after_last_token &&
-        tokens[span.first_token].kind == frontend::TokenKind::Identifier) {
-        auto end = span.first_token;
-        const auto name = frontend::read_scoped_name(tokens, end, span.after_last_token);
-        const auto matches = [&](const auto& source, const elaboration::PackedMembers& members) {
-            return source.unpacked_array && source.enum_type == destination.enum_type &&
-                elaboration::matching_array_element_layout(destination.width, source.width,
-                    destination.packed_dimensions, source.packed_dimensions, destination.packed_members, members);
-        };
-        if (end == span.after_last_token) {
-            const auto signal = signals.find(name);
-            const auto constant = constants.find(name);
-            if (signal != signals.end()) {
-                if (matches(signal->second, signal->second.packed_members)) {
-                    return {"signal", name, destination.width, false, location, {}, destination.enum_type};
-                }
-            } else if (constant != constants.end()) {
-                const auto& source = constant->second;
-                static const elaboration::PackedMembers empty_members;
-                if (matches(source, source.packed_members ? *source.packed_members : empty_members)) {
-                    const auto value = source.wide_value ? elaboration::packed_literal_text(*source.wide_value) :
-                        elaboration::integral_value_text(source.value, false);
-                    return {"constant", value, source.width, false, location, {}, source.enum_type};
-                }
-            }
-        }
-    }
-    throw LoweringError(location, "whole unpacked array assignment requires a layout-compatible array",
-                        frontend::InputDiagnosticKind::Unsupported);
-}
-
-template <typename LowerElement>
-TypedExpression lower_dimension_pattern(const TIRSignal& signal, frontend::ExpressionSpan lvalue,
-    frontend::ExpressionSpan expression, const std::vector<frontend::AssignmentPatternEntry>& entries,
-    const frontend::SourceLocation& location, LowerElement lower) {
-    const bool packed_vector = signal.packed_left_index && signal.packed_right_index &&
-        signal.packed_members.empty();
-    if (lvalue.after_last_token != lvalue.first_token + 1 ||
-        (signal.packed_dimensions.empty() && !packed_vector) ||
-        (signal.enum_type && !signal.unpacked_array)) {
-        throw LoweringError(location, "assignment pattern requires a whole packed vector or fixed unpacked array",
-                            frontend::InputDiagnosticKind::Unsupported);
-    }
-    const auto dimension = signal.packed_dimensions.empty()
-        ? frontend::PackedDimension{{*signal.packed_left_index, *signal.packed_right_index}, false}
-        : signal.packed_dimensions.front();
-    const auto count = frontend::packed_extent(dimension.bounds);
-    const auto width = signal.width / count;
-    const bool use_default = entries.size() == 1 && entries.front().key == "default";
-    if (!use_default && (entries.size() != count ||
-        std::any_of(entries.begin(), entries.end(), [](const auto& entry) { return entry.key.has_value(); }))) {
-        throw LoweringError(location, "array pattern requires one positional value per element or a single default");
-    }
-    if (std::any_of(signal.packed_members.begin(), signal.packed_members.end(),
-            [](const auto& member) { return member.second.enum_type.has_value(); })) {
-        throw LoweringError(location, "array patterns of structs with enum fields are unsupported",
-                            frontend::InputDiagnosticKind::Unsupported);
-    }
-    const auto lower_element = [&](const frontend::AssignmentPatternEntry& entry) {
-        if (!entry.value) {
-            throw LoweringError(entry.location, "nested array patterns are unsupported",
-                                frontend::InputDiagnosticKind::Unsupported);
-        }
-        const auto start = expression.first_token;
-        auto value = lower(frontend::ExpressionSpan{start + entry.value->first_token,
-            start + entry.value->after_last_token}, width);
-        if (signal.enum_type && value.enum_type != signal.enum_type) {
-            throw LoweringError(entry.location, "array pattern element requires a value of the same enum type");
-        }
-        value = resize_assignment(std::move(value), width, dimension.signed_element);
-        convert_context_operand(value, width, false);
-        return value;
-    };
-    // The first declared index occupies the most significant element.
-    std::vector<TypedExpression> elements;
-    if (use_default) {
-        elements.assign(static_cast<std::size_t>(count), lower_element(entries.front()));
-    } else {
-        elements.reserve(entries.size());
-        for (const auto& entry : entries) elements.push_back(lower_element(entry));
-    }
-    return process_concatenation(std::move(elements), signal.width, location);
-}
-
 bool contains_runtime_pattern(const std::vector<frontend::Token>& tokens, frontend::ExpressionSpan span) {
     return std::any_of(tokens.begin() + span.first_token, tokens.begin() + span.after_last_token,
         [](const auto& token) { return static_cast<bool>(token.assignment_pattern); });
 }
 
+template <typename LowerLeaf, typename LowerCondition, typename LowerPattern, typename Merge>
+TypedExpression lower_pattern_value(const std::vector<frontend::Token>& tokens, frontend::ExpressionSpan span,
+    const std::vector<frontend::AssignmentPatternEntry>* direct_pattern, bool scan_array_arms,
+    const LowerLeaf& lower_leaf, const LowerCondition& lower_condition,
+    const LowerPattern& lower_pattern, const Merge& merge) {
+    if (direct_pattern) return lower_pattern(span, *direct_pattern);
+    const bool has_pattern = contains_runtime_pattern(tokens, span);
+    if (!has_pattern && !scan_array_arms) return lower_leaf(span);
+    const auto& first = tokens[span.first_token];
+    if (first.assignment_pattern && first.assignment_pattern->token_count == span.after_last_token - span.first_token) {
+        return lower_pattern(span, first.assignment_pattern->entries);
+    }
+    const auto recurse = [&](frontend::ExpressionSpan arm) {
+        return lower_pattern_value(tokens, arm, nullptr, scan_array_arms, lower_leaf, lower_condition,
+            lower_pattern, merge);
+    };
+    std::size_t depth = 0;
+    std::size_t nested_choices = 0;
+    std::optional<std::size_t> question;
+    bool leading_group = first.text == "(";
+    for (auto i = span.first_token; i < span.after_last_token; ++i) {
+        const auto& token = tokens[i];
+        if (token.text == "(" || token.text == "[" || token.text == "{" || token.text == "'{") {
+            ++depth;
+        } else if (token.text == ")" || token.text == "]" || token.text == "}") {
+            --depth;
+            if (depth == 0 && leading_group) {
+                if (i + 1 == span.after_last_token) {
+                    return recurse({span.first_token + 1, i});
+                }
+                leading_group = false;
+            }
+        } else if (depth == 0 && token.text == "?") {
+            if (!question) question = i;
+            ++nested_choices;
+        } else if (depth == 0 && token.text == ":" && question && --nested_choices == 0) {
+            auto condition = lower_condition({span.first_token, *question});
+            auto when_true = recurse({*question + 1, i});
+            auto when_false = recurse({i + 1, span.after_last_token});
+            return merge(std::move(condition), std::move(when_true), std::move(when_false), first.location);
+        }
+    }
+    if (!has_pattern) return lower_leaf(span);
+    throw LoweringError(first.location, "assignment pattern requires a whole assignment value or conditional arm",
+                        frontend::InputDiagnosticKind::Unsupported);
+}
+
+template <typename LowerValue, typename LowerPattern>
+TypedExpression lower_packed_pattern_value(const std::vector<frontend::Token>& tokens,
+    frontend::ExpressionSpan span, std::uint64_t width, bool is_signed,
+    const std::vector<frontend::AssignmentPatternEntry>* direct_pattern, const LowerValue& lower,
+    const LowerPattern& lower_pattern) {
+    return lower_pattern_value(tokens, span, direct_pattern, false,
+        [&](frontend::ExpressionSpan arm) {
+            auto value = lower(arm, width, true);
+            if (value.width != width) {
+                throw LoweringError(value.location, "conditional packed pattern arm requires the destination width",
+                                    frontend::InputDiagnosticKind::Unsupported);
+            }
+            convert_context_operand(value, width, is_signed);
+            return value;
+        },
+        [&](frontend::ExpressionSpan condition) { return lower_boolean_condition(lower(condition, 0, false)); },
+        lower_pattern,
+        [&](TypedExpression condition, TypedExpression when_true, TypedExpression when_false,
+            const frontend::SourceLocation& location) -> TypedExpression {
+            return {"conditional", "?:", width, is_signed, location,
+                {std::move(condition), std::move(when_true), std::move(when_false)}};
+        });
+}
+
+template <typename LowerValue>
+TypedExpression lower_dimension_pattern(const std::vector<frontend::Token>& tokens,
+    const TIRSignal& signal, bool whole_destination, frontend::ExpressionSpan expression,
+    const std::vector<frontend::AssignmentPatternEntry>& entries, const frontend::SourceLocation& location,
+    const std::map<std::string, TIRSignal>& signals, const std::map<std::string, TIRConstant>& constants,
+    const LowerValue& lower, bool allow_root_index_keys = true);
+
 template <typename LowerValue>
 TypedExpression lower_struct_assignment(const std::vector<frontend::Token>& tokens, frontend::ExpressionSpan span,
     const elaboration::PackedMembers& members, std::uint64_t width, bool is_signed,
-    const std::vector<frontend::AssignmentPatternEntry>* direct_pattern, const LowerValue& lower);
+    const std::vector<frontend::AssignmentPatternEntry>* direct_pattern,
+    const std::map<std::string, TIRSignal>& signals, const std::map<std::string, TIRConstant>& constants,
+    const LowerValue& lower);
+
+bool compatible_struct_expression(const std::vector<frontend::Token>& tokens, frontend::ExpressionSpan span,
+    const std::map<std::string, TIRSignal>& signals, const std::map<std::string, TIRConstant>& constants,
+    const elaboration::PackedMembers& members, std::uint64_t width, const AggregateExpressionTypes& aggregate_types,
+    const std::vector<frontend::PackedDimension>& dimensions = {});
 
 template <typename LowerValue>
 TypedExpression lower_struct_pattern(const std::vector<frontend::Token>& tokens, std::size_t start,
     const elaboration::PackedMembers& members, std::uint64_t width, bool is_signed,
-    const std::vector<frontend::AssignmentPatternEntry>& entries, const LowerValue& lower) {
+    const std::vector<frontend::AssignmentPatternEntry>& entries,
+    const std::map<std::string, TIRSignal>& signals, const std::map<std::string, TIRConstant>& constants,
+    const LowerValue& lower) {
     const auto& location = tokens[start].location;
     if (members.empty()) {
         throw LoweringError(location, "nested assignment pattern requires a packed struct field",
@@ -2870,22 +3127,54 @@ TypedExpression lower_struct_pattern(const std::vector<frontend::Token>& tokens,
             const frontend::ExpressionSpan expression = entry->value
                 ? frontend::ExpressionSpan{start + entry->value->first_token, start + entry->value->after_last_token}
                 : frontend::ExpressionSpan{start, start};
-            if (entry->value && !contains_runtime_pattern(tokens, expression)) {
+            const bool plain_value = entry->value && !contains_runtime_pattern(tokens, expression);
+            auto first_child = members.lower_bound(prefix);
+            const bool has_children = first_child != members.end() &&
+                first_child->first.compare(0, prefix.size(), prefix) == 0;
+            const bool aggregate_array = field.dimensions.size() > 1 ||
+                (!field.dimensions.empty() && (has_children || field.enum_type));
+            if (plain_value && (entry->key != "default" || !(has_children || aggregate_array))) {
                 return lower(expression, field.width, true);
             }
-            if (!field.dimensions.empty()) {
-                throw LoweringError(entry->location, "nested assignment pattern requires a scalar packed struct field",
-                                    frontend::InputDiagnosticKind::Unsupported);
-            }
             elaboration::PackedMembers descendants;
-            for (auto it = members.lower_bound(prefix); it != members.end() &&
+            for (auto it = first_child; it != members.end() &&
                  it->first.compare(0, prefix.size(), prefix) == 0; ++it) {
-                descendants.emplace(it->first.substr(prefix.size()), it->second);
+                auto member = it->second;
+                member.offset -= field.offset;
+                descendants.emplace(it->first.substr(prefix.size()), std::move(member));
+            }
+            if (plain_value) {
+                AggregateExpressionTypes aggregate_types;
+                auto value = lower(expression, field.width, true, &aggregate_types);
+                if ((!field.enum_type || value.enum_type == field.enum_type) &&
+                    compatible_struct_expression(tokens, expression, signals, constants, descendants,
+                                                 field.width, aggregate_types, field.dimensions))
+                    return value;
+                if (aggregate_array) {
+                    const TIRSignal layout{name, field.width, field.is_signed, "", entry->location,
+                        std::nullopt, std::nullopt, std::move(descendants), field.dimensions, false, field.enum_type};
+                    return lower_dimension_pattern(tokens, layout, true, {start, start}, {*entry},
+                        entry->location, signals, constants, lower);
+                }
+                return lower_struct_pattern(tokens, start, descendants, field.width, field.is_signed,
+                    {*entry}, signals, constants, lower);
+            }
+            if (!field.dimensions.empty() || (field.bounds && descendants.empty() && !field.enum_type)) {
+                const TIRSignal layout{name, field.width, field.is_signed, "", entry->location,
+                    field.bounds ? std::optional{field.bounds->first} : std::nullopt,
+                    field.bounds ? std::optional{field.bounds->second} : std::nullopt,
+                    std::move(descendants), field.dimensions, false, field.enum_type};
+                return lower_packed_pattern_value(tokens, expression, field.width, field.is_signed,
+                    entry->value ? nullptr : &entry->nested, lower,
+                    [&](frontend::ExpressionSpan pattern_span, const auto& entries) {
+                        return lower_dimension_pattern(tokens, layout, true, pattern_span, entries,
+                            entry->location, signals, constants, lower);
+                    });
             }
             return lower_struct_assignment(tokens, expression, descendants, field.width, field.is_signed,
-                entry->value ? nullptr : &entry->nested, lower);
+                entry->value ? nullptr : &entry->nested, signals, constants, lower);
         }();
-        if (field.enum_type && value.enum_type != field.enum_type) {
+        if (field.enum_type && field.dimensions.empty() && value.enum_type != field.enum_type) {
             throw LoweringError(entry->location, "struct pattern field requires a value of the same enum type");
         }
         value = resize_assignment(std::move(value), field.width, field.is_signed);
@@ -2900,56 +3189,635 @@ TypedExpression lower_struct_pattern(const std::vector<frontend::Token>& tokens,
 template <typename LowerValue>
 TypedExpression lower_struct_assignment(const std::vector<frontend::Token>& tokens, frontend::ExpressionSpan span,
     const elaboration::PackedMembers& members, std::uint64_t width, bool is_signed,
-    const std::vector<frontend::AssignmentPatternEntry>* direct_pattern, const LowerValue& lower) {
-    if (direct_pattern) {
-        return lower_struct_pattern(tokens, span.first_token, members, width, is_signed, *direct_pattern, lower);
-    }
-    if (!contains_runtime_pattern(tokens, span)) {
-        auto value = lower(span, width, true);
-        if (value.width != width) {
-            throw LoweringError(value.location, "conditional struct pattern arm requires the destination width",
-                                frontend::InputDiagnosticKind::Unsupported);
+    const std::vector<frontend::AssignmentPatternEntry>* direct_pattern,
+    const std::map<std::string, TIRSignal>& signals, const std::map<std::string, TIRConstant>& constants,
+    const LowerValue& lower) {
+    return lower_packed_pattern_value(tokens, span, width, is_signed, direct_pattern, lower,
+        [&](frontend::ExpressionSpan pattern_span, const auto& entries) {
+            return lower_struct_pattern(tokens, pattern_span.first_token, members, width, is_signed,
+                entries, signals, constants, lower);
+        });
+}
+
+struct PackedSubscript {
+    std::size_t close;
+    std::optional<std::size_t> range;
+};
+
+std::optional<PackedSubscript> packed_subscript(const std::vector<frontend::Token>& tokens,
+    std::size_t open, std::size_t end) {
+    if (open >= end || tokens[open].text != "[") return std::nullopt;
+    std::size_t depth = 1;
+    std::size_t conditional_depth = 0;
+    std::optional<std::size_t> range;
+    for (auto i = open + 1; i < end; ++i) {
+        const auto& token = tokens[i].text;
+        if (token == "[") ++depth;
+        else if (token == "]" && --depth == 0) return PackedSubscript{i, range};
+        if (depth != 1) continue;
+        if (token == "?") {
+            ++conditional_depth;
+        } else if (token == ":" && conditional_depth != 0) {
+            --conditional_depth;
+        } else if (token == ":" || token == "+:" || token == "-:") {
+            if (range) return std::nullopt;
+            range = i;
         }
-        convert_context_operand(value, width, is_signed);
-        return value;
     }
-    const auto& first = tokens[span.first_token];
-    if (first.assignment_pattern && first.assignment_pattern->token_count == span.after_last_token - span.first_token) {
-        return lower_struct_pattern(tokens, span.first_token, members, width, is_signed,
-            first.assignment_pattern->entries, lower);
-    }
-    std::size_t depth = 0;
-    std::size_t nested_choices = 0;
-    std::optional<std::size_t> question;
-    bool leading_group = first.text == "(";
-    for (auto i = span.first_token; i < span.after_last_token; ++i) {
-        const auto& token = tokens[i];
-        if (token.text == "(" || token.text == "[" || token.text == "{" || token.text == "'{") {
-            ++depth;
-        } else if (token.text == ")" || token.text == "]" || token.text == "}") {
-            --depth;
-            if (depth == 0 && leading_group) {
-                if (i + 1 == span.after_last_token) {
-                    return lower_struct_assignment(tokens, {span.first_token + 1, i}, members, width,
-                        is_signed, nullptr, lower);
-                }
-                leading_group = false;
+    return std::nullopt;
+}
+
+bool single_index_destination(const std::vector<frontend::Token>& tokens, frontend::ExpressionSpan span) {
+    const auto subscript = packed_subscript(tokens, span.first_token + 1, span.after_last_token);
+    return subscript && !subscript->range && subscript->close + 1 == span.after_last_token;
+}
+
+bool unpacked_slice_destination(const TIRSignal& signal, const std::vector<frontend::Token>& tokens,
+                                frontend::ExpressionSpan span) {
+    if (!signal.unpacked_array) return false;
+    const auto subscript = packed_subscript(tokens, span.first_token + 1, span.after_last_token);
+    return subscript && subscript->range && subscript->close + 1 == span.after_last_token;
+}
+
+struct SelectedStructPattern {
+    struct Index {
+        frontend::ExpressionSpan expression;
+        frontend::PackedBounds bounds;
+        std::uint64_t stride;
+    };
+    struct IndexedRange {
+        Index base;
+        std::uint64_t count;
+        bool increasing;
+    };
+    elaboration::PackedMembers members;
+    std::vector<Index> indices;
+    std::optional<IndexedRange> indexed_range;
+    std::optional<frontend::PackedSelection> rhs_overlap;
+    std::optional<std::string> enum_type;
+    std::vector<frontend::PackedDimension> dimensions;
+    bool unpacked_slice = false;
+    bool slice_key_bounds_available = false;
+    std::uint64_t offset = 0;
+    std::uint64_t width = 0;
+    bool is_signed = false;
+};
+
+std::optional<SelectedStructPattern> selected_struct_pattern_type(const TIRSignal& signal,
+    const std::vector<frontend::Token>& tokens, frontend::ExpressionSpan span,
+    const std::map<std::string, TIRSignal>& signals, const std::map<std::string, TIRConstant>& constants,
+    bool allow_range = false, bool allow_runtime_base = false, bool allow_vector_field = false,
+    bool retain_trailing_dimensions = false, bool allow_whole_value = false) {
+    auto cursor = span.first_token + 1;
+    if (signal.packed_members.empty() || cursor == span.after_last_token) return std::nullopt;
+    SelectedStructPattern result;
+    auto* dimensions = &signal.packed_dimensions;
+    std::vector<frontend::PackedDimension> vector_dimension;
+    bool selected_leaf_field = false;
+    result.width = signal.width;
+    result.is_signed = signal.is_signed;
+    std::string path;
+    for (;;) {
+        for (auto dimension = dimensions->begin(); dimension != dimensions->end(); ++dimension) {
+            if (retain_trailing_dimensions && cursor == span.after_last_token) {
+                result.dimensions.assign(dimension, dimensions->end());
+                break;
             }
-        } else if (depth == 0 && token.text == "?") {
-            if (!question) question = i;
-            ++nested_choices;
-        } else if (depth == 0 && token.text == ":" && question && --nested_choices == 0) {
-            auto condition = lower_boolean_condition(lower({span.first_token, *question}, 0, false));
-            auto when_true = lower_struct_assignment(tokens, {*question + 1, i}, members, width,
-                is_signed, nullptr, lower);
-            auto when_false = lower_struct_assignment(tokens, {i + 1, span.after_last_token}, members, width,
-                is_signed, nullptr, lower);
-            return {"conditional", "?:", width, is_signed, first.location,
-                {std::move(condition), std::move(when_true), std::move(when_false)}};
+            const auto subscript = packed_subscript(tokens, cursor, span.after_last_token);
+            if (!subscript) return std::nullopt;
+            const auto count = frontend::packed_extent(dimension->bounds);
+            const auto stride = result.width / count;
+            if (subscript->range) {
+                if (!allow_range || subscript->close + 1 != span.after_last_token) return std::nullopt;
+                result.unpacked_slice = signal.unpacked_array && path.empty() && dimension == dimensions->begin();
+                const auto separator = *subscript->range;
+                const auto& marker = tokens[separator];
+                const auto evaluate = [&](frontend::ExpressionSpan bound) -> std::optional<std::int64_t> {
+                    ExpressionParser parser(tokens, bound, signals, constants, 0, false,
+                        nullptr, nullptr, allow_runtime_base);
+                    try {
+                        return parser.evaluate_constant_integer(parser.parse());
+                    } catch (const LoweringError&) {
+                        return std::nullopt;
+                    }
+                };
+                const frontend::ExpressionSpan base{cursor + 1, separator};
+                const auto first = evaluate(base);
+                const auto last = evaluate({separator + 1, subscript->close});
+                if (!last || (!first && (marker.text == ":" || !allow_runtime_base))) {
+                    throw LoweringError(marker.location, "struct pattern range requires constant bounds and base",
+                                        frontend::InputDiagnosticKind::Unsupported);
+                }
+                const auto direction = dimension->bounds.first >= dimension->bounds.second ? 1 : -1;
+                const bool fixed_range = marker.text == ":";
+                const bool increasing = marker.text == "+:";
+                if (fixed_range && (direction > 0 ? *first < *last : *first > *last))
+                    throw LoweringError(marker.location, "part-select direction must match the declared packed range");
+                if (!fixed_range && *last <= 0)
+                    throw LoweringError(marker.location, "indexed part-select width must be positive");
+                if (!fixed_range && result.unpacked_slice && static_cast<std::uint64_t>(*last) > count)
+                    throw LoweringError(marker.location, "indexed unpacked slice width must fit the selected dimension");
+                const auto range_count = fixed_range ? frontend::packed_extent({*first, *last})
+                                                     : static_cast<std::uint64_t>(*last);
+                if (range_count == 0 || range_count > PackedValue::max_width / stride)
+                    throw LoweringError(marker.location, "struct pattern range exceeds the packed profile width limit",
+                                        frontend::InputDiagnosticKind::Unsupported);
+                const auto distance = static_cast<std::int64_t>(range_count - 1);
+                frontend::PackedBounds bounds = direction > 0 ?
+                    frontend::PackedBounds{distance, 0} : frontend::PackedBounds{0, distance};
+                if (!first) {
+                    result.indexed_range = SelectedStructPattern::IndexedRange{
+                        {base, dimension->bounds, stride}, range_count, increasing};
+                    // A variable-base indexed select has a fixed pattern type.
+                    // Its labels anchor to the low bound for +: and the high bound for -:.
+                    const auto [low, high] = std::minmax(dimension->bounds.first, dimension->bounds.second);
+                    const bool representable = increasing
+                        ? low <= std::numeric_limits<std::int64_t>::max() - distance
+                        : high >= std::numeric_limits<std::int64_t>::min() + distance;
+                    if (representable) {
+                        const auto key_low = increasing ? low : high - distance;
+                        const auto key_high = increasing ? low + distance : high;
+                        bounds = direction > 0 ? frontend::PackedBounds{key_high, key_low} :
+                            frontend::PackedBounds{key_low, key_high};
+                        result.slice_key_bounds_available = true;
+                    }
+                } else {
+                    const auto [low, high] = std::minmax(dimension->bounds.first, dimension->bounds.second);
+                    const auto start = fixed_range ? *last : *first;
+                    const auto start_delta = fixed_range ? 0 :
+                        (direction > 0 ? (increasing ? 0 : -distance) : (increasing ? distance : 0));
+                    const auto selected_label = [&](std::uint64_t lane) -> std::optional<std::int64_t> {
+                        const auto delta = start_delta + direction * static_cast<std::int64_t>(lane);
+                        if ((delta > 0 && start > std::numeric_limits<std::int64_t>::max() - delta) ||
+                            (delta < 0 && start < std::numeric_limits<std::int64_t>::min() - delta))
+                            return std::nullopt;
+                        return start + delta;
+                    };
+                    const auto slice_right = selected_label(0);
+                    const auto slice_left = selected_label(range_count - 1);
+                    if (slice_left && slice_right) {
+                        bounds = {*slice_left, *slice_right};
+                        result.slice_key_bounds_available = true;
+                    }
+                    frontend::PackedSelection overlap{0, 0};
+                    for (std::uint64_t lane = 0; lane < range_count; ++lane) {
+                        const auto label = selected_label(lane);
+                        if (!label || *label < low || *label > high) continue;
+                        if (overlap.width == 0) {
+                            const auto first_lane = frontend::resolve_packed_select(dimension->bounds, count, *label, std::nullopt);
+                            result.offset += first_lane.offset * stride;
+                            overlap.offset = lane * stride;
+                        }
+                        overlap.width += stride;
+                    }
+                    if (overlap.width != range_count * stride) result.rhs_overlap = overlap;
+                }
+                result.width = range_count * stride;
+                result.is_signed = false;
+                result.dimensions.push_back({bounds, dimension->signed_element});
+                result.dimensions.insert(result.dimensions.end(), dimension + 1, dimensions->end());
+                cursor = subscript->close + 1;
+                break;
+            }
+            result.width = stride;
+            result.indices.push_back({{cursor + 1, subscript->close}, dimension->bounds, stride});
+            result.is_signed = dimension->signed_element;
+            cursor = subscript->close + 1;
+        }
+        if (cursor == span.after_last_token) break;
+        if (tokens[cursor].text != "." || cursor + 1 >= span.after_last_token) return std::nullopt;
+        if (!path.empty()) path += ".";
+        path += tokens[cursor + 1].text;
+        cursor += 2;
+        const auto field = signal.packed_members.find(path);
+        if (field == signal.packed_members.end()) return std::nullopt;
+        result.offset = field->second.offset;
+        result.width = field->second.width;
+        result.is_signed = field->second.is_signed;
+        dimensions = &field->second.dimensions;
+        const bool field_slice = (field->second.bounds || !dimensions->empty()) &&
+            cursor < span.after_last_token && tokens[cursor].text == "[";
+        const bool whole_field = allow_whole_value && cursor == span.after_last_token && dimensions->empty();
+        selected_leaf_field = allow_vector_field && (whole_field || (field_slice && !field->second.enum_type));
+        if (whole_field) result.enum_type = field->second.enum_type;
+        if (selected_leaf_field && field_slice && dimensions->empty()) {
+            vector_dimension = {{*field->second.bounds, false}};
+            dimensions = &vector_dimension;
         }
     }
-    throw LoweringError(first.location, "struct pattern requires a whole assignment value or conditional arm",
+    if (path.empty()) {
+        result.members = signal.packed_members;
+    } else {
+        const auto prefix = path + ".";
+        for (auto member = signal.packed_members.lower_bound(prefix);
+             member != signal.packed_members.end() && member->first.compare(0, prefix.size(), prefix) == 0;
+             ++member) {
+            result.members.emplace(member->first.substr(prefix.size()), member->second);
+        }
+    }
+    if (result.members.empty() && !selected_leaf_field) return std::nullopt;
+    if (allow_vector_field && !result.members.empty() && !result.unpacked_slice &&
+        !(allow_whole_value && !result.indices.empty() && result.dimensions.empty()))
+        return std::nullopt;
+    return result;
+}
+
+std::uint64_t static_struct_destination_offset(const SelectedStructPattern& destination,
+    const std::vector<frontend::Token>& tokens, const std::map<std::string, TIRSignal>& signals,
+    const std::map<std::string, TIRConstant>& constants, bool four_state,
+    const frontend::SourceLocation& location) {
+    auto offset = destination.offset;
+    for (const auto& index : destination.indices) {
+        ExpressionParser parser(tokens, index.expression, signals, constants, 0, four_state);
+        const auto value = parser.evaluate_constant_integer(parser.parse());
+        try {
+            offset += frontend::resolve_packed_select(index.bounds,
+                frontend::packed_extent(index.bounds), value, std::nullopt).offset * index.stride;
+        } catch (const std::invalid_argument& error) {
+            throw LoweringError(location, error.what());
+        }
+    }
+    return offset;
+}
+
+// Local packed indices increase in significance in the declaration's reverse order.
+std::int64_t indexed_lane_delta(bool increasing, int direction, std::uint64_t count, std::uint64_t lane) {
+    const auto distance = static_cast<std::int64_t>(count - 1);
+    const auto low_delta = direction > 0 ? (increasing ? 0 : -distance) : (increasing ? distance : 0);
+    return low_delta + direction * static_cast<std::int64_t>(lane);
+}
+
+TypedExpression lower_whole_array_value(const TIRSignal& destination,
+    const std::vector<frontend::Token>& tokens, frontend::ExpressionSpan span,
+    const std::map<std::string, TIRSignal>& signals, const std::map<std::string, TIRConstant>& constants,
+    const frontend::SourceLocation& location, bool four_state, const SubprogramScope* functions,
+    SubprogramExpansion* expansion = nullptr) {
+    while (span.after_last_token > span.first_token + 1 &&
+           tokens[span.first_token].text == "(" && tokens[span.after_last_token - 1].text == ")") {
+        ++span.first_token;
+        --span.after_last_token;
+    }
+    const auto matches = [&](const TIRSignal& source) {
+        return source.unpacked_array && source.enum_type == destination.enum_type &&
+            elaboration::matching_array_element_layout(destination.width, source.width,
+                destination.packed_dimensions, source.packed_dimensions, destination.packed_members, source.packed_members);
+    };
+    if (span.first_token < span.after_last_token && tokens[span.first_token].kind == frontend::TokenKind::Identifier) {
+        auto end = span.first_token;
+        const auto name = frontend::read_scoped_name(tokens, end, span.after_last_token);
+        const auto signal = signals.find(name);
+        const auto found = constants.find(name);
+        const auto* constant = signal == signals.end() && found != constants.end() ? &found->second : nullptr;
+        std::optional<TIRSignal> constant_layout;
+        if (constant) {
+            constant_layout.emplace(name, constant->width, constant->is_signed, "", constant->location,
+                std::nullopt, std::nullopt,
+                constant->packed_members ? *constant->packed_members : elaboration::PackedMembers{},
+                constant->packed_dimensions, constant->unpacked_array, constant->enum_type);
+        }
+        const auto* source = signal != signals.end() ? &signal->second :
+            (constant_layout ? &*constant_layout : nullptr);
+        const auto storage_value = [&] {
+            if (!constant) return TypedExpression{"signal", name, source->width, false, location, {}, source->enum_type};
+            const auto value = constant->wide_value ? elaboration::packed_literal_text(*constant->wide_value) :
+                elaboration::integral_value_text(constant->value, false);
+            return TypedExpression{"constant", value, source->width, false, location, {}, source->enum_type};
+        };
+        if (source && end == span.after_last_token && matches(*source)) return storage_value();
+        if (source && source->unpacked_array && !source->packed_members.empty() && end < span.after_last_token) {
+            const auto slice = selected_struct_pattern_type(*source, tokens, {end - 1, span.after_last_token},
+                                                            signals, constants, true, true);
+            if (slice && slice->unpacked_slice) {
+                const TIRSignal layout{"", slice->width, false, "", location, std::nullopt, std::nullopt,
+                    slice->members, slice->dimensions, true, source->enum_type};
+                if (!matches(layout))
+                    throw LoweringError(location, "unpacked array slice requires the same element type and count");
+                const auto source_dim = source->packed_dimensions.front();
+                const auto selected_count = frontend::packed_extent(slice->dimensions.front().bounds);
+                const auto source_count = frontend::packed_extent(source_dim.bounds);
+                const auto stride = source->width / source_count;
+                const auto storage = constant && constant->array_elements
+                    ? std::optional<TypedExpression>{} : std::optional{storage_value()};
+                const auto cell = [&](std::uint64_t lane) {
+                    if (storage) return process_slice(*storage, lane * stride, stride, location);
+                    const auto& bits = constant->array_elements->at(source_count - 1 - lane);
+                    return TypedExpression{"constant", elaboration::packed_literal_text(bits), stride,
+                        false, location, {}};
+                };
+                const auto unknown = [&](std::uint64_t lane, const TypedExpression* base = nullptr) {
+                    if (four_state) return TypedExpression{"literal", "'x", stride, false, location, {}};
+                    std::vector<TypedExpression> identity;
+                    if (base) identity.push_back(*base);
+                    if (storage) identity.push_back(*storage);
+                    return TypedExpression{"packed_invalid",
+                        location.file + ":unpacked-slice:" + std::to_string(span.first_token) + ":" + std::to_string(lane),
+                        stride, false, location, std::move(identity)};
+                };
+                std::vector<TypedExpression> parts;
+                if (!slice->indexed_range) {
+                    if (!slice->rhs_overlap && storage)
+                        return process_slice(*storage, slice->offset, slice->width, location);
+                    const auto overlap = slice->rhs_overlap.value_or(frontend::PackedSelection{0, slice->width});
+                    for (auto lane = selected_count; lane-- != 0;) {
+                        const auto bit = lane * stride;
+                        parts.push_back(bit >= overlap.offset && bit - overlap.offset < overlap.width
+                            ? cell((slice->offset + bit - overlap.offset) / stride) : unknown(lane));
+                    }
+                } else {
+                    if (source_count > ProcessExpansion::node_limit / selected_count)
+                        throw LoweringError(location, "indexed unpacked slice exceeds the procedural expansion limit",
+                                            frontend::InputDiagnosticKind::Unsupported);
+                    const auto& range = *slice->indexed_range;
+                    auto base = ExpressionParser(tokens, range.base.expression, signals, constants, 0, four_state,
+                        functions, expansion).parse();
+                    const auto compare_width = std::max<std::uint64_t>(65, base.width);
+                    const auto signed_base = base.is_signed;
+                    convert_context_operand(base, compare_width, signed_base);
+                    const auto direction = source_dim.bounds.first >= source_dim.bounds.second ? 1 : -1;
+                    ProcessExpansion budget;
+                    for (auto lane = selected_count; lane-- != 0;) {
+                        auto value = unknown(lane, &base);
+                        const auto delta = indexed_lane_delta(range.increasing, direction, selected_count, lane);
+                        for (std::uint64_t i = 0; i < source_count; ++i) {
+                            const auto label = source_dim.bounds.second + direction * static_cast<std::int64_t>(i);
+                            const auto candidate = PackedValue::from_signed(compare_width, label)
+                                .add(PackedValue::from_signed(compare_width, delta), true);
+                            if (!signed_base && candidate.bit(compare_width - 1)) continue;
+                            TypedExpression bound{"constant", elaboration::packed_literal_text(candidate, signed_base),
+                                compare_width, signed_base, location, {}};
+                            TypedExpression selected{"binary", four_state ? "===" : "==", 1, false,
+                                location, {base, std::move(bound)}};
+                            value = procedural_choice(selected, cell(i), value, location);
+                        }
+                        budget.check_expression(value, location);
+                        parts.push_back(std::move(value));
+                    }
+                }
+                return process_concatenation(std::move(parts), slice->width, location);
+            }
+        }
+    }
+    throw LoweringError(location, "whole unpacked array assignment requires a layout-compatible array",
                         frontend::InputDiagnosticKind::Unsupported);
+}
+
+bool compatible_struct_expression(const std::vector<frontend::Token>& tokens, frontend::ExpressionSpan span,
+    const std::map<std::string, TIRSignal>& signals, const std::map<std::string, TIRConstant>& constants,
+    const elaboration::PackedMembers& members, std::uint64_t width, const AggregateExpressionTypes& aggregate_types,
+    const std::vector<frontend::PackedDimension>& dimensions) {
+    if (span.first_token == span.after_last_token) return false;
+    std::size_t depth = 0;
+    std::size_t choices = 0;
+    std::optional<std::size_t> question;
+    const auto recurse = [&](frontend::ExpressionSpan part) {
+        return compatible_struct_expression(tokens, part, signals, constants, members, width, aggregate_types, dimensions);
+    };
+    for (auto i = span.first_token; i < span.after_last_token; ++i) {
+        const auto& token = tokens[i].text;
+        if (token == "(" || token == "[" || token == "{" || token == "'{") {
+            ++depth;
+        } else if (token == ")" || token == "]" || token == "}") {
+            if (--depth == 0 && i + 1 == span.after_last_token && tokens[span.first_token].text == "(") {
+                return recurse({span.first_token + 1, i});
+            }
+        } else if (depth == 0 && token == "?") {
+            if (!question) question = i;
+            ++choices;
+        } else if (depth == 0 && token == ":" && question && --choices == 0) {
+            return recurse({*question + 1, i}) && recurse({i + 1, span.after_last_token});
+        }
+    }
+    if (tokens[span.first_token].kind != frontend::TokenKind::Identifier) return false;
+    auto cursor = span.first_token;
+    const auto name = frontend::read_scoped_name(tokens, cursor, span.after_last_token);
+    const auto matches = [&](const elaboration::PackedMembers& source, std::uint64_t base, std::uint64_t size,
+                             const std::vector<frontend::PackedDimension>& source_dimensions) {
+        return width == size && std::equal(dimensions.begin(), dimensions.end(),
+            source_dimensions.begin(), source_dimensions.end(), [](const auto& a, const auto& b) {
+                return a.bounds == b.bounds && a.signed_element == b.signed_element;
+            }) && std::equal(members.begin(), members.end(), source.begin(), source.end(),
+            [&](const auto& left, const auto& right) {
+                const auto& x = left.second;
+                const auto& y = right.second;
+                return left.first == right.first && y.offset >= base && x.offset == y.offset - base &&
+                    x.width == y.width && x.is_signed == y.is_signed && x.bounds == y.bounds &&
+                    x.enum_type == y.enum_type &&
+                    std::equal(x.dimensions.begin(), x.dimensions.end(), y.dimensions.begin(), y.dimensions.end(),
+                        [](const auto& a, const auto& b) {
+                            return a.bounds == b.bounds && a.signed_element == b.signed_element;
+                        });
+            });
+    };
+    const auto matches_signal = [&](const TIRSignal& signal) {
+        if (cursor == span.after_last_token) {
+            return !signal.unpacked_array && matches(signal.packed_members, 0, signal.width, signal.packed_dimensions);
+        }
+        const auto selected = selected_struct_pattern_type(signal, tokens, {cursor - 1, span.after_last_token},
+            signals, constants, !dimensions.empty(), !dimensions.empty(), false, !dimensions.empty());
+        return selected && !selected->unpacked_slice &&
+            matches(selected->members, selected->offset, selected->width, selected->dimensions);
+    };
+    if (const auto formed = aggregate_types.find({span.first_token, span.after_last_token});
+        formed != aggregate_types.end()) {
+        const auto& type = formed->second;
+        return !type.unpacked_array && matches(type.packed_members, 0, type.width, type.packed_dimensions);
+    }
+    const auto signal = signals.find(name);
+    const auto constant = constants.find(name);
+    if (signal != signals.end() && (constant == constants.end() || constant->second.kind != "loop"))
+        return matches_signal(signal->second);
+    if (constant == constants.end()) return false;
+    const auto& value = constant->second;
+    return matches_signal(TIRSignal{name, value.width, value.is_signed, "", value.location,
+        std::nullopt, std::nullopt, value.packed_members ? *value.packed_members : elaboration::PackedMembers{},
+        value.packed_dimensions, value.unpacked_array});
+}
+
+template <typename LowerValue>
+TypedExpression lower_dimension_pattern(const std::vector<frontend::Token>& tokens,
+    const TIRSignal& signal, bool whole_destination,
+    frontend::ExpressionSpan expression, const std::vector<frontend::AssignmentPatternEntry>& entries,
+    const frontend::SourceLocation& location, const std::map<std::string, TIRSignal>& signals,
+    const std::map<std::string, TIRConstant>& constants, const LowerValue& lower, bool allow_root_index_keys) {
+    const bool packed_vector = signal.packed_left_index && signal.packed_right_index &&
+        signal.packed_members.empty();
+    if (!whole_destination || (signal.packed_dimensions.empty() && !packed_vector)) {
+        throw LoweringError(location, "assignment pattern requires a whole packed vector or fixed unpacked array",
+                            frontend::InputDiagnosticKind::Unsupported);
+    }
+    const auto has_enum_fields = std::any_of(signal.packed_members.begin(), signal.packed_members.end(),
+        [](const auto& member) { return member.second.enum_type.has_value(); });
+    const auto lower_dimension = [&](const auto& self, std::size_t level, std::uint64_t storage_width,
+            const std::vector<frontend::AssignmentPatternEntry>& values,
+            const frontend::SourceLocation& pattern_location) -> TypedExpression {
+        const auto dimension = signal.packed_dimensions.empty()
+            ? frontend::PackedDimension{{*signal.packed_left_index, *signal.packed_right_index}, false}
+            : signal.packed_dimensions.at(level);
+        const auto count = frontend::packed_extent(dimension.bounds);
+        const auto width = storage_width / count;
+        const bool use_default = values.size() == 1 && values.front().key == "default";
+        const auto lower_element = [&](const frontend::AssignmentPatternEntry& entry) {
+            const auto start = expression.first_token;
+            auto value = [&] {
+                if (!entry.value) {
+                    if (level + 1 < signal.packed_dimensions.size()) {
+                        return self(self, level + 1, width, entry.nested, entry.location);
+                    }
+                    return lower_struct_pattern(tokens, start, signal.packed_members, width,
+                        dimension.signed_element, entry.nested, signals, constants, lower);
+                }
+                const frontend::ExpressionSpan source{start + entry.value->first_token,
+                    start + entry.value->after_last_token};
+                const auto remaining = signal.packed_dimensions.size() > level + 1 ?
+                    signal.packed_dimensions.size() - level - 1 : 0;
+                const bool aggregate_default = entry.key == "default" &&
+                    (!signal.packed_members.empty() || remaining > 1 || (remaining && signal.enum_type));
+                if (!has_enum_fields && !aggregate_default) return lower(source, width, true);
+                AggregateExpressionTypes aggregate_types;
+                auto expression = lower(source, width, true, &aggregate_types);
+                if (aggregate_default) {
+                    const auto end = signal.packed_dimensions.end();
+                    const std::vector<frontend::PackedDimension> element_dimensions(end - remaining, end);
+                    if ((!signal.enum_type || expression.enum_type == signal.enum_type) &&
+                        compatible_struct_expression(tokens, source, signals, constants, signal.packed_members,
+                                                     width, aggregate_types, element_dimensions)) return expression;
+                    if (remaining) return self(self, level + 1, width, {entry}, entry.location);
+                    return lower_struct_pattern(tokens, start, signal.packed_members, width,
+                            dimension.signed_element, {entry}, signals, constants, lower);
+                }
+                if (remaining || !compatible_struct_expression(tokens, source, signals, constants,
+                                                                signal.packed_members, width, aggregate_types)) {
+                    throw LoweringError(entry.location,
+                        "struct array pattern requires a compatible struct expression with matching enum field types",
+                        frontend::InputDiagnosticKind::Unsupported);
+                }
+                return expression;
+            }();
+            if (signal.enum_type && level + 1 >= signal.packed_dimensions.size() &&
+                value.enum_type != signal.enum_type) {
+                throw LoweringError(entry.location, "array pattern element requires a value of the same enum type");
+            }
+            value = resize_assignment(std::move(value), width, dimension.signed_element);
+            convert_context_operand(value, width, false);
+            return value;
+        };
+        // The first declared index occupies the most significant element of each dimension.
+        std::vector<TypedExpression> elements;
+        if (use_default) {
+            elements.assign(static_cast<std::size_t>(count), lower_element(values.front()));
+        } else {
+            const auto ordered = elaboration::bind_array_pattern(dimension.bounds, values, pattern_location,
+                [&](frontend::ExpressionSpan key) {
+                    const auto start = expression.first_token;
+                    const frontend::ExpressionSpan span{start + key.first_token, start + key.after_last_token};
+                    if (level == 0 && !allow_root_index_keys) {
+                        throw LoweringError(tokens[span.first_token].location,
+                            "index-keyed patterns require a selected array range with representable bounds",
+                            frontend::InputDiagnosticKind::Unsupported);
+                    }
+                    ExpressionParser parser(tokens, span, signals, constants, 0);
+                    const auto index = parser.parse();
+                    try {
+                        return parser.evaluate_constant_integer(index);
+                    } catch (const LoweringError&) {
+                        throw LoweringError(tokens[span.first_token].location,
+                            "array pattern index must be a constant integer within the signed 64-bit index range");
+                    }
+                });
+            elements.reserve(ordered.size());
+            for (const auto* entry : ordered) elements.push_back(lower_element(*entry));
+        }
+        return process_concatenation(std::move(elements), storage_width, pattern_location);
+    };
+    return lower_dimension(lower_dimension, 0, signal.width, entries, location);
+}
+
+template <typename LowerValue>
+TypedExpression lower_array_pattern_assignment(const std::vector<frontend::Token>& tokens,
+    const TIRSignal& target, bool whole_destination, frontend::ExpressionSpan expression,
+    const std::vector<frontend::AssignmentPatternEntry>& entries, const frontend::SourceLocation& location,
+    const std::map<std::string, TIRSignal>& signals, const std::map<std::string, TIRConstant>& constants,
+    const LowerValue& lower, bool allow_root_index_keys = true) {
+    return lower_packed_pattern_value(tokens, expression, target.width, target.is_signed,
+        entries.empty() ? nullptr : &entries, lower,
+        [&](frontend::ExpressionSpan pattern_span, const auto& pattern) {
+            return lower_dimension_pattern(tokens, target, whole_destination, pattern_span, pattern,
+                location, signals, constants, lower, allow_root_index_keys);
+        });
+}
+
+template <typename LowerValue>
+TypedExpression lower_unpacked_struct_array_assignment(const TIRSignal& target,
+    const std::vector<frontend::Token>& tokens, frontend::ExpressionSpan expression,
+    const std::vector<frontend::AssignmentPatternEntry>& entries, const frontend::SourceLocation& location,
+    const std::map<std::string, TIRSignal>& signals, const std::map<std::string, TIRConstant>& constants,
+    const LowerValue& lower, bool four_state, const SubprogramScope* functions, SubprogramExpansion* expansion,
+    const CombinationalEnvironment* environment, bool allow_root_index_keys = true) {
+    return lower_pattern_value(tokens, expression, entries.empty() ? nullptr : &entries, true,
+        [&](frontend::ExpressionSpan arm) {
+            auto value = lower_whole_array_value(target, tokens, arm, signals, constants,
+                tokens[arm.first_token].location, four_state, functions, expansion);
+            return environment ? substitute_process_values(value, *environment) : value;
+        },
+        [&](frontend::ExpressionSpan condition) { return lower_boolean_condition(lower(condition, 0, false)); },
+        [&](frontend::ExpressionSpan pattern_span, const auto& pattern) {
+            return lower_dimension_pattern(tokens, target, true, pattern_span, pattern,
+                location, signals, constants, lower, allow_root_index_keys);
+        },
+        [&](TypedExpression condition, TypedExpression when_true, TypedExpression when_false,
+            const frontend::SourceLocation& at) -> TypedExpression {
+            if (!four_state) {
+                return {"conditional", "?:", target.width, false, at,
+                    {std::move(condition), std::move(when_true), std::move(when_false)}};
+            }
+            const auto count = frontend::packed_extent(target.packed_dimensions.front().bounds);
+            const auto width = target.width / count;
+            std::vector<TypedExpression> parts;
+            parts.reserve(count);
+            for (auto lane = count; lane-- > 0;) {
+                auto lhs = process_slice(when_true, lane * width, width, at);
+                auto rhs = process_slice(when_false, lane * width, width, at);
+                TypedExpression equal{"binary", "==", 1, false, at, {lhs, std::move(rhs)}};
+                TypedExpression unknown{"literal", "'x", width, false, at, {}};
+                parts.push_back({"conditional", "if", width, false, at,
+                    {std::move(equal), std::move(lhs), std::move(unknown)}});
+            }
+            auto ambiguous = process_concatenation(std::move(parts), target.width, at);
+            TypedExpression one{"literal", "1'b1", 1, false, at, {}};
+            TypedExpression zero{"literal", "1'b0", 1, false, at, {}};
+            TypedExpression is_true{"binary", "===", 1, false, at, {condition, std::move(one)}};
+            TypedExpression is_false{"binary", "===", 1, false, at, {std::move(condition), std::move(zero)}};
+            TypedExpression other{"conditional", "?:", target.width, false, at,
+                {std::move(is_false), std::move(when_false), std::move(ambiguous)}};
+            return {"conditional", "?:", target.width, false, at,
+                {std::move(is_true), std::move(when_true), std::move(other)}};
+        });
+}
+
+template <typename LowerValue>
+TypedExpression lower_selected_struct_assignment(const SelectedStructPattern& target,
+    const std::vector<frontend::Token>& tokens, frontend::ExpressionSpan expression,
+    const std::vector<frontend::AssignmentPatternEntry>& entries, std::uint64_t width,
+    const std::map<std::string, TIRSignal>& signals, const std::map<std::string, TIRConstant>& constants,
+    const LowerValue& lower, bool four_state, const SubprogramScope* functions,
+    SubprogramExpansion* expansion = nullptr, const CombinationalEnvironment* environment = nullptr) {
+    const auto& location = tokens[expression.first_token].location;
+    if (width != target.width)
+        throw LoweringError(location, "selected struct pattern does not match the destination width");
+    if (target.dimensions.empty()) {
+        return lower_struct_assignment(tokens, expression, target.members, width, target.is_signed,
+            entries.empty() ? nullptr : &entries, signals, constants, lower);
+    }
+    const TIRSignal layout{"", width, target.is_signed, "", location, std::nullopt, std::nullopt,
+        target.members, target.dimensions, target.unpacked_slice};
+    if (target.unpacked_slice) {
+        const bool has_pattern = !entries.empty() || contains_runtime_pattern(tokens, expression);
+        return lower_unpacked_struct_array_assignment(layout, tokens, expression, entries, location, signals,
+            constants, lower, four_state, functions, expansion, has_pattern ? environment : nullptr,
+            target.slice_key_bounds_available);
+    }
+    return lower_array_pattern_assignment(tokens, layout, true, expression, entries, location, signals, constants,
+        lower, target.slice_key_bounds_available);
 }
 
 // The packed read lowerer already resolves each index direction, size, and
@@ -2963,32 +3831,54 @@ TypedExpression lower_packed_process_write(const frontend::StatementSyntax& stat
     const auto span = *statement.lvalue;
     const auto& name = tokens[span.first_token].text;
     const auto& location = statement.location;
-    if (!signal.packed_members.empty() && signal.packed_dimensions.empty() &&
-        span.after_last_token == span.first_token + 1 &&
-        (!statement.assignment_pattern.empty() || contains_runtime_pattern(tokens, *statement.assignment))) {
-        const auto lower = [&](frontend::ExpressionSpan value, std::uint64_t width, bool assignment) {
-            return lower_process_expression(value, tokens, signals, constants, environment, width, assignment, four_state);
+    const bool has_pattern = !statement.assignment_pattern.empty() || contains_runtime_pattern(tokens, *statement.assignment);
+    const bool whole_destination = span.after_last_token == span.first_token + 1;
+    const bool product = environment.subprograms && environment.subprograms->packed_reads == PackedReadEncoding::Product;
+    const bool product_packed = product && !signal.unpacked_array;
+    if (has_pattern && product && (!product_packed || signal.packed_members.empty())) {
+        throw LoweringError(location, "R0.10 procedural assignment patterns require a packed struct destination",
+                            frontend::InputDiagnosticKind::Unsupported);
+    }
+    if (!signal.packed_members.empty() && signal.packed_dimensions.empty() && whole_destination && has_pattern) {
+        const auto lower = [&](frontend::ExpressionSpan value, std::uint64_t width, bool assignment,
+                               AggregateExpressionTypes* aggregate_types = nullptr) {
+            return lower_process_expression(value, tokens, signals, constants, environment, width, assignment,
+                four_state, aggregate_types);
         };
         const auto* pattern = statement.assignment_pattern.empty() ? nullptr : &statement.assignment_pattern;
         auto value = lower_struct_assignment(tokens, *statement.assignment, signal.packed_members,
-            signal.width, signal.is_signed, pattern, lower);
+            signal.width, signal.is_signed, pattern, signals, constants, lower);
         environment.record_write(name, {0, signal.width}, signal.width);
         if (directly_assigned) directly_assigned->write({0, signal.width}, signal.width);
         return value;
     }
-    if (!statement.assignment_pattern.empty() ||
-        (signal.unpacked_array && span.after_last_token == span.first_token + 1)) {
+    const auto selected_struct_pattern =
+        (has_pattern || !signal.packed_members.empty() || unpacked_slice_destination(signal, tokens, span))
+        ? selected_struct_pattern_type(signal, tokens, span, signals, constants, true, true, !has_pattern,
+                                       false, product_packed) : std::nullopt;
+    if ((has_pattern && !selected_struct_pattern) || (signal.unpacked_array && whole_destination)) {
         if (statement.compound_operator) {
             throw LoweringError(location, "compound assignment requires an unpacked array element",
                                 frontend::InputDiagnosticKind::Unsupported);
         }
-        const auto lower_element = [&](frontend::ExpressionSpan element, std::uint64_t width) {
-            return lower_process_expression(element, tokens, signals, constants, environment, width, true, four_state);
+        const auto lower_element = [&](frontend::ExpressionSpan element, std::uint64_t width, bool assignment,
+                                       AggregateExpressionTypes* aggregate_types = nullptr) {
+            return lower_process_expression(element, tokens, signals, constants, environment, width, assignment,
+                four_state, aggregate_types);
         };
-        auto value = statement.assignment_pattern.empty()
-            ? substitute_process_values(lower_whole_array_value(signal, tokens, *statement.assignment,
-                signals, constants, location), environment)
-            : lower_dimension_pattern(signal, span, *statement.assignment, statement.assignment_pattern, location, lower_element);
+        auto value = [&] {
+            if (whole_destination && signal.unpacked_array && !signal.packed_members.empty()) {
+                return lower_unpacked_struct_array_assignment(signal, tokens, *statement.assignment,
+                    statement.assignment_pattern, location, signals, constants, lower_element, four_state,
+                    environment.subprograms, environment.subprogram_expansion, &environment);
+            }
+            if (has_pattern && (!signal.unpacked_array || !statement.assignment_pattern.empty())) {
+                return lower_array_pattern_assignment(tokens, signal, whole_destination, *statement.assignment,
+                    statement.assignment_pattern, location, signals, constants, lower_element);
+            }
+            return substitute_process_values(lower_whole_array_value(signal, tokens, *statement.assignment,
+                signals, constants, location, four_state, environment.subprograms, environment.subprogram_expansion), environment);
+        }();
         environment.record_write(name, {0, signal.width}, signal.width);
         if (directly_assigned) directly_assigned->write({0, signal.width}, signal.width);
         return value;
@@ -3011,14 +3901,53 @@ TypedExpression lower_packed_process_write(const frontend::StatementSyntax& stat
         destination_enum = signal.enum_type;
     }
     const auto right_hand_value = [&](std::uint64_t width) {
+        if (selected_struct_pattern && (has_pattern || selected_struct_pattern->unpacked_slice)) {
+            const auto lower = [&](frontend::ExpressionSpan value, std::uint64_t size, bool assignment,
+                                   AggregateExpressionTypes* aggregate_types = nullptr) {
+                return lower_process_expression(value, tokens, signals, constants, environment, size, assignment,
+                    four_state, aggregate_types);
+            };
+            const auto& target = *selected_struct_pattern;
+            auto value = lower_selected_struct_assignment(target, tokens, *statement.assignment,
+                statement.assignment_pattern, target.rhs_overlap ? target.width : width, signals, constants, lower,
+                four_state, environment.subprograms, environment.subprogram_expansion, &environment);
+            if (!has_pattern) value = substitute_process_values(value, environment);
+            if (target.rhs_overlap && target.rhs_overlap->width != 0)
+                return process_slice(value, target.rhs_overlap->offset, target.rhs_overlap->width, location);
+            return value;
+        }
+        const auto overlap = selected_struct_pattern ? selected_struct_pattern->rhs_overlap : std::nullopt;
+        const auto source_width = overlap ? selected_struct_pattern->width : width;
         auto value = lower_process_expression(*statement.assignment, tokens, signals, constants,
-            environment, width, true, four_state);
+            environment, source_width, true, four_state);
+        if (overlap && overlap->width) {
+            value = resize_assignment(std::move(value), source_width, false);
+            return process_slice(value, overlap->offset, overlap->width, location);
+        }
         if (destination_enum && value.enum_type != destination_enum) {
             throw LoweringError(location, "enum assignment requires a value of the same enum type");
         }
         return value;
     };
     std::optional<TypedExpression> compound_rhs;
+    const auto apply_compound = [&](TypedExpression prior, bool destination_signed) {
+        if (!compound_rhs) {
+            compound_rhs = ExpressionParser(tokens, *statement.assignment, signals, constants,
+                prior.width, four_state, environment.subprograms, environment.subprogram_expansion).parse_raw();
+        }
+        // The earlier procedural value is already evaluated. Isolate it from
+        // the sizing context and avoid substituting its old signal reads again.
+        const auto prior_width = prior.width;
+        TypedExpression captured{"assignment_resize", "assignment", prior_width, destination_signed,
+            location, {std::move(prior)}};
+        const auto width = std::max(prior_width, compound_rhs->width);
+        const bool is_signed = destination_signed && compound_rhs->is_signed;
+        TypedExpression value{"binary", *statement.compound_operator, width, is_signed, location,
+            {std::move(captured), *compound_rhs}};
+        propagate_context_type(value, width, is_signed);
+        value.operands[1] = substitute_process_values(value.operands[1], environment);
+        return value;
+    };
     const auto update_value = [&](frontend::PackedSelection destination, bool destination_signed,
                                   const std::optional<std::string>& selected_enum) {
         if (!statement.compound_operator) return right_hand_value(destination.width);
@@ -3030,22 +3959,26 @@ TypedExpression lower_packed_process_write(const frontend::StatementSyntax& stat
             throw LoweringError(location, "procedural local '" + name + "' is read before the selected bits are assigned",
                                 frontend::InputDiagnosticKind::Unsupported);
         }
-        if (!compound_rhs) {
-            compound_rhs = ExpressionParser(tokens, *statement.assignment, signals, constants,
-                destination.width, four_state, environment.subprograms, environment.subprogram_expansion).parse_raw();
-        }
-        // The earlier procedural value is already evaluated. Isolate it from
-        // the sizing context and avoid substituting its old signal reads again.
         auto prior = process_slice(previous, destination.offset, destination.width, location);
-        TypedExpression captured{"assignment_resize", "assignment", destination.width, destination_signed,
-            location, {std::move(prior)}};
-        const auto width = std::max(destination.width, compound_rhs->width);
-        const bool is_signed = destination_signed && compound_rhs->is_signed;
-        TypedExpression value{"binary", *statement.compound_operator, width, is_signed, location,
-            {std::move(captured), *compound_rhs}};
-        propagate_context_type(value, width, is_signed);
-        value.operands[1] = substitute_process_values(value.operands[1], environment);
-        return value;
+        const auto overlap = selected_struct_pattern ? selected_struct_pattern->rhs_overlap : std::nullopt;
+        if (!overlap) return apply_compound(std::move(prior), destination_signed);
+
+        const auto width = selected_struct_pattern->width;
+        const auto padding = [&](std::uint64_t size, const char* end) -> TypedExpression {
+            if (four_state) return {"literal", "'x", size, false, location, {}};
+            return {"packed_invalid", location.file + ":compound:" + std::to_string(span.first_token) + ":" + end,
+                size, false, location, {prior}};
+        };
+        std::vector<TypedExpression> parts;
+        const auto upper = width - overlap->offset - overlap->width;
+        if (upper) parts.push_back(padding(upper, "high"));
+        // Pad on the right using the overlap's RHS offset, not its storage offset.
+        auto lower = overlap->offset ? std::optional{padding(overlap->offset, "low")} : std::nullopt;
+        parts.push_back(std::move(prior));
+        if (lower) parts.push_back(std::move(*lower));
+        auto combined = process_concatenation(std::move(parts), width, location);
+        auto value = resize_assignment(apply_compound(std::move(combined), false), width, false);
+        return process_slice(value, overlap->offset, overlap->width, location);
     };
     const auto write_fixed = [&](frontend::PackedSelection destination, bool destination_signed,
                                  const std::optional<std::string>& selected_enum) {
@@ -3057,20 +3990,8 @@ TypedExpression lower_packed_process_write(const frontend::StatementSyntax& stat
     const bool simple_packed = signal.packed_left_index && signal.packed_right_index &&
         signal.packed_dimensions.empty();
     const bool whole_array_element = signal.unpacked_array && !signal.packed_dimensions.empty();
-    const auto single_index = [&] {
-        if (span.after_last_token < span.first_token + 4 ||
-            tokens[span.first_token + 1].text != "[") return false;
-        std::size_t depth = 1;
-        for (auto i = span.first_token + 2; i < span.after_last_token; ++i) {
-            const auto& token = tokens[i].text;
-            if (token == "[") ++depth;
-            else if (token == "]" && --depth == 0) return i + 1 == span.after_last_token;
-            else if (token == ":" || token == "+:" || token == "-:") return false;
-        }
-        return false;
-    };
     if (four_state && (simple_packed || whole_array_element) && signal.packed_members.empty() &&
-        !signal.enum_type && single_index()) {
+        !signal.enum_type && single_index_destination(tokens, span)) {
         ExpressionParser parser(tokens, {span.first_token + 2, span.after_last_token - 1},
             signals, constants, 0, four_state, environment.subprograms, environment.subprogram_expansion);
         auto index = substitute_process_values(parser.parse(), environment);
@@ -3120,9 +4041,22 @@ TypedExpression lower_packed_process_write(const frontend::StatementSyntax& stat
             return result;
         }
     }
-    if (!environment.subprograms || !environment.subprograms->dynamic_packed_reads ||
+    const bool runtime_range = selected_struct_pattern && selected_struct_pattern->indexed_range.has_value();
+    const bool clipped_range = selected_struct_pattern && selected_struct_pattern->rhs_overlap.has_value();
+    if ((runtime_range || clipped_range) && statement.compound_operator &&
+        !selected_struct_pattern->members.empty()) {
+        throw LoweringError(location, "compound assignment requires an integral packed field",
+                            frontend::InputDiagnosticKind::Unsupported);
+    }
+    const bool product_indexed_destination = product_packed && selected_struct_pattern &&
+        !selected_struct_pattern->indices.empty();
+    const bool use_struct_layout = selected_struct_pattern &&
+        (four_state || runtime_range || clipped_range || selected_struct_pattern->unpacked_slice ||
+         selected_struct_pattern->members.empty() || product_indexed_destination);
+    if ((!use_struct_layout &&
+         (!environment.subprograms || !environment.subprograms->dynamic_packed_reads)) ||
         span.after_last_token == span.first_token + 1) {
-        if (four_state && lexical_alias && signal.unpacked_array) {
+        if (four_state && signal.unpacked_array) {
             const auto destination = fixed_process_destination(statement, tokens, signals, constants, signal,
                 true, "enum assignment requires a whole enum destination");
             destination_enum = destination.enum_type;
@@ -3134,9 +4068,18 @@ TypedExpression lower_packed_process_write(const frontend::StatementSyntax& stat
 
     ExpressionParser parser(tokens, span, signals, constants, 0, false,
                             environment.subprograms, environment.subprogram_expansion);
-    const auto selection = parser.parse_packed_destination(
-        procedural_storage ? "enum assignment requires a whole enum destination" : nullptr);
-    if (lexical_alias || procedural_storage) destination_enum = selection.enum_type;
+    const auto selection = use_struct_layout ? std::optional<TypedExpression>{} :
+        parser.parse_packed_destination(procedural_storage ? "enum assignment requires a whole enum destination" : nullptr);
+    const auto selection_width = selection ? selection->width :
+        (clipped_range ? selected_struct_pattern->rhs_overlap->width : selected_struct_pattern->width);
+    if (selection_width == 0) {
+        // Type-check the full source even if the destination has no in-bounds lanes.
+        (void)right_hand_value(0);
+        return previous;
+    }
+    const auto selection_signed = selection ? selection->is_signed : selected_struct_pattern->is_signed;
+    const auto selection_enum = selection ? selection->enum_type : selected_struct_pattern->enum_type;
+    if (lexical_alias || procedural_storage || product_indexed_destination) destination_enum = selection_enum;
     const auto boolean = [&](bool value) -> TypedExpression {
         return {"literal", value ? "1'b1" : "1'b0", 1, false, location, {}};
     };
@@ -3173,8 +4116,20 @@ TypedExpression lower_packed_process_write(const frontend::StatementSyntax& stat
             valid = join("&&", std::move(valid), self(self, operand));
         return valid;
     };
-    const TypedExpression uncertain_write{"packed_invalid",
-        location.file + ":write:" + std::to_string(span.first_token), 1, false, location, {boolean(true)}};
+    auto write_site = location.file + ":write:" + std::to_string(span.first_token);
+    if (product_packed && !environment.subprograms->packed_read_instance.empty()) {
+        write_site = std::string(environment.subprograms->packed_read_instance) + "." + write_site;
+    }
+    const TypedExpression uncertain_write{product_packed ? "packed_write_choice" : "packed_invalid",
+        std::move(write_site), 1, false, location, {boolean(true)}};
+    const auto write_enable = [&](const TypedExpression& index) {
+        if (four_state) return boolean(true);
+        if (product_packed) {
+            return TypedExpression{"packed_write_enable", "index_validity", 1, false, location,
+                {index, uncertain_write}};
+        }
+        return join("||", known_index(known_index, index), uncertain_write);
+    };
 
     std::map<std::uint64_t, TypedExpression> guards;
     const auto collect = [&](const auto& self, const TypedExpression& expression,
@@ -3207,37 +4162,143 @@ TypedExpression lower_packed_process_write(const frontend::StatementSyntax& stat
             return;
         }
         if (expression.kind != "signal" || expression.value != name ||
-            offset >= signal.width || selection.width > signal.width - offset) {
+            offset >= signal.width || selection_width > signal.width - offset) {
             throw LoweringError(location, "procedural packed destination must select a single writable signal",
                                 frontend::InputDiagnosticKind::Unsupported);
         }
         auto [entry, added] = guards.try_emplace(offset, path);
         if (!added) entry->second = join("||", std::move(entry->second), std::move(path));
     };
-    collect(collect, selection, 0, boolean(true));
+    if (use_struct_layout) {
+        guards.emplace(selected_struct_pattern->offset, boolean(true));
+        for (const auto& dimension : selected_struct_pattern->indices) {
+            ExpressionParser index_parser(tokens, dimension.expression, signals, constants, 0, four_state,
+                environment.subprograms, environment.subprogram_expansion);
+            auto index = substitute_process_values(index_parser.parse(), environment);
+            std::optional<std::int64_t> fixed;
+            try {
+                fixed = index_parser.evaluate_constant_integer(index);
+            } catch (const LoweringError&) {
+                // A case-equality predicate below excludes unknown indices.
+            }
+            const auto compare_width = std::max<std::uint64_t>(64, index.width);
+            const auto signed_index = index.is_signed;
+            convert_context_operand(index, compare_width, signed_index);
+            const auto direction = dimension.bounds.first >= dimension.bounds.second ? 1 : -1;
+            std::map<std::uint64_t, TypedExpression> expanded;
+            const auto count = frontend::packed_extent(dimension.bounds);
+            for (std::uint64_t lane = 0; lane < count; ++lane) {
+                const auto label = dimension.bounds.second + direction * static_cast<std::int64_t>(lane);
+                if ((fixed && *fixed != label) || (!signed_index && label < 0)) continue;
+                auto selected = boolean(true);
+                if (!fixed) {
+                    TypedExpression bound{"constant", std::to_string(label), compare_width, signed_index, location, {}};
+                    selected = {"binary", four_state ? "===" : "==", 1, false, location, {index, std::move(bound)}};
+                    selected = join("&&", std::move(selected), write_enable(index));
+                }
+                for (const auto& [offset, guard] : guards) {
+                    expanded.emplace(offset + dimension.stride * lane, join("&&", guard, selected));
+                }
+            }
+            guards = std::move(expanded);
+            if (guards.empty()) break;
+        }
+    } else {
+        collect(collect, *selection, 0, boolean(true));
+    }
+    if (runtime_range) {
+        const auto& range = *selected_struct_pattern->indexed_range;
+        const auto& dimension = range.base;
+        const auto assigned = statement.compound_operator ? std::optional<TypedExpression>{} :
+            std::optional{resize_assignment(right_hand_value(selection_width), selection_width, false)};
+        if (guards.empty()) return previous;
+        ExpressionParser base_parser(tokens, dimension.expression, signals, constants, 0, four_state,
+            environment.subprograms, environment.subprogram_expansion);
+        auto base = substitute_process_values(base_parser.parse(), environment);
+        const auto compare_width = std::max<std::uint64_t>(65, base.width);
+        const auto signed_base = base.is_signed;
+        convert_context_operand(base, compare_width, signed_base);
+        const auto valid = write_enable(base);
+        const auto count = frontend::packed_extent(dimension.bounds);
+        const auto direction = dimension.bounds.first >= dimension.bounds.second ? 1 : -1;
+        if (guards.size() * count > ProcessExpansion::node_limit / range.count) {
+            throw LoweringError(location, "indexed struct pattern exceeds the procedural expansion limit",
+                                frontend::InputDiagnosticKind::Unsupported);
+        }
+        if (directly_assigned) directly_assigned->partial_write = true;
+        ProcessExpansion expansion;
+        std::vector<TypedExpression> parts;
+        auto next = signal.width;
+        for (auto group = guards.rbegin(); group != guards.rend(); ++group) {
+            const auto rhs = [&] {
+                if (assigned) return *assigned;
+                const frontend::PackedSelection field{group->first, count * dimension.stride};
+                if (environment.locals.count(name) && !environment.assigned.at(name).contains(field)) {
+                    throw LoweringError(location, "procedural local '" + name + "' is read before the selected bits are assigned",
+                                        frontend::InputDiagnosticKind::Unsupported);
+                }
+                const frontend::IndexedPartSelect selection{range.increasing, static_cast<std::int64_t>(range.count)};
+                auto field_value = process_slice(previous, field.offset, field.width, location);
+                auto prior = base_parser.read_indexed_range(std::move(field_value), base, dimension.bounds,
+                    selection, dimension.stride, location);
+                auto value = resize_assignment(apply_compound(std::move(prior), false), selection_width, false);
+                expansion.check_expression(value, location);
+                return value;
+            }();
+            for (auto lane = count; lane-- != 0;) {
+                const auto offset = group->first + lane * dimension.stride;
+                const auto end = offset + dimension.stride;
+                if (end > next) throw LoweringError(location, "indexed struct pattern overlaps destination slices");
+                if (next > end) parts.push_back(process_slice(previous, end, next - end, location));
+                auto assigned = process_slice(previous, offset, dimension.stride, location);
+                const auto label = dimension.bounds.second + direction * static_cast<std::int64_t>(lane);
+                for (std::uint64_t source = 0; source < range.count; ++source) {
+                    const auto delta = indexed_lane_delta(range.increasing, direction, range.count, source);
+                    const auto candidate = PackedValue::from_signed(compare_width, label)
+                        .add(PackedValue::from_signed(compare_width, delta), true);
+                    if (!signed_base && candidate.bit(compare_width - 1)) continue;
+                    auto bound = TypedExpression{"constant", elaboration::packed_literal_text(candidate, signed_base),
+                        compare_width, signed_base, location, {}};
+                    auto match = TypedExpression{"binary", four_state ? "===" : "==", 1, false, location,
+                        {base, std::move(bound)}};
+                    auto enabled = join("&&", join("&&", group->second, valid), std::move(match));
+                    auto value = process_slice(rhs, source * dimension.stride, dimension.stride, location);
+                    assigned = procedural_choice(enabled, value, assigned, location);
+                }
+                expansion.check_expression(assigned, location);
+                parts.push_back(std::move(assigned));
+                environment.record_write(name, {offset, dimension.stride}, signal.width);
+                next = offset;
+            }
+        }
+        if (next) parts.push_back(process_slice(previous, 0, next, location));
+        auto result = process_concatenation(std::move(parts), signal.width, location);
+        convert_context_operand(result, signal.width, signal.is_signed);
+        return result;
+    }
     if (guards.size() == 1 && guards.begin()->second.kind == "literal" &&
         guards.begin()->second.value == "1'b1") {
-        return write_fixed({guards.begin()->first, selection.width}, selection.is_signed, selection.enum_type);
+        return write_fixed({guards.begin()->first, selection_width}, selection_signed, selection_enum);
     }
 
     std::optional<TypedExpression> value;
-    if (!statement.compound_operator) value = right_hand_value(selection.width);
+    if (!statement.compound_operator) value = right_hand_value(selection_width);
     if (guards.empty()) return previous;
     if (directly_assigned) directly_assigned->partial_write = true;
     std::vector<TypedExpression> parts;
     std::uint64_t next = signal.width;
     for (auto candidate = guards.rbegin(); candidate != guards.rend(); ++candidate) {
         const auto offset = candidate->first;
-        const auto end = offset + selection.width;
+        const auto end = offset + selection_width;
         if (end > next) throw LoweringError(location, "runtime packed write has overlapping destination slices");
         if (next > end) parts.push_back(process_slice(previous, end, next - end, location));
-        auto prior = process_slice(previous, offset, selection.width, location);
+        auto prior = process_slice(previous, offset, selection_width, location);
         auto assigned = resize_assignment(value ? *value :
-            update_value({offset, selection.width}, selection.is_signed, selection.enum_type), selection.width, false);
-        convert_context_operand(assigned, selection.width, false);
-        convert_context_operand(prior, selection.width, false);
+            update_value({offset, selection_width}, selection_signed, selection_enum), selection_width, false);
+        convert_context_operand(assigned, selection_width, false);
+        convert_context_operand(prior, selection_width, false);
         parts.push_back(procedural_choice(candidate->second, assigned, prior, location));
-        environment.record_write(name, {offset, selection.width}, signal.width);
+        environment.record_write(name, {offset, selection_width}, signal.width);
         next = offset;
     }
     if (next) parts.push_back(process_slice(previous, 0, next, location));
@@ -3275,6 +4336,8 @@ struct ConcatenatedWrite {
     std::string name;
     const TIRSignal* signal;
     frontend::PackedSelection selection;
+    std::uint64_t source_end;
+    std::uint64_t source_clip;
     TypedExpression value;
 };
 
@@ -3319,7 +4382,20 @@ std::vector<ConcatenatedWrite> lower_concatenated_writes(const frontend::Stateme
         frontend::StatementSyntax destination;
         destination.location = token.location;
         destination.lvalue = part;
-        const auto selection = process_destination(destination, tokens, signals, constants, storage, four_state);
+        const auto slice = selected_struct_pattern_type(storage, tokens, part, signals, constants,
+                                                        true, false, true);
+        const auto overlap = slice ? slice->rhs_overlap : std::nullopt;
+        const auto selection = overlap
+            ? frontend::PackedSelection{static_struct_destination_offset(*slice, tokens, signals,
+                constants, four_state, token.location), overlap->width}
+            : process_destination(destination, tokens, signals, constants, storage, four_state);
+        const auto requested_width = overlap ? slice->width : selection.width;
+        if (requested_width > PackedValue::max_width - width) {
+            throw LoweringError(token.location, "concatenated destination exceeds the packed width limit");
+        }
+        width += requested_width;
+        if (selection.width == 0) continue;
+
         auto& used = occupied[storage.name];
         const auto mask = ProcessCoverage::selection_mask(selection);
         if ((used & mask).any()) {
@@ -3327,17 +4403,13 @@ std::vector<ConcatenatedWrite> lower_concatenated_writes(const frontend::Stateme
                                 frontend::InputDiagnosticKind::Unsupported);
         }
         used = used | mask;
-        if (selection.width > PackedValue::max_width - width) {
-            throw LoweringError(token.location, "concatenated destination exceeds the packed width limit");
-        }
-        width += selection.width;
-        writes.push_back({token.text, &storage, selection, {}});
+        writes.push_back({token.text, &storage, selection, width, overlap ? overlap->offset : 0, {}});
     }
     const auto rhs = resize_assignment(lower_process_expression(*statement.assignment, tokens, signals,
         constants, environment, width, true, four_state), width, false);
     for (auto& write : writes) {
-        width -= write.selection.width;
-        write.value = process_slice(rhs, width, write.selection.width, statement.location);
+        write.value = process_slice(rhs, width - write.source_end + write.source_clip,
+                                    write.selection.width, statement.location);
     }
     return writes;
 }
@@ -3349,6 +4421,114 @@ void apply_concatenated_blocking_write(ConcatenatedWrite& write, CombinationalEn
     environment.assigned.at(write.name).write(write.selection, write.signal->width);
     environment.record_write(write.name, write.selection, write.signal->width);
     if (environment.subprogram_expansion) environment.subprogram_expansion->charge(previous, location);
+}
+
+bool exhaustive_two_state_case(const frontend::StatementSyntax&, const std::vector<TypedExpression>&,
+    const std::vector<frontend::Token>&, const std::map<std::string, TIRSignal>&,
+    const std::map<std::string, TIRConstant>&);
+
+template <class State, class Execute, class Merge>
+State lower_if_branches(const frontend::StatementSyntax& statement, CombinationalEnvironment& environment,
+    const std::vector<frontend::Token>& tokens, const std::map<std::string, TIRSignal>& signals,
+    const std::map<std::string, TIRConstant>& constants, State fallback, bool four_state, Execute execute, Merge merge) {
+    constexpr bool combinational = std::is_same_v<State, std::monostate>;
+    if (!statement.expression || statement.body.size() != 1 || statement.else_body.size() > 1) {
+        throw LoweringError(statement.location, combinational ?
+            "malformed if/else statement in always_comb tree" : "malformed if/else statement in process tree");
+    }
+    auto condition = lower_boolean_condition(lower_process_expression(
+        *statement.expression, tokens, signals, constants, environment, 0, false, four_state));
+    const auto known = ExpressionParser::constant_truth(condition);
+    if constexpr (combinational) {
+        auto earlier = std::exchange(environment.subprogram_exit, std::nullopt);
+        if (known) {
+            const auto& body = *known ? statement.body : statement.else_body;
+            if (!body.empty()) execute(body.front(), environment, fallback);
+        } else {
+            auto then_environment = environment;
+            auto else_environment = environment;
+            execute(statement.body.front(), then_environment, fallback);
+            if (!statement.else_body.empty()) execute(statement.else_body.front(), else_environment, fallback);
+            environment = merge_combinational_environments(condition, then_environment, else_environment, statement.location);
+        }
+        prepend_subprogram_exit(environment, earlier, statement.location);
+        return fallback;
+    } else {
+        auto then_environment = environment;
+        auto else_environment = environment;
+        auto then_value = fallback;
+        execute(statement.body.front(), then_environment, then_value);
+        if (!statement.else_body.empty()) execute(statement.else_body.front(), else_environment, fallback);
+        if (known) {
+            environment = *known ? std::move(then_environment) : std::move(else_environment);
+            return *known ? std::move(then_value) : std::move(fallback);
+        }
+        environment = merge_combinational_environments(condition, then_environment, else_environment, statement.location);
+        return merge(std::move(condition), std::move(then_value), std::move(fallback),
+            then_environment.loop_skip || else_environment.loop_skip);
+    }
+}
+
+template <class State, class Execute, class Merge>
+State lower_case_branches(const frontend::StatementSyntax& statement, CombinationalEnvironment& environment,
+    const std::vector<frontend::Token>& tokens, const std::map<std::string, TIRSignal>& signals,
+    const std::map<std::string, TIRConstant>& constants, State fallback, bool four_state, Execute execute, Merge merge) {
+    constexpr bool combinational = std::is_same_v<State, std::monostate>;
+    if (!statement.expression || statement.case_items.empty()) {
+        throw LoweringError(statement.location, combinational ?
+            "malformed case statement in always_comb tree" : "malformed case statement in always_ff tree");
+    }
+    const auto conditions = lower_case_conditions(statement, tokens, signals, constants, four_state,
+        environment.subprograms, environment.subprogram_expansion);
+    decltype(environment.subprogram_exit) earlier;
+    if constexpr (combinational) earlier = std::exchange(environment.subprogram_exit, std::nullopt);
+    struct Arm {
+        TypedExpression condition;
+        CombinationalEnvironment frame;
+        State value;
+    };
+    std::optional<Arm> otherwise;
+    std::vector<Arm> arms;
+    for (std::size_t index = 0; index < statement.case_items.size(); ++index) {
+        const auto& item = statement.case_items[index];
+        Arm arm{{}, environment, fallback};
+        lower_block_children(item.statements, arm.frame, arm.value, execute,
+            [&](const auto& guard, const auto& yes, const auto& no, const auto& location) -> State {
+                if constexpr (combinational) return merge_loop_values(guard, yes, no, location);
+                else return select_loop_value(guard, yes, no, location);
+            });
+        if (item.is_default) {
+            if (otherwise) throw LoweringError(item.location, "case statement contains multiple default items");
+            otherwise = std::move(arm);
+        } else {
+            arm.condition = substitute_process_values(conditions[index], environment);
+            arms.push_back(std::move(arm));
+        }
+    }
+    if constexpr (combinational) {
+        if (!otherwise && !four_state && exhaustive_two_state_case(statement, conditions, tokens, signals, constants)) {
+            // A complete domain makes the last arm the fallback.
+            otherwise = std::move(arms.back());
+            arms.pop_back();
+        }
+    }
+    if (otherwise) {
+        environment = std::move(otherwise->frame);
+        fallback = std::move(otherwise->value);
+    }
+    for (auto arm = arms.rbegin(); arm != arms.rend(); ++arm) {
+        const bool jumps = arm->frame.loop_skip || environment.loop_skip;
+        environment = merge_combinational_environments(arm->condition, arm->frame, environment, statement.location);
+        if constexpr (!combinational)
+            fallback = merge(std::move(arm->condition), std::move(arm->value), std::move(fallback), jumps);
+    }
+    if constexpr (combinational) prepend_subprogram_exit(environment, earlier, statement.location);
+    return fallback;
+}
+
+bool is_case_statement(frontend::StatementKind kind) {
+    return kind == frontend::StatementKind::Case || kind == frontend::StatementKind::CaseZ ||
+        kind == frontend::StatementKind::CaseX;
 }
 
 TypedExpression lower_process_statement(
@@ -3390,12 +4570,12 @@ TypedExpression lower_process_statement(
             validate_nba_delay(statement, tokens, signals, constants);
             auto writes = lower_concatenated_writes(statement, tokens, signals, constants, environment, four_state);
             for (auto& write : writes) {
-                const bool local = environment.locals.count(write.name) != 0;
-                if (statement.nonblocking == local) {
+                const bool blocking = environment.values.count(write.name) != 0;
+                if (statement.nonblocking == blocking) {
                     throw LoweringError(statement.location,
-                        "clocked concatenations require blocking locals or nonblocking module destinations");
+                        "clocked concatenations require blocking locals and loop counters, or nonblocking state");
                 }
-                if (local) {
+                if (blocking) {
                     apply_concatenated_blocking_write(write, environment, statement.location);
                 } else if (write.name == target) {
                     fallback = write_process_destination(std::move(write.value), target_signal,
@@ -3406,9 +4586,9 @@ TypedExpression lower_process_statement(
             return fallback;
         }
         const auto& target_token = tokens[statement.lvalue->first_token];
-        if (environment.locals.count(target_token.text)) {
+        if (environment.values.count(target_token.text)) {
             if (statement.nonblocking) {
-                throw LoweringError(statement.location, "procedural locals require blocking assignments",
+                throw LoweringError(statement.location, "procedural locals and loop counters require blocking assignments",
                     frontend::InputDiagnosticKind::Unsupported);
             }
             assign_blocking_value(statement, signals.at(target_token.text), tokens, signals,
@@ -3424,6 +4604,14 @@ TypedExpression lower_process_statement(
         if (!statement.assignment) {
             throw LoweringError(statement.location,
                                    "process assignment has no right-hand expression");
+        }
+        if ((!statement.assignment_pattern.empty() || contains_runtime_pattern(tokens, *statement.assignment)) &&
+            (target_signal.packed_members.empty() ||
+             (statement.lvalue->after_last_token != statement.lvalue->first_token + 1 &&
+              !selected_struct_pattern_type(target_signal, tokens, *statement.lvalue, signals, constants, true, true)))) {
+            throw LoweringError(statement.location,
+                "nonblocking assignment patterns require a whole packed struct, struct array, or selected struct",
+                frontend::InputDiagnosticKind::Unsupported);
         }
         if (target_signal.unpacked_memory) {
             environment.record_write(target, {0, target_signal.width}, target_signal.width);
@@ -3446,10 +4634,9 @@ TypedExpression lower_process_statement(
                 // A runtime index selects the updated cell below.
             }
             if (fixed) {
-                const auto index = static_cast<std::uint64_t>(*fixed);
-                if (*fixed < 0 || index < shape.first || index > shape.last) return fallback;
+                if (*fixed < shape.first || *fixed > shape.last) return fallback;
                 return write_process_destination(std::move(value), target_signal,
-                    {(index - shape.first) * shape.element_width, shape.element_width},
+                    {(*fixed - shape.first) * shape.element_width, shape.element_width},
                     fallback, statement.location);
             }
             std::vector<TypedExpression> cells;
@@ -3478,90 +4665,41 @@ TypedExpression lower_process_statement(
             });
         return result;
     }
-    if (statement.kind == frontend::StatementKind::If) {
-        if (!statement.expression || statement.body.size() != 1 ||
-            statement.else_body.size() > 1) {
-            throw LoweringError(statement.location,
-                "malformed if/else statement in process tree");
-        }
-        auto condition = lower_boolean_condition(lower_process_expression(
-            *statement.expression, tokens, signals, constants, environment, 0, false, four_state));
-        auto then_environment = environment;
-        auto else_environment = environment;
-        auto then_value = lower_process_statement(statement.body.front(), target,
-            target_signal, tokens, signals, constants, fallback, four_state, &budget, &then_environment);
-        auto else_value = fallback;
-        if (!statement.else_body.empty()) {
-            else_value = lower_process_statement(statement.else_body.front(), target,
-                target_signal, tokens, signals, constants, std::move(else_value), four_state, &budget, &else_environment);
-        }
-        if (const auto known = ExpressionParser::constant_truth(condition)) {
-            environment = *known ? std::move(then_environment) : std::move(else_environment);
-            return *known ? std::move(then_value) : std::move(else_value);
-        }
-        environment = merge_combinational_environments(condition, then_environment, else_environment,
-            statement.location);
-        if (then_environment.loop_skip || else_environment.loop_skip) {
-            return select_loop_value(condition, then_value, else_value, statement.location);
-        }
-        return TypedExpression{"conditional", "if", target_signal.width,
-            target_signal.is_signed, statement.location,
-            {std::move(condition), std::move(then_value), std::move(else_value)}};
-    }
-    if (statement.kind == frontend::StatementKind::Case ||
-        statement.kind == frontend::StatementKind::CaseZ ||
-        statement.kind == frontend::StatementKind::CaseX) {
-        if (!statement.expression || statement.case_items.empty()) {
-            throw LoweringError(statement.location,
-                "malformed case statement in always_ff tree");
-        }
-        auto conditions = lower_case_conditions(statement, tokens, signals, constants, four_state,
-                                                environment.subprograms, environment.subprogram_expansion);
-        std::optional<TypedExpression> default_value;
-        auto default_environment = environment;
-        struct CaseArm {
-            TypedExpression condition;
-            TypedExpression next;
-            CombinationalEnvironment locals;
+    if (statement.kind == frontend::StatementKind::If || is_case_statement(statement.kind)) {
+        const auto execute = [&](const auto& child, auto& frame, auto& value) {
+            value = lower_process_statement(child, target, target_signal, tokens, signals,
+                constants, std::move(value), four_state, &budget, &frame);
         };
-        std::vector<CaseArm> arms;
-        for (std::size_t index = 0; index < statement.case_items.size(); ++index) {
-            const auto& item = statement.case_items[index];
-            frontend::StatementSyntax item_block;
-            item_block.kind = frontend::StatementKind::Block;
-            item_block.location = item.location;
-            item_block.body = item.statements;
-            auto item_environment = environment;
-            auto item_value = lower_process_statement(item_block, target,
-                target_signal, tokens, signals, constants, fallback, four_state, &budget, &item_environment);
-            if (item.is_default) {
-                if (default_value) {
-                    throw LoweringError(item.location,
-                        "case statement contains multiple default items");
-                }
-                default_value = std::move(item_value);
-                default_environment = std::move(item_environment);
-            } else {
-                arms.push_back({substitute_process_values(conditions[index], environment),
-                    std::move(item_value), std::move(item_environment)});
-            }
-        }
-        auto result = default_value ? std::move(*default_value) : fallback;
-        environment = std::move(default_environment);
-        for (auto arm = arms.rbegin(); arm != arms.rend(); ++arm) {
-            const bool jumps = arm->locals.loop_skip || environment.loop_skip;
-            environment = merge_combinational_environments(arm->condition, arm->locals, environment,
-                statement.location);
-            result = jumps ? select_loop_value(arm->condition, arm->next, result, statement.location) :
-                TypedExpression{"conditional", "case",
-                target_signal.width, target_signal.is_signed,
-                statement.location,
-                {arm->condition, arm->next, std::move(result)}};
-        }
-        return result;
+        const bool is_if = statement.kind == frontend::StatementKind::If;
+        const auto merge = [&](TypedExpression condition, TypedExpression yes, TypedExpression no, bool jumps) {
+            if (jumps) return select_loop_value(condition, yes, no, statement.location);
+            return TypedExpression{"conditional", is_if ? "if" : "case", target_signal.width,
+                target_signal.is_signed, statement.location, {std::move(condition), std::move(yes), std::move(no)}};
+        };
+        if (is_if) return lower_if_branches(statement, environment, tokens, signals, constants,
+            std::move(fallback), four_state, execute, merge);
+        return lower_case_branches(statement, environment, tokens, signals, constants,
+            std::move(fallback), four_state, execute, merge);
     }
     throw LoweringError(statement.location,
         "T016 sequential lowering requires a supported assignment, block, if/else, or case");
+}
+
+TypedExpression lower_clocked_process(const frontend::StatementSyntax& statement,
+    const std::string& target, const TIRSignal& target_signal,
+    const std::vector<frontend::Token>& tokens, const std::map<std::string, TIRSignal>& signals,
+    const std::map<std::string, TIRConstant>& constants, TypedExpression fallback,
+    bool four_state, const std::set<std::string>& module_counters, CombinationalEnvironment& environment) {
+    for (const auto& name : module_counters) {
+        const auto& signal = signals.at(name);
+        environment.values.emplace(name, TypedExpression{"signal", name, signal.width,
+            signal.is_signed, signal.location, {}});
+        environment.assigned.emplace(name, ProcessCoverage{});
+    }
+    auto next = lower_process_statement(statement, target, target_signal, tokens, signals, constants,
+        std::move(fallback), four_state, nullptr, &environment);
+    if (module_counters.count(target)) return std::move(environment.values.at(target));
+    return next;
 }
 
 bool is_constant_expression(const TypedExpression& expression) {
@@ -3838,83 +4976,17 @@ void lower_combinational_statement(
             });
         return;
     }
-    if (statement.kind == frontend::StatementKind::If) {
-        if (!statement.expression || statement.body.size() != 1 ||
-            statement.else_body.size() > 1) {
-            throw LoweringError(statement.location,
-                "malformed if/else statement in always_comb tree");
+    if (statement.kind == frontend::StatementKind::If || is_case_statement(statement.kind)) {
+        const auto execute = [&](const auto& child, auto& frame, auto&) {
+            lower_combinational_statement(child, targets, tokens, signals, constants, frame, four_state, &budget);
+        };
+        if (statement.kind == frontend::StatementKind::If) {
+            lower_if_branches(statement, environment, tokens, signals, constants,
+                std::monostate{}, four_state, execute, merge_loop_values);
+        } else {
+            lower_case_branches(statement, environment, tokens, signals, constants,
+                std::monostate{}, four_state, execute, merge_loop_values);
         }
-        auto condition = lower_boolean_condition(lower_process_expression(
-            *statement.expression, tokens, signals, constants, environment, 0, false, four_state));
-        auto earlier = std::move(environment.subprogram_exit);
-        environment.subprogram_exit.reset();
-        if (const auto known = ExpressionParser::constant_truth(condition)) {
-            const auto& selected = *known ? statement.body : statement.else_body;
-            if (!selected.empty())
-                lower_combinational_statement(selected.front(), targets, tokens, signals,
-                    constants, environment, four_state, &budget);
-            prepend_subprogram_exit(environment, earlier, statement.location);
-            return;
-        }
-        auto then_environment = environment;
-        auto else_environment = environment;
-        lower_combinational_statement(statement.body.front(), targets, tokens,
-            signals, constants, then_environment, four_state, &budget);
-        if (!statement.else_body.empty()) {
-            lower_combinational_statement(statement.else_body.front(), targets,
-                tokens, signals, constants, else_environment, four_state, &budget);
-        }
-        environment = merge_combinational_environments(condition,
-            then_environment, else_environment, statement.location);
-        prepend_subprogram_exit(environment, earlier, statement.location);
-        return;
-    }
-    if (statement.kind == frontend::StatementKind::Case ||
-        statement.kind == frontend::StatementKind::CaseZ ||
-        statement.kind == frontend::StatementKind::CaseX) {
-        if (!statement.expression || statement.case_items.empty()) {
-            throw LoweringError(statement.location,
-                "malformed case statement in always_comb tree");
-        }
-        const auto conditions = lower_case_conditions(statement, tokens, signals, constants, four_state,
-                                                      environment.subprograms, environment.subprogram_expansion);
-        auto earlier = std::move(environment.subprogram_exit);
-        environment.subprogram_exit.reset();
-        std::optional<CombinationalEnvironment> default_environment;
-        std::vector<std::pair<TypedExpression, CombinationalEnvironment>> arms;
-        for (std::size_t index = 0; index < statement.case_items.size(); ++index) {
-            const auto& item = statement.case_items[index];
-            auto branch_environment = environment;
-            std::monostate no_pending_write;
-            lower_block_children(item.statements, branch_environment, no_pending_write,
-                [&](const auto& child, auto& active, auto&) {
-                    lower_combinational_statement(child, targets, tokens, signals,
-                        constants, active, four_state, &budget);
-                }, merge_loop_values);
-            if (item.is_default) {
-                if (default_environment) {
-                    throw LoweringError(item.location,
-                        "case statement contains multiple default items");
-                }
-                default_environment = std::move(branch_environment);
-            } else {
-                auto condition = substitute_process_values(conditions[index], environment);
-                arms.emplace_back(std::move(condition),
-                    std::move(branch_environment));
-            }
-        }
-        if (default_environment) {
-            environment = std::move(*default_environment);
-        } else if (!four_state && exhaustive_two_state_case(statement, conditions, tokens, signals, constants)) {
-            // With a complete domain, reaching the last arm implies that it matched.
-            environment = std::move(arms.back().second);
-            arms.pop_back();
-        }
-        for (auto arm = arms.rbegin(); arm != arms.rend(); ++arm) {
-            environment = merge_combinational_environments(arm->first,
-                arm->second, environment, statement.location);
-        }
-        prepend_subprogram_exit(environment, earlier, statement.location);
         return;
     }
     throw LoweringError(statement.location,
@@ -5211,7 +6283,7 @@ public:
         }
     }
 
-    TypedExpression lower_past_nodes(const TypedExpression& expression) {
+    TypedExpression lower_past_nodes(const TypedExpression& expression, bool falling_edge = false) {
         if (expression.kind == "past" || expression.kind == "first_match_past") {
             if (expression.operands.size() != 1) {
                 throw LoweringError(expression.location,
@@ -5228,7 +6300,7 @@ public:
                     "four-state sampled history requires a packed logic signal or constant select",
                     frontend::InputDiagnosticKind::Unsupported);
             }
-            auto sampled_value = lower_past_nodes(operand);
+            auto sampled_value = lower_past_nodes(operand, falling_edge);
             const auto maximum_delay = four_state ? 128U : maximum_history_delay_;
             std::uint64_t delay = 0;
             const auto parsed = std::from_chars(expression.value.data(),
@@ -5239,11 +6311,11 @@ public:
                 throw LoweringError(expression.location,
                     "$past delay is outside the current T016 history-state limit");
             }
-            return history_reference(sampled_value, delay, expression.location);
+            return history_reference(sampled_value, delay, expression.location, falling_edge);
         }
         auto result = expression;
         for (auto& operand : result.operands) {
-            operand = lower_past_nodes(operand);
+            operand = lower_past_nodes(operand, falling_edge);
         }
         return result;
     }
@@ -5341,8 +6413,8 @@ private:
 
     TypedExpression history_reference(const TypedExpression& sampled_value,
                                       std::uint64_t delay,
-                                      const frontend::SourceLocation& location) {
-        const auto key = expression_semantic_key(sampled_value);
+                                      const frontend::SourceLocation& location, bool falling_edge) {
+        const auto key = std::make_pair(falling_edge, expression_semantic_key(sampled_value));
         auto chain = history_chains_.find(key);
         if (chain == history_chains_.end()) {
             const auto chain_number = next_chain_number_++;
@@ -5368,7 +6440,7 @@ private:
                     history.sampled_value.is_signed, history.location, {}};
             module_.next_state_equations.push_back(TIREquation{name,
                 history.sampled_value.width, std::move(next_value),
-                history.location});
+                history.location, falling_edge});
         }
         return TypedExpression{"history_ref",
             history.stages[static_cast<std::size_t>(delay - 1)],
@@ -5378,8 +6450,8 @@ private:
     static constexpr std::uint64_t maximum_history_delay_ = 65536;
     TIRModule& module_;
     std::set<std::string> used_names_;
-    std::map<std::string, HistoryChain> history_chains_;
-    std::map<std::string, std::size_t> chain_numbers_;
+    std::map<std::pair<bool, std::string>, HistoryChain> history_chains_;
+    std::map<std::pair<bool, std::string>, std::size_t> chain_numbers_;
     std::size_t next_chain_number_ = 0;
 };
 
@@ -5535,6 +6607,30 @@ static void add_hierarchy_port(HierarchyReferences& references, const std::strin
         std::move(expression)});
 }
 
+static void record_four_state_edge(TIRModule& model, bool falling) {
+    if (model.semantic_profile != frontend::kFourStateProfile) return;
+    if (falling) model.four_state_falling_edge = true;
+    else model.four_state_rising_edge_used = true;
+}
+
+static std::string resolve_property_root(const std::string& name, const std::string& top,
+    const frontend::SourceLocation& location) {
+    if (name.compare(0, 6, "$root.") != 0) return name;
+    const auto prefix = "$root." + top + ".";
+    if (name.compare(0, prefix.size(), prefix) != 0)
+        throw LoweringError(location, "property reference '" + name + "' is outside the selected top");
+    return name.substr(prefix.size());
+}
+
+static std::string resolve_standalone_clock(const std::string& name, const std::string& top,
+    const frontend::SourceLocation& location, const HierarchyReferences& references) {
+    auto clock = resolve_property_root(name, top, location);
+    const auto alias = references.find(clock);
+    if (alias != references.end() && alias->second.expression.kind == "signal")
+        return alias->second.expression.value;
+    return clock;
+}
+
 static void lower_top_checks(
     TIRModule& result, const frontend::ParsedModule& selected, const frontend::SyntaxUnit& selected_unit,
     const std::map<std::string, TIRSignal>& signals,
@@ -5542,17 +6638,17 @@ static void lower_top_checks(
     const std::vector<frontend::SyntaxUnit>& source_units,
     const HierarchyReferences* references, bool dynamic_packed_reads = false,
     PackedReadEncoding packed_reads = PackedReadEncoding::Legacy,
-    const SubprogramScope* generated_scope = nullptr) {
+    const SubprogramScope* generated_scope = nullptr, std::string_view standalone_clock = {}) {
     HistoryStateLowerer history_state_lowerer(result);
     for (auto& property : result.properties) {
         for (auto& term : property.antecedent.terms) {
             term.predicate = history_state_lowerer.lower_past_nodes(
-                term.predicate);
+                term.predicate, property.falling_edge);
         }
         if (property.consequent) {
             for (auto& term : property.consequent->terms) {
                 term.predicate = history_state_lowerer.lower_past_nodes(
-                    term.predicate);
+                    term.predicate, property.falling_edge);
             }
         }
         build_sva_sequence_automaton(property.antecedent);
@@ -5560,13 +6656,8 @@ static void lower_top_checks(
             build_sva_sequence_automaton(*property.consequent);
         }
     }
-    const auto root_prefix = "$root." + selected.name + ".";
     const auto resolve_root = [&](const std::string& name, const frontend::SourceLocation& location) {
-        if (name.compare(0, 6, "$root.") != 0) return name;
-        if (name.compare(0, root_prefix.size(), root_prefix) != 0) {
-            throw LoweringError(location, "property reference '" + name + "' is outside the selected top");
-        }
-        return name.substr(root_prefix.size());
+        return resolve_property_root(name, selected.name, location);
     };
     std::map<std::string, TIRSignal> standalone_signals;
     if (references) {
@@ -5624,6 +6715,7 @@ static void lower_top_checks(
             std::string clock;
             frontend::ExpressionSpan sequence_span;
             auto disable_span = check.disable_iff;
+            auto falling = check.falling_edge;
             if (check.sequence) {
                 if (standalone && !check.label) {
                     throw LoweringError(check.location, "standalone inline property checks require a label");
@@ -5644,6 +6736,7 @@ static void lower_top_checks(
                 sequence_span = declaration->second->sequence;
                 clock = declaration->second->clock;
                 disable_span = declaration->second->disable_iff;
+                falling = declaration->second->falling_edge;
             } else {
                 throw LoweringError(check.location,
                     "property check has neither an inline sequence nor a property reference");
@@ -5677,11 +6770,12 @@ static void lower_top_checks(
                     }
                     const auto& declared = *reference->second;
                     if (!declared.clock.empty()) {
-                        if (!clock.empty() && clock != declared.clock) {
+                        if (!clock.empty() && (clock != declared.clock || falling != declared.falling_edge)) {
                             throw LoweringError(name.location, "conflicting named property clocks",
                                 frontend::InputDiagnosticKind::Unsupported);
                         }
                         clock = declared.clock;
+                        falling = declared.falling_edge;
                     }
                     sequence_span = declared.sequence;
                 }
@@ -5692,11 +6786,8 @@ static void lower_top_checks(
             }
             if (check.label) property_name = *check.label;
             if (standalone) {
-                clock = resolve_root(clock, check.location);
-                const auto alias = references->find(clock);
-                if (alias != references->end() && alias->second.expression.kind == "signal") {
-                    clock = alias->second.expression.value;
-                }
+                clock = resolve_standalone_clock(clock, selected.name, check.location, *references);
+                if (!standalone_clock.empty() && clock != standalone_clock) continue;
             }
             const auto clock_signal = signals.find(clock);
             if (clock_signal == signals.end() || clock_signal->second.role != "input" ||
@@ -5705,6 +6796,7 @@ static void lower_top_checks(
                     "SVA clock must resolve to a declared one-bit input port");
             }
             if (generated_scope) clock = clock_signal->second.name;
+            record_four_state_edge(result, falling);
             if (std::find(result.clocks.begin(), result.clocks.end(), clock) ==
                 result.clocks.end()) {
                 result.clocks.push_back(clock);
@@ -5737,14 +6829,14 @@ static void lower_top_checks(
                 if (resolve_hierarchical_names) resolve_port_references(resolve_port_references, term.predicate);
                 if (generated_scope) qualify_generated(qualify_generated, term.predicate);
                 term.predicate = history_state_lowerer.lower_past_nodes(
-                    term.predicate);
+                    term.predicate, four_state && falling);
             }
             if (lowered.consequent) {
                 for (auto& term : lowered.consequent->sequence.terms) {
                     if (resolve_hierarchical_names) resolve_port_references(resolve_port_references, term.predicate);
                     if (generated_scope) qualify_generated(qualify_generated, term.predicate);
                     term.predicate = history_state_lowerer.lower_past_nodes(
-                        term.predicate);
+                        term.predicate, four_state && falling);
                 }
             }
             std::string property_kind;
@@ -5761,6 +6853,7 @@ static void lower_top_checks(
             property.name = property_name;
             property.kind = property_kind;
             property.clock = clock;
+            property.falling_edge = four_state && falling;
             property.implication = lowered.implication;
             if (disable_span) {
                 if (!dynamic_packed_reads && !four_state) {
@@ -5957,6 +7050,40 @@ static bool reads_unknown_literal(const TypedExpression& expression) {
     return std::any_of(expression.operands.begin(), expression.operands.end(), reads_unknown_literal);
 }
 
+static TypedExpression lower_four_state_port_default(const std::vector<frontend::Token>& tokens,
+    const frontend::PortSyntax& syntax, const elaboration::TypedSignal& port,
+    const std::map<std::string, TIRConstant>& constants) {
+    const std::map<std::string, TIRSignal> no_signals;
+    const auto lower = [&](frontend::ExpressionSpan span, std::uint64_t width, bool assignment,
+                           AggregateExpressionTypes* aggregate_types = nullptr) {
+        return ExpressionParser(tokens, span, no_signals, constants, width, true).parse(assignment, aggregate_types);
+    };
+    const auto span = *syntax.default_value;
+    if (!syntax.default_pattern.empty()) {
+        const TIRSignal layout{port.name, port.width, port.is_signed, "", port.location,
+            port.packed_left_index, port.packed_right_index, port.packed_members,
+            port.packed_dimensions, port.unpacked_array, port.enum_type};
+        if (!layout.packed_members.empty() && layout.packed_dimensions.empty()) {
+            return lower_struct_assignment(tokens, span, layout.packed_members, layout.width, layout.is_signed,
+                &syntax.default_pattern, no_signals, constants, lower);
+        }
+        return lower_array_pattern_assignment(tokens, layout, true, span, syntax.default_pattern, port.location,
+            no_signals, constants, lower);
+    }
+    if (port.unpacked_array) {
+        throw LoweringError(syntax.location, "four-state unpacked port default requires a constant assignment pattern",
+            frontend::InputDiagnosticKind::Unsupported);
+    }
+    auto value = lower(span, port.width, true);
+    if (port.enum_type && value.enum_type != port.enum_type) {
+        throw LoweringError(value.location, "enum input port default requires a value of the same enum type");
+    }
+    value = resize_assignment(std::move(value), port.width, port.is_signed);
+    convert_context_operand(value, port.width, port.is_signed);
+    value.enum_type = port.enum_type;
+    return value;
+}
+
 static const frontend::ProcessSyntax* find_generated_process(
         const std::vector<frontend::GenerateSyntax>& nodes,
         std::size_t statement_token) {
@@ -5967,6 +7094,10 @@ static const frontend::ProcessSyntax* find_generated_process(
     }
     return nullptr;
 }
+
+static TIRModule lower_event_domain_equations_impl(const std::vector<frontend::SyntaxUnit>& units,
+    const elaboration::ElaborationResult& design, EventStateBindings& bindings,
+    PackedReadEncoding packed_reads, bool attach_standalone);
 
 static TIRModule lower_module(
     const std::vector<frontend::SyntaxUnit>& source_units,
@@ -6027,17 +7158,20 @@ static TIRModule lower_module(
     result.input_hash = elaborated.input_hash;
     result.name = elaborated.top.name;
     std::map<std::string, TIRSignal> signals;
+    const auto copy_signal_layout = [](TIRSignal& signal, const elaboration::TypedSignal& source) {
+        signal.packed_left_index = source.packed_left_index;
+        signal.packed_right_index = source.packed_right_index;
+        signal.packed_members = source.packed_members;
+        signal.packed_dimensions = source.packed_dimensions;
+        signal.unpacked_array = source.unpacked_array;
+        signal.enum_type = source.enum_type;
+    };
     for (const auto& port : elaborated.top.ports) {
         const std::string role = port.direction == frontend::PortDirection::Input
             ? "input" : "output";
         TIRSignal signal{port.name, port.width, port.is_signed, role,
                          port.location};
-        signal.packed_left_index = port.packed_left_index;
-        signal.packed_right_index = port.packed_right_index;
-        signal.packed_members = port.packed_members;
-        signal.packed_dimensions = port.packed_dimensions;
-        signal.unpacked_array = port.unpacked_array;
-        signal.enum_type = port.enum_type;
+        copy_signal_layout(signal, port);
         signals.emplace(signal.name, signal);
         result.signals.push_back(std::move(signal));
     }
@@ -6081,11 +7215,12 @@ static TIRModule lower_module(
     for (const auto& memory : elaborated.top.memories) {
         const auto first = std::min(memory.left, memory.right);
         const auto last = std::max(memory.left, memory.right);
-        const auto cells = last - first + 1;
-        if (cells > 64 || memory.element.width > PackedValue::max_width / cells) {
+        const auto distance = static_cast<std::uint64_t>(last) - static_cast<std::uint64_t>(first);
+        if (distance >= 64 || memory.element.width > 4096 / (distance + 1)) {
             throw LoweringError(memory.element.location, "event memory exceeds 64 cells or 4096 packed bits",
                                 frontend::InputDiagnosticKind::Unsupported);
         }
+        const auto cells = distance + 1;
         TIRSignal signal{memory.element.name, memory.element.width * cells, false, "internal", memory.element.location};
         std::optional<frontend::PackedBounds> packed_bounds;
         if (memory.element.packed_left_index && memory.element.packed_right_index) {
@@ -6102,12 +7237,7 @@ static TIRModule lower_module(
         TIRSignal signal{source_signal.name, source_signal.width,
                          source_signal.is_signed, "internal",
                          source_signal.location};
-        signal.packed_left_index = source_signal.packed_left_index;
-        signal.packed_right_index = source_signal.packed_right_index;
-        signal.packed_members = source_signal.packed_members;
-        signal.packed_dimensions = source_signal.packed_dimensions;
-        signal.unpacked_array = source_signal.unpacked_array;
-        signal.enum_type = source_signal.enum_type;
+        copy_signal_layout(signal, source_signal);
         if (!signals.emplace(signal.name, signal).second) {
             throw LoweringError(source_signal.location,
                 "duplicate signal name in the elaborated symbol table");
@@ -6128,12 +7258,7 @@ static TIRModule lower_module(
         TIRSignal signal{source_signal.name, source_signal.width,
                          source_signal.is_signed, "internal",
                          source_signal.location};
-        signal.packed_left_index = source_signal.packed_left_index;
-        signal.packed_right_index = source_signal.packed_right_index;
-        signal.packed_members = source_signal.packed_members;
-        signal.packed_dimensions = source_signal.packed_dimensions;
-        signal.unpacked_array = source_signal.unpacked_array;
-        signal.enum_type = source_signal.enum_type;
+        copy_signal_layout(signal, source_signal);
         if (!signals.emplace(signal.name, signal).second) {
             throw LoweringError(source_signal.location,
                 "duplicate generated signal name in the elaborated symbol table");
@@ -6160,6 +7285,16 @@ static TIRModule lower_module(
         result.parameters.push_back(std::move(constant));
     }
 
+    if (four_state) {
+        for (std::size_t i = 0; i < selected->ports.size(); ++i) {
+            const auto& port = selected->ports[i];
+            if (frontend::port_default_has_unknown_digits(port, selected_unit->tokens)) {
+                (void)lower_four_state_port_default(selected_unit->tokens, port,
+                    elaborated.top.ports.at(i), constants);
+            }
+        }
+    }
+
     std::set<std::string> driven_targets;
     std::set<std::string> sequential_targets;
     std::map<std::string, frontend::SourceLocation> driver_locations;
@@ -6176,6 +7311,10 @@ static TIRModule lower_module(
         bool has_child = false;
     };
     std::map<std::string, PackedBitDrivers> packed_bit_drivers;
+    const auto product_struct_driver = [&](const TIRSignal& signal) {
+        return packed_reads == PackedReadEncoding::Product && !signal.unpacked_array && !signal.packed_members.empty();
+    };
+    std::set<std::string> split_comb_targets;
     const auto register_comb_driver = [&](const std::string& key, const TIRSignal& signal,
             const ProcessCoverage& writes, CombinationalEnvironment& environment,
             const frontend::SourceLocation& location) {
@@ -6202,6 +7341,7 @@ static TIRModule lower_module(
 
         auto [driver, added] = packed_bit_drivers.try_emplace(signal.name,
             PackedBitDrivers{signal.width, {}, {}, location});
+        if (product_struct_driver(signal)) split_comb_targets.insert(signal.name);
         if (added) driver->second.bits.resize(static_cast<std::size_t>(signal.width));
         std::vector<TypedExpression> active_values;
         std::uint64_t active_width = 0;
@@ -6396,8 +7536,9 @@ static TIRModule lower_module(
             continue;
         }
         std::set<std::string> process_targets;
+        std::set<std::string> module_counters;
         collect_process_targets(process.body, selected_unit->tokens,
-                                process_targets, top_functions);
+                                process_targets, top_functions, {}, nullptr, {}, &module_counters);
         std::map<std::string, frontend::SourceLocation>
             process_target_locations;
         collect_process_target_locations(process.body, selected_unit->tokens,
@@ -6441,7 +7582,7 @@ static TIRModule lower_module(
                         format_location(conflicting_location);
                     throw LoweringError(conflicting_location, message);
                 }
-                if (!dynamic_packed_reads && !four_state) {
+                if (!dynamic_packed_reads && !four_state && !product_struct_driver(signals.at(target_name))) {
                     driven_targets.insert(target_name);
                     driver_locations.emplace(target_name, conflicting_location);
                     driver_kinds.emplace(target_name, "always_comb process");
@@ -6450,7 +7591,8 @@ static TIRModule lower_module(
             std::map<std::string, ProcessCoverage> writes;
             CombinationalEnvironment environment;
             environment.subprograms = &top_functions;
-            if (dynamic_packed_reads || four_state) environment.touched = &writes;
+            if (dynamic_packed_reads || four_state || std::any_of(process_targets.begin(), process_targets.end(),
+                [&](const auto& name) { return product_struct_driver(signals.at(name)); })) environment.touched = &writes;
             for (const auto& [name, signal] : signals) {
                 environment.values.emplace(name, TypedExpression{"signal", name,
                     signal.width, signal.is_signed, signal.location, {}});
@@ -6458,12 +7600,13 @@ static TIRModule lower_module(
             }
             lower_combinational_statement(process.body, process_targets,
                 selected_unit->tokens, process_reads, constants, environment, four_state);
-            if (dynamic_packed_reads || four_state) {
-                for (const auto& target : process_targets) {
-                    const auto at = process_target_locations.find(target);
-                    register_comb_driver(target, signals.at(target), writes[target], environment,
-                        at == process_target_locations.end() ? process.location : at->second);
-                }
+            for (const auto& target : process_targets) {
+                const auto& signal = signals.at(target);
+                if (!dynamic_packed_reads && !four_state && !product_struct_driver(signal)) continue;
+                const auto at = process_target_locations.find(target);
+                const bool product_whole = product_struct_driver(signal) && writes[target].whole;
+                register_comb_driver(target, signal, writes[target], environment,
+                    product_whole || at == process_target_locations.end() ? process.location : at->second);
             }
             require_wildcard_dependency(process, process_targets, signals, environment);
             if (!process.sensitivity.empty()) {
@@ -6472,6 +7615,7 @@ static TIRModule lower_module(
             }
             if (dynamic_packed_reads || four_state) continue;
             for (const auto& target_name : process_targets) {
+                if (product_struct_driver(signals.at(target_name))) continue;
                 if (!environment.assigned.at(target_name).whole) {
                     throw LoweringError(process.location,
                         "always_comb signal '" + target_name +
@@ -6489,6 +7633,7 @@ static TIRModule lower_module(
             throw LoweringError(process.location,
                                    "always_ff process has no bound clock");
         }
+        record_four_state_edge(result, process.falling_edge);
         if (std::find(result.clocks.begin(), result.clocks.end(), *process.clock) ==
             result.clocks.end()) {
             result.clocks.push_back(*process.clock);
@@ -6549,20 +7694,22 @@ static TIRModule lower_module(
                 process.location, {}};
             CombinationalEnvironment environment;
             environment.subprograms = &top_functions;
-            auto next_value = lower_process_statement(process.body, target_name,
+            auto next_value = lower_clocked_process(process.body, target_name,
                 target->second, selected_unit->tokens, process_reads, constants,
-                std::move(hold), four_state, nullptr, &environment);
+                std::move(hold), four_state, module_counters, environment);
             if (four_state && process.async_reset)
                 next_value = apply_four_state_reset_gap(std::move(next_value), *process.async_reset);
             if (event_bindings) {
                 event_bindings->state_domains.emplace(target_name, *process.clock);
+                if (process.falling_edge) event_bindings->falling_edge_states.insert(target_name);
                 if (process.async_reset) {
                     event_bindings->async_resets.emplace(target_name, *process.async_reset);
                 }
             }
             result.next_state_equations.push_back(TIREquation{
                 target_name, target->second.width, std::move(next_value),
-                process.location});
+                process.location, four_state && process.falling_edge,
+                four_state ? process.async_reset : std::nullopt});
         }
     }
 
@@ -6647,7 +7794,9 @@ static TIRModule lower_module(
             continue;
         }
         std::set<std::string> targets;
-        collect_process_targets(process->body, selected_unit->tokens, targets, functions);
+        std::set<std::string> module_counters;
+        collect_process_targets(process->body, selected_unit->tokens, targets, functions,
+                                {}, nullptr, {}, &module_counters);
         if (targets.empty()) throw LoweringError(process->location, "generated process has no assignments");
         for (const auto& name : targets) {
             const auto target = process_signals.find(name);
@@ -6667,6 +7816,7 @@ static TIRModule lower_module(
                 throw LoweringError(process->location, "generated always_ff clock must resolve to a one-bit input");
             }
             clock = input->second.name;
+            record_four_state_edge(result, process->falling_edge);
             if (std::find(result.clocks.begin(), result.clocks.end(), clock) == result.clocks.end())
                 result.clocks.push_back(clock);
             if (!event_bindings && (result.clocks.size() > 1 || (reset && !four_state))) {
@@ -6711,8 +7861,8 @@ static TIRModule lower_module(
                 environment.subprograms = &functions;
                 environment.touched = &writes;
                 TypedExpression hold{"signal", name, lexical.width, lexical.is_signed, location, {}};
-                expression = lower_process_statement(process->body, name, lexical, selected_unit->tokens,
-                    scoped_reads, process_constants, std::move(hold), four_state, nullptr, &environment);
+                expression = lower_clocked_process(process->body, name, lexical, selected_unit->tokens,
+                    scoped_reads, process_constants, std::move(hold), four_state, module_counters, environment);
             } else {
                 expression = std::move(combinational.values.at(name));
             }
@@ -6748,9 +7898,12 @@ static TIRModule lower_module(
                 sequential_targets.insert(storage);
                 if (event_bindings) {
                     event_bindings->state_domains.emplace(storage, clock);
+                    if (process->falling_edge) event_bindings->falling_edge_states.insert(storage);
                     if (reset) event_bindings->async_resets.emplace(storage, *reset);
                 }
-                result.next_state_equations.push_back({storage, width, std::move(value), location});
+                result.next_state_equations.push_back(
+                    {storage, width, std::move(value), location, four_state && process->falling_edge,
+                     four_state ? reset : std::nullopt});
             };
 
             if (coverage.whole) {
@@ -6856,10 +8009,8 @@ static TIRModule lower_module(
         const auto lower_assignment = [&](const frontend::ContinuousAssignmentSyntax& assignment,
                 const std::map<std::string, TIRConstant>& assignment_constants,
                 const std::map<std::string, TIRSignal>& assignment_signals,
-                std::string_view generate_path,
+                const SubprogramScope& functions,
                 const TypedExpression* concatenated_value = nullptr) {
-            const SubprogramScope functions{module.functions, module.tasks, module_constants, {},
-                dynamic_packed_reads, nullptr, packed_reads, &module_generated_functions, generate_path};
             const auto& lvalue = assignment.lvalue;
             if (lvalue.first_token >= lvalue.after_last_token ||
                 lvalue.first_token >= unit.tokens.size() ||
@@ -6908,11 +8059,31 @@ static TIRModule lower_module(
                     "continuous assignment cannot drive input port '" + target_name + "'");
             }
 
+            const bool has_pattern = !assignment.assignment_pattern.empty() ||
+                contains_runtime_pattern(unit.tokens, assignment.expression);
+            if (has_pattern && packed_reads == PackedReadEncoding::Product &&
+                (target_symbol->second.unpacked_array || target_symbol->second.packed_members.empty())) {
+                throw LoweringError(assignment.location,
+                    "R0.10 continuous assignment patterns require a packed struct destination",
+                    frontend::InputDiagnosticKind::Unsupported);
+            }
+            const bool plain_field_select = !has_pattern && !target_symbol->second.packed_members.empty() &&
+                unit.tokens[lvalue.after_last_token - 1].text == "]";
+            const auto struct_pattern =
+                (has_pattern || plain_field_select || unpacked_slice_destination(target_symbol->second, unit.tokens, lvalue))
+                ? selected_struct_pattern_type(target_symbol->second, unit.tokens, lvalue,
+                    assignment_signals, assignment_constants, true, false, plain_field_select) : std::nullopt;
             bool selected_target = false;
             std::uint64_t selected_width = target_symbol->second.width;
             std::uint64_t target_offset = 0;
             auto destination_enum = target_symbol->second.enum_type;
-            if (lvalue.after_last_token > lvalue.first_token + 2 &&
+            if (struct_pattern && (struct_pattern->rhs_overlap || struct_pattern->unpacked_slice)) {
+                selected_target = true;
+                selected_width = struct_pattern->rhs_overlap ? struct_pattern->rhs_overlap->width : struct_pattern->width;
+                target_offset = static_struct_destination_offset(*struct_pattern, unit.tokens, assignment_signals,
+                                                                  assignment_constants, four_state, assignment.location);
+                destination_enum.reset();
+            } else if (lvalue.after_last_token > lvalue.first_token + 2 &&
                 (unit.tokens[lvalue.first_token + 1].text == "." || !target_symbol->second.packed_dimensions.empty() ||
                  contains_indexed_part_select(unit.tokens, lvalue))) {
                 const auto field = ExpressionParser(unit.tokens, lvalue, assignment_signals, assignment_constants,
@@ -7089,7 +8260,7 @@ static TIRModule lower_module(
                 sequential_targets.find(target_name) != sequential_targets.end();
             const bool has_other_module_driver =
                 driven_targets.find(target_name) != driven_targets.end();
-            if (has_sequential_driver || has_other_module_driver) {
+            if ((!selected_target || selected_width != 0) && (has_sequential_driver || has_other_module_driver)) {
                 std::string message;
                 if (has_sequential_driver) {
                     message = "continuous assignment conflicts with a sequential driver for '" +
@@ -7123,42 +8294,75 @@ static TIRModule lower_module(
                     : "whole-signal and bit-select assignments both drive '";
                 throw LoweringError(assignment.location, message + target_name + "'");
             }
-            if (selected_target && whole_targets.find(target_name) !=
+            if (selected_target && selected_width != 0 && whole_targets.find(target_name) !=
                     whole_targets.end()) {
                 throw LoweringError(assignment.location,
                     "whole-signal and bit-select assignments both drive '" +
                     target_name + "'");
             }
-            const auto lower_value = [&](frontend::ExpressionSpan span, std::uint64_t width, bool assign_context = true) {
+            const auto lower_value = [&](frontend::ExpressionSpan span, std::uint64_t width, bool assign_context = true,
+                                         AggregateExpressionTypes* aggregate_types = nullptr) {
                 return ExpressionParser(unit.tokens, span, assignment_signals, assignment_constants,
-                    width, four_state, &functions).parse(assign_context);
+                    width, four_state, &functions).parse(assign_context, aggregate_types);
             };
             auto expression = [&] {
                 if (concatenated_value) {
-                    const auto width = selected_target ? selected_width : target_symbol->second.width;
+                    const auto overlap = struct_pattern ? struct_pattern->rhs_overlap : std::nullopt;
+                    const auto width = overlap ? struct_pattern->width :
+                        (selected_target ? selected_width : target_symbol->second.width);
                     if (concatenated_value->width != width) {
                         throw LoweringError(assignment.location,
                             "concatenated continuous-assignment slice width does not match its destination");
                     }
+                    if (overlap && overlap->width != 0)
+                        return process_slice(*concatenated_value, overlap->offset, overlap->width, assignment.location);
                     return *concatenated_value;
                 }
                 if (!selected_target && !target_symbol->second.packed_members.empty() &&
                     target_symbol->second.packed_dimensions.empty() &&
-                    (!assignment.assignment_pattern.empty() || contains_runtime_pattern(unit.tokens, assignment.expression))) {
+                    has_pattern) {
                     const auto* pattern = assignment.assignment_pattern.empty() ? nullptr : &assignment.assignment_pattern;
                     return lower_struct_assignment(unit.tokens, assignment.expression, target_symbol->second.packed_members,
-                        target_symbol->second.width, target_symbol->second.is_signed, pattern, lower_value);
+                        target_symbol->second.width, target_symbol->second.is_signed, pattern,
+                        assignment_signals, assignment_constants, lower_value);
                 }
-                if (!assignment.assignment_pattern.empty()) {
-                    return lower_dimension_pattern(target_symbol->second, lvalue, assignment.expression,
-                        assignment.assignment_pattern, assignment.location, lower_value);
+                if (selected_target && struct_pattern) {
+                    if (plain_field_select && struct_pattern->members.empty() && struct_pattern->rhs_overlap) {
+                        const auto& overlap = *struct_pattern->rhs_overlap;
+                        auto value = resize_assignment(
+                            lower_value(assignment.expression, struct_pattern->width), struct_pattern->width, false);
+                        return overlap.width ? process_slice(value, overlap.offset, overlap.width, assignment.location)
+                                             : value;
+                    }
+                    auto value = lower_selected_struct_assignment(*struct_pattern, unit.tokens, assignment.expression,
+                        assignment.assignment_pattern, struct_pattern->rhs_overlap ? struct_pattern->width : selected_width,
+                        assignment_signals, assignment_constants, lower_value, four_state, &functions);
+                    if (struct_pattern->rhs_overlap && selected_width != 0)
+                        return process_slice(value, struct_pattern->rhs_overlap->offset, selected_width, assignment.location);
+                    return value;
+                }
+                if (!selected_target && target_symbol->second.unpacked_array &&
+                    !target_symbol->second.packed_members.empty()) {
+                    return lower_unpacked_struct_array_assignment(target_symbol->second, unit.tokens, assignment.expression,
+                        assignment.assignment_pattern, assignment.location, assignment_signals, assignment_constants,
+                        lower_value, four_state, &functions, nullptr, nullptr);
+                }
+                if (has_pattern) {
+                    if (assignment.assignment_pattern.empty() && target_symbol->second.unpacked_array) {
+                        throw LoweringError(assignment.location, "unpacked array requires a direct assignment pattern",
+                                            frontend::InputDiagnosticKind::Unsupported);
+                    }
+                    return lower_array_pattern_assignment(unit.tokens, target_symbol->second,
+                        lvalue.after_last_token == lvalue.first_token + 1, assignment.expression,
+                        assignment.assignment_pattern, assignment.location, assignment_signals, assignment_constants, lower_value);
                 }
                 if (target_symbol->second.unpacked_array && !selected_target) {
                     return lower_whole_array_value(target_symbol->second, unit.tokens, assignment.expression,
-                        assignment_signals, assignment_constants, assignment.location);
+                        assignment_signals, assignment_constants, assignment.location, four_state, &functions);
                 }
                 return lower_value(assignment.expression, selected_target ? selected_width : target_symbol->second.width);
             }();
+            if (selected_target && selected_width == 0) return;
             if (assignment.assignment_pattern.empty() && target_key != target_name &&
                 destination_enum && expression.enum_type != destination_enum) {
                 throw LoweringError(assignment.location, "enum assignment requires a value of the same enum type");
@@ -7249,8 +8453,10 @@ static TIRModule lower_module(
                 const std::map<std::string, TIRConstant>& assignment_constants,
                 const std::map<std::string, TIRSignal>& assignment_signals,
                 std::string_view generate_path) {
+            const SubprogramScope functions{module.functions, module.tasks, module_constants, {},
+                dynamic_packed_reads, nullptr, packed_reads, &module_generated_functions, generate_path};
             if (assignment.concatenated_targets.empty()) {
-                lower_assignment(assignment, assignment_constants, assignment_signals, generate_path);
+                lower_assignment(assignment, assignment_constants, assignment_signals, functions);
                 return;
             }
             if (!assignment.assignment_pattern.empty()) {
@@ -7273,7 +8479,11 @@ static TIRModule lower_module(
                         "concatenated target must name a declared packed signal");
                 }
                 std::uint64_t width = signal->second.width;
-                if (span.after_last_token != span.first_token + 1) {
+                const auto slice = selected_struct_pattern_type(signal->second, unit.tokens, span,
+                                                                 assignment_signals, assignment_constants, true, false, true);
+                if (slice && slice->rhs_overlap) {
+                    width = slice->width;
+                } else if (span.after_last_token != span.first_token + 1) {
                     const auto destination = ExpressionParser(unit.tokens, span, assignment_signals,
                         assignment_constants, 0, four_state).parse_packed_destination(nullptr);
                     if (destination.kind != "select" || destination.operands.empty() ||
@@ -7291,7 +8501,10 @@ static TIRModule lower_module(
                 destination_widths.push_back(width);
             }
             auto source = ExpressionParser(unit.tokens, assignment.expression, assignment_signals,
-                assignment_constants, total_width, four_state).parse(true);
+                assignment_constants, total_width, four_state, &functions).parse(true);
+            if (source.width < total_width) {
+                source = resize_assignment(std::move(source), total_width, false);
+            }
             std::uint64_t source_offset = 0;
             for (std::size_t reverse = assignment.concatenated_targets.size(); reverse != 0; --reverse) {
                 const auto index = reverse - 1;
@@ -7303,7 +8516,7 @@ static TIRModule lower_module(
                 auto split = assignment;
                 split.lvalue = assignment.concatenated_targets[index];
                 split.concatenated_targets.clear();
-                lower_assignment(split, assignment_constants, assignment_signals, generate_path, &part);
+                lower_assignment(split, assignment_constants, assignment_signals, functions, &part);
                 source_offset += width;
             }
         };
@@ -7605,6 +8818,10 @@ static TIRModule lower_module(
         bool whole_signal = false;
         std::uint64_t target_offset = 0;
         std::uint64_t width = 0;
+        std::uint64_t requested_width = 0;
+        std::uint64_t source_offset = 0;
+
+        std::uint64_t source_width() const { return requested_width ? requested_width : width; }
     };
     const auto resolve_output_actual_selection =
         [&](const std::vector<frontend::Token>& tokens,
@@ -7628,6 +8845,17 @@ static TIRModule lower_module(
                     "hierarchy output width does not exactly match formal port width");
             }
             return ParentOutputSelection{true, 0, parent_signal.width};
+        }
+        const auto slice = selected_struct_pattern_type(parent_signal, tokens, actual_span,
+                                                        actual_signals, actual_constants, true, false, true);
+        if (slice && slice->rhs_overlap) {
+            if (formal_width && slice->width != *formal_width) {
+                throw LoweringError(location, context + " requires a constant selection of the exact formal port width");
+            }
+            const auto& overlap = *slice->rhs_overlap;
+            const auto offset = static_struct_destination_offset(*slice, tokens, actual_signals,
+                                                                 actual_constants, four_state, location);
+            return ParentOutputSelection{false, offset, overlap.width, slice->width, overlap.offset};
         }
         if (!parent_signal.packed_dimensions.empty() || tokens[actual_span.first_token + 1].text == "." ||
             contains_indexed_part_select(tokens, actual_span)) {
@@ -7707,6 +8935,25 @@ static TIRModule lower_module(
         return ParentOutputSelection{false, selection.offset, selection.width};
     };
 
+    const auto connect_output_slice = [&](const TIRSignal& signal, const ParentOutputSelection& selection,
+            const TypedExpression& source, std::uint64_t source_offset, const frontend::SourceLocation& location,
+            const char* description) {
+        if (selection.width == 0) return;
+        auto [drivers, inserted] = packed_bit_drivers.try_emplace(signal.name,
+            PackedBitDrivers{signal.width, {}, {}, location});
+        if (inserted) drivers->second.bits.resize(static_cast<std::size_t>(signal.width));
+        drivers->second.has_child = true;
+        for (std::uint64_t lane = 0; lane < selection.width; ++lane) {
+            const auto offset = selection.target_offset + lane;
+            if (!drivers->second.reserved_bits.insert(offset).second) {
+                throw LoweringError(location, "multiple drivers drive packed bit offset " + std::to_string(offset) +
+                    " of '" + signal.name + "' in " + description);
+            }
+            drivers->second.bits.at(static_cast<std::size_t>(offset)) =
+                process_slice(source, source_offset + selection.source_offset + lane, 1, location);
+        }
+    };
+
     const auto connect_concatenated_output = [&](const std::vector<frontend::Token>& tokens,
             const frontend::PortConnectionSyntax& connection,
             const elaboration::TypedSignal& formal, const TIRSignal& proxy,
@@ -7771,18 +9018,18 @@ static TIRModule lower_module(
                 throw LoweringError(token.location,
                     "enum output connection requires a whole destination of the same enum type");
             }
-            if (driven_targets.count(target->second.name) || sequential_targets.count(target->second.name) ||
-                whole_outputs.count(target->second.name)) {
+            const auto selection = resolve_output_actual_selection(tokens, {first, cursor}, target->second,
+                std::nullopt, actual_signals, actual_constants, token.location, "child output concatenation element");
+            if (selection.width != 0 && (driven_targets.count(target->second.name) ||
+                sequential_targets.count(target->second.name) || whole_outputs.count(target->second.name))) {
                 throw LoweringError(token.location,
                     "whole-signal driver conflicts with child output concatenation for '" + token.text + "'");
             }
-            const auto selection = resolve_output_actual_selection(tokens, {first, cursor}, target->second,
-                std::nullopt, actual_signals, actual_constants, token.location, "child output concatenation element");
-            if (selection.width > formal.width - width) {
+            if (selection.source_width() > formal.width - width) {
                 throw LoweringError(token.location,
                     "child output concatenation width exceeds formal port width; exact widths are required");
             }
-            width += selection.width;
+            width += selection.source_width();
             destinations.push_back({&target->second, selection, token.location});
         };
         collect(collect, 0);
@@ -7794,21 +9041,9 @@ static TIRModule lower_module(
         const TypedExpression source{"signal", proxy.name, proxy.width, proxy.is_signed, proxy.location, {}};
         std::uint64_t source_offset = 0;
         for (auto element = destinations.rbegin(); element != destinations.rend(); ++element) {
-            const auto& signal = *element->signal;
-            auto [drivers, inserted] = packed_bit_drivers.try_emplace(signal.name,
-                PackedBitDrivers{signal.width, {}, {}, element->location});
-            if (inserted) drivers->second.bits.resize(static_cast<std::size_t>(signal.width));
-            drivers->second.has_child = true;
-            for (std::uint64_t lane = 0; lane < element->selection.width; ++lane) {
-                const auto offset = element->selection.target_offset + lane;
-                if (!drivers->second.reserved_bits.insert(offset).second) {
-                    throw LoweringError(element->location,
-                        "multiple drivers drive packed bit offset " + std::to_string(offset) +
-                        " of '" + signal.name + "' in child output concatenation");
-                }
-                drivers->second.bits.at(static_cast<std::size_t>(offset)) =
-                    process_slice(source, source_offset++, 1, element->location);
-            }
+            connect_output_slice(*element->signal, element->selection, source, source_offset,
+                                 element->location, "child output concatenation");
+            source_offset += element->selection.source_width();
         }
     };
 
@@ -7848,6 +9083,28 @@ static TIRModule lower_module(
             throw LoweringError(syntax_instance->location,
                 "T016 hierarchy source module cannot be resolved");
         }
+        std::map<std::string, TypedExpression> four_state_defaults;
+        if (four_state) {
+            std::map<std::string, TIRConstant> default_constants;
+            const auto collect_default_constants = [&](const auto& values, const char* kind) {
+                for (const auto& value : values) {
+                    default_constants.emplace(value.name, TIRConstant{value.name, kind, value.value,
+                        value.width, value.is_signed, value.location, value.packed_bounds, value.wide_value,
+                        value.packed_members, value.packed_dimensions, value.unpacked_array, value.enum_type,
+                        value.array_elements});
+                }
+            };
+            for (std::size_t i = 0; i < child_module->ports.size(); ++i) {
+                const auto& port = child_module->ports[i];
+                if (!frontend::port_default_has_unknown_digits(port, child_unit->tokens)) continue;
+                if (four_state_defaults.empty()) {
+                    collect_default_constants(instance.parameters, "parameter");
+                    collect_default_constants(instance.localparams, "localparam");
+                }
+                four_state_defaults.emplace(port.name, lower_four_state_port_default(child_unit->tokens,
+                    port, instance.ports.at(i), default_constants));
+            }
+        }
         if (!supported_generate_tree(child_module->generate_items)) {
             const auto* unsupported = find_unsupported_generate_node(
                 child_module->generate_items);
@@ -7863,7 +9120,12 @@ static TIRModule lower_module(
                     "child process has unsupported clock binding");
             }
         }
-        if (syntax_instance->port_connections.size() != instance.connections.size()) {
+        // Wildcard syntax contains candidates for every visible name. The
+        // elaborated list contains only names that match a child formal.
+        if (!syntax_instance->wildcard_port_connection &&
+            syntax_instance->port_connections.size() != instance.connections.size() &&
+            std::none_of(instance.connections.begin(), instance.connections.end(),
+                [](const auto& connection) { return connection.default_value.has_value(); })) {
             throw LoweringError(syntax_instance->location,
                 "hierarchy source connection count does not match the elaborated instance");
         }
@@ -7878,13 +9140,15 @@ static TIRModule lower_module(
             result.signals.push_back(signal);
             return signal;
         };
+        const SubprogramScope connection_functions{selected->functions, selected->tasks, constants, {},
+            dynamic_packed_reads, nullptr, packed_reads, &top_generated_functions, instance_scope};
         const auto lower_child_input = [&](const elaboration::TypedSignal& formal,
                 const elaboration::ElaboratedConnection& connection,
                 const frontend::PortConnectionSyntax& syntax_connection) -> TypedExpression {
             if (!formal.unpacked_array) {
                 auto expression = ExpressionParser(connection_tokens, syntax_connection.actual, instance_input_signals,
-                    instance_constants, formal.width, four_state, nullptr, nullptr, dynamic_packed_reads,
-                    false, packed_reads).parse(true);
+                    instance_constants, formal.width, four_state, instance.binding ? nullptr : &connection_functions,
+                    nullptr, dynamic_packed_reads, false, packed_reads).parse(true);
                 const auto qualify = [&](const auto& self, TypedExpression& node) -> void {
                     if (node.kind == "signal") node.value = instance_input_signals.at(node.value).name;
                     for (auto& operand : node.operands) self(self, operand);
@@ -7902,13 +9166,169 @@ static TIRModule lower_module(
                 elaboration::integral_value_text(constant.value, false);
             return {"constant", value, constant.width, false, syntax_connection.location, {}};
         };
-        std::vector<TIRSignal> concatenation_sources;
-        const auto validate_concatenation_sources = [&] {
-            for (const auto& proxy : concatenation_sources) {
+        const bool named_connections = syntax_instance->wildcard_port_connection ||
+            (!syntax_instance->port_connections.empty() &&
+             syntax_instance->port_connections.front().formal_name.has_value());
+        const auto source_connection = [&](std::size_t index, const std::string& name) {
+            const auto& ports = syntax_instance->port_connections;
+            if (!named_connections) return index < ports.size() ? &ports[index] : nullptr;
+            const auto port = std::find_if(ports.begin(), ports.end(), [&](const auto& candidate) {
+                return candidate.formal_name == name;
+            });
+            return port == ports.end() ? nullptr : &*port;
+        };
+        const auto reserve_child_output_slice = [&](const TIRSignal& actual, const std::string& name,
+                const ParentOutputSelection& selection, const std::set<std::string>& whole_outputs,
+                const frontend::SourceLocation& location, bool nested) {
+            const std::string description = nested ? "nested child output bit-select" : "child output bit-select";
+            if (actual.role == "input" || driven_targets.count(name) ||
+                sequential_targets.count(name) || whole_outputs.count(name)) {
+                throw LoweringError(location, "whole-signal driver conflicts with " + description + " for '" + name + "'");
+            }
+            auto [driver, inserted] = packed_bit_drivers.try_emplace(name,
+                PackedBitDrivers{actual.width, {}, {}, location});
+            auto& layout = driver->second;
+            if (inserted) layout.bits.resize(static_cast<std::size_t>(actual.width));
+            if (layout.target_width != actual.width) {
+                throw LoweringError(location, description + " parent width changed during hierarchy lowering");
+            }
+            for (auto offset = selection.target_offset; offset < selection.target_offset + selection.width; ++offset) {
+                if (!layout.reserved_bits.insert(offset).second) {
+                    throw LoweringError(location, "multiple child output connections drive packed bit offset " +
+                        std::to_string(offset) + " of '" + name + "'");
+                }
+            }
+            layout.has_child = true;
+        };
+        std::vector<TIRSignal> routed_output_sources;
+        const auto validate_routed_output_sources = [&] {
+            for (const auto& proxy : routed_output_sources) {
                 if (!driven_targets.count(proxy.name) && !sequential_targets.count(proxy.name) &&
                     !packed_bit_drivers.count(proxy.name)) {
                     throw LoweringError(proxy.location,
-                        "child output concatenation source has no driver: '" + proxy.name + "'");
+                        "child output source has no driver: '" + proxy.name + "'");
+                }
+            }
+        };
+        const auto bind_child_ports = [&](bool nested, std::set<std::string>& whole_outputs,
+                std::map<std::string, ChildOutputBitBinding>& bit_bindings, const auto& connect_input,
+                const auto& connect_output) {
+            const std::string context = nested ? "nested hierarchy" : "hierarchy";
+            const std::string output_actual = context + " output actual";
+            const std::string child = nested ? "nested child" : "child";
+            constexpr auto duplicate_port = "duplicate formal port in hierarchy lowering map";
+            for (std::size_t index = 0; index < instance.connections.size(); ++index) {
+                const auto& connection = instance.connections[index];
+                const auto& name = connection.formal_port;
+                const auto* syntax = source_connection(index, name);
+                if (!connection.default_value && (!syntax || syntax->actual.first_token >= connection_tokens.size())) {
+                    throw LoweringError(syntax ? syntax->location : syntax_instance->location,
+                        (nested ? context : "T016 hierarchy") + " connection could not be mapped to a source expression");
+                }
+                const auto& loc = syntax ? syntax->location : syntax_instance->location;
+                const auto formal = std::find_if(instance.ports.begin(), instance.ports.end(),
+                    [&](const auto& port) { return port.name == name; });
+                if (formal == instance.ports.end()) {
+                    throw LoweringError(loc, (nested ? context : "elaborated hierarchy") +
+                        " port cannot be mapped to its formal declaration");
+                }
+                if (connection.default_value) {
+                    const auto* packed = std::get_if<PackedValue>(&*connection.default_value);
+                    auto value = packed ? TypedExpression{"constant", elaboration::packed_literal_text(*packed),
+                        formal->width, formal->is_signed, loc, {}, formal->enum_type} : four_state_defaults.at(name);
+                    if (!connect_input(*formal, std::move(value))) {
+                        throw LoweringError(loc, "duplicate defaulted hierarchy input port");
+                    }
+                    continue;
+                }
+                if (connection.open) {
+                    connect_output(*formal, create_scoped_output(*formal), false);
+                    continue;
+                }
+                if (formal->direction == frontend::PortDirection::Input) {
+                    auto expression = lower_child_input(*formal, connection, *syntax);
+                    if (expression.width != formal->width) {
+                        throw LoweringError(loc, context + (nested ? " input width" : " input expression width") +
+                            " does not exactly match formal port '" + name + "'");
+                    }
+                    if (!connect_input(*formal, std::move(expression))) {
+                        throw LoweringError(loc, nested ? "duplicate nested hierarchy input port" : duplicate_port);
+                    }
+                    continue;
+                }
+                const auto& span = syntax->actual;
+                const auto& token = connection_tokens[span.first_token];
+                if (token.text == "{") {
+                    auto proxy = create_scoped_output(*formal);
+                    connect_concatenated_output(connection_tokens, *syntax, *formal, proxy,
+                        instance_input_signals, instance_constants, whole_outputs);
+                    routed_output_sources.push_back(proxy);
+                    connect_output(*formal, std::move(proxy), false);
+                    continue;
+                }
+                if (span.first_token >= span.after_last_token || token.kind != frontend::TokenKind::Identifier) {
+                    throw LoweringError(loc, (nested ? output_actual : "T016 hierarchy output actual") +
+                        " must be one signal identifier or constant bit-select");
+                }
+                const auto binding = instance_input_signals.find(token.text);
+                const auto& actual_name = binding == instance_input_signals.end() ? token.text : binding->second.name;
+                if (inout_managed_signals.count(actual_name)) {
+                    throw LoweringError(loc, "child output cannot drive a bidirectional pin or its model signals");
+                }
+                const auto actual = binding == instance_input_signals.end() ? signals.end() : signals.find(actual_name);
+                if (actual == signals.end()) {
+                    throw LoweringError(loc, output_actual + " '" + actual_name + (nested
+                        ? "' is not declared in the parent module" : "' is not a declared top-level signal"));
+                }
+                if (nested && actual->second.unpacked_memory) {
+                    throw LoweringError(loc, "child output cannot drive an unpacked memory",
+                        frontend::InputDiagnosticKind::Unsupported);
+                }
+                const auto selection = resolve_output_actual_selection(connection_tokens, span, actual->second,
+                    formal->width, instance_input_signals, instance_constants, loc, output_actual);
+                const auto output_duplicate = nested ? "duplicate nested hierarchy output port" : duplicate_port;
+                if (selection.whole_signal) {
+                    if (actual->second.width != formal->width) {
+                        throw LoweringError(loc, context + " output width does not exactly match formal port '" + name + "'");
+                    }
+                    if (packed_bit_drivers.count(actual_name)) {
+                        throw LoweringError(loc, "whole-signal driver conflicts with " + child +
+                            " output bit-select for '" + actual_name + "'");
+                    }
+                    if (!whole_outputs.insert(actual_name).second) {
+                        throw LoweringError(loc, "multiple " + child + " output connections drive whole signal '" + actual_name + "'");
+                    }
+                    if (!connect_output(*formal, actual->second, true)) throw LoweringError(loc, output_duplicate);
+                    continue;
+                }
+                if (selection.requested_width != 0) {
+                    if (actual->second.role == "input" || (selection.width != 0 &&
+                        (driven_targets.count(actual_name) || sequential_targets.count(actual_name) ||
+                         whole_outputs.count(actual_name)))) {
+                        throw LoweringError(loc, "whole-signal driver conflicts with clipped child output for '" +
+                            actual_name + "'");
+                    }
+                    auto proxy = create_scoped_output(*formal);
+                    const TypedExpression source{"signal", proxy.name, proxy.width, proxy.is_signed, proxy.location, {}};
+                    connect_output_slice(actual->second, selection, source, 0, loc, "clipped child output");
+                    routed_output_sources.push_back(proxy);
+                    if (!connect_output(*formal, std::move(proxy), false)) throw LoweringError(loc, output_duplicate);
+                    continue;
+                }
+                reserve_child_output_slice(actual->second, actual_name, selection, whole_outputs, loc, nested);
+                const auto proxy_name = instance.instance_name + (nested ? ".__nested_output_" : ".__output_") +
+                    (selection.width == 1 ? "bit_actual." : "part_actual.") + name;
+                TIRSignal proxy{proxy_name, selection.width, formal->is_signed, "internal", loc};
+                copy_signal_layout(proxy, *formal);
+                if (!signals.emplace(proxy_name, proxy).second) {
+                    throw LoweringError(loc, std::string(nested ? "duplicate nested" : "duplicate generated") +
+                        " child output proxy signal '" + proxy_name + "'");
+                }
+                result.signals.push_back(proxy);
+                if (!connect_output(*formal, std::move(proxy), false) ||
+                    !bit_bindings.emplace(name, ChildOutputBitBinding{proxy_name, actual_name,
+                        selection.target_offset, loc, selection.width}).second) {
+                    throw LoweringError(loc, output_duplicate);
                 }
             }
         };
@@ -7931,8 +9351,9 @@ static TIRModule lower_module(
             HierarchyReferences nested_references;
             EventStateBindings nested_events;
             auto nested_model = event_bindings
-                ? lower_event_domain_equations(source_units, nested_elaboration, nested_events, packed_reads)
-                : lower_module(source_units, nested_elaboration, references ? &nested_references : nullptr, false);
+                ? lower_event_domain_equations_impl(source_units, nested_elaboration, nested_events, packed_reads, false)
+                : lower_module(source_units, nested_elaboration, references ? &nested_references : nullptr, false,
+                    nullptr, packed_reads);
             for (auto parameter : nested_model.parameters) {
                 parameter.name = instance.instance_name + "." +
                     parameter.name;
@@ -7948,191 +9369,13 @@ static TIRModule lower_module(
             for (const auto& formal : instance.ports) {
                 nested_port_names.insert(formal.name);
             }
-            const bool named_connections =
-                syntax_instance->wildcard_port_connection ||
-                (!syntax_instance->port_connections.empty() &&
-                 syntax_instance->port_connections.front().formal_name.has_value());
-            for (std::size_t index = 0;
-                 index < instance.connections.size(); ++index) {
-                const auto& connection = instance.connections[index];
-                const frontend::PortConnectionSyntax* syntax_connection = nullptr;
-                if (named_connections) {
-                    const auto found = std::find_if(
-                        syntax_instance->port_connections.begin(),
-                        syntax_instance->port_connections.end(),
-                        [&](const frontend::PortConnectionSyntax& candidate) {
-                            return candidate.formal_name == connection.formal_port;
-                        });
-                    if (found != syntax_instance->port_connections.end()) {
-                        syntax_connection = &*found;
-                    }
-                } else {
-                    syntax_connection =
-                        &syntax_instance->port_connections[index];
-                }
-                if (syntax_connection == nullptr ||
-                    syntax_connection->actual.first_token >=
-                        connection_tokens.size()) {
-                    throw LoweringError(syntax_connection == nullptr
-                            ? syntax_instance->location
-                            : syntax_connection->location,
-                        "nested hierarchy connection could not be mapped to a source expression");
-                }
-                const auto formal = std::find_if(instance.ports.begin(),
-                    instance.ports.end(), [&](const elaboration::TypedSignal& port) {
-                        return port.name == connection.formal_port;
-                    });
-                if (formal == instance.ports.end()) {
-                    throw LoweringError(syntax_connection->location,
-                        "nested hierarchy port cannot be mapped to its formal declaration");
-                }
-                if (connection.open) {
-                    nested_outputs.emplace(connection.formal_port, create_scoped_output(*formal).name);
-                    continue;
-                }
-                if (formal->direction == frontend::PortDirection::Input) {
-                    auto expression = lower_child_input(*formal, connection, *syntax_connection);
-                    if (expression.width != formal->width) {
-                        throw LoweringError(syntax_connection->location,
-                            "nested hierarchy input width does not exactly match formal port '" +
-                            connection.formal_port + "'");
-                    }
-                    if (!nested_inputs.emplace(connection.formal_port,
-                            std::move(expression)).second) {
-                        throw LoweringError(syntax_connection->location,
-                            "duplicate nested hierarchy input port");
-                    }
-                    continue;
-                }
-                const auto& actual_span = syntax_connection->actual;
-                if (connection_tokens[actual_span.first_token].text == "{") {
-                    const auto proxy = create_scoped_output(*formal);
-                    connect_concatenated_output(connection_tokens, *syntax_connection, *formal,
-                        proxy, instance_input_signals, instance_constants, nested_whole_output_targets);
-                    concatenation_sources.push_back(proxy);
-                    nested_outputs.emplace(connection.formal_port, proxy.name);
-                    continue;
-                }
-                if (actual_span.first_token >= actual_span.after_last_token ||
-                    actual_span.first_token >= connection_tokens.size() ||
-                    connection_tokens[actual_span.first_token].kind !=
-                        frontend::TokenKind::Identifier) {
-                    throw LoweringError(syntax_connection->location,
-                        "nested hierarchy output actual must be one signal identifier or constant bit-select");
-                }
-                const auto& lexical_name = connection_tokens[
-                    actual_span.first_token].text;
-                const auto binding = instance_input_signals.find(lexical_name);
-                const auto& actual_name = binding == instance_input_signals.end() ? lexical_name : binding->second.name;
-                if (inout_managed_signals.count(actual_name)) {
-                    throw LoweringError(syntax_connection->location,
-                        "child output cannot drive a bidirectional pin or its model signals");
-                }
-                const auto actual = binding == instance_input_signals.end() ? signals.end() : signals.find(actual_name);
-                if (actual == signals.end()) {
-                    throw LoweringError(syntax_connection->location,
-                        "nested hierarchy output actual '" + actual_name +
-                        "' is not declared in the parent module");
-                }
-                if (actual->second.unpacked_memory) {
-                    throw LoweringError(syntax_connection->location, "child output cannot drive an unpacked memory",
-                                        frontend::InputDiagnosticKind::Unsupported);
-                }
-                const auto output_selection = resolve_output_actual_selection(
-                    connection_tokens, actual_span, actual->second, formal->width,
-                    instance_input_signals, instance_constants, syntax_connection->location,
-                    "nested hierarchy output actual");
-                if (!output_selection.whole_signal) {
-                    if (actual->second.role == "input" ||
-                        driven_targets.find(actual_name) != driven_targets.end() ||
-                        sequential_targets.find(actual_name) !=
-                            sequential_targets.end() ||
-                        nested_whole_output_targets.find(actual_name) !=
-                            nested_whole_output_targets.end()) {
-                        throw LoweringError(syntax_connection->location,
-                            "whole-signal driver conflicts with nested child output bit-select for '" +
-                            actual_name + "'");
-                    }
-                    auto [drivers, inserted] = packed_bit_drivers.try_emplace(
-                        actual_name, PackedBitDrivers{
-                            actual->second.width,
-                            std::vector<std::optional<TypedExpression>>(
-                                static_cast<std::size_t>(actual->second.width)),
-                            {}, syntax_connection->location});
-                    if (!inserted &&
-                        drivers->second.target_width != actual->second.width) {
-                        throw LoweringError(syntax_connection->location,
-                            "nested child output bit-select parent width changed during hierarchy lowering");
-                    }
-                    for (std::uint64_t lane = 0;
-                         lane < output_selection.width; ++lane) {
-                        const auto target_offset =
-                            output_selection.target_offset + lane;
-                        if (!drivers->second.reserved_bits.insert(
-                                target_offset).second) {
-                            throw LoweringError(syntax_connection->location,
-                                "multiple child output connections drive packed bit offset " +
-                                std::to_string(target_offset) + " of '" +
-                                actual_name + "'");
-                        }
-                    }
-                    drivers->second.has_child = true;
-                    const auto proxy_name = instance.instance_name +
-                        (output_selection.width == 1
-                            ? ".__nested_output_bit_actual."
-                            : ".__nested_output_part_actual.") +
-                        connection.formal_port;
-                    TIRSignal proxy{proxy_name, output_selection.width,
-                        formal->is_signed,
-                        "internal", syntax_connection->location};
-                    proxy.packed_left_index = formal->packed_left_index;
-                    proxy.packed_right_index = formal->packed_right_index;
-                    proxy.packed_members = formal->packed_members;
-                    proxy.packed_dimensions = formal->packed_dimensions;
-                    proxy.unpacked_array = formal->unpacked_array;
-                    proxy.enum_type = formal->enum_type;
-                    if (!signals.emplace(proxy_name, proxy).second) {
-                        throw LoweringError(syntax_connection->location,
-                            "duplicate nested child output proxy signal '" +
-                            proxy_name + "'");
-                    }
-                    result.signals.push_back(proxy);
-                    if (!nested_outputs.emplace(connection.formal_port,
-                            proxy_name).second ||
-                        !nested_output_bit_bindings.emplace(
-                            connection.formal_port, ChildOutputBitBinding{
-                                proxy_name, actual_name,
-                                output_selection.target_offset,
-                                syntax_connection->location,
-                                output_selection.width}).second) {
-                        throw LoweringError(syntax_connection->location,
-                            "duplicate nested hierarchy output port");
-                    }
-                    continue;
-                }
-
-                if (actual->second.width != formal->width) {
-                    throw LoweringError(syntax_connection->location,
-                        "nested hierarchy output width does not exactly match formal port '" +
-                        connection.formal_port + "'");
-                }
-                if (packed_bit_drivers.find(actual_name) !=
-                        packed_bit_drivers.end()) {
-                    throw LoweringError(syntax_connection->location,
-                        "whole-signal driver conflicts with nested child output bit-select for '" +
-                        actual_name + "'");
-                }
-                if (!nested_whole_output_targets.insert(actual_name).second) {
-                    throw LoweringError(syntax_connection->location,
-                        "multiple nested child output connections drive whole signal '" +
-                        actual_name + "'");
-                }
-                if (!nested_outputs.emplace(connection.formal_port,
-                        actual->second.name).second) {
-                    throw LoweringError(syntax_connection->location,
-                        "duplicate nested hierarchy output port");
-                }
-            }
+            bind_child_ports(true, nested_whole_output_targets, nested_output_bit_bindings,
+                [&](const elaboration::TypedSignal& formal, TypedExpression expression) {
+                    return nested_inputs.emplace(formal.name, std::move(expression)).second;
+                },
+                [&](const elaboration::TypedSignal& formal, const TIRSignal& signal, bool) {
+                    return nested_outputs.emplace(formal.name, signal.name).second;
+                });
 
             // A sequential child output cannot be flattened directly onto its parent
             // actual: that actual may itself be an output port, which is not a legal
@@ -8154,12 +9397,7 @@ static TIRModule lower_module(
                     ".__state_output." + equation.target;
                 TIRSignal state_signal{state_name, formal->width, formal->is_signed,
                     "internal", equation.location};
-                state_signal.packed_left_index = formal->packed_left_index;
-                state_signal.packed_right_index = formal->packed_right_index;
-                state_signal.packed_members = formal->packed_members;
-                state_signal.packed_dimensions = formal->packed_dimensions;
-                state_signal.unpacked_array = formal->unpacked_array;
-                state_signal.enum_type = formal->enum_type;
+                copy_signal_layout(state_signal, *formal);
                 if (!signals.emplace(state_name, state_signal).second) {
                     throw LoweringError(equation.location,
                         "duplicate nested child state-output proxy '" + state_name + "'");
@@ -8213,7 +9451,9 @@ static TIRModule lower_module(
                         node.value = instance.instance_name + "." +
                             node.value;
                     }
-                    if (node.kind == "memory_invalid" || node.kind == "packed_invalid" || node.kind == "undriven_packed")
+                    if (node.kind == "memory_invalid" || node.kind == "packed_invalid" ||
+                        node.kind == "packed_indexed_read" || node.kind == "packed_write_choice" ||
+                        node.kind == "undriven_packed")
                         node.value = instance.instance_name + "." + node.value;
                     for (auto& operand : node.operands) {
                         self(self, operand);
@@ -8315,6 +9555,10 @@ static TIRModule lower_module(
                 }
                 rewrite_nested_expression(rewrite_nested_expression,
                                            equation.expression);
+                if (equation.four_state_async_reset) {
+                    equation.four_state_async_reset->signal =
+                        map_reset(equation.four_state_async_reset->signal, equation.location);
+                }
                 auto target = signals.find(equation.target);
                 if (target == signals.end() || target->second.role == "input" ||
                     driven_targets.find(equation.target) != driven_targets.end() ||
@@ -8332,6 +9576,8 @@ static TIRModule lower_module(
                     const auto domain = owner == kGlobalEventStep ? owner :
                         map_event_input(owner, equation.location, "nested event clock");
                     event_bindings->state_domains.emplace(equation.target, domain);
+                    if (nested_events.falling_edge_states.count(formal_target))
+                        event_bindings->falling_edge_states.insert(equation.target);
                     const auto reset = nested_events.async_resets.find(formal_target);
                     if (reset != nested_events.async_resets.end()) {
                         const auto input = map_reset(reset->second.signal, equation.location);
@@ -8351,6 +9597,8 @@ static TIRModule lower_module(
             }
             for (const auto& clock : nested_model.clocks) {
                 const auto actual = map_event_input(clock, syntax_instance->location, "nested hierarchy clock");
+                if (nested_model.four_state_falling_edge) record_four_state_edge(result, true);
+                if (nested_model.four_state_rising_edge_used) record_four_state_edge(result, false);
                 if (std::find(result.clocks.begin(), result.clocks.end(), actual) == result.clocks.end()) {
                     result.clocks.push_back(actual);
                 }
@@ -8429,7 +9677,7 @@ static TIRModule lower_module(
                 result.history_guards.push_back(std::move(guard));
             }
             capture_child_output_bit_bindings(nested_output_bit_bindings);
-            validate_concatenation_sources();
+            validate_routed_output_sources();
             continue;
         }
 
@@ -8438,251 +9686,43 @@ static TIRModule lower_module(
             throw LoweringError(child_module->location,
                 "child internal signal declarations do not match the elaborated instance");
         }
-        for (const auto& local_signal : instance.signals) {
-            const auto hierarchical_name = instance.instance_name + "." +
-                local_signal.name;
+        const auto add_child_signal = [&](const elaboration::TypedSignal& local_signal, bool generated) {
+            const auto name = instance.instance_name + "." + local_signal.name;
             if (four_state && local_signal.type == frontend::ScalarType::Integer)
-                four_state_integers.insert(hierarchical_name);
-            TIRSignal flattened_signal{hierarchical_name, local_signal.width,
-                local_signal.is_signed, "internal", local_signal.location};
-            flattened_signal.packed_left_index = local_signal.packed_left_index;
-            flattened_signal.packed_right_index = local_signal.packed_right_index;
-            flattened_signal.packed_members = local_signal.packed_members;
-            flattened_signal.packed_dimensions = local_signal.packed_dimensions;
-            flattened_signal.unpacked_array = local_signal.unpacked_array;
-            flattened_signal.enum_type = local_signal.enum_type;
-            if (!signals.emplace(hierarchical_name, flattened_signal).second) {
-                throw LoweringError(local_signal.location,
-                    "duplicate hierarchical signal name '" + hierarchical_name + "'");
+                four_state_integers.insert(name);
+            TIRSignal flattened{name, local_signal.width, local_signal.is_signed, "internal", local_signal.location};
+            copy_signal_layout(flattened, local_signal);
+            if (!signals.emplace(name, flattened).second) {
+                const std::string kind = generated ? "generated hierarchical signal" : "hierarchical signal";
+                throw LoweringError(local_signal.location, "duplicate " + kind + " name '" + name + "'");
             }
-            result.signals.push_back(flattened_signal);
-            if (!child_signals.emplace(local_signal.name,
-                    std::move(flattened_signal)).second) {
+            result.signals.push_back(flattened);
+            if (!child_signals.emplace(local_signal.name, std::move(flattened)).second) {
                 throw LoweringError(local_signal.location,
-                    "duplicate child-local signal name");
+                    generated ? "duplicate child generated-signal name" : "duplicate child-local signal name");
             }
-        }
+        };
+        for (const auto& local_signal : instance.signals) add_child_signal(local_signal, false);
         for (const auto& scope : instance.generate_scopes) {
-            if (scope.kind != "declaration" || !scope.declared_signal) continue;
-            const auto& local_signal = *scope.declared_signal;
-            const auto hierarchical_name = instance.instance_name + "." +
-                local_signal.name;
-            if (four_state && local_signal.type == frontend::ScalarType::Integer)
-                four_state_integers.insert(hierarchical_name);
-            TIRSignal flattened_signal{hierarchical_name, local_signal.width,
-                local_signal.is_signed, "internal", local_signal.location};
-            flattened_signal.packed_left_index = local_signal.packed_left_index;
-            flattened_signal.packed_right_index = local_signal.packed_right_index;
-            flattened_signal.packed_members = local_signal.packed_members;
-            flattened_signal.packed_dimensions = local_signal.packed_dimensions;
-            flattened_signal.unpacked_array = local_signal.unpacked_array;
-            flattened_signal.enum_type = local_signal.enum_type;
-            if (!signals.emplace(hierarchical_name, flattened_signal).second) {
-                throw LoweringError(local_signal.location,
-                    "duplicate generated hierarchical signal name '" +
-                    hierarchical_name + "'");
-            }
-            result.signals.push_back(flattened_signal);
-            if (!child_signals.emplace(local_signal.name,
-                    std::move(flattened_signal)).second) {
-                throw LoweringError(local_signal.location,
-                    "duplicate child generated-signal name");
-            }
+            if (scope.kind == "declaration" && scope.declared_signal) add_child_signal(*scope.declared_signal, true);
         }
         std::map<std::string, TypedExpression> child_expression_aliases;
         std::map<std::string, ChildOutputBitBinding> child_output_bindings;
         std::set<std::string> child_whole_output_targets;
-        const bool named_connections = syntax_instance->wildcard_port_connection ||
-            (!syntax_instance->port_connections.empty() &&
-             syntax_instance->port_connections.front().formal_name.has_value());
-        for (std::size_t index = 0; index < instance.connections.size(); ++index) {
-            const auto& connection = instance.connections[index];
-            const frontend::PortConnectionSyntax* syntax_connection = nullptr;
-            if (named_connections) {
-                const auto found = std::find_if(
-                    syntax_instance->port_connections.begin(),
-                    syntax_instance->port_connections.end(),
-                    [&](const frontend::PortConnectionSyntax& candidate) {
-                        return candidate.formal_name == connection.formal_port;
-                    });
-                if (found != syntax_instance->port_connections.end()) {
-                    syntax_connection = &*found;
+        bind_child_ports(false, child_whole_output_targets, child_output_bindings,
+            [&](const elaboration::TypedSignal& formal, TypedExpression expression) {
+                TIRSignal alias{formal.name, formal.width, formal.is_signed, "input", formal.location};
+                copy_signal_layout(alias, formal);
+                return child_signals.emplace(formal.name, std::move(alias)).second &&
+                    child_expression_aliases.emplace(formal.name, std::move(expression)).second;
+            },
+            [&](const elaboration::TypedSignal& formal, TIRSignal signal, bool whole) {
+                if (whole) {
+                    signal.is_signed = formal.is_signed;
+                    copy_signal_layout(signal, formal);
                 }
-            } else {
-                syntax_connection = &syntax_instance->port_connections[index];
-            }
-            if (syntax_connection == nullptr ||
-                syntax_connection->actual.first_token >=
-                    connection_tokens.size()) {
-                throw LoweringError(syntax_connection == nullptr
-                        ? syntax_instance->location : syntax_connection->location,
-                    "T016 hierarchy connection could not be mapped to a source expression");
-            }
-            const auto formal = std::find_if(instance.ports.begin(),
-                instance.ports.end(), [&](const elaboration::TypedSignal& port) {
-                    return port.name == connection.formal_port;
-                });
-            if (formal == instance.ports.end()) {
-                throw LoweringError(syntax_connection->location,
-                    "elaborated hierarchy port cannot be mapped to its formal declaration");
-            }
-
-            if (connection.open) {
-                child_signals.emplace(connection.formal_port, create_scoped_output(*formal));
-                continue;
-            }
-            if (formal->direction == frontend::PortDirection::Input) {
-                auto actual_expression = lower_child_input(*formal, connection, *syntax_connection);
-                if (actual_expression.width != formal->width) {
-                    throw LoweringError(syntax_connection->location,
-                        "hierarchy input expression width does not exactly match formal port '" +
-                        connection.formal_port + "'");
-                }
-                TIRSignal input_alias{connection.formal_port, formal->width,
-                    formal->is_signed, "input", formal->location};
-                input_alias.packed_left_index = formal->packed_left_index;
-                input_alias.packed_right_index = formal->packed_right_index;
-                input_alias.packed_members = formal->packed_members;
-                input_alias.packed_dimensions = formal->packed_dimensions;
-                input_alias.unpacked_array = formal->unpacked_array;
-                input_alias.enum_type = formal->enum_type;
-                if (!child_signals.emplace(connection.formal_port,
-                        std::move(input_alias)).second ||
-                    !child_expression_aliases.emplace(connection.formal_port,
-                        std::move(actual_expression)).second) {
-                    throw LoweringError(syntax_connection->location,
-                        "duplicate formal port in hierarchy lowering map");
-                }
-                continue;
-            }
-
-            const auto& actual_span = syntax_connection->actual;
-            if (connection_tokens[actual_span.first_token].text == "{") {
-                auto proxy = create_scoped_output(*formal);
-                connect_concatenated_output(connection_tokens, *syntax_connection, *formal,
-                    proxy, instance_input_signals, instance_constants, child_whole_output_targets);
-                concatenation_sources.push_back(proxy);
-                child_signals.emplace(connection.formal_port, std::move(proxy));
-                continue;
-            }
-            if (actual_span.first_token >= actual_span.after_last_token ||
-                actual_span.first_token >= connection_tokens.size() ||
-                connection_tokens[actual_span.first_token].kind !=
-                    frontend::TokenKind::Identifier) {
-                throw LoweringError(syntax_connection->location,
-                    "T016 hierarchy output actual must be one signal identifier or constant bit-select");
-            }
-            const auto& lexical_name = connection_tokens[
-                actual_span.first_token].text;
-            const auto binding = instance_input_signals.find(lexical_name);
-            const auto& actual_name = binding == instance_input_signals.end() ? lexical_name : binding->second.name;
-            if (inout_managed_signals.count(actual_name)) {
-                throw LoweringError(syntax_connection->location,
-                    "child output cannot drive a bidirectional pin or its model signals");
-            }
-            const auto actual = binding == instance_input_signals.end() ? signals.end() : signals.find(actual_name);
-            if (actual == signals.end()) {
-                throw LoweringError(syntax_connection->location,
-                    "hierarchy output actual '" + actual_name +
-                    "' is not a declared top-level signal");
-            }
-            const auto output_selection = resolve_output_actual_selection(
-                connection_tokens, actual_span, actual->second, formal->width, instance_input_signals, instance_constants,
-                syntax_connection->location, "hierarchy output actual");
-            if (!output_selection.whole_signal) {
-                if (actual->second.role == "input" ||
-                    driven_targets.find(actual_name) != driven_targets.end() ||
-                    sequential_targets.find(actual_name) != sequential_targets.end() ||
-                    child_whole_output_targets.find(actual_name) !=
-                        child_whole_output_targets.end()) {
-                    throw LoweringError(syntax_connection->location,
-                        "whole-signal driver conflicts with child output bit-select for '" +
-                        actual_name + "'");
-                }
-                auto [drivers, inserted] = packed_bit_drivers.try_emplace(
-                    actual_name, PackedBitDrivers{
-                        actual->second.width,
-                        std::vector<std::optional<TypedExpression>>(
-                            static_cast<std::size_t>(actual->second.width)),
-                        {}, syntax_connection->location});
-                if (!inserted && drivers->second.target_width != actual->second.width) {
-                    throw LoweringError(syntax_connection->location,
-                        "child output bit-select parent width changed during hierarchy lowering");
-                }
-                for (std::uint64_t lane = 0;
-                     lane < output_selection.width; ++lane) {
-                    const auto target_offset = output_selection.target_offset + lane;
-                    if (!drivers->second.reserved_bits.insert(
-                            target_offset).second) {
-                        throw LoweringError(syntax_connection->location,
-                            "multiple child output connections drive packed bit offset " +
-                            std::to_string(target_offset) + " of '" +
-                            actual_name + "'");
-                    }
-                }
-                drivers->second.has_child = true;
-                const auto proxy_name = instance.instance_name +
-                    (output_selection.width == 1
-                        ? ".__output_bit_actual."
-                        : ".__output_part_actual.") + connection.formal_port;
-                TIRSignal proxy{proxy_name, output_selection.width,
-                    formal->is_signed, "internal", syntax_connection->location};
-                proxy.packed_left_index = formal->packed_left_index;
-                proxy.packed_right_index = formal->packed_right_index;
-                proxy.packed_members = formal->packed_members;
-                proxy.packed_dimensions = formal->packed_dimensions;
-                proxy.unpacked_array = formal->unpacked_array;
-                proxy.enum_type = formal->enum_type;
-                if (!signals.emplace(proxy_name, proxy).second) {
-                    throw LoweringError(syntax_connection->location,
-                        "duplicate generated child output proxy signal '" +
-                        proxy_name + "'");
-                }
-                result.signals.push_back(proxy);
-                if (!child_signals.emplace(connection.formal_port,
-                        std::move(proxy)).second ||
-                    !child_output_bindings.emplace(connection.formal_port,
-                        ChildOutputBitBinding{proxy_name, actual_name,
-                            output_selection.target_offset,
-                            syntax_connection->location,
-                            output_selection.width}).second) {
-                    throw LoweringError(syntax_connection->location,
-                        "duplicate formal port in hierarchy lowering map");
-                }
-                continue;
-            }
-
-            if (actual->second.width != formal->width) {
-                throw LoweringError(syntax_connection->location,
-                    "hierarchy output width does not exactly match formal port '" +
-                    connection.formal_port + "'");
-            }
-            if (packed_bit_drivers.find(actual_name) !=
-                    packed_bit_drivers.end()) {
-                throw LoweringError(syntax_connection->location,
-                    "whole-signal driver conflicts with child output bit-select for '" +
-                    actual_name + "'");
-            }
-            if (!child_whole_output_targets.insert(actual_name).second) {
-                throw LoweringError(syntax_connection->location,
-                    "multiple child output connections drive whole signal '" +
-                    actual_name + "'");
-            }
-            auto alias = actual->second;
-            alias.width = formal->width;
-            alias.is_signed = formal->is_signed;
-            alias.packed_left_index = formal->packed_left_index;
-            alias.packed_right_index = formal->packed_right_index;
-            alias.packed_members = formal->packed_members;
-            alias.packed_dimensions = formal->packed_dimensions;
-            alias.unpacked_array = formal->unpacked_array;
-            alias.enum_type = formal->enum_type;
-            if (!child_signals.emplace(connection.formal_port,
-                    std::move(alias)).second) {
-                throw LoweringError(syntax_connection->location,
-                    "duplicate formal port in hierarchy lowering map");
-            }
-        }
+                return child_signals.emplace(formal.name, std::move(signal)).second;
+            });
         if (references) {
             for (const auto& port : instance.ports) {
                 const auto input = child_expression_aliases.find(port.name);
@@ -8729,7 +9769,8 @@ static TIRModule lower_module(
                                  instance.generate_scopes, child_generated_functions);
 
         const SubprogramScope child_functions{child_module->functions, child_module->tasks, child_constants,
-            {}, dynamic_packed_reads, dynamic_packed_reads ? &child_signals : nullptr, packed_reads};
+            {}, dynamic_packed_reads, dynamic_packed_reads ? &child_signals : nullptr, packed_reads, nullptr, {},
+            instance.instance_name};
         for (const auto& child_process : child_module->processes) {
             if (child_process.kind == frontend::ProcessKind::AlwaysFF) {
                 const auto clock_alias = child_expression_aliases.find(
@@ -8851,13 +9892,15 @@ static TIRModule lower_module(
                         "multiple processes or assignments drive '" +
                         alias->second.name + "'");
                 }
-                if (!dynamic_packed_reads) driven_targets.insert(alias->second.name);
+                if (!dynamic_packed_reads && !product_struct_driver(alias->second))
+                    driven_targets.insert(alias->second.name);
             }
 
             std::map<std::string, ProcessCoverage> writes;
             CombinationalEnvironment environment;
             environment.subprograms = &child_functions;
-            if (dynamic_packed_reads) environment.touched = &writes;
+            if (dynamic_packed_reads || std::any_of(child_targets.begin(), child_targets.end(),
+                [&](const auto& name) { return product_struct_driver(child_signals.at(name)); })) environment.touched = &writes;
             for (const auto& [name, signal] : child_signals) {
                 const auto expression_alias = child_expression_aliases.find(name);
                 if (expression_alias != child_expression_aliases.end()) {
@@ -8871,10 +9914,10 @@ static TIRModule lower_module(
             }
             lower_combinational_statement(child_process.body, child_targets,
                 child_unit->tokens, child_signals, child_constants, environment);
-            if (dynamic_packed_reads) {
-                for (const auto& key : child_targets) {
-                    register_comb_driver(key, child_signals.at(key), writes[key], environment, child_process.location);
-                }
+            for (const auto& key : child_targets) {
+                const auto& signal = child_signals.at(key);
+                if (dynamic_packed_reads || product_struct_driver(signal))
+                    register_comb_driver(key, signal, writes[key], environment, child_process.location);
             }
             require_wildcard_dependency(child_process, child_targets, child_signals, environment);
             if (!child_process.sensitivity.empty()) {
@@ -8883,6 +9926,7 @@ static TIRModule lower_module(
             }
             if (dynamic_packed_reads) continue;
             for (const auto& target_key : child_targets) {
+                if (product_struct_driver(child_signals.at(target_key))) continue;
                 if (!environment.assigned.at(target_key).whole) {
                     throw LoweringError(child_process.location,
                         "child always_comb signal is not assigned on every control path",
@@ -8896,7 +9940,7 @@ static TIRModule lower_module(
         }
 
         capture_child_output_bit_bindings(child_output_bindings);
-        validate_concatenation_sources();
+        validate_routed_output_sources();
 
         std::map<std::string,
             const frontend::PropertyDeclarationSyntax*> child_property_declarations;
@@ -9129,7 +10173,7 @@ static TIRModule lower_module(
         group.property_checks.push_back(std::move(check));
         const SubprogramScope functions{selected->functions, selected->tasks, constants, {}, dynamic_packed_reads, nullptr,
             packed_reads, &top_generated_functions, scope.path};
-        result.clocks.assign(1, clock);
+        if (!four_state) result.clocks.assign(1, clock);
         const auto start = result.next_state_equations.size();
         lower_top_checks(result, group, *selected_unit, visible, local_constants, {}, nullptr,
             dynamic_packed_reads, packed_reads, &functions);
@@ -9138,7 +10182,7 @@ static TIRModule lower_module(
                 event_bindings->state_domains.emplace(result.next_state_equations[index].target, clock);
         }
     }
-    result.clocks = std::move(domains);
+    if (!four_state) result.clocks = std::move(domains);
     if (!event_bindings) {
         lower_top_checks(result, *selected, *selected_unit, signals, constants,
                          source_units, attach_standalone ? references : nullptr);
@@ -9146,32 +10190,48 @@ static TIRModule lower_module(
         auto standalone_only = *selected;
         standalone_only.property_declarations.clear();
         standalone_only.property_checks.clear();
-        const auto first_state = result.next_state_equations.size();
-        const auto first_property = result.properties.size();
-        lower_top_checks(result, standalone_only, *selected_unit, signals, constants,
-            source_units, references, dynamic_packed_reads, packed_reads);
-        if (result.properties.size() != first_property) {
-            const auto& clock = result.properties[first_property].clock;
-            for (std::size_t property = first_property + 1; property < result.properties.size(); ++property) {
-                if (result.properties[property].clock != clock) {
-                    throw LoweringError(result.properties[property].location,
-                        "standalone event-mask properties must share one clock",
-                        frontend::InputDiagnosticKind::Unsupported);
-                }
+        auto event_domains = result.clocks;
+        std::vector<std::string> clocks;
+        for (const auto& unit : source_units) {
+            std::map<std::string, const frontend::PropertyDeclarationSyntax*> declarations;
+            for (const auto& declaration : unit.standalone_declarations) {
+                if (!declarations.emplace(declaration.name, &declaration).second)
+                    throw LoweringError(declaration.location, "duplicate property declaration '" + declaration.name + "'");
             }
-            for (auto equation = first_state; equation < result.next_state_equations.size(); ++equation) {
-                event_bindings->state_domains.emplace(result.next_state_equations[equation].target, clock);
+            for (const auto& check : unit.standalone_checks) {
+                auto name = check.clock.value_or("");
+                if (check.property_reference) {
+                    const auto declaration = declarations.find(*check.property_reference);
+                    if (declaration == declarations.end())
+                        throw LoweringError(check.location, "unresolved property reference '" + *check.property_reference + "'");
+                    name = declaration->second->clock;
+                }
+                const auto clock = resolve_standalone_clock(name, selected->name, check.location, *references);
+                const auto input = signals.find(clock);
+                if (input == signals.end() || input->second.role != "input" || input->second.width != 1)
+                    throw LoweringError(check.location, "SVA clock must resolve to a declared one-bit input port");
+                if (std::find(clocks.begin(), clocks.end(), clock) == clocks.end()) clocks.push_back(clock);
+                if (std::find(event_domains.begin(), event_domains.end(), clock) == event_domains.end())
+                    event_domains.push_back(clock);
             }
         }
+        for (const auto& clock : clocks) {
+            result.clocks.assign(1, clock);
+            const auto first_state = result.next_state_equations.size();
+            lower_top_checks(result, standalone_only, *selected_unit, signals, constants,
+                source_units, references, dynamic_packed_reads, packed_reads, nullptr, clock);
+            for (auto equation = first_state; equation < result.next_state_equations.size(); ++equation)
+                event_bindings->state_domains.emplace(result.next_state_equations[equation].target, clock);
+        }
+        result.clocks = std::move(event_domains);
     }
     if (dynamic_packed_reads || four_state) {
-        std::set<std::string> packed_targets;
         for (const auto& [target, driver] : packed_bit_drivers) {
             (void)driver;
-            packed_targets.insert(target);
+            split_comb_targets.insert(target);
         }
-        separate_packed_driver_cycles(result, packed_targets);
     }
+    if (!split_comb_targets.empty()) separate_packed_driver_cycles(result, split_comb_targets);
     validate_combinational_acyclic(result);
     if (std::any_of(elaborated.top.generate_scopes.begin(), elaborated.top.generate_scopes.end(),
             [](const auto& scope) { return scope.startup_assertion_token.has_value(); })) {
@@ -9286,6 +10346,14 @@ static TIRModule lower_module(
     return result;
 }
 
+bool packed_index_has_controlling_constant(const TypedExpression& expression) {
+    return ExpressionParser::has_controlling_constant(expression);
+}
+
+bool fold_product_static_arithmetic(TypedExpression& expression) {
+    return ExpressionParser::try_fold_static_arithmetic(expression);
+}
+
 TIRModule lower_continuous_assignments(
     const std::vector<frontend::SyntaxUnit>& source_units,
     const elaboration::ElaborationResult& elaborated) {
@@ -9297,11 +10365,16 @@ TIRModule lower_continuous_assignments(
     const bool has_standalone = std::any_of(source_units.begin(), source_units.end(),
         [](const auto& unit) { return !unit.standalone_checks.empty() || !unit.standalone_declarations.empty(); });
     HierarchyReferences references;
-    return lower_module(source_units, elaborated, has_standalone ? &references : nullptr, has_standalone);
+    const bool product_reads = elaborated.profile_id == frontend::kExpandedTwoStateProfile;
+    auto model = lower_module(source_units, elaborated, has_standalone ? &references : nullptr, has_standalone,
+        nullptr, product_reads ? PackedReadEncoding::Product : PackedReadEncoding::Legacy);
+    if (product_reads) materialize_product_packed_reads(model);
+    return model;
 }
 
-TIRModule lower_event_domain_equations(const std::vector<frontend::SyntaxUnit>& units,
-    const elaboration::ElaborationResult& design, EventStateBindings& bindings, PackedReadEncoding packed_reads) {
+static TIRModule lower_event_domain_equations_impl(const std::vector<frontend::SyntaxUnit>& units,
+    const elaboration::ElaborationResult& design, EventStateBindings& bindings,
+    PackedReadEncoding packed_reads, bool attach_standalone) {
     const frontend::ParsedModule* selected = nullptr;
     const frontend::SyntaxUnit* source_unit = nullptr;
     for (const auto& unit : units) {
@@ -9314,7 +10387,7 @@ TIRModule lower_event_domain_equations(const std::vector<frontend::SyntaxUnit>& 
     }
     if (!selected) throw std::invalid_argument("event-mask source does not contain the elaborated top");
     EventStateBindings collected;
-    const bool has_standalone = std::any_of(units.begin(), units.end(), [](const auto& unit) {
+    const bool has_standalone = attach_standalone && std::any_of(units.begin(), units.end(), [](const auto& unit) {
         return !unit.standalone_checks.empty() || !unit.standalone_declarations.empty();
     });
     HierarchyReferences hierarchy_references;
@@ -9392,6 +10465,11 @@ TIRModule lower_event_domain_equations(const std::vector<frontend::SyntaxUnit>& 
     return model;
 }
 
+TIRModule lower_event_domain_equations(const std::vector<frontend::SyntaxUnit>& units,
+    const elaboration::ElaborationResult& design, EventStateBindings& bindings, PackedReadEncoding packed_reads) {
+    return lower_event_domain_equations_impl(units, design, bindings, packed_reads, true);
+}
+
 void attach_exact_memory_source_properties(TIRModule& model, const frontend::SyntaxUnit& unit,
     const frontend::ParsedModule& declaration, const elaboration::ElaboratedModule& elaborated) {
     std::map<std::string, TIRSignal> visible;
@@ -9423,21 +10501,21 @@ void attach_exact_memory_source_properties(TIRModule& model, const frontend::Syn
 
 std::string serialize_tir(const TIRModule& module) {
     std::string output = "{\"schema_version\":" +
-        json_string(module.schema_version) +
-        ",\"semantic_profile\":" + json_string(module.semantic_profile) +
-        ",\"input_sha256\":" + json_string(module.input_hash) +
-        ",\"top_module\":" + json_string(module.name) +
+        quote_json_string(module.schema_version) +
+        ",\"semantic_profile\":" + quote_json_string(module.semantic_profile) +
+        ",\"input_sha256\":" + quote_json_string(module.input_hash) +
+        ",\"top_module\":" + quote_json_string(module.name) +
         (module.cnf_encoding.empty() ? "" : ",\"cnf_encoding\":\"" + module.cnf_encoding + "\"") +
         ",\"signals\":[";
     for (std::size_t i = 0; i < module.signals.size(); ++i) {
         if (i != 0) output.push_back(',');
         const auto& signal = module.signals[i];
-        output += "{\"name\":" + json_string(signal.name) +
+        output += "{\"name\":" + quote_json_string(signal.name) +
             ",\"width\":" + std::to_string(signal.width) +
             ",\"signed\":" + (signal.is_signed ? "true" : "false") +
-            ",\"role\":" + json_string(signal.role) +
+            ",\"role\":" + quote_json_string(signal.role) +
             ",\"source\":{" +
-            "\"file\":" + json_string(signal.location.file) +
+            "\"file\":" + quote_json_string(signal.location.file) +
             ",\"line\":" + std::to_string(signal.location.line) +
             ",\"column\":" + std::to_string(signal.location.column) + "}}";
     }
@@ -9445,10 +10523,10 @@ std::string serialize_tir(const TIRModule& module) {
     for (std::size_t i = 0; i < module.parameters.size(); ++i) {
         if (i != 0) output.push_back(',');
         const auto& parameter = module.parameters[i];
-        output += "{\"name\":" + json_string(parameter.name) +
-            ",\"kind\":" + json_string(parameter.kind) +
+        output += "{\"name\":" + quote_json_string(parameter.name) +
+            ",\"kind\":" + quote_json_string(parameter.kind) +
             ",\"value\":" + (parameter.array_elements ? "null" : parameter.wide_value ?
-                json_string(elaboration::integral_value_text(parameter.value, parameter.is_signed, parameter.wide_value)) :
+                quote_json_string(elaboration::integral_value_text(parameter.value, parameter.is_signed, parameter.wide_value)) :
                 elaboration::integral_value_text(parameter.value, parameter.is_signed)) +
             ",\"width\":" + std::to_string(parameter.width) +
             ",\"signed\":" + (parameter.is_signed ? "true" : "false");
@@ -9456,12 +10534,12 @@ std::string serialize_tir(const TIRModule& module) {
             output += ",\"array_elements\":[";
             for (std::size_t entry = 0; entry < parameter.array_elements->size(); ++entry) {
                 if (entry) output.push_back(',');
-                output += json_string(elaboration::packed_literal_text(parameter.array_elements->at(entry)));
+                output += quote_json_string(elaboration::packed_literal_text(parameter.array_elements->at(entry)));
             }
             output.push_back(']');
         }
         output += ",\"source\":{"
-            "\"file\":" + json_string(parameter.location.file) +
+            "\"file\":" + quote_json_string(parameter.location.file) +
             ",\"line\":" + std::to_string(parameter.location.line) +
             ",\"column\":" + std::to_string(parameter.location.column) + "}}";
     }
@@ -9469,31 +10547,33 @@ std::string serialize_tir(const TIRModule& module) {
         output += "],\"four_state_async_resets\":[";
         const char* separator = "";
         for (const auto& [reset, active_high] : module.four_state_async_resets) {
-            output += std::string(separator) + "{\"input\":" + json_string(reset) +
+            output += std::string(separator) + "{\"input\":" + quote_json_string(reset) +
                 ",\"active_high\":" + (active_high ? "true" : "false") +
-                ",\"interval_input\":" + json_string(four_state_reset_marker(reset)) + "}";
+                ",\"interval_input\":" + quote_json_string(four_state_reset_marker(reset)) + "}";
             separator = ",";
         }
     }
     output += "],\"clocks\":[";
     for (std::size_t i = 0; i < module.clocks.size(); ++i) {
         if (i != 0) output.push_back(',');
-        output += json_string(module.clocks[i]);
+        output += quote_json_string(module.clocks[i]);
     }
-    output += "],\"history_guards\":[";
+    if (module.four_state_mixed_edges()) output += "],\"four_state_sampling_edge\":\"mixed\",\"history_guards\":[";
+    else if (module.four_state_falling_edge) output += "],\"four_state_sampling_edge\":\"negedge\",\"history_guards\":[";
+    else output += "],\"history_guards\":[";
     for (std::size_t i = 0; i < module.history_guards.size(); ++i) {
         if (i != 0) output.push_back(',');
         const auto& guard = module.history_guards[i];
-        output += "{\"clock\":" + json_string(guard.clock) +
+        output += "{\"clock\":" + quote_json_string(guard.clock) +
             ",\"delay\":" + std::to_string(guard.delay) +
             ",\"initially_valid\":false," +
             "\"state_chain_initial_value\":\"0\"," +
             "\"valid_after_samples\":" + std::to_string(guard.delay) +
             ",\"reset_behavior\":\"retains_across_reset\",\"valid_signal\":" +
-            json_string(guard.valid_signal) + ",\"state_chain\":[";
+            quote_json_string(guard.valid_signal) + ",\"state_chain\":[";
         for (std::size_t stage = 0; stage < guard.state_chain.size(); ++stage) {
             if (stage != 0) output.push_back(',');
-            output += json_string(guard.state_chain[stage]);
+            output += quote_json_string(guard.state_chain[stage]);
         }
         output += "]}";
     }
@@ -9501,10 +10581,10 @@ std::string serialize_tir(const TIRModule& module) {
     for (std::size_t i = 0; i < module.initial_values.size(); ++i) {
         if (i != 0) output.push_back(',');
         const auto& initial = module.initial_values[i];
-        output += "{\"signal\":" + json_string(initial.signal) +
+        output += "{\"signal\":" + quote_json_string(initial.signal) +
             ",\"value\":" + (initial.value.width() <= 64
-                ? initial.value.decimal() : json_string("0x" + initial.value.hex())) +
-            ",\"source\":{\"file\":" + json_string(initial.location.file) +
+                ? initial.value.decimal() : quote_json_string("0x" + initial.value.hex())) +
+            ",\"source\":{\"file\":" + quote_json_string(initial.location.file) +
             ",\"line\":" + std::to_string(initial.location.line) +
             ",\"column\":" + std::to_string(initial.location.column) + "}}";
     }
@@ -9519,7 +10599,7 @@ std::string serialize_tir(const TIRModule& module) {
                 ",\"repeat_min\":" + std::to_string(term.repeat_min) +
                 ",\"repeat_max\":" + std::to_string(term.repeat_max) +
                 ",\"source\":{\"file\":" +
-                json_string(term.location.file) +
+                quote_json_string(term.location.file) +
                 ",\"line\":" + std::to_string(term.location.line) +
                 ",\"column\":" + std::to_string(term.location.column) +
                 "},\"predicate\":" +
@@ -9549,7 +10629,7 @@ std::string serialize_tir(const TIRModule& module) {
                 ",\"predicate\":" +
                 serialize_expression(transition.predicate) +
                 ",\"source\":{\"file\":" +
-                json_string(transition.location.file) +
+                quote_json_string(transition.location.file) +
                 ",\"line\":" +
                 std::to_string(transition.location.line) +
                 ",\"column\":" +
@@ -9562,16 +10642,19 @@ std::string serialize_tir(const TIRModule& module) {
     for (std::size_t i = 0; i < module.properties.size(); ++i) {
         if (i != 0) output.push_back(',');
         const auto& property = module.properties[i];
-        output += "{\"name\":" + json_string(property.name) +
-            ",\"kind\":" + json_string(property.kind) +
-            ",\"clock\":" + json_string(property.clock) +
-            ",\"implication\":" + json_string(property.implication) +
+        output += "{\"name\":" + quote_json_string(property.name) +
+            ",\"kind\":" + quote_json_string(property.kind) +
+            ",\"clock\":" + quote_json_string(property.clock);
+        if (module.four_state_mixed_edges()) {
+            output += ",\"sampling_edge\":" + quote_json_string(property.falling_edge ? "negedge" : "posedge");
+        }
+        output += ",\"implication\":" + quote_json_string(property.implication) +
             ",\"history_guard_delay\":" +
             std::to_string(property.history_guard_delay) +
             ",\"history_guard_signal\":" +
             (property.history_guard_signal.empty()
                 ? std::string("null")
-                : json_string(property.history_guard_signal)) +
+                : quote_json_string(property.history_guard_signal)) +
             ",\"split_history_guards\":" +
             std::string(property.split_history_guards ? "true" : "false") +
             ",\"antecedent_history_guard_delay\":" +
@@ -9579,15 +10662,15 @@ std::string serialize_tir(const TIRModule& module) {
             ",\"antecedent_history_guard_signal\":" +
             (property.antecedent_history_guard_signal.empty()
                 ? std::string("null")
-                : json_string(property.antecedent_history_guard_signal)) +
+                : quote_json_string(property.antecedent_history_guard_signal)) +
             ",\"consequent_history_guard_delay\":" +
             std::to_string(property.consequent_history_guard_delay) +
             ",\"consequent_history_guard_signal\":" +
             (property.consequent_history_guard_signal.empty()
                 ? std::string("null")
-                : json_string(property.consequent_history_guard_signal)) +
+                : quote_json_string(property.consequent_history_guard_signal)) +
             ",\"source\":{\"file\":" +
-            json_string(property.location.file) +
+            quote_json_string(property.location.file) +
             ",\"line\":" + std::to_string(property.location.line) +
             ",\"column\":" + std::to_string(property.location.column) +
             "},\"antecedent\":" +
@@ -9603,10 +10686,10 @@ std::string serialize_tir(const TIRModule& module) {
     for (std::size_t i = 0; i < module.combinational_equations.size(); ++i) {
         if (i != 0) output.push_back(',');
         const auto& equation = module.combinational_equations[i];
-        output += "{\"target\":" + json_string(equation.target) +
+        output += "{\"target\":" + quote_json_string(equation.target) +
             ",\"target_width\":" + std::to_string(equation.target_width) +
             ",\"source\":{" +
-            "\"file\":" + json_string(equation.location.file) +
+            "\"file\":" + quote_json_string(equation.location.file) +
             ",\"line\":" + std::to_string(equation.location.line) +
             ",\"column\":" + std::to_string(equation.location.column) + "}" +
             ",\"expression\":" + serialize_expression(equation.expression) + "}";
@@ -9615,10 +10698,16 @@ std::string serialize_tir(const TIRModule& module) {
     for (std::size_t i = 0; i < module.next_state_equations.size(); ++i) {
         if (i != 0) output.push_back(',');
         const auto& equation = module.next_state_equations[i];
-        output += "{\"target\":" + json_string(equation.target) +
-            ",\"target_width\":" + std::to_string(equation.target_width) +
-            ",\"source\":{" +
-            "\"file\":" + json_string(equation.location.file) +
+        output += "{\"target\":" + quote_json_string(equation.target) +
+            ",\"target_width\":" + std::to_string(equation.target_width);
+        if (module.four_state_mixed_edges()) {
+            output += ",\"sampling_edge\":" + quote_json_string(equation.falling_edge ? "negedge" : "posedge");
+            if (equation.four_state_async_reset) {
+                output += ",\"async_reset\":" + quote_json_string(equation.four_state_async_reset->signal);
+            }
+        }
+        output += ",\"source\":{"
+            "\"file\":" + quote_json_string(equation.location.file) +
             ",\"line\":" + std::to_string(equation.location.line) +
             ",\"column\":" + std::to_string(equation.location.column) + "}" +
             ",\"expression\":" + serialize_expression(equation.expression) + "}";

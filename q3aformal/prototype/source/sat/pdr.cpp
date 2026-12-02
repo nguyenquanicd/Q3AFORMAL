@@ -453,6 +453,11 @@ SearchCone build_search_cone(const Problem& problem) {
         }
     }
     std::vector<std::string_view> pending(model.clocks.begin(), model.clocks.end());
+    for (const auto& signal : model.signals) {
+        if (signal.role != "initial_predicate") continue;
+        pending.push_back(signal.name);
+        if (bit_demand) bit_demand->all(signal.name);
+    }
     std::unordered_set<std::string_view> initially_zero;
     std::vector<bool> retained_history_guards(model.history_guards.size(), false);
     for (const auto& property : model.properties) {
@@ -988,6 +993,22 @@ std::string model_hash(const Problem& problem) {
     return sha256_hex(lowering::serialize_tir(problem.model));
 }
 
+std::optional<std::string> legacy_model_hash(const lowering::TIRModule& model) {
+    if (model.schema_version != "Q3A-TIR-0.5" || !model.initial_values.empty() ||
+        !model.cnf_encoding.empty() || !model.four_state_async_resets.empty() || model.four_state_falling_edge) {
+        return std::nullopt;
+    }
+    auto text = lowering::serialize_tir(model);
+    constexpr std::string_view modern = "{\"schema_version\":\"Q3A-TIR-0.5\"";
+    constexpr std::string_view legacy = "{\"schema_version\":\"Q3A-TIR-0.4\"";
+    constexpr std::string_view empty_initial_values = ",\"initial_values\":[]";
+    const auto initial = text.find(empty_initial_values);
+    if (text.compare(0, modern.size(), modern) != 0 || initial == std::string::npos) return std::nullopt;
+    text.erase(initial, empty_initial_values.size());
+    text.replace(0, modern.size(), legacy);
+    return sha256_hex(text);
+}
+
 void require_output(std::ofstream& output) {
     output.close();
     if (!output) throw std::runtime_error("PDR evidence could not be written");
@@ -1161,6 +1182,14 @@ void check_result(const checker::CheckResult& result) {
     throw std::runtime_error("independent PDR DRAT check failed: " + result.message);
 }
 
+CertificateObligation check_certificate_obligation(WriteLockedInput& cnf, const std::filesystem::path& path,
+    const checker::ArtifactMetadata& identity, const MemoryBudget& memory) {
+    WriteLockedInput artifact(path);
+    check_result(checker::verify_drat_artifact(cnf.stream(), artifact.stream(), identity, checker_limits(memory)));
+    artifact.rewind();
+    return {identity.query_kind, identity.query_sha256, sha256_stream(artifact.stream())};
+}
+
 } // namespace
 
 lowering::TIRModule activation_model(const lowering::TIRModule& model, const std::string& property) {
@@ -1301,12 +1330,7 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
             body.close();
             if (!body) throw std::runtime_error("cannot close staged PDR proof");
             std::filesystem::remove(body_path);
-            WriteLockedInput artifact(artifact_path);
-            check_result(checker::verify_drat_artifact(
-                cnf.stream(), artifact.stream(), identity, checker_limits(memory)));
-            artifact.rewind();
-            certificate.obligations.push_back({
-                identity.query_kind, identity.query_sha256, sha256_stream(artifact.stream())});
+            certificate.obligations.push_back(check_certificate_obligation(cnf, artifact_path, identity, memory));
         }
         std::ofstream invariant_out(staging.path() / "invariant.txt", std::ios::binary);
         invariant_out << invariant_header(problem, digest, invariant_signal, use_property_cone);
@@ -1377,6 +1401,12 @@ std::optional<CheckedCertificate> verify(const lowering::TIRModule& model, const
     auto digest = model_hash(current);
     std::string invariant_version;
     std::getline(invariant_input.stream(), invariant_version);
+    std::array<char, 65> digest_line{};
+    std::string_view recorded_digest;
+    if (invariant_version == "Q3A_PDR_INVARIANT 1" && invariant_signal.empty() &&
+        invariant_input.stream().read(digest_line.data(), digest_line.size()) && digest_line.back() == '\n') {
+        recorded_digest = {digest_line.data(), digest_line.size() - 1};
+    }
     invariant_input.rewind();
     const bool use_property_cone = invariant_version == "Q3A_PDR_INVARIANT 3" &&
         invariant_signal.empty();
@@ -1393,6 +1423,12 @@ std::optional<CheckedCertificate> verify(const lowering::TIRModule& model, const
         invariant_input.rewind();
     }
     const auto& problem = legacy ? *legacy : current;
+    if (!recorded_digest.empty() && recorded_digest != digest) {
+        // Version 1 proofs can bind the narrower T-IR schema. The query hashes still
+        // have to match every obligation regenerated from the current source model.
+        const auto historical = legacy_model_hash(problem.model);
+        if (historical && *historical == recorded_digest) digest = *historical;
+    }
     std::optional<SearchCone> certificate_cone;
     if (use_property_cone) {
         certificate_cone.emplace(build_search_cone(problem));
@@ -1419,13 +1455,8 @@ std::optional<CheckedCertificate> verify(const lowering::TIRModule& model, const
                 throw std::runtime_error("saved PDR query differs from the regenerated obligation");
             }
             cnf.rewind();
-            WriteLockedInput artifact(proof_path);
-            const auto identity = metadata(id, digest, expected);
-            check_result(checker::verify_drat_artifact(cnf.stream(), artifact.stream(),
-                identity, checker_limits(memory)));
-            artifact.rewind();
-            certificate.obligations.push_back({
-                identity.query_kind, identity.query_sha256, sha256_stream(artifact.stream())});
+            certificate.obligations.push_back(check_certificate_obligation(cnf, proof_path,
+                metadata(id, digest, expected), memory));
         }
         return certificate;
     } catch (const SearchLimit&) {

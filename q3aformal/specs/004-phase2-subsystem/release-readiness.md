@@ -1,6 +1,6 @@
 # Phase 2 release acceptance
 
-The Windows x64 revision 16 archive passed the Phase 2 functional and collector preflights for specification §16.3 and the approved Phase 0 and Phase 1 compatibility runs. Each result applies to its recorded build and profile. [Product specification](../../../Q3AFORMAL_SPECIFICATION.md#16-development-roadmap) · [Phase 0 decision](../../evidence/phase0-go-no-go.md) · [Phase 1 acceptance](../003-phase1-block-mvp/release-acceptance.md) · [Revision 16 archive](../../dist/q3aformal-windows-x64-development-preview-r16.zip)
+The Windows x64 revision 16 archive passed the Phase 2 functional and collector preflights for specification §16.3 and the approved Phase 0 and Phase 1 compatibility runs. Each result applies to its recorded build and profile. [Product specification](../../docs/Q3AFORMAL_SPECIFICATION.md#16-development-roadmap) · [Phase 0 decision](../../evidence/phase0-go-no-go.md) · [Phase 1 acceptance](../003-phase1-block-mvp/release-acceptance.md) · [Revision 16 archive](../../dist/q3aformal-windows-x64-development-preview-r16.zip)
 
 | Requirement | Evidence | Disposition |
 | --- | --- | --- |

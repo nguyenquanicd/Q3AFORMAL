@@ -5,6 +5,7 @@
 
 #include <array>
 #include <map>
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <stdexcept>
@@ -30,11 +31,16 @@ private:
 class TirBitBlaster {
 public:
     using SignalVariables = std::map<std::string, std::vector<Literal>>;
+    struct MuxShapes {
+        std::unordered_map<Literal, std::array<Literal, 3>> gates;
+        Literal zero = 0;
+        unsigned depth = 6;
+    };
 
     explicit TirBitBlaster(Solver& solver, bool compact = false, bool runtime_logical_shifts = false,
-                           bool canonical_parity = false)
+                           bool canonical_parity = false, std::shared_ptr<MuxShapes> mux_shapes = {})
         : solver_(solver), compact_(compact), runtime_logical_shifts_(runtime_logical_shifts),
-          canonical_parity_(canonical_parity) {}
+          canonical_parity_(canonical_parity), mux_shapes_(std::move(mux_shapes)) {}
 
     const std::vector<Literal>& encode_signal(const std::string& name,
                                               std::uint64_t width,
@@ -61,6 +67,8 @@ private:
                                          const std::vector<Literal>& right, bool subtract);
     std::vector<Literal> multiply_equal_width(const std::vector<Literal>& left,
                                               const std::vector<Literal>& right);
+    std::vector<Literal> divide_equal_width(std::vector<Literal> dividend, std::vector<Literal> divisor,
+                                            bool is_signed, bool remainder);
     std::vector<Literal> encode_conditional(const lowering::TypedExpression& expression);
     std::vector<Literal> encode_concatenation(
         const lowering::TypedExpression& expression);
@@ -75,6 +83,7 @@ private:
     Literal make_and(Literal left, Literal right);
     Literal make_or(Literal left, Literal right);
     Literal make_xor(Literal left, Literal right);
+    Literal make_xor(Literal left, Literal right, unsigned cofactor_depth, unsigned& cofactor_budget);
     Literal make_xor_gate(Literal left, Literal right);
     Literal make_mux(Literal select, Literal when_true, Literal when_false);
     Literal compare_less(const std::vector<Literal>& left,
@@ -95,6 +104,7 @@ private:
     bool compact_;
     bool runtime_logical_shifts_;
     bool canonical_parity_;
+    std::shared_ptr<MuxShapes> mux_shapes_;
     SignalVariables signal_variables_;
     std::unordered_map<std::uint64_t, Literal> and_gates_;
     std::unordered_map<std::uint64_t, Literal> xor_gates_;

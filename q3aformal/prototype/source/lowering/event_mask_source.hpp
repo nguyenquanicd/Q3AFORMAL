@@ -3,12 +3,14 @@
 #include "lowering.hpp"
 
 #include <map>
+#include <set>
 
 namespace q3a::lowering {
 
 struct EventStateBindings {
     std::map<std::string, std::string> state_domains;
     std::map<std::string, frontend::AsyncResetSyntax> async_resets;
+    std::set<std::string> falling_edge_states;
 };
 
 struct UndrivenPackedRange {
@@ -43,7 +45,9 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
 
 // Internal extraction used by the event-mask adapter. Each state equation gets
 // its owning source clock from the normal always_ff compiler.
-enum class PackedReadEncoding { Legacy, Complete, Checked };
+enum class PackedReadEncoding { Legacy, Complete, Checked, Product };
+void materialize_product_packed_reads(TIRModule& model);
+bool fold_product_static_arithmetic(TypedExpression& expression);
 
 TIRModule lower_event_domain_equations(const std::vector<frontend::SyntaxUnit>& units,
     const elaboration::ElaborationResult& design, EventStateBindings& bindings,

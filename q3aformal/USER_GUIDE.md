@@ -1018,6 +1018,8 @@ Trường JSON `status` chi tiết hơn mã thoát và có thể là trạng th�
 
 - [Release R17 Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview)
 - [README của repo](../README.md)
+- [Product specification / Đặc tả sản phẩm](docs/Q3AFORMAL_SPECIFICATION.md)
+- [Review and optimization record / Hồ sơ review và tối ưu](docs/Q3AFORMAL_REVIEW_AND_OPTIMIZATION.md)
 - [Hướng dẫn build Linux](docs/linux.md)
 - [Source manager, manifest và build](prototype/source/source_manager/README.md)
 - [Frontend subset](prototype/source/frontend/README.md)

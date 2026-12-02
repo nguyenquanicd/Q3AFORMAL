@@ -1,6 +1,7 @@
 param(
     [string]$Compiler = 'g++',
     [string]$Output,
+    [switch]$Compact,
     [switch]$EnableDevelopmentMemory,
     [switch]$EnableDevelopmentEventMask,
     [switch]$EnableDevelopmentSampledValues,
@@ -65,7 +66,8 @@ foreach ($component in $componentDefinitions) {
     $componentFingerprints[$component.Id] = $componentHash
 }
 $compilerVersion = ((& $Compiler --version 2>&1 | Select-Object -First 1) -join '').Trim()
-$buildFlags = @('-std=c++17','-O2','-Wall','-Wextra','-Wpedantic','-static','-municode')
+$optimization = if ($Compact) { @('-Os','-s','-ffunction-sections','-fdata-sections','-Wl,--gc-sections') } else { @('-O2') }
+$buildFlags = @('-std=c++17','-Wall','-Wextra','-Wpedantic','-static','-municode') + $optimization
 if ($EnableDevelopmentMemory) { $buildFlags += '-DQ3A_ENABLE_DEVELOPMENT_MEMORY' }
 if ($EnableDevelopmentEventMask) { $buildFlags += '-DQ3A_ENABLE_DEVELOPMENT_EVENT_MASK' }
 if ($EnableDevelopmentSampledValues) { $buildFlags += '-DQ3A_ENABLE_DEVELOPMENT_SAMPLED_VALUES' }
@@ -88,7 +90,22 @@ if ($EnableDevelopmentFourState) {
     $componentFingerprints['four_state'] = Get-Sha256Hex ([Text.Encoding]::UTF8.GetBytes(($fingerprints -join '')))
 }
 $buildConfiguration = $buildFlags -join ' '
+$sourceCommit = ''
+$sourceDirty = 'null'
+$version = 'development'
+$gitCommand = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($gitCommand -and (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $prototypeRoot) '.git'))) {
+    $revision = (& $gitCommand.Source -C $prototypeRoot rev-parse --verify HEAD 2>$null) -join ''
+    if ($LASTEXITCODE -eq 0 -and $revision -cmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') {
+        $sourceCommit = $revision
+        $changes = (& $gitCommand.Source -C $prototypeRoot status --porcelain --untracked-files=normal 2>$null) -join ''
+        if ($LASTEXITCODE -eq 0) { $sourceDirty = if ($changes) { 'true' } else { 'false' } }
+        $tag = (& $gitCommand.Source -C $prototypeRoot describe --exact-match --tags HEAD 2>$null) -join ''
+        if ($LASTEXITCODE -eq 0 -and $tag -cmatch '^[A-Za-z0-9._+/-]+$') { $version = $tag }
+    }
+}
 $buildDescription = "$buildConfiguration|$compilerVersion`n" +
+    "$sourceCommit|$sourceDirty|$version`n" +
     (($componentFingerprints.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)`n" }) -join '')
 $buildId = Get-Sha256Hex ([System.Text.Encoding]::UTF8.GetBytes($buildDescription))
 $compilerCpp = $compilerVersion.Replace('\', '\\').Replace('"', '\"')
@@ -98,6 +115,9 @@ namespace q3a::build_info {
 inline constexpr char kBuildId[] = "$buildId";
 inline constexpr char kCompiler[] = "$compilerCpp";
 inline constexpr char kBuildConfiguration[] = "$buildConfiguration";
+inline constexpr char kVersion[] = "$version";
+inline constexpr char kSourceCommit[] = "$sourceCommit";
+inline constexpr char kSourceDirty[] = "$sourceDirty";
 $(($componentFingerprints.GetEnumerator() | ForEach-Object { "inline constexpr char kComponentHash_$($_.Key)[] = `"$($_.Value)`";" }) -join "`n")
 }
 "@

@@ -1,6 +1,6 @@
 #include "debug_view.hpp"
+#include "../lowering/json_string.hpp"
 
-#include <iomanip>
 #include <ostream>
 #include <stdexcept>
 
@@ -8,19 +8,7 @@ namespace q3a::bundle {
 namespace {
 
 void write_string(std::ostream& out, const std::string& value) {
-    out << '"';
-    for (auto byte : value) {
-        const auto ch = static_cast<unsigned char>(byte);
-        if (ch == '\\' || ch == '"') {
-            out << '\\' << byte;
-        } else if (ch < 32 || ch == '<' || ch == '>' || ch == '&') {
-            out << "\\u00" << std::hex << std::setw(2) << std::setfill('0')
-                << static_cast<unsigned>(ch) << std::dec << std::setfill(' ');
-        } else {
-            out << byte;
-        }
-    }
-    out << '"';
+    out << quote_json_string(value, JsonStringFormat::EmbeddedHexControls);
 }
 
 void write_strings(std::ostream& out, const std::vector<std::string>& values) {

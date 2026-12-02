@@ -13,7 +13,7 @@ namespace q3a::lowering {
 // Bit zero is the least significant bit. Store single-word values inline.
 class PackedValue {
 public:
-    static constexpr std::size_t max_width = 4096;
+    static constexpr std::size_t max_width = 8192;
 
     PackedValue(std::uint64_t value = 0) : PackedValue(64, value) {}
 

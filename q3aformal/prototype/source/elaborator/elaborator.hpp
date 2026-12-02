@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace q3a::elaboration {
@@ -23,6 +24,7 @@ struct PackedMember {
     std::optional<frontend::PackedBounds> bounds;
     std::vector<frontend::PackedDimension> dimensions{};
     std::optional<std::string> enum_type = std::nullopt;
+    bool union_member = false;
 };
 
 using PackedMembers = std::map<std::string, PackedMember>;
@@ -30,6 +32,9 @@ using PackedMembers = std::map<std::string, PackedMember>;
 using BoundStructPatternField = std::pair<std::string, const frontend::AssignmentPatternEntry*>;
 std::vector<BoundStructPatternField> bind_struct_pattern(const PackedMembers& members,
     const std::vector<frontend::AssignmentPatternEntry>& entries, const frontend::SourceLocation& location);
+std::vector<const frontend::AssignmentPatternEntry*> bind_array_pattern(frontend::PackedBounds bounds,
+    const std::vector<frontend::AssignmentPatternEntry>& entries, const frontend::SourceLocation& location,
+    const std::function<std::int64_t(frontend::ExpressionSpan)>& evaluate_index);
 
 bool matching_array_element_layout(std::uint64_t lhs_width, std::uint64_t rhs_width,
     const std::vector<frontend::PackedDimension>& lhs_dimensions,
@@ -71,12 +76,13 @@ struct TypedSignal {
     std::optional<std::string> enum_type = std::nullopt;
     std::vector<frontend::PackedDimension> packed_dimensions{};
     bool unpacked_array = false;
+    bool four_state = true;
 };
 
 struct TypedMemory {
     TypedSignal element;
-    std::uint64_t left = 0;
-    std::uint64_t right = 0;
+    std::int64_t left = 0;
+    std::int64_t right = 0;
 };
 
 struct GenerateResolution {
@@ -131,6 +137,8 @@ struct ElaboratedConnection {
     std::uint64_t actual_width = 0;
     frontend::PortDirection direction = frontend::PortDirection::Input;
     bool open = false;
+    using DefaultValue = std::variant<lowering::PackedValue, frontend::ExpressionSpan>;
+    std::optional<DefaultValue> default_value{};
 };
 
 struct BindOrigin {

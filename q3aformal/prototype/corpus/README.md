@@ -1,8 +1,8 @@
 # Phase 0 Conformance Corpus
 
-**Corpus profile:** Q3A-P0-R0.9.1  
-**Specification:** ../../../Q3AFORMAL_SPECIFICATION.md, revision 0.10  
-**Status:** Gate A prototype evidence is recorded for all 42 matrix rows. See the [source-to-model acceptance review](../../evidence/conformance/gate-a-source-model-review-2026-11-24.md) for the tested profile and limits.
+- **Corpus profile:** Q3A-P0-R0.9.1
+- **Specification:** ../../docs/Q3AFORMAL_SPECIFICATION.md, revision 0.10
+- **Status:** Gate A prototype evidence is recorded for all 42 matrix rows. See the [source-to-model acceptance review](../../evidence/conformance/gate-a-source-model-review-2026-11-24.md) for the tested profile and limits.
 
 Profile revision 0.9.1 records the owner-selected exact-width module-port rule; product specification revision 0.10 references this versioned matrix.
 

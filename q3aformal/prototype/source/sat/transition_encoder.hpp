@@ -146,6 +146,12 @@ private:
         const lowering::TIRSequence& sequence,
         std::size_t start_frame,
         std::uint64_t& predicate_budget);
+    const lowering::TIRProperty* bounded_property(const std::string& name, std::string_view kind) const;
+    template<class Visitor>
+    void visit_implication_matches(const lowering::TIRProperty& property, bool cover,
+                                   bool& boundary, Visitor visit);
+    Literal apply_implication_guards(const lowering::TIRProperty& property, Literal match,
+                                     std::size_t start, std::size_t consequent_start);
     Literal make_and(Literal left, Literal right);
     Literal make_or(Literal left, Literal right);
     void equate(LiteralView left,

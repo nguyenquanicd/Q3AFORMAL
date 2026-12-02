@@ -77,9 +77,11 @@ EncodedWord encode_expression(Encoder& encoder, const TypedExpression& expressio
     }
     if (kind == "assignment_resize") return resized(encoder, operand(0), width, operands.at(0).is_signed);
     if (kind == "indexed_bit" || kind == "indexed_part" || kind == "indexed_element") {
+        const auto stride = kind == "indexed_element" ? static_cast<unsigned>(width) :
+            (operands.size() == 5 ? static_cast<unsigned>(std::stoul(operands.at(4).value)) : 1U);
         return encoder.indexed_read(operand(0), operand(1), operands.at(1).is_signed,
             std::stoll(operands.at(2).value), std::stoll(operands.at(3).value),
-            static_cast<unsigned>(width), op != "-:", kind == "indexed_element" ? static_cast<unsigned>(width) : 1U);
+            static_cast<unsigned>(width), op != "-:", stride);
     }
     if (kind == "select") {
         const auto offset = decode_literal(operands.at(1));
@@ -287,15 +289,17 @@ sat::Literal cover_hit_literal(const SequenceEncoding& antecedent,
     const std::optional<SequenceEncoding>& consequent, std::size_t alignment,
     const std::vector<sat::Literal>& active_attempts,
     const std::vector<sat::Literal>& disabled_intervals, bool stateful_disable,
-    bool reset_marker_present, Encoder& encoder, sat::Literal always, const MemoryBudget& budget) {
+    bool reset_marker_present, Encoder& encoder, sat::Literal always, const MemoryBudget& budget,
+    const std::function<sat::Literal(std::size_t, std::size_t)>& mixed_enabled = {}) {
     const auto last = antecedent.predicates.size() - 1;
     std::size_t work = 0;
     auto hit = -always;
     std::map<std::size_t, sat::Literal> consequent_matches;
     std::map<std::size_t, std::optional<std::size_t>> consequent_first_match;
-    const auto starts = stateful_disable && reset_marker_present ? disabled_intervals.size() :
+    const auto starts = mixed_enabled ? last + 1 : stateful_disable && reset_marker_present ? disabled_intervals.size() :
         active_attempts.empty() ? last + 1 : active_attempts.size();
     const auto enabled = [&](std::size_t start, std::size_t end) {
+        if (mixed_enabled) return mixed_enabled(start, end);
         if (!stateful_disable) {
             return active_attempts.empty() ? always : active_attempts.at(start);
         }
@@ -348,6 +352,8 @@ struct EncodedProperty {
     std::vector<sat::Literal> disabled_intervals;
     std::vector<sat::Literal> active_attempts;
     bool stateful_disable = false;
+    std::vector<sat::Literal> mixed_disabled_now{};
+    std::vector<sat::Literal> mixed_disabled_interval{};
 
     std::size_t alignment() const { return property.implication == "nonoverlapped" ? 1 : 0; }
     bool post_clock_guard() const { return property.disable_iff && (reset_marker.empty() || stateful_disable); }
@@ -495,7 +501,9 @@ std::vector<std::set<std::string>> query_cone(const lowering::TIRModule& model,
         }
         if (sample == 0) break;
         for (const auto& equation : model.next_state_equations) {
-            if (names.count(equation.target)) collect_signals(equation.expression, needed[sample - 1]);
+            if (!names.count(equation.target)) continue;
+            collect_signals(equation.expression, needed[sample - 1]);
+            if (model.four_state_mixed_edges()) needed[sample - 1].insert(equation.target);
         }
     }
     return needed;
@@ -533,14 +541,45 @@ void encode_property_sample(EncodedProperty& item, Encoder& encoder, const Rails
     }
 }
 
+void encode_mixed_property_frame(EncodedProperty& item, Encoder& encoder, const Rails& signals,
+    const Rails& post_clock, bool falling, const MemoryBudget& budget) {
+    if (item.property.falling_edge == falling) {
+        encode_predicates(item.antecedent, item.property.antecedent, encoder, signals, budget);
+        if (item.consequent)
+            encode_predicates(*item.consequent, *item.property.consequent, encoder, signals, budget);
+    }
+    if (!item.property.disable_iff) return;
+    const auto disable = encoder.procedural_true(encode_expression(encoder, *item.property.disable_iff,
+        item.post_clock_guard() ? post_clock : signals)).data;
+    item.mixed_disabled_now.push_back(disable);
+    const auto interval = item.reset_marker.empty() ? disable :
+        encoder.disjunction(disable, signals.at(item.reset_marker).front().data);
+    item.mixed_disabled_interval.push_back(interval);
+}
+
+sat::Literal mixed_attempt_active(const EncodedProperty& item, std::size_t start, std::size_t end,
+    Encoder& encoder, sat::Literal always) {
+    if (!item.property.disable_iff) return always;
+    const auto offset = item.property.falling_edge ? 1 : 0;
+    const auto first = start * 2 + offset;
+    if (!item.stateful_disable && item.reset_marker.empty()) return -item.mixed_disabled_now.at(first);
+    const auto final = (item.stateful_disable ? end : start + item.reset_window()) * 2 + offset;
+    if (final >= item.mixed_disabled_now.size()) return -always;
+    auto active = item.stateful_disable ? always : -item.mixed_disabled_now.at(final);
+    const auto limit = final + (item.stateful_disable ? 1 : 0);
+    for (auto frame = first; frame < limit; ++frame)
+        active = encoder.conjunction(active, -item.mixed_disabled_interval.at(frame));
+    return active;
+}
+
 bool attempt_active(const lowering::TIRModule& model, const EncodedProperty& item,
-                    const std::vector<Frame>& trace, std::size_t start, std::size_t end) {
+                    const SampledTrace& trace, std::size_t start, std::size_t end) {
     if (item.stateful_disable) {
         if (end >= trace.size()) return false;
-        for (auto sample = start; sample <= end; ++sample) {
-            if (post_clock_predicate_true(model, *item.property.disable_iff, trace[sample])) return false;
+        for (auto frame = trace.frame_index(start); frame <= trace.frame_index(end); ++frame) {
+            if (post_clock_predicate_true(model, *item.property.disable_iff, trace.frame(frame))) return false;
             if (!item.reset_marker.empty() &&
-                truth(trace[sample].at(item.reset_marker)) == Logic::One) return false;
+                truth(trace.frame(frame).at(item.reset_marker)) == Logic::One) return false;
         }
         return true;
     }
@@ -549,9 +588,11 @@ bool attempt_active(const lowering::TIRModule& model, const EncodedProperty& ite
     if (item.reset_marker.empty()) return true;
     const auto reset_end = start + item.reset_window();
     if (reset_end >= trace.size()) return false;
-    for (auto sample = start; sample <= reset_end; ++sample) {
-        if (predicate_true(*item.property.disable_iff, trace[sample]) ||
-            (sample < reset_end && truth(trace[sample].at(item.reset_marker)) == Logic::One))
+    const auto final_frame = trace.frame_index(reset_end);
+    for (auto frame = trace.frame_index(start); frame <= final_frame; ++frame) {
+        const auto& value = trace.frame(frame);
+        if (predicate_true(*item.property.disable_iff, value) ||
+            (frame < final_frame && truth(value.at(item.reset_marker)) == Logic::One))
             return false;
     }
     return true;
@@ -573,7 +614,7 @@ std::vector<Frame> replay_trace(const lowering::TIRModule& model,
 }
 
 const Failure* replay_failures(const lowering::TIRModule& model, const EncodedProperty& item,
-    const std::vector<Frame>& trace,
+    const SampledTrace& trace,
     const sat::Result* solved, sat::Literal zero, const MemoryBudget& budget) {
     using Matches = std::map<std::size_t, std::vector<bool>>;
     Matches antecedent, consequent;
@@ -607,7 +648,7 @@ struct CoverMatch {
 };
 
 std::optional<CoverMatch> replay_cover(const lowering::TIRModule& model, const EncodedProperty& item,
-                                      const std::vector<Frame>& trace,
+                                      const SampledTrace& trace,
                                       const MemoryBudget& budget) {
     std::optional<CoverMatch> earliest;
     std::map<std::size_t, std::optional<std::size_t>> consequent_matches;
@@ -676,7 +717,10 @@ std::vector<Frame> read_sampled_trace(std::istream& in, const std::string& label
         since = start();
         budget.check();
         Frame input;
-        if (!clock.empty()) input.emplace(clock, Word(1, 0, 1));
+        if (!clock.empty()) {
+            const bool falling = model.four_state_mixed_edges() ? sample % 2 != 0 : model.four_state_falling_edge;
+            input.emplace(clock, Word(1, 0, !falling));
+        }
         for (const auto* signal : inputs) {
             const auto width = signal->width;
             if (!in.read(bits.data(), static_cast<std::streamsize>(width)) ||
@@ -712,21 +756,23 @@ void check_trace_assumptions(const lowering::TIRModule& model,
     const std::vector<EncodedProperty>& assumptions, const std::vector<Frame>& trace,
     const std::string& label, const MemoryBudget& budget) {
     for (const auto& assumption : assumptions) {
-        if (replay_failures(model, assumption, trace, nullptr, 0, budget)) {
+        const SampledTrace samples(trace, model.four_state_mixed_edges(), assumption.property.falling_edge);
+        if (replay_failures(model, assumption, samples, nullptr, 0, budget)) {
             throw std::invalid_argument(label + " violates an assumption");
         }
     }
 }
 
 TraceAssertionResult check_concrete_property(const lowering::TIRModule& model, const EncodedProperty& item,
-    const std::vector<Frame>& trace, const MemoryBudget& budget) {
+    const SampledTrace& trace, const MemoryBudget& budget) {
     const auto any_match = [](const auto& ends) {
         return std::find(ends.begin(), ends.end(), true) != ends.end();
     };
     TraceAssertionResult result{item.property.name, 0, 0, std::nullopt};
     const auto fail_at = [&](std::size_t sample) {
-        if (!result.first_failure_sample || sample < *result.first_failure_sample)
-            result.first_failure_sample = sample;
+        const auto frame = trace.frame_index(sample);
+        if (!result.first_failure_sample || frame < *result.first_failure_sample)
+            result.first_failure_sample = frame;
     };
     std::map<std::size_t, bool> consequent_matches;
     for (std::size_t start = 0; start < trace.size(); ++start) {
@@ -791,17 +837,19 @@ ProofResult verify_witness(const std::filesystem::path& path, const checker::Art
     check_trace_assumptions(model, assumptions, trace, label, budget);
     std::optional<std::size_t> attempt, failure, antecedent_end, match_sample;
     if (cover) {
-        const auto match = replay_cover(model, *goal, trace, budget);
+        const SampledTrace samples(trace, model.four_state_mixed_edges(), goal->property.falling_edge);
+        const auto match = replay_cover(model, *goal, samples, budget);
         if (!match) throw std::invalid_argument(label + " does not reach the selected property");
-        attempt = match->start;
-        antecedent_end = match->antecedent_end;
-        match_sample = match->end;
+        attempt = samples.frame_index(match->start);
+        if (match->antecedent_end) antecedent_end = samples.frame_index(*match->antecedent_end);
+        match_sample = samples.frame_index(match->end);
     } else if (goal) {
-        const auto* violation = replay_failures(model, *goal, trace, nullptr, 0, budget);
+        const SampledTrace samples(trace, model.four_state_mixed_edges(), goal->property.falling_edge);
+        const auto* violation = replay_failures(model, *goal, samples, nullptr, 0, budget);
         if (!violation) throw std::invalid_argument(label + " does not violate the selected assertion");
-        attempt = violation->start;
-        failure = violation->deadline;
-        if (goal->consequent) antecedent_end = violation->antecedent_end;
+        attempt = samples.frame_index(violation->start);
+        failure = samples.frame_index(violation->deadline);
+        if (goal->consequent) antecedent_end = samples.frame_index(violation->antecedent_end);
     } else if (case_match(trace.back().at(claim.signal), *claim.expected)) {
         throw std::invalid_argument(label + " agrees with the claimed output");
     }
@@ -847,6 +895,7 @@ ProofResult publish_evidence(const std::filesystem::path& directory, Stage stage
 ProofResult check_exact(const lowering::TIRModule& model, const Claim& claim,
     std::string_view model_identity, const std::filesystem::path& evidence,
     const MemoryBudget& budget, bool reopen, bool save_counterexample, const replay::ReplayTiming* timing) {
+    const bool mixed = model.four_state_mixed_edges();
     const auto started = timing ? timing->start() : replay::ReplayTiming::Clock::time_point{};
     const auto ordered = schedule_combinational(model);
     if (claim.sample.has_value() != !model.clocks.empty()) {
@@ -854,6 +903,9 @@ ProofResult check_exact(const lowering::TIRModule& model, const Claim& claim,
     }
     const auto last = claim.sample.value_or(0);
     if (last > kMaximumSampleIndex) throw std::invalid_argument("four-state sample index exceeds profile limit");
+    const auto last_sample_for = [&](const lowering::TIRProperty& property) {
+        return mixed ? (last - static_cast<std::size_t>(property.falling_edge)) / 2 : last;
+    };
 
     std::optional<EncodedProperty> goal;
     bool cover = false;
@@ -864,7 +916,8 @@ ProofResult check_exact(const lowering::TIRModule& model, const Claim& claim,
         if (model.clocks.empty() || item.clock != model.clocks.front()) {
             throw std::invalid_argument("four-state assumptions must use the project sampling clock");
         }
-        auto assumption = prepare(model, item, last, budget);
+        if (mixed && item.falling_edge && last == 0) continue;
+        auto assumption = prepare(model, item, last_sample_for(item), budget);
         assumption_boundary_open |= assumption.alignment() != 0 ||
             assumption.antecedent.expansion.horizon != 0 ||
             (assumption.consequent && assumption.consequent->expansion.horizon != 0);
@@ -886,7 +939,9 @@ ProofResult check_exact(const lowering::TIRModule& model, const Claim& claim,
             throw std::invalid_argument("expected a named assertion or cover on the four-state sampling clock");
         }
         cover = found->kind == "cover";
-        goal.emplace(prepare(model, *found, last, budget));
+        if (mixed && found->falling_edge && last == 0)
+            throw std::invalid_argument("no falling-edge sample exists within the bound");
+        goal.emplace(prepare(model, *found, last_sample_for(*found), budget));
     }
     sat::Solver solver([&](std::uint64_t extra) { budget.check(extra); }, claim.sample.has_value());
     Encoder encoder(solver);
@@ -900,10 +955,12 @@ ProofResult check_exact(const lowering::TIRModule& model, const Claim& claim,
     }
     if (goal && goal->post_clock_guard()) collect_signals(*goal->property.disable_iff, guard_signals);
     const auto needed = query_cone(model, ordered, claim, goal, assumptions, guard_signals, last, budget);
-    const auto restrictions = assumed_inputs(assumptions);
+    // An assumption on one edge must leave the opposite edge's inputs unconstrained.
+    const auto restrictions = mixed ? AssumedInputs{} : assumed_inputs(assumptions);
     const auto always = encoder.constant(Word(1, 0, 1)).front();
     for (std::size_t frame = 0; frame <= last; ++frame) {
         budget.check();
+        const bool falling = mixed ? frame % 2 != 0 : model.four_state_falling_edge;
         for (const auto& signal : model.signals) {
             if (signal.role != "input") continue;
             const bool clock = claim.sample && signal.name == model.clocks.front();
@@ -911,7 +968,7 @@ ProofResult check_exact(const lowering::TIRModule& model, const Claim& claim,
             const bool has_value = assigned != restrictions.fixed.end() && assigned->second.width() == signal.width;
             EncodedWord rails;
             if (clock) {
-                rails = encoder.constant(Word(1, 0, 1));
+                rails = encoder.constant(Word(1, 0, !falling));
             } else if (has_value) {
                 rails = encoder.constant(assigned->second);
             } else if (restrictions.known.count(signal.name)) {
@@ -935,6 +992,18 @@ ProofResult check_exact(const lowering::TIRModule& model, const Claim& claim,
             if (rails.size() != equation->target_width) throw std::invalid_argument("four-state SAT equation width mismatch");
             signals.emplace(equation->target, std::move(rails));
         }
+        const auto encode_next = [&](const lowering::TIREquation& equation, const Rails& current) {
+            if (!mixed || equation.falling_edge == falling)
+                return encode_expression(encoder, equation.expression, current);
+            const auto& prior = current.at(equation.target);
+            if (!equation.four_state_async_reset) return prior;
+            const auto& reset = *equation.four_state_async_reset;
+            const auto bit = current.at(reset.signal).front().data;
+            const auto asserted = reset.active_high ? bit : -bit;
+            const auto pulse = current.at(lowering::four_state_reset_marker(reset.signal)).front().data;
+            const EncodedWord enable{{always.meta, encoder.disjunction(asserted, pulse)}};
+            return encoder.select(enable, encode_expression(encoder, equation.expression, current), prior);
+        };
         Rails post_clock;
         if (!guard_signals.empty()) {
             post_clock = signals;
@@ -946,7 +1015,7 @@ ProofResult check_exact(const lowering::TIRModule& model, const Claim& claim,
             for (const auto& equation : model.next_state_equations) {
                 if (guard_signals.count(equation.target)) {
                     budget.check();
-                    updated.emplace(equation.target, encode_expression(encoder, equation.expression, post_clock));
+                    updated.emplace(equation.target, encode_next(equation, post_clock));
                 }
             }
             for (const auto& [reset, polarity] : model.four_state_async_resets) {
@@ -956,14 +1025,18 @@ ProofResult check_exact(const lowering::TIRModule& model, const Claim& claim,
             }
             for (auto& [name, value] : updated) post_clock.at(name) = std::move(value);
         }
-        if (goal) encode_property_sample(*goal, encoder, signals, post_clock, budget);
-        for (auto& assumption : assumptions) encode_property_sample(assumption, encoder, signals, post_clock, budget);
+        const auto sample_property = [&](EncodedProperty& item) {
+            if (mixed) encode_mixed_property_frame(item, encoder, signals, post_clock, falling, budget);
+            else encode_property_sample(item, encoder, signals, post_clock, budget);
+        };
+        if (goal) sample_property(*goal);
+        for (auto& assumption : assumptions) sample_property(assumption);
         if (frame == last) break;
         state.clear();
         for (const auto& equation : model.next_state_equations) {
             if (!needed[frame + 1].count(equation.target)) continue;
             budget.check();
-            auto rails = encode_expression(encoder, equation.expression, signals);
+            auto rails = encode_next(equation, signals);
             if (rails.size() != equation.target_width) throw std::invalid_argument("four-state next-state width mismatch");
             state.emplace(equation.target, std::move(rails));
         }
@@ -971,13 +1044,15 @@ ProofResult check_exact(const lowering::TIRModule& model, const Claim& claim,
     const auto binding = sha256_hex(std::string(goal ? "Q3A-FOUR-STATE-SVA-1\n" : "Q3A-FOUR-STATE-EXACT-1\n") +
         std::string(model_identity) + "\n" + claim.signal + "\n" +
         (claim.expected ? claim.expected->bits() : cover ? "cover" : "assertion") +
-        (claim.sample ? "\nsampled " + std::to_string(last) : ""));
+        (claim.sample ? "\nsampled " + std::to_string(last) : "") +
+        (mixed ? "\nalternating-edges-v1" : ""));
     const auto digest_query = [&] {
         return sha256_generated([&](auto& out) { solver.write_dimacs(out); });
     };
     const auto check_environment = [&](const auto& trace, const auto& solved) {
         for (const auto& assumption : assumptions) {
-            if (replay_failures(model, assumption, trace, &solved, always.meta, budget)) {
+            const SampledTrace samples(trace, mixed, assumption.property.falling_edge);
+            if (replay_failures(model, assumption, samples, &solved, always.meta, budget)) {
                 throw std::logic_error("four-state sample violates an environment assumption");
             }
         }
@@ -987,7 +1062,9 @@ ProofResult check_exact(const lowering::TIRModule& model, const Claim& claim,
         if (item.property.disable_iff) {
             for (auto& failure : item.failures) {
                 auto active = always.data;
-                if (item.stateful_disable) {
+                if (mixed) {
+                    active = mixed_attempt_active(item, failure.start, failure.deadline, encoder, always.data);
+                } else if (item.stateful_disable) {
                     for (auto sample = failure.start; sample <= failure.deadline; ++sample) {
                         if (!item.reset_marker.empty()) {
                             active = encoder.conjunction(active, -item.disabled_intervals.at(sample));
@@ -1006,9 +1083,14 @@ ProofResult check_exact(const lowering::TIRModule& model, const Claim& claim,
         encode_failures(item);
         for (const auto& failure : item.failures) solver.add_clause({-failure.literal});
     }
+    const std::function<sat::Literal(std::size_t, std::size_t)> mixed_cover_enabled = mixed && cover
+        ? std::function<sat::Literal(std::size_t, std::size_t)>{[&](auto start, auto end) {
+            return mixed_attempt_active(*goal, start, end, encoder, always.data);
+        }}
+        : std::function<sat::Literal(std::size_t, std::size_t)>{};
     const auto hit = cover ? cover_hit_literal(goal->antecedent, goal->consequent, goal->alignment(),
         goal->active_attempts, goal->disabled_intervals, goal->stateful_disable,
-        !goal->reset_marker.empty(), encoder, always.data, budget) : -always.data;
+        !goal->reset_marker.empty(), encoder, always.data, budget, mixed_cover_enabled) : -always.data;
     if (goal && !cover) {
         encode_failures(*goal);
         if (goal->failures.empty()) throw std::invalid_argument("no assertion attempt completes within the sample bound");
@@ -1111,11 +1193,12 @@ ProofResult check_exact(const lowering::TIRModule& model, const Claim& claim,
         if (cover) return save_witness();
         std::optional<std::size_t> attempt, failure, antecedent_end;
         if (goal) {
-            const auto* witness = replay_failures(model, *goal, trace, &solved, always.meta, budget);
+            const SampledTrace samples(trace, mixed, goal->property.falling_edge);
+            const auto* witness = replay_failures(model, *goal, samples, &solved, always.meta, budget);
             if (!witness) throw std::logic_error("four-state assertion violation failed source replay");
-            attempt = witness->start;
-            failure = witness->deadline;
-            if (goal->consequent) antecedent_end = witness->antecedent_end;
+            attempt = samples.frame_index(witness->start);
+            failure = samples.frame_index(witness->deadline);
+            if (goal->consequent) antecedent_end = samples.frame_index(witness->antecedent_end);
         } else {
             const auto actual = trace.back().at(claim.signal);
             if (case_match(actual, *claim.expected) ||
@@ -1164,29 +1247,32 @@ ProofResult replay_stimulus(const lowering::TIRModule& model, std::optional<std:
     } else if (!assertions) {
         throw std::invalid_argument("stimulus replay requires a cover or assertion checking");
     }
-    std::vector<EncodedProperty> assumptions;
-    bool boundary_open = false;
-    for (const auto& item : model.properties) {
-        if (item.kind != "assume") continue;
-        if (item.clock != model.clocks.front())
-            throw std::invalid_argument("stimulus assumptions must use the sampling clock");
-        auto assumption = prepare(model, item, last, budget);
-        boundary_open |= assumption.alignment() != 0 ||
-            assumption.antecedent.expansion.horizon != 0 ||
-            (assumption.consequent && assumption.consequent->expansion.horizon != 0);
-        assumptions.push_back(std::move(assumption));
-    }
     WriteLockedInput input(stimulus);
     auto& stream = input.stream();
-    for (const auto ch : std::string_view("Q3A_FOUR_STATE_STIMULUS_1\n")) {
+    const bool mixed = model.four_state_mixed_edges();
+    const std::string_view header = mixed ? "Q3A_FOUR_STATE_STIMULUS_2\n" : "Q3A_FOUR_STATE_STIMULUS_1\n";
+    for (const auto ch : header) {
         if (stream.get() != ch) throw std::invalid_argument("invalid four-state stimulus header");
     }
     replay::ReplayTiming::Duration decode{}, evaluate{};
     auto trace = read_sampled_trace(stream, "four-state stimulus", model, schedule_combinational(model),
                                     last, budget, nullptr, decode, evaluate);
-    for (const auto& assumption : assumptions) {
-        if (check_concrete_property(model, assumption, trace, budget).first_failure_sample)
-            throw std::invalid_argument("four-state stimulus violates assumption: " + assumption.property.name);
+    const auto samples_for = [&](const lowering::TIRProperty& property) {
+        return SampledTrace(trace, mixed, property.falling_edge);
+    };
+    bool boundary_open = false;
+    for (const auto& item : model.properties) {
+        if (item.kind != "assume") continue;
+        if (item.clock != model.clocks.front())
+            throw std::invalid_argument("stimulus assumptions must use the sampling clock");
+        const auto samples = samples_for(item);
+        if (samples.size() == 0) continue;
+        const auto assumption = prepare(model, item, samples.size() - 1, budget);
+        boundary_open |= assumption.alignment() != 0 ||
+            assumption.antecedent.expansion.horizon != 0 ||
+            (assumption.consequent && assumption.consequent->expansion.horizon != 0);
+        if (check_concrete_property(model, assumption, samples, budget).first_failure_sample)
+            throw std::invalid_argument("four-state stimulus violates assumption: " + item.name);
     }
     std::optional<std::size_t> first_failure;
     if (assertions) {
@@ -1194,13 +1280,29 @@ ProofResult replay_stimulus(const lowering::TIRModule& model, std::optional<std:
             if (item.kind != "assert") continue;
             if (item.clock != model.clocks.front())
                 throw std::invalid_argument("stimulus assertions must use the sampling clock");
-            auto check = check_concrete_property(model, prepare(model, item, last, budget), trace, budget);
+            const auto samples = samples_for(item);
+            if (samples.size() == 0) {
+                assertions->push_back({item.name, 0, 0, std::nullopt});
+                continue;
+            }
+            auto check = check_concrete_property(model, prepare(model, item, samples.size() - 1, budget), samples, budget);
             if (check.first_failure_sample && (!first_failure || *check.first_failure_sample < *first_failure))
                 first_failure = check.first_failure_sample;
             assertions->push_back(std::move(check));
         }
     }
-    auto match = cover ? replay_cover(model, prepare(model, *goal, last, budget), trace, budget) : std::nullopt;
+    std::optional<CoverMatch> match;
+    if (cover) {
+        const auto samples = samples_for(*goal);
+        if (samples.size() != 0) {
+            match = replay_cover(model, prepare(model, *goal, samples.size() - 1, budget), samples, budget);
+            if (match) {
+                match->start = samples.frame_index(match->start);
+                match->end = samples.frame_index(match->end);
+                if (match->antecedent_end) match->antecedent_end = samples.frame_index(*match->antecedent_end);
+            }
+        }
+    }
     input.rewind();
     auto digest = sha256_stream(stream);
     budget.check();
@@ -1240,7 +1342,8 @@ std::string save_waveform(const std::filesystem::path& path, const lowering::TIR
 
     trace::CaptureSignals emitted;
     for (const auto& signal : model.signals) {
-        if (std::find(model.clocks.begin(), model.clocks.end(), signal.name) == model.clocks.end()) {
+        if (model.four_state_mixed_edges() ||
+            std::find(model.clocks.begin(), model.clocks.end(), signal.name) == model.clocks.end()) {
             emitted.push_back(&signal);
         }
     }

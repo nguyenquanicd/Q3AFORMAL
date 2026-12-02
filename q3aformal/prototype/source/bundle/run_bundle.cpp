@@ -1,12 +1,12 @@
 #include "run_bundle.hpp"
 #include "windows_file_path.hpp"
+#include "../lowering/json_string.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cctype>
 #include <fstream>
-#include <iomanip>
 #include <map>
 #include <set>
 #include <sstream>
@@ -29,30 +29,7 @@ struct FileRecord {
 } // namespace
 
 std::string json_string(const std::string& value) {
-    std::ostringstream output;
-    output << '"';
-    for (const auto byte : value) {
-        const auto character = static_cast<unsigned char>(byte);
-        switch (character) {
-        case '"': output << "\\\""; break;
-        case '\\': output << "\\\\"; break;
-        case '\b': output << "\\b"; break;
-        case '\f': output << "\\f"; break;
-        case '\n': output << "\\n"; break;
-        case '\r': output << "\\r"; break;
-        case '\t': output << "\\t"; break;
-        default:
-            if (character < 0x20) {
-                output << "\\u00" << std::hex << std::setw(2)
-                       << std::setfill('0') << static_cast<unsigned int>(character)
-                       << std::dec << std::setfill(' ');
-            } else {
-                output << byte;
-            }
-        }
-    }
-    output << '"';
-    return output.str();
+    return quote_json_string(value);
 }
 
 namespace {
@@ -164,6 +141,9 @@ std::string serialize_manifest(
         }
         output << ']';
     }
+    if (project.manifest_version == 2) {
+        output << ", \"external_source_root_count\": " << project.external_source_root_count;
+    }
     const auto write_roster = [&](const char* field, const std::vector<SourceFile>& files) {
         output << ", \"" << field << "\": [";
         for (std::size_t index = 0; index < files.size(); ++index) {
@@ -201,7 +181,7 @@ std::string serialize_manifest(
     output << "]"
            << ",\n  \"sampling_context\": {\"clock\": " << json_string(request.sampling_clock)
            << ", \"edge\": \"posedge\"}"
-           << ",\n  \"reset_initial_policy\": " << json_string(kResetInitialPolicy)
+           << ",\n  \"reset_initial_policy\": " << json_string(reset_initial_policy(!project.startup_resets.empty()))
            << ",\n  \"schemas\": {\"bundle\":" << json_string(kBundleSchema)
            << ",\"model\":" << json_string(request.model_schema)
            << ",\"query\":\"DIMACS-CNF-1\",\"trace\":"
@@ -388,6 +368,14 @@ void write_result_bundle(const ProjectInput& project,
     };
     for (const auto& source : project.sources) append_source(source);
     for (const auto& header : project.headers) append_source(header);
+    for (const auto& filelist : project.filelists) {
+        if (q3a::sha256_hex(filelist.contents) != filelist.sha256)
+            throw std::invalid_argument("project filelist hash changed before bundle capture: " + filelist.relative_path);
+        const std::string_view bytes = filelist.contents.empty() ? std::string_view{} : std::string_view(
+            reinterpret_cast<const char*>(filelist.contents.data()), filelist.contents.size());
+        append_bytes("source-snapshot/filelists/" + normalize_bundle_path(filelist.relative_path),
+                     "rtl_filelist", bytes, filelist.sha256);
+    }
     append_bytes("model/model.json", "canonical_tir", request.model_json, model_hash);
     if (!request.run_configuration.empty()) {
         append_bytes(kRunConfigurationPath, "run_configuration", request.run_configuration,

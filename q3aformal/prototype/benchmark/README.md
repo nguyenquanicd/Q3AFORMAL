@@ -145,7 +145,7 @@ The harness qualification runs native sampling and timeout probes on a disposabl
 
 ## Secure Ibex four-state property sweep
 
-Use the unchanged Ibex sources and the `FPV_ON=1` four-state project referenced by the [compatibility review](../../docs/systemverilog-compatibility-review.md). The harness must instantiate the original core as `dut`. Use the source executable and standalone checker from the same development build.
+Use the unchanged Ibex sources and the `FPV_ON=1` four-state project referenced by the [compatibility review](../../docs/Q3AFORMAL_REVIEW_AND_OPTIMIZATION.md#systemverilog-compatibility-and-real-design-qualification). The harness must instantiate the original core as `dut`. Use the source executable and standalone checker from the same development build.
 
 For parameter-matrix runs, use [`ibex-symbolic-bus-matrix-wrapper.sv`](fixtures/ibex-symbolic-bus-matrix-wrapper.sv). Its `ibex_core` instance forwards `RV32M`, `RV32B`, `WritebackStage`, `ResetAll`, `BranchPredictor`, and `ICache`; add `ibex_icache.sv` to the project when `ICache=1`. The older `core_dummy_wrapper.sv` declares `ICache` and `BranchPredictor` but does not pass them to `ibex_core`, so it must not be used to claim those configurations were tested. The matrix wrapper's SHA-256 is `1a0378fa1492f7bb9ab19e60d6ae6a5c17e5d8b088d290c4e87564e8f401f73b`.
 
@@ -269,4 +269,4 @@ option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT
 option event_cnf compact-v3
 ```
 
-Use `dev-prove-events` with `p_wait_request` and `p_done_state`, then revalidate their saved certificates with `dev-verify-event-proof`. Use `dev-check-events --frames 2` with `p_init_order` and `p_read_order` to check three global frames. Run the deliberately false `p_negative_init` with the same bound and revalidate the resulting witness with `dev-verify-events`. The fixture uses the original default configuration and leaves external inputs unconstrained. [Qualification results](../../docs/systemverilog-compatibility-review.md)
+Use `dev-prove-events` with `p_wait_request` and `p_done_state`, then revalidate their saved certificates with `dev-verify-event-proof`. Use `dev-check-events --frames 2` with `p_init_order` and `p_read_order` to check three global frames. Run the deliberately false `p_negative_init` with the same bound and revalidate the resulting witness with `dev-verify-events`. The fixture uses the original default configuration and leaves external inputs unconstrained. [Qualification results](../../docs/Q3AFORMAL_REVIEW_AND_OPTIMIZATION.md#systemverilog-compatibility-and-real-design-qualification)

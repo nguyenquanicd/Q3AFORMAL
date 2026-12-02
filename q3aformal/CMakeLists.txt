@@ -22,18 +22,20 @@ set(features Q3A_ENABLE_DEVELOPMENT_MEMORY Q3A_ENABLE_DEVELOPMENT_EVENT_MASK
 set(identity "${CMAKE_CURRENT_BINARY_DIR}/q3a_build_info.hpp")
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/q3a-build-configuration-$<CONFIG>.txt"
     CONTENT "${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR} ${CMAKE_OSX_ARCHITECTURES} ${CMAKE_OSX_DEPLOYMENT_TARGET} | $<CONFIG> | ${CMAKE_CXX_FLAGS} | ${CMAKE_CXX_FLAGS_RELEASE} | ${CMAKE_CXX_FLAGS_DEBUG} | ${features}")
-add_custom_command(OUTPUT "${identity}"
+add_custom_target(q3a-build-identity
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/linux_build_identity.py"
         "${identity}" "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}"
         "${CMAKE_CURRENT_BINARY_DIR}/q3a-build-configuration-$<CONFIG>.txt"
     DEPENDS ${identity_sources} CMakeLists.txt scripts/linux_build_identity.py
         "${CMAKE_CURRENT_BINARY_DIR}/q3a-build-configuration-$<CONFIG>.txt"
+    BYPRODUCTS "${identity}"
     VERBATIM)
 
 add_library(q3a-proof-core STATIC "${checker}/drat_checker.cpp" "${checker}/drat_prover.cpp"
     "${checker}/proof_artifact.cpp" "${src}/source_manager/platform_support.cpp")
 target_include_directories(q3a-proof-core PUBLIC ${includes})
 add_executable(q3aformal-sourcecheck ${sources} "${identity}")
+add_dependencies(q3aformal-sourcecheck q3a-build-identity)
 target_compile_definitions(q3aformal-sourcecheck PRIVATE ${features})
 target_link_libraries(q3aformal-sourcecheck PRIVATE q3a-proof-core)
 add_executable(q3aformal-proofcheck "${checker}/proof_cli.cpp")
@@ -65,6 +67,15 @@ enable_testing()
 add_test(NAME unix-cli COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/prototype/tests/test_linux_cli.py"
     "$<TARGET_FILE:q3aformal-sourcecheck>" "$<TARGET_FILE:q3aformal-proofcheck>")
+
+add_test(NAME manifest-filelists COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/prototype/tests/test_manifest_filelists.py"
+    "$<TARGET_FILE:q3aformal-sourcecheck>")
+
+add_test(NAME build-source-identity COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/prototype/tests/test_linux_build_identity.py"
+    --binary "$<TARGET_FILE:q3aformal-sourcecheck>"
+    --build-directory "${CMAKE_CURRENT_BINARY_DIR}")
 
 set(CPACK_GENERATOR TGZ)
 set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY OFF)

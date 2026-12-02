@@ -176,7 +176,7 @@ EncodedWord Encoder::indexed_read(const EncodedWord& value, const EncodedWord& i
     require_width(index.size());
     require_width(width);
     if (element_width == 0 || value.size() % element_width != 0 ||
-        (element_width != 1 && width != element_width)) {
+        width % element_width != 0) {
         throw std::invalid_argument("invalid packed element width");
     }
     const auto count = value.size() / element_width;
@@ -204,7 +204,7 @@ EncodedWord Encoder::indexed_read(const EncodedWord& value, const EncodedWord& i
     EncodedWord result;
     result.reserve(width);
     for (unsigned bit = 0; bit < width; ++bit) {
-        const int delta = element_width == 1 ? indexed_result_delta(descending, upward, width, bit) : 0;
+        const int delta = indexed_result_delta(descending, upward, width / element_width, bit / element_width);
         auto valid = -true_;
         auto selected_meta = -true_;
         auto selected_data = -true_;

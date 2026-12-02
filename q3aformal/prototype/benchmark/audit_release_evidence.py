@@ -14,7 +14,7 @@ from compare_phase1_debug_limits import check_approval, compare
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SPECIFICATION = ROOT.parent / "Q3AFORMAL_SPECIFICATION.md"
+SPECIFICATION = ROOT / "docs" / "Q3AFORMAL_SPECIFICATION.md"
 TRACEABILITY = ROOT / "specs/003-phase1-block-mvp/requirements-traceability.md"
 ACCEPTANCE = ROOT / "specs/003-phase1-block-mvp/release-acceptance.md"
 MATRIX = ROOT / "prototype/corpus/phase1-conformance-additions.csv"

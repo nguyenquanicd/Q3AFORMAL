@@ -59,7 +59,7 @@ TransitionCnfEncoder::TransitionCnfEncoder(
             throw std::invalid_argument(source_prefix(signal.location) +
                 "signal has an empty name or width outside the packed profile: " + signal.name);
         }
-        if (signal.role != "input" && signal.role != "output" &&
+        if (signal.role != "input" && signal.role != "output" && signal.role != "initial_predicate" &&
             signal.role != "internal" && !is_state_role(signal.role)) {
             throw std::invalid_argument(source_prefix(signal.location) +
                 "unsupported T-IR signal role '" + signal.role + "'");
@@ -137,7 +137,9 @@ void TransitionCnfEncoder::validate() const {
         }
         const auto index = found->second;
         const auto& signal = module_.signals[index];
-        if ((signal.role != "input" && !is_state_role(signal.role)) ||
+        const bool reset_predicate = signal.role == "initial_predicate" && signal.width == 1 &&
+            !signal.is_signed && initial.value.width() == 1 && initial.value.bit(0);
+        if ((signal.role != "input" && !is_state_role(signal.role) && !reset_predicate) ||
             initial.value.width() != signal.width || !initial.value.fits(signal.width) ||
             (signal_flags[index] & kInitialValue) != 0) {
             throw std::invalid_argument(source_prefix(initial.location) +
@@ -231,6 +233,11 @@ void TransitionCnfEncoder::validate() const {
     for (std::size_t index = 0; index < module_.signals.size(); ++index) {
         const auto& signal = module_.signals[index];
         const auto flags = signal_flags[index];
+        if (signal.role == "initial_predicate" &&
+            (flags & (kInitialValue | kCombinationalDriver)) != (kInitialValue | kCombinationalDriver)) {
+            throw std::invalid_argument(source_prefix(signal.location) +
+                "startup reset predicate requires a combinational driver and frame-zero constraint");
+        }
         if (is_state_role(signal.role) && (flags & kNextStateDriver) == 0) {
             throw std::invalid_argument(source_prefix(signal.location) +
                 "state signal has no next-state equation: '" + signal.name + "'");
@@ -575,29 +582,71 @@ void TransitionCnfEncoder::constrain_assumptions(
     }
 }
 
-TransitionCnfEncoder::AssertionQuery TransitionCnfEncoder::add_assertion_violation(
-    const std::string& property_name) {
+const lowering::TIRProperty* TransitionCnfEncoder::bounded_property(
+    const std::string& name, std::string_view kind) const {
     if (frames_.empty()) {
         throw std::logic_error("encode transition frames before compiling properties");
     }
-    const auto property = std::find_if(
-        module_.properties.begin(), module_.properties.end(),
-        [&](const lowering::TIRProperty& candidate) {
-            return candidate.name == property_name && candidate.kind == "assert";
-        });
-    if (property == module_.properties.end()) {
-        const auto named_property = std::find_if(
-            module_.properties.begin(), module_.properties.end(),
-            [&](const lowering::TIRProperty& candidate) {
-                return candidate.name == property_name;
-            });
-        if (named_property == module_.properties.end()) {
-            throw std::invalid_argument("unknown assertion property name '" +
-                property_name + "'");
-        }
-        throw std::invalid_argument("bounded query target must have kind 'assert'");
+    bool named = false;
+    for (const auto& property : module_.properties) {
+        if (property.name != name) continue;
+        named = true;
+        if (property.kind != kind) continue;
+        validate_property_clock_and_guard(property);
+        return &property;
     }
-    validate_property_clock_and_guard(*property);
+    if (named) {
+        throw std::invalid_argument("bounded query target must have kind '" + std::string(kind) + "'");
+    }
+    const std::string role = kind == "assert" ? "assertion" : "cover";
+    throw std::invalid_argument("unknown " + role + " property name '" + name + "'");
+}
+
+template<class Visitor>
+void TransitionCnfEncoder::visit_implication_matches(
+    const lowering::TIRProperty& property, bool cover, bool& boundary, Visitor visit) {
+    // Preserve assertion and cover validation order for unsupported sequences.
+    const auto first_offset = sequence_max_offset(cover ? property.antecedent : *property.consequent);
+    const auto second_offset = sequence_max_offset(cover ? *property.consequent : property.antecedent);
+    const auto antecedent_offset = cover ? first_offset : second_offset;
+    const auto consequent_offset = cover ? second_offset : first_offset;
+    const auto delta = property.implication == "nonoverlapped" ? 1U : 0U;
+    const auto last_frame = frames_.size() - 1;
+    auto predicate_budget = kMaximumSequencePredicateEvaluations;
+    for (std::size_t start = 0; start < frames_.size(); ++start) {
+        boundary |= antecedent_offset > last_frame - start;
+        for (const auto& antecedent : sequence_matches(property.antecedent, start, predicate_budget)) {
+            if (delta > last_frame || antecedent.end_frame > last_frame - delta) {
+                boundary = true;
+                continue;
+            }
+            const auto consequent_start = antecedent.end_frame + delta;
+            const bool incomplete = consequent_offset > last_frame - consequent_start;
+            boundary |= incomplete;
+            // A cover can hit on a shorter consequent within an incomplete window.
+            if (incomplete && !cover) continue;
+            const auto matches = sequence_matches(*property.consequent, consequent_start, predicate_budget);
+            if (matches.empty() && !incomplete) {
+                throw std::logic_error(cover ? "complete cover consequent horizon produced no sequence expansion"
+                                             : "complete consequent horizon produced no sequence expansion");
+            }
+            visit(start, antecedent, consequent_start, matches);
+        }
+    }
+}
+
+Literal TransitionCnfEncoder::apply_implication_guards(const lowering::TIRProperty& property,
+    Literal match, std::size_t start, std::size_t consequent_start) {
+    const auto& antecedent_guard = lowering::antecedent_history_guard(property);
+    const auto& consequent_guard = lowering::consequent_history_guard(property);
+    if (!antecedent_guard.empty()) match = make_and(match, frames_[start].at(antecedent_guard).front());
+    if (!consequent_guard.empty()) match = make_and(match, frames_[consequent_start].at(consequent_guard).front());
+    return match;
+}
+
+TransitionCnfEncoder::AssertionQuery TransitionCnfEncoder::add_assertion_violation(
+    const std::string& property_name) {
+    const auto* property = bounded_property(property_name, "assert");
     AssertionQuery query;
     if (property->implication.empty() || property->implication == "sequence") {
         if (property->consequent.has_value()) {
@@ -654,58 +703,19 @@ TransitionCnfEncoder::AssertionQuery TransitionCnfEncoder::add_assertion_violati
         throw std::invalid_argument(source_prefix(property->location) +
             "unsupported assertion implication form");
     }
-    const auto consequent_offset = sequence_max_offset(*property->consequent);
-    const auto antecedent_offset = sequence_max_offset(property->antecedent);
-    auto predicate_budget = kMaximumSequencePredicateEvaluations;
-    const auto last_frame = frames_.size() - 1;
-    for (std::size_t start = 0; start < frames_.size(); ++start) {
-        if (antecedent_offset > last_frame - start) {
-            query.boundary_incomplete = true;
-        }
-        const auto antecedent_matches = sequence_matches(
-            property->antecedent, start, predicate_budget);
-        for (const auto& antecedent : antecedent_matches) {
-            const auto delta = property->implication == "nonoverlapped" ? 1U : 0U;
-            if (delta > last_frame ||
-                antecedent.end_frame > last_frame - delta) {
-                query.boundary_incomplete = true;
-                continue;
-            }
-            const auto consequent_start = antecedent.end_frame + delta;
-            if (consequent_offset > last_frame - consequent_start) {
-                query.boundary_incomplete = true;
-                continue;
-            }
-            const auto consequent_matches = sequence_matches(
-                *property->consequent, consequent_start, predicate_budget);
-            if (consequent_matches.empty()) {
-                throw std::logic_error(
-                    "complete consequent horizon produced no sequence expansion");
-            }
+    visit_implication_matches(*property, false, query.boundary_incomplete,
+        [&](std::size_t start, const SequenceMatch& antecedent, std::size_t consequent_start,
+            const std::vector<SequenceMatch>& consequent_matches) {
             Literal consequent_match = 0;
             for (const auto& match : consequent_matches) {
                 consequent_match = make_or(consequent_match, match.match_literal);
             }
-            auto antecedent_match = antecedent.match_literal;
-            const auto& antecedent_guard =
-                lowering::antecedent_history_guard(*property);
-            const auto& consequent_guard =
-                lowering::consequent_history_guard(*property);
-            if (!antecedent_guard.empty()) {
-                antecedent_match = make_and(antecedent_match,
-                    frames_[start].at(antecedent_guard).front());
-            }
-            if (!consequent_guard.empty()) {
-                antecedent_match = make_and(antecedent_match,
-                    frames_[consequent_start].at(consequent_guard).front());
-            }
-            query.activation_literals.push_back(antecedent_match);
-            const auto failure = make_and(
-                antecedent_match, static_cast<Literal>(-consequent_match));
-            query.violation_literals.push_back(failure);
+            const auto active = apply_implication_guards(*property, antecedent.match_literal,
+                                                         start, consequent_start);
+            query.activation_literals.push_back(active);
+            query.violation_literals.push_back(make_and(active, static_cast<Literal>(-consequent_match)));
             query.violation_frames.push_back(consequent_start);
-        }
-    }
+        });
     return query;
 }
 
@@ -859,27 +869,7 @@ Literal TransitionCnfEncoder::encode_induction_assertion_at_frame(
 
 TransitionCnfEncoder::CoverQuery TransitionCnfEncoder::add_cover_hit(
     const std::string& property_name) {
-    if (frames_.empty()) {
-        throw std::logic_error("encode transition frames before compiling properties");
-    }
-    const auto property = std::find_if(
-        module_.properties.begin(), module_.properties.end(),
-        [&](const lowering::TIRProperty& candidate) {
-            return candidate.name == property_name && candidate.kind == "cover";
-        });
-    if (property == module_.properties.end()) {
-        const auto named_property = std::find_if(
-            module_.properties.begin(), module_.properties.end(),
-            [&](const lowering::TIRProperty& candidate) {
-                return candidate.name == property_name;
-            });
-        if (named_property == module_.properties.end()) {
-            throw std::invalid_argument("unknown cover property name '" +
-                property_name + "'");
-        }
-        throw std::invalid_argument("bounded query target must have kind 'cover'");
-    }
-    validate_property_clock_and_guard(*property);
+    const auto* property = bounded_property(property_name, "cover");
     const bool implication_cover = property->implication == "overlapped" ||
         property->implication == "nonoverlapped";
     if ((implication_cover != property->consequent.has_value()) ||
@@ -893,52 +883,16 @@ TransitionCnfEncoder::CoverQuery TransitionCnfEncoder::add_cover_hit(
     const auto last_frame = frames_.size() - 1;
     auto predicate_budget = kMaximumSequencePredicateEvaluations;
     if (implication_cover) {
-        const auto antecedent_offset = sequence_max_offset(property->antecedent);
-        const auto consequent_offset = sequence_max_offset(*property->consequent);
-        const auto delta = property->implication == "nonoverlapped" ? 1U : 0U;
-        for (std::size_t start = 0; start < frames_.size(); ++start) {
-            if (antecedent_offset > last_frame - start) {
-                query.boundary_limited = true;
-            }
-            const auto antecedent_matches = sequence_matches(
-                property->antecedent, start, predicate_budget);
-            for (const auto& antecedent : antecedent_matches) {
-                if (delta > last_frame ||
-                    antecedent.end_frame > last_frame - delta) {
-                    query.boundary_limited = true;
-                    continue;
-                }
-                const auto consequent_start = antecedent.end_frame + delta;
-                const bool incomplete = consequent_offset > last_frame - consequent_start;
-                if (incomplete) {
-                    query.boundary_limited = true;
-                }
-                const auto consequent_matches = sequence_matches(
-                    *property->consequent, consequent_start, predicate_budget);
-                if (consequent_matches.empty() && !incomplete) {
-                    throw std::logic_error(
-                        "complete cover consequent horizon produced no sequence expansion");
-                }
+        visit_implication_matches(*property, true, query.boundary_limited,
+            [&](std::size_t start, const SequenceMatch& antecedent, std::size_t consequent_start,
+                const std::vector<SequenceMatch>& consequent_matches) {
                 for (const auto& consequent : consequent_matches) {
-                    auto hit = make_and(antecedent.match_literal,
-                                        consequent.match_literal);
-                    const auto& antecedent_guard =
-                        lowering::antecedent_history_guard(*property);
-                    const auto& consequent_guard =
-                        lowering::consequent_history_guard(*property);
-                    if (!antecedent_guard.empty()) {
-                        hit = make_and(hit, frames_[start].at(
-                            antecedent_guard).front());
-                    }
-                    if (!consequent_guard.empty()) {
-                        hit = make_and(hit, frames_[consequent_start].at(
-                            consequent_guard).front());
-                    }
-                    query.hit_literals.push_back(hit);
+                    const auto hit = make_and(antecedent.match_literal, consequent.match_literal);
+                    query.hit_literals.push_back(apply_implication_guards(*property, hit, start,
+                                                                         consequent_start));
                     query.hit_frames.push_back(consequent.end_frame);
                 }
-            }
-        }
+            });
         return query;
     }
 
@@ -994,7 +948,9 @@ void TransitionCnfEncoder::encode(
     constexpr auto max_bytes = std::numeric_limits<std::uint64_t>::max();
     constexpr auto per_frame_metadata_bytes = sizeof(FrameSignals) +
         sizeof(std::unique_ptr<TirBitBlaster>) + sizeof(TirBitBlaster);
-    const bool canonical_parity = module_.cnf_encoding == "compact-v2" ||
+    const bool deep_cofactors = module_.cnf_encoding == "compact-v8";
+    const bool cofactored_parity = deep_cofactors || module_.cnf_encoding == "compact-v7";
+    const bool canonical_parity = cofactored_parity || module_.cnf_encoding == "compact-v2" ||
         module_.cnf_encoding == "compact-v3" || module_.cnf_encoding == "compact-v4" ||
         module_.cnf_encoding == "compact-v5" || module_.cnf_encoding == "compact-v6";
     const bool compact_frames = compact_bounded_frames;
@@ -1047,9 +1003,13 @@ void TransitionCnfEncoder::encode(
     solver_.preflight_memory(static_cast<std::uint64_t>(frame_count) * per_frame_bytes);
     bitblasters_.reserve(frame_count);
     frames_.reserve(frame_count);
+    const auto mux_shapes = cofactored_parity ? std::make_shared<TirBitBlaster::MuxShapes>() : nullptr;
+    if (deep_cofactors) mux_shapes->depth = 24;
+    const bool runtime_shifts = module_.semantic_profile == frontend::kEventMaskSynthesisProfile ||
+        module_.semantic_profile == frontend::kExpandedTwoStateProfile;
     for (std::size_t frame = 0; frame < frame_count; ++frame) {
         auto bitblaster = std::make_unique<TirBitBlaster>(solver_, !module_.cnf_encoding.empty(),
-            module_.semantic_profile == frontend::kEventMaskSynthesisProfile, canonical_parity);
+            runtime_shifts, canonical_parity, mux_shapes);
         FrameSignals signals(module_.signals, signal_indices_, bitblaster->signal_variables());
         for (std::size_t signal_index = 0; signal_index < module_.signals.size(); ++signal_index) {
             const auto& signal = module_.signals[signal_index];

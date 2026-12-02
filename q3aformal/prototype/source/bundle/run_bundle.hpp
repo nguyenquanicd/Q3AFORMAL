@@ -20,6 +20,11 @@ inline constexpr const char* kRunConfigurationPath = "reports/run-configuration.
 inline constexpr const char* kResetInitialPolicy =
     "Q3A-P0-R0.9.1: synchronous reset is modeled in each transition; RTL initial state is unconstrained; "
     "generated $past history-valid state is false in base/BMC frame zero and arbitrary in the induction step";
+inline const char* reset_initial_policy(bool startup_reset) noexcept {
+    return startup_reset
+        ? "frame zero follows the declared startup reset edges; induction steps omit the startup constraint"
+        : kResetInitialPolicy;
+}
 
 struct ComponentFingerprint {
     std::string id;

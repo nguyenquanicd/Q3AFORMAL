@@ -90,6 +90,20 @@ try {
         }
     }
 
+    $eventVcd = Join-Path $root 'event-witness.vcd'
+    $eventText = (Get-Content -LiteralPath $vcd -Raw).Replace(
+        'Q3AFormal bounded T-IR trace exporter with sampling events',
+        'Q3AFormal event witness T-IR trace exporter with sampling events')
+    $eventText | Set-Content -LiteralPath $eventVcd -Encoding ascii -NoNewline
+    $eventTrace = Import-Wave $eventVcd -Roundtrip
+    if (($eventTrace | ConvertTo-Json -Depth 10 -Compress) -cne
+        ($trace | ConvertTo-Json -Depth 10 -Compress) -or $eventTrace.formal_evidence) {
+        throw 'Event-witness round-trip changed the waveform or promoted it to formal evidence.'
+    }
+    $eventText -replace '(?m)^1e1\r?\n', '' |
+        Set-Content -LiteralPath $eventVcd -Encoding ascii -NoNewline
+    Import-Wave $eventVcd -Roundtrip -ExpectedError 'sampling event is missing'
+
     $nestedManifest = Join-Path $root 'nested.q3a'
     $nestedVcd = Join-Path $root 'nested.vcd'
     @'
@@ -206,7 +220,7 @@ b10 !
     if ($legacy.samples.Count -ne 2 -or @($legacy.signals | Where-Object type -CEQ 'event').Count) {
         throw 'Historical VCD should reopen with its original samples and signals.'
     }
-    'PASS: VCD round-trip including sampled clock values, per-frame events, historical VCD, hierarchy, four-state fidelity, compatible external aliases, and twelve rejected cases.'
+    'PASS: VCD round-trip including sampled clock values, per-frame events, historical VCD, hierarchy, four-state fidelity, compatible external aliases, and thirteen rejected cases.'
 } finally {
     $expected = [IO.Path]::Combine([IO.Path]::GetTempPath(), (Split-Path $root -Leaf))
     if ((Resolve-Path -LiteralPath $root).Path -eq $expected) {

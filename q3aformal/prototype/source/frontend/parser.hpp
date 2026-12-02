@@ -139,6 +139,7 @@ struct PackedFieldSyntax {
     std::vector<PackedRangeSyntax> additional_packed_ranges{};
     std::optional<std::string> enum_type = std::nullopt;
     ScalarType type = ScalarType::Logic;
+    bool union_member = false;
 };
 
 struct AssignmentPatternEntry {
@@ -147,6 +148,7 @@ struct AssignmentPatternEntry {
     // Relative to the first token of the enclosing initializer.
     std::optional<ExpressionSpan> value;
     std::vector<AssignmentPatternEntry> nested;
+    std::optional<ExpressionSpan> key_expression{};
 };
 
 struct AssignmentPatternSyntax {
@@ -184,7 +186,19 @@ struct PortSyntax {
     std::optional<std::string> enum_type = std::nullopt;
     std::vector<PackedRangeSyntax> additional_packed_ranges{};
     std::optional<PackedRangeSyntax> unpacked_range = std::nullopt;
+    std::optional<ExpressionSpan> default_value = std::nullopt;
+    std::vector<AssignmentPatternEntry> default_pattern{};
 };
+
+inline bool port_default_has_unknown_digits(const PortSyntax& port, const std::vector<Token>& tokens) {
+    if (!port.default_value) return false;
+    for (auto index = port.default_value->first_token; index < port.default_value->after_last_token; ++index) {
+        const auto& token = tokens.at(index);
+        if (token.kind == TokenKind::Number && token.text.find('\'') != std::string::npos &&
+            token.text.find_first_of("xXzZ?") != std::string::npos) return true;
+    }
+    return false;
+}
 
 struct SignalSyntax {
     std::string name;
@@ -215,6 +229,7 @@ struct PortConnectionSyntax {
     ExpressionSpan actual;
     SourceLocation location;
     bool wildcard_expansion = false;
+    bool implicit_named = false;
 };
 
 struct InstanceSyntax {
@@ -264,6 +279,7 @@ struct ProceduralForSyntax {
     bool declares_variable = true;
     bool declared_signed = true;
     bool allow_unsigned = false;
+    bool allow_module_counter = false;
 };
 
 struct TaskCallSyntax {
@@ -333,6 +349,7 @@ struct ProcessSyntax {
     bool wildcard_sensitivity = false;
     std::optional<AsyncResetSyntax> async_reset;
     std::vector<ExpressionSpan> sensitivity{};
+    bool falling_edge = false;
 };
 
 enum class PropertyCheckKind { Assert, Assume, Cover };
@@ -349,6 +366,7 @@ struct PropertyDeclarationSyntax {
     std::string clock;
     ExpressionSpan sequence;
     std::optional<ExpressionSpan> disable_iff = std::nullopt;
+    bool falling_edge = false;
 };
 
 struct PropertyCheckSyntax {
@@ -359,6 +377,7 @@ struct PropertyCheckSyntax {
     std::optional<std::string> property_reference;
     std::optional<std::string> label;
     std::optional<ExpressionSpan> disable_iff = std::nullopt;
+    bool falling_edge = false;
 };
 
 struct StartupAssertionSyntax {

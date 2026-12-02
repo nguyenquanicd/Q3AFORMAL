@@ -1,6 +1,6 @@
 # Phase 3 release acceptance
 
-This record tracks the roadmap in §16.4 and the evidence checks in §17.1. The latest compatibility-qualified package is Windows x64 revision 16. Decision OD-01 governs approval of a profile expansion. Retain the build and profile identifier with each release claim. [Product specification](../../../Q3AFORMAL_SPECIFICATION.md) · [Revision 16 qualification](../../evidence/r16/qualification.json)
+This record tracks the roadmap in §16.4 and the evidence checks in §17.1. The latest compatibility-qualified package is Windows x64 revision 16. Decision OD-01 governs approval of a profile expansion. Retain the build and profile identifier with each release claim. [Product specification](../../docs/Q3AFORMAL_SPECIFICATION.md) · [Revision 16 qualification](../../evidence/r16/qualification.json)
 
 Revision 11 passed all approved compatibility workloads and 117 of 118 repository suites. Its proof-cache regression reproduced a shortened checked-proof copy, and the retained hashes identify the complete input and the truncated output. The subsequent source build qualifies finite `first_match` in all 30 four-state suites. [Revision 11 qualification](../../evidence/r11/qualification.json) · [Copy diagnostic](../../evidence/r11/cache-copy-diagnostic/scratch-hashes.json) · [First-match source build](../../evidence/p3-four-first-match/qualification.json)
 

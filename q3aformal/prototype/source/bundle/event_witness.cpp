@@ -92,11 +92,15 @@ void write_bindings(std::ostream& output, const lowering::EventMaskModel& model)
 
 EventWitnessLocation write_schedule(std::ostream& output, const lowering::EventMaskModel& model,
     const lowering::TIRProperty& property, const replay::FrameView& frames, std::size_t candidate,
-    const MemoryBudget& memory, EventCursorSamples* samples = nullptr) {
-    const auto model_identity = sha256_generated([&](auto& identity) {
-        identity << serialize_tir(model.transition) << '\n';
-        write_bindings(identity, model);
-    });
+    const MemoryBudget& memory, EventCursorSamples* samples = nullptr,
+    std::istream* verification_input = nullptr) {
+    const auto identity_for = [&](const lowering::TIRModule& transition) {
+        return sha256_generated([&](auto& identity) {
+            identity << serialize_tir(transition) << '\n';
+            write_bindings(identity, model);
+        });
+    };
+    const auto model_identity = identity_for(model.transition);
     const auto& target_domain = model.property_domains.at(property.name);
     EventWitnessLocation result{candidate, target_domain, 0, frames.size(), false};
     const auto& last = frames[frames.size() - 1];
@@ -110,8 +114,34 @@ EventWitnessLocation write_schedule(std::ostream& output, const lowering::EventM
     }
     output << "Q3AFORMAL_EVENT_SCHEDULE "
            << (model.transition.initial_values.empty() ? 1 : 2)
-           << "\nmodel_sha256 " << model_identity
-           << "\nproperty " << std::quoted(property.name) << "\nkind " << property.kind
+           << "\nmodel_sha256 ";
+    if (verification_input) {
+        std::array<char, 64> digest{};
+        if (!verification_input->read(digest.data(), digest.size())) {
+            throw std::invalid_argument("event schedule is missing its model identity");
+        }
+        const std::string supplied(digest.data(), digest.size());
+        bool matches = supplied == model_identity;
+        if (!matches && model.transition.cnf_encoding.empty()) {
+            // The development commands can select these encodings after
+            // lowering. Recreate only those identities; all frames and the
+            // remainder of the schedule still require exact source replay.
+            auto encoded = model.transition;
+            if (property.kind == "cover") {
+                encoded.cnf_encoding = "compact-v1";
+                matches = supplied == identity_for(encoded);
+            }
+            for (const auto* encoding : {"compact-v6", "compact-v7", "compact-v8"}) {
+                if (matches) break;
+                encoded.cnf_encoding = encoding;
+                matches = supplied == identity_for(encoded);
+            }
+        }
+        if (!matches) throw std::invalid_argument("event schedule model identity differs from source replay");
+    } else {
+        output << model_identity;
+    }
+    output << "\nproperty " << std::quoted(property.name) << "\nkind " << property.kind
            << "\nframes " << std::to_string(frames.size()) << "\ncandidate " << std::to_string(candidate) << '\n';
     write_bindings(output, model);
     if (samples) for (const auto& domain : model.edge_signals) samples->try_emplace(domain.first);
@@ -163,7 +193,8 @@ EventWitnessLocation write_event_witness(std::ostream& indexed, std::ostream& sc
 
 EventWitnessLocation verify_event_witness(std::istream& indexed, std::istream& schedule,
     const lowering::EventMaskModel& model, const std::string& name, const MemoryBudget& memory,
-    EventCursorSamples* samples) {
+    EventCursorSamples* samples,
+    const std::function<void(const replay::FrameView&, std::size_t)>& on_verified) {
     const auto& property = find_property(model, name);
     EventWitnessLocation result;
     EventCursorSamples validated;
@@ -174,10 +205,12 @@ EventWitnessLocation verify_event_witness(std::istream& indexed, std::istream& s
             ScheduleMatch match(schedule);
             std::ostream expected(&match);
             expected.exceptions(std::ios::badbit | std::ios::failbit);
-            result = write_schedule(expected, model, property, frames, candidate, memory, samples ? &validated : nullptr);
+            result = write_schedule(expected, model, property, frames, candidate, memory,
+                samples ? &validated : nullptr, &schedule);
             if (schedule.peek() != std::istream::traits_type::eof() || schedule.bad()) {
                 throw std::invalid_argument("event schedule has unexpected trailing data");
             }
+            if (on_verified) on_verified(frames, candidate);
         });
     if (samples) *samples = std::move(validated);
     return result;

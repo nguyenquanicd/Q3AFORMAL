@@ -1,9 +1,11 @@
 #include "event_mask_source.hpp"
 #include "state_transition.hpp"
 #include "sequence_monitor.hpp"
+#include "../frontend/packed_select.hpp"
 
 #include <algorithm>
 #include <set>
+#include <tuple>
 
 namespace q3a::lowering {
 namespace {
@@ -158,16 +160,359 @@ void validate_derived_clocks(EventMaskModel& model, const std::map<std::string, 
     }
 }
 
-void materialize_invalid_reads(EventMaskModel& event_model) {
-    auto& model = event_model.transition;
+template <typename Visit>
+void visit_model_expressions(TIRModule& model, const Visit& visit) {
+    for (auto* equations : {&model.combinational_equations, &model.next_state_equations}) {
+        for (auto& equation : *equations) visit(equation.expression, equation.target);
+    }
+    const auto sequence = [&](TIRSequence& value, std::string_view scope) {
+        for (auto& term : value.terms) visit(term.predicate, scope);
+        for (auto& transition : value.automaton.transitions) visit(transition.predicate, scope);
+    };
+    for (auto& property : model.properties) {
+        if (property.disable_iff) visit(*property.disable_iff, property.name);
+        sequence(property.antecedent, property.name);
+        if (property.consequent) sequence(*property.consequent, property.name);
+    }
+}
+
+void lower_product_arithmetic_exceptions(TIRModule& model) {
+    const auto replace = [&](const auto& self, TypedExpression& expression, std::string_view scope) -> void {
+        for (auto& operand : expression.operands) self(self, operand, scope);
+        if (expression.kind != "binary" ||
+            (expression.value != "/" && expression.value != "%" && expression.value != "**")) return;
+        if (fold_product_static_arithmetic(expression)) return;
+        const bool power = expression.value == "**";
+        const auto& rhs = expression.operands[1];
+        if (power && !rhs.is_signed) return;
+        const auto location = expression.location;
+        const auto site = std::string(scope) + ":" + location.file + ":" +
+            std::to_string(location.line) + ":" + std::to_string(location.column) + expression.value;
+        auto defined = rhs;
+        if (power) {
+            auto negative = TypedExpression{"binary", "<", 1, false, location,
+                {rhs, {"constant", "0", rhs.width, true, location, {}}}};
+            auto zero_base = TypedExpression{"unary", "!", 1, false, location, {expression.operands[0]}};
+            TypedExpression undefined{"binary", "&&", 1, false, location, {std::move(negative), std::move(zero_base)}};
+            defined = {"unary", "!", 1, false, location, {std::move(undefined)}};
+        }
+        TypedExpression invalid{"packed_invalid", site + (power ? ":zero-negative-power" : ":zero-divisor"), expression.width,
+            expression.is_signed, location, expression.operands};
+        expression = {"conditional", "?:", expression.width, expression.is_signed, location,
+            {std::move(defined), std::move(expression), std::move(invalid)}};
+    };
+    visit_model_expressions(model, [&](auto& expression, auto scope) { replace(replace, expression, scope); });
+}
+
+void mark_product_arithmetic_validity(TIRModule& model) {
+    const auto mark = [&](const auto& self, TypedExpression& expression, std::string_view scope) -> void {
+        for (auto& operand : expression.operands) self(self, operand, scope);
+        if (expression.kind != "binary" ||
+            (!frontend::is_shift_operator(expression.value) && expression.value != "**")) return;
+        const auto location = expression.location;
+        const bool power = expression.value == "**";
+        const auto key = std::string(scope) + ":" + location.file + ":" +
+            std::to_string(location.line) + ":" + std::to_string(location.column) +
+            (power ? ":unknown-power-operands" : ":unknown-shift-count");
+        auto inputs = expression.operands[1];
+        if (power) {
+            inputs = {"concatenation", "{}", expression.operands[0].width + inputs.width, false, location,
+                {expression.operands[0], std::move(inputs)}};
+        }
+        expression = {"packed_indexed_read", key, expression.width, expression.is_signed, location,
+            {std::move(inputs), std::move(expression)}};
+    };
+    visit_model_expressions(model, [&](auto& expression, auto scope) { mark(mark, expression, scope); });
+}
+
+void resolve_product_validity(TIRModule& model) {
+    using SignalGraph = std::map<std::string, std::set<std::string>>;
+    std::map<std::string, const TypedExpression*> drivers;
+    for (const auto& equation : model.combinational_equations)
+        drivers.emplace(equation.target, &equation.expression);
+    SignalGraph dependencies, consumers;
+    std::set<std::string> invalid_sources, validity_roots;
+    const auto arithmetic = [](const TypedExpression& value) {
+        return (value.kind == "unary" || value.kind == "binary") &&
+            (value.value == "+" || value.value == "-" ||
+             (value.kind == "binary" && (value.value == "*" || value.value == "/" || value.value == "%")));
+    };
+    const auto collect = [&](const auto& self, const TypedExpression& value, std::set<std::string>& reads) -> bool {
+        if (packed_index_has_controlling_constant(value)) return false;
+        bool invalid = value.kind == "packed_invalid";
+        if (value.kind == "signal") reads.insert(value.value);
+        for (const auto& operand : value.operands) invalid |= self(self, operand, reads);
+        return invalid;
+    };
+    for (const auto* equations : {&model.combinational_equations, &model.next_state_equations}) {
+        for (const auto& equation : *equations) {
+            auto& reads = dependencies[equation.target];
+            if (collect(collect, equation.expression, reads)) invalid_sources.insert(equation.target);
+            for (const auto& read : reads) consumers[read].insert(equation.target);
+        }
+    }
+    if (!invalid_sources.empty()) {
+        const auto find_validity_reads = [&](const auto& self, const TypedExpression& value) -> void {
+            if (value.kind == "packed_indexed_read" || value.kind == "packed_write_enable")
+                collect(collect, value.operands[0], validity_roots);
+            if (arithmetic(value)) {
+                for (const auto& operand : value.operands) collect(collect, operand, validity_roots);
+            }
+            for (const auto& operand : value.operands) self(self, operand);
+        };
+        visit_model_expressions(model, [&](const auto& expression, auto) { find_validity_reads(find_validity_reads, expression); });
+    }
+    const auto reachable = [](const SignalGraph& graph, std::set<std::string> visited) {
+        std::vector<std::string> pending(visited.begin(), visited.end());
+        while (!pending.empty()) {
+            const auto edges = graph.find(pending.back());
+            pending.pop_back();
+            if (edges == graph.end()) continue;
+            for (const auto& signal : edges->second) {
+                if (visited.insert(signal).second) pending.push_back(signal);
+            }
+        }
+        return visited;
+    };
+    const auto candidate_states = reachable(consumers, std::move(invalid_sources));
+    const auto validity_cone = reachable(dependencies, std::move(validity_roots));
+    std::set<std::string> names;
+    for (const auto& signal : model.signals) names.insert(signal.name);
+    std::map<std::string, const TIREquation*> indexed_state;
+    for (const auto& equation : model.next_state_equations) {
+        if (candidate_states.count(equation.target) && validity_cone.count(equation.target))
+            indexed_state.emplace(equation.target, &equation);
+    }
+    const auto may_be_unknown = [&](const auto& self, const TypedExpression& value) -> bool {
+        if (value.kind == "packed_invalid") return true;
+        if (value.kind == "packed_write_enable" || packed_index_has_controlling_constant(value)) return false;
+        if (value.kind == "signal") return candidate_states.count(value.value) != 0;
+        return std::any_of(value.operands.begin(), value.operands.end(),
+            [&](const auto& operand) { return self(self, operand); });
+    };
+    // The validity predicate is exact for values whose bits are either all known
+    // or all unknown. Other expressions can mask an unknown bit or drop it.
+    std::set<std::string> uniform_states;
+    for (const auto& [signal, equation] : indexed_state) {
+        (void)equation;
+        uniform_states.insert(signal);
+    }
+    std::map<std::string, bool> uniform_drivers;
+    const auto uniform = [&](const auto& self, const TypedExpression& value) -> bool {
+        if (!may_be_unknown(may_be_unknown, value) || value.kind == "packed_invalid") return true;
+        if (value.kind == "signal") {
+            const auto driver = drivers.find(value.value);
+            if (driver == drivers.end()) return uniform_states.count(value.value) != 0;
+            const auto [entry, inserted] = uniform_drivers.try_emplace(value.value, false);
+            if (inserted) entry->second = self(self, *driver->second);
+            return entry->second;
+        }
+        if (value.kind == "conditional")
+            return !may_be_unknown(may_be_unknown, value.operands[0]) &&
+                self(self, value.operands[1]) && self(self, value.operands[2]);
+        if (value.kind == "select" || value.kind == "packed_element")
+            return self(self, value.operands[0]) && !may_be_unknown(may_be_unknown, value.operands[1]);
+        if (value.kind == "packed_indexed_read")
+            return self(self, value.operands[0]) && self(self, value.operands[1]);
+        return value.kind == "assignment_resize" && value.width <= value.operands[0].width &&
+            self(self, value.operands[0]);
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        uniform_drivers.clear();
+        for (const auto& equation : model.next_state_equations) {
+            if (uniform_states.count(equation.target) && !uniform(uniform, equation.expression)) {
+                uniform_states.erase(equation.target);
+                changed = true;
+            }
+        }
+    }
+    const auto mark_exact_write = [&](const auto& self, TypedExpression& value) -> void {
+        if (value.kind == "packed_write_enable") {
+            auto* index = &value.operands[0];
+            while (index->kind == "assignment_resize" && index->width >= index->operands[0].width)
+                index = &index->operands[0];
+            if (uniform(uniform, *index)) value.value = "exact_index_validity";
+        }
+        for (auto& operand : value.operands) self(self, operand);
+    };
+    using Selection = frontend::PackedSelection;
+    using ValidityKey = std::tuple<std::string, std::uint64_t, std::uint64_t>;
+    const auto whole = [](const TypedExpression& expression) { return Selection{0, expression.width}; };
+    struct RequestedValidity {
+        const TIREquation* equation;
+        Selection range;
+        std::string flag;
+    };
+    std::vector<RequestedValidity> requests;
+    std::map<ValidityKey, std::string> state_validity;
+    std::map<ValidityKey, std::optional<TypedExpression>> cached;
+    const auto known = [&](const auto& self, const TypedExpression& value,
+                           Selection range) -> std::optional<TypedExpression> {
+        if (range.offset >= value.width || range.width > value.width - range.offset) range = whole(value);
+        const auto boolean = [&](bool bit) {
+            return TypedExpression{"literal", bit ? "1'b1" : "1'b0", 1, false, value.location, {}};
+        };
+        const auto join = [&](std::optional<TypedExpression> lhs, std::optional<TypedExpression> rhs) {
+            if (!lhs) return rhs;
+            if (!rhs) return lhs;
+            return std::optional{TypedExpression{"binary", "&&", 1, false, value.location,
+                {std::move(*lhs), std::move(*rhs)}}};
+        };
+        if (value.kind == "packed_invalid") return boolean(false);
+        if (value.kind == "packed_write_enable" || packed_index_has_controlling_constant(value)) return std::nullopt;
+        if (value.kind == "signal") {
+            const auto state = indexed_state.find(value.value);
+            const ValidityKey key{value.value, range.offset, range.width};
+            if (state != indexed_state.end()) {
+                const auto [entry, inserted] = state_validity.try_emplace(key);
+                if (inserted) {
+                    auto flag = "__q3a_packed_index_valid_" + std::to_string(requests.size());
+                    const auto& location = state->second->location;
+                    if (!names.insert(flag).second)
+                        throw LoweringError(location, "packed index validity signal name conflicts with RTL");
+                    entry->second = flag;
+                    requests.push_back({state->second, range, flag});
+                    model.signals.emplace_back(flag, 1, false, "state", location);
+                    // The product permits arbitrary binary RTL state at frame zero.
+                    model.initial_values.emplace_back(flag, 1, location);
+                }
+                return TypedExpression{"signal", entry->second, 1, false, value.location, {}};
+            }
+            const auto driver = drivers.find(value.value);
+            if (driver == drivers.end()) return std::nullopt;
+            const auto [entry, inserted] = cached.try_emplace(key);
+            if (inserted) entry->second = self(self, *driver->second, range);
+            return entry->second;
+        }
+        if (value.kind == "select" && value.operands[1].kind == "constant") {
+            range.offset += std::stoull(value.operands[1].value);
+            return self(self, value.operands[0], range);
+        }
+        if (value.kind == "concatenation") {
+            std::optional<TypedExpression> valid;
+            std::uint64_t offset = 0;
+            for (auto part = value.operands.rbegin(); part != value.operands.rend(); ++part) {
+                const auto start = std::max(offset, range.offset);
+                const auto end = std::min(offset + part->width, range.offset + range.width);
+                if (start < end)
+                    valid = join(std::move(valid), self(self, *part, {start - offset, end - start}));
+                offset += part->width;
+                if (offset >= range.offset + range.width) break;
+            }
+            return valid;
+        }
+        if (value.kind == "assignment_resize") {
+            const auto& input = value.operands[0];
+            if (range.offset >= input.width) {
+                if (!input.is_signed) return std::nullopt;
+                return self(self, input, {input.width - 1, 1});
+            }
+            range.width = std::min(range.width, input.width - range.offset);
+            return self(self, input, range);
+        }
+        if (value.kind == "conditional") {
+            auto guard = self(self, value.operands[0], whole(value.operands[0]));
+            auto yes = self(self, value.operands[1], range);
+            auto no = self(self, value.operands[2], range);
+            if (!yes && !no) return guard;
+            return join(std::move(guard), TypedExpression{"conditional", "?:", 1, false, value.location,
+                {value.operands[0], yes ? std::move(*yes) : boolean(true), no ? std::move(*no) : boolean(true)}});
+        }
+        if (value.kind == "packed_indexed_read") {
+            return join(self(self, value.operands[0], whole(value.operands[0])),
+                        self(self, value.operands[1], range));
+        }
+        if (value.kind == "packed_element") {
+            const auto& storage = value.operands[0];
+            const auto& selector = value.operands[1];
+            auto selector_valid = self(self, selector, whole(selector));
+            if (!may_be_unknown(may_be_unknown, storage)) return selector_valid;
+            const auto count = storage.width / value.width;
+            const auto capacity = std::uint64_t{1} << selector.width;
+            std::vector<TypedExpression> lanes;
+            lanes.reserve(capacity);
+            bool needs_validity = false;
+            for (auto lane = capacity; lane-- > 0;) {
+                // Unused lanes in the offset form read as constant zero.
+                auto valid = lane < count ? self(self, storage, {lane * value.width + range.offset, range.width}) :
+                    std::nullopt;
+                needs_validity |= valid.has_value();
+                lanes.push_back(valid ? std::move(*valid) : boolean(true));
+            }
+            if (!needs_validity) return selector_valid;
+            TypedExpression lane_bits{"concatenation", "{}", capacity, false, value.location, std::move(lanes)};
+            return join(std::move(selector_valid), TypedExpression{"packed_element", value.value, 1, false,
+                value.location, {std::move(lane_bits), selector}});
+        }
+        std::optional<TypedExpression> valid;
+        for (const auto& operand : value.operands)
+            valid = join(std::move(valid), self(self, operand, whole(operand)));
+        return valid;
+    };
+    visit_model_expressions(model, [&](auto& expression, auto) { mark_exact_write(mark_exact_write, expression); });
+    const auto replace = [&](const auto& self, TypedExpression& expression, std::string_view scope) -> void {
+        if (expression.kind == "packed_write_enable") {
+            auto guard = known(known, expression.operands[0], whole(expression.operands[0]));
+            if (guard && expression.value == "exact_index_validity") {
+                expression = std::move(*guard);
+            } else if (guard) {
+                auto choice = std::move(expression.operands[1]);
+                expression = {"binary", "||", 1, false, expression.location,
+                    {std::move(*guard), std::move(choice)}};
+            } else {
+                expression = {"literal", "1'b1", 1, false, expression.location, {}};
+            }
+        } else if (expression.kind == "packed_indexed_read") {
+            auto guard = known(known, expression.operands[0], whole(expression.operands[0]));
+            auto selected = std::move(expression.operands[1]);
+            if (guard) {
+                TypedExpression invalid{"packed_invalid", expression.value, expression.width, false,
+                    expression.location, {std::move(expression.operands[0])}};
+                expression = {"conditional", "?:", expression.width, expression.is_signed, expression.location,
+                    {std::move(*guard), std::move(selected), std::move(invalid)}, expression.enum_type};
+            } else {
+                selected.enum_type = expression.enum_type;
+                expression = std::move(selected);
+            }
+        }
+        for (auto& operand : expression.operands) self(self, operand, scope);
+        if (!arithmetic(expression) || !may_be_unknown(may_be_unknown, expression)) return;
+        auto defined = known(known, expression, whole(expression));
+        if (!defined) return;
+        self(self, *defined, scope);
+        const auto location = expression.location;
+        const auto key = std::string(scope) + ":" + location.file + ":" +
+            std::to_string(location.line) + ":" + std::to_string(location.column) +
+            ":unknown-arithmetic:" + expression.value;
+        TypedExpression invalid{"packed_invalid", key, expression.width, expression.is_signed, location, expression.operands};
+        expression = {"conditional", "?:", expression.width, expression.is_signed, location,
+            {std::move(*defined), std::move(expression), std::move(invalid)}};
+    };
+    visit_model_expressions(model, [&](auto& expression, auto scope) { replace(replace, expression, scope); });
+    // Evaluating one slice can request validity for an upstream register slice.
+    std::vector<TIREquation> validity_equations;
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        const auto request = requests[i];
+        const auto& location = request.equation->location;
+        auto value = known(known, request.equation->expression, request.range);
+        auto expression = value ? std::move(*value) :
+            TypedExpression{"literal", "1'b1", 1, false, location, {}};
+        replace(replace, expression, request.flag);
+        validity_equations.push_back({request.flag, 1, std::move(expression), location});
+    }
+    for (auto& equation : validity_equations) model.next_state_equations.push_back(std::move(equation));
+}
+
+void materialize_invalid_reads(TIRModule& model, EventMaskModel* event_model) {
     std::map<std::pair<std::string, std::string>, std::string> choices;
     std::set<std::string> names;
     for (const auto& signal : model.signals) names.insert(signal.name);
     const auto replace = [&](const auto& self, TypedExpression& expression) -> void {
         for (auto& operand : expression.operands) self(self, operand);
-        const bool packed = expression.kind == "packed_invalid";
+        const bool packed = expression.kind == "packed_invalid" || expression.kind == "packed_write_choice";
         const bool undriven = expression.kind == "undriven_packed";
-        if (!packed && !undriven && expression.kind != "memory_invalid") return;
+        if (!packed && (!event_model || (!undriven && expression.kind != "memory_invalid"))) return;
         const auto key = std::make_pair(expression.value, packed || undriven
             ? expression_semantic_key(expression)
             : expression_semantic_key(expression.operands.front()));
@@ -181,7 +526,7 @@ void materialize_invalid_reads(EventMaskModel& event_model) {
             }
             model.signals.emplace_back(entry->second, expression.width, expression.is_signed, "input", expression.location);
             if (undriven) {
-                event_model.undriven_packed.push_back({expression.value, entry->second,
+                event_model->undriven_packed.push_back({expression.value, entry->second,
                     std::stoull(expression.operands.front().value), expression.width, expression.location});
             }
         }
@@ -189,21 +534,17 @@ void materialize_invalid_reads(EventMaskModel& event_model) {
         expression.value = entry->second;
         expression.operands.clear();
     };
-    for (auto* equations : {&model.combinational_equations, &model.next_state_equations}) {
-        for (auto& equation : *equations) replace(replace, equation.expression);
-    }
-    const auto sequence = [&](TIRSequence& value) {
-        for (auto& term : value.terms) replace(replace, term.predicate);
-        for (auto& transition : value.automaton.transitions) replace(replace, transition.predicate);
-    };
-    for (auto& property : model.properties) {
-        if (property.disable_iff) replace(replace, *property.disable_iff);
-        sequence(property.antecedent);
-        if (property.consequent) sequence(*property.consequent);
-    }
+    visit_model_expressions(model, [&](auto& expression, auto) { replace(replace, expression); });
 }
 
 } // namespace
+
+void materialize_product_packed_reads(TIRModule& model) {
+    lower_product_arithmetic_exceptions(model);
+    mark_product_arithmetic_validity(model);
+    resolve_product_validity(model);
+    materialize_invalid_reads(model, nullptr);
+}
 
 EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& units,
                                     const elaboration::ElaborationResult& design, std::string_view cnf_encoding) {
@@ -211,10 +552,10 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
     auto& model = result.transition;
     auto packed_reads = PackedReadEncoding::Legacy;
     if (cnf_encoding == "compact-v5") packed_reads = PackedReadEncoding::Complete;
-    if (cnf_encoding == "compact-v6") packed_reads = PackedReadEncoding::Checked;
+    if (cnf_encoding == "compact-v6" || cnf_encoding == "compact-v7") packed_reads = PackedReadEncoding::Checked;
     model = lower_event_domain_equations(units, design, result, packed_reads);
     model.cnf_encoding = cnf_encoding;
-    materialize_invalid_reads(result);
+    materialize_invalid_reads(result.transition, &result);
     if (model.clocks.empty() || model.next_state_equations.size() != result.state_domains.size()) {
         throw std::invalid_argument("event-mask RTL needs clocked state with a unique owner per equation");
     }
@@ -235,7 +576,11 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
     if (signals.count(kGlobalEventStep)) {
         throw std::invalid_argument("the global event step name conflicts with an RTL signal");
     }
-    const bool physical_clocks = derived_clocks || clock_read != nullptr;
+    std::set<std::string> falling_clocks;
+    for (const auto& state : result.falling_edge_states)
+        falling_clocks.insert(result.state_domains.at(state));
+    const bool physical_clocks = derived_clocks || clock_read != nullptr || !falling_clocks.empty();
+    const auto falling_domain = [](const std::string& clock) { return "negedge " + clock; };
     if (!physical_clocks) {
         model.signals.erase(std::remove_if(model.signals.begin(), model.signals.end(),
             [&](const auto& signal) { return clocks.count(signal.name) != 0; }), model.signals.end());
@@ -267,6 +612,15 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
             result.clock_history.emplace(domain, history);
             TypedExpression current{"signal", domain, 1, clock.is_signed, clock.location, {}};
             TypedExpression previous{"signal", history, 1, clock.is_signed, clock.location, {}};
+            if (falling_clocks.count(domain)) {
+                const auto falling_name = "__q3a_event_negedge_" + domain;
+                add_signal({falling_name, 1, false, "internal", clock.location});
+                result.edge_signals.emplace(falling_domain(domain), falling_name);
+                TypedExpression is_low{"unary", "!", 1, false, clock.location, {current}};
+                TypedExpression falling{"binary", "&&", 1, false, clock.location,
+                    {previous, std::move(is_low)}};
+                model.combinational_equations.push_back({falling_name, 1, std::move(falling), clock.location});
+            }
             TypedExpression was_low{"unary", "!", 1, false, clock.location, {std::move(previous)}};
             TypedExpression rising{"binary", "&&", 1, false, clock.location,
                 {std::move(current), std::move(was_low)}};
@@ -330,7 +684,8 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
                 check_rtl_clock_reads(check_rtl_clock_reads, equation.expression, domain);
         }
         if (domain == kGlobalEventStep) continue;
-        TypedExpression enable{"signal", result.edge_signals.at(domain), 1, false,
+        const auto event_domain = result.falling_edge_states.count(equation.target) ? falling_domain(domain) : domain;
+        TypedExpression enable{"signal", result.edge_signals.at(event_domain), 1, false,
             signals.at(domain).location, {}};
         const auto found = result.async_resets.find(equation.target);
         if (found != result.async_resets.end()) {
@@ -468,7 +823,7 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
             std::string pending;
             lower_sequence_monitor(model, property, monitor_signals, 128, result.edge_signals.at(domain), &pending,
                                    cnf_encoding == "compact-v4" || cnf_encoding == "compact-v5" ||
-                                   cnf_encoding == "compact-v6");
+                                   cnf_encoding == "compact-v6" || cnf_encoding == "compact-v7");
             if (disabled) {
                 auto& lowered = property.antecedent;
                 auto predicate = gate(std::move(lowered.terms.front().predicate), property.kind == "cover");
@@ -515,6 +870,10 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
         property.clock = kGlobalEventStep;
     }
     for (auto& guard : model.history_guards) guard.clock = kGlobalEventStep;
+    for (const auto& state : result.falling_edge_states) {
+        auto& domain = result.state_domains.at(state);
+        domain = falling_domain(domain);
+    }
     model.semantic_profile = design.profile_id == frontend::kEventMaskSynthesisProfile
         ? frontend::kEventMaskSynthesisProfile : kFreeEventMaskProfile;
     model.clocks.assign(1, kGlobalEventStep);

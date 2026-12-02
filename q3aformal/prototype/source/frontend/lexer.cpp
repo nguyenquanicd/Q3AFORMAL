@@ -249,6 +249,9 @@ private:
         if (ch == '"') {
             return scan_string();
         }
+        if (static_cast<unsigned char>(ch) >= 0x80) {
+            fail(location(), "unexpected non-ASCII character outside a comment or string");
+        }
         return scan_symbol();
     }
 

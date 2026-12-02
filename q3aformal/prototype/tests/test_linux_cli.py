@@ -359,8 +359,11 @@ endmodule
     assert claim("dev-verify-events", project, "--property", "c_left_reset", "--evidence-dir", witness,
                  cwd=root)["status"] == "REVALIDATED"
     schedule = (witness / "witness.schedule").read_text(encoding="utf-8").splitlines()
-    assert 'state "qa" "clk_a"' in schedule and 'state "qb" "clk_b"' in schedule
-    assert 'reset "qa" "rst_a_n" negedge' in schedule and 'reset "qb" "rst_b_n" negedge' in schedule
+    # A sequential child output keeps private storage and a combinational output alias.
+    for state, clock, reset in (("u_left.u_leaf.__state_output.q", "clk_a", "rst_a_n"),
+                                ("u_right.__state_output.q", "clk_b", "rst_b_n")):
+        assert f'state "{state}" "{clock}"' in schedule
+        assert f'reset "{state}" "{reset}" negedge' in schedule
     assert 'check "u_left.u_leaf.p_leaf_reset" "clk_a"' in schedule
 
     bad = project_from(root, "event_hierarchy_bad", src.replace("module event_hierarchy(",
@@ -643,7 +646,7 @@ endmodule
     assert "Q3A_BUNDLE_STATUS REVALIDATED" in run(
         "--verify-bundle", witness, "--require-source-model", cwd=root)
     for tag, expression in (("runtime", "{a{1'b1}}"), ("zero", "{0{1'b1}}"),
-                            ("oversized", "{4097{1'b0}}")):
+                            ("oversized", "{8193{1'b0}}")):
         name = f"bad_replication_{tag}"
         bad = project_from(root, name, f"""
 module {name}(input logic clk, a, output logic y);
@@ -1868,7 +1871,7 @@ endmodule
                  "--frames", "1", cwd=root)["status"] == "COVERED"
     assert claim("dev-verify-events", project, "--property", "c_digits", "--evidence-dir", cover,
                  cwd=root)["status"] == "REVALIDATED"
-    for literal, diagnostic in (("'bx", "require known digits"), ("'h1" + "0" * 1024, "out-of-range numeric literal")):
+    for literal, diagnostic in (("'bx", "require known digits"), ("'h1" + "0" * 2048, "out-of-range numeric literal")):
         project.with_suffix(".sv").write_text(rtl.replace("assign zero = 'b0;", f"assign zero = {literal};"),
                                             encoding="utf-8")
         rejected = subprocess.run([SOURCE, "dev-prove-events", project, "--property", "p_digits",
@@ -2262,7 +2265,7 @@ endmodule
     checked = claim("dev-verify-four-state", *args, cwd=workspace)
     assert checked["status"] == "COVERED" and checked["source_replayed"], checked
     for literal, diagnostic in (("'bx", "require known digits"), ("'b2", "invalid for the literal base"),
-                                ("'h1" + "0" * 1024, "out-of-range numeric literal")):
+                                ("'h1" + "0" * 2048, "out-of-range numeric literal")):
         project.with_suffix(".sv").write_text(source.replace(
             "assign narrow = 'b1_0000_0001;", f"assign narrow = {literal};"), encoding="utf-8")
         rejected = subprocess.run([SOURCE, "dev-prove-four-state", project, "--property", "Width_A",
@@ -2447,7 +2450,7 @@ endmodule
                  "--frames", "1", cwd=root)["status"] == "COVERED"
     assert claim("dev-verify-events", project, "--property", "c_carry", "--evidence-dir", cover,
                  cwd=root)["status"] == "REVALIDATED"
-    for width, diagnostic in (("0", "size cast width must be in"), ("4097", "size cast width must be in"),
+    for width, diagnostic in (("0", "size cast width must be in"), ("8193", "size cast width must be in"),
                               ("(-1)", "size cast width must be nonnegative"),
                               ("raw", "constant expressions")):
         project.with_suffix(".sv").write_text(rtl.replace("5'(data +", f"{width}'(data +"), encoding="utf-8")
@@ -3757,7 +3760,7 @@ def reject_invalid_packed_struct(cwd):
          "assign d.v = a; assign y = d.missing;", "unknown packed struct field 'missing'"),
         ("duplicate_struct_field", "typedef struct packed { logic v, v; } t; t d;",
          "assign d.v = a; assign y = d.v;", "duplicate packed struct field 'v'"),
-        ("too_wide_struct", "typedef struct packed { logic [4095:0] v; logic last; } t; t d;",
+        ("too_wide_struct", "typedef struct packed { logic [8191:0] v; logic last; } t; t d;",
          "assign d = '0; assign y = d.last;", "packed struct width exceeds the packed profile limit"),
     ):
         project = project_from(cwd, name, f"""
@@ -6768,8 +6771,8 @@ endmodule
         cwd=workspace, executable=CHECKER)
     rtl = workspace / "diag.sv"
     for before, after, diagnostic in (
-        ('$display("%t %h", $time, {cfg.read, allowed});', "allowed <= 1'b0;", "read-only $display"),
-        ('$display("%t %h", $time, {cfg.read, allowed});', '$fatal(1, "stop");', "read-only $display"),
+        ('$display("%t %h", $time, {cfg.read, allowed});', "allowed <= 1'b0;", "conflicts with a sequential driver"),
+        ('$display("%t %h", $time, {cfg.read, allowed});', '$fatal(1, "stop");', "unsupported task call '$fatal'"),
         ("if (enable)", "if (check_lock(cfg))", "cannot call functions"),
     ):
         rtl.write_text(source.replace(before, after), encoding="utf-8")
@@ -7884,6 +7887,207 @@ endmodule
                 "--verify-bundle", cover, "--require-source-model", cwd=cwd)
 
 
+
+
+def four_state_falling_edge(cwd):
+    root = cwd / "four-state-falling-edge"
+    root.mkdir()
+    source = '''
+module fall_leaf(input logic clock, rst_n, d, output logic q, a, b);
+    always_ff @(negedge clock) q <= d;
+    always_ff @(negedge clock or negedge rst_n) begin
+        if (!rst_n) a <= 1'b0; else a <= d;
+    end
+    always @(negedge clock, negedge rst_n) begin
+        if (!rst_n) b <= 1'b0; else b <= d;
+    end
+endmodule
+module fall_top(input logic clk, rst_n, d, output logic q, a, b);
+    fall_leaf u_leaf(clk, rst_n, d, q, a, b);
+    property fall_hold;
+        @(negedge clk) (d === 1'bz) |=> (q === 1'bz);
+    endproperty
+    p_hold: assert property (fall_hold);
+    p_reset: assert property (@(negedge clk) !rst_n |=> (a === 1'b0 && b === 1'b0));
+    if (1) begin : g_cover
+        c_z: cover property (@(negedge clk) (d === 1'bz) |=> (q === 1'bz));
+    end
+endmodule
+'''
+    project = project_from(root, "fall_top", source)
+    with project.open("a", encoding="utf-8") as manifest:
+        manifest.write("option profile Q3A-FOUR-STATE-DEVELOPMENT\n")
+    model = claim("dev-lower-four-state", project, cwd=root)
+    assert model["clocks"] == ["clk"] and model["four_state_sampling_edge"] == "negedge"
+    flags = ("--steps", "1", "--assume-binary-async-reset")
+    for prop in ("p_hold", "p_reset"):
+        args = (project, "--property", prop, "--evidence-dir", root / prop, *flags)
+        assert claim("dev-prove-four-state", *args, cwd=root)["status"] == "BOUNDED_PASS"
+        assert claim("dev-verify-four-state", *args, cwd=root)["status"] == "REVALIDATED"
+    wave = root / "fall.vcd"
+    args = (project, "--property", "g_cover.c_z", "--evidence-dir", root / "cover", *flags)
+    assert claim("dev-prove-four-state", *args, cwd=root)["status"] == "COVERED"
+    replay = claim("dev-verify-four-state", *args, "--vcd", wave, cwd=root)
+    assert replay["witness_revalidated"] and replay["trace"][1]["q"] == "z"
+    assert all(sample["clk"] == "0" for sample in replay["trace"])
+    assert "negative-edge samples" in wave.read_text(encoding="utf-8")
+
+    for name, changed in (
+        ("mixed_check", source.replace("@(negedge clk) !rst_n", "@(posedge clk) !rst_n")),
+        ("mixed_process", source.replace("@(negedge clock) q", "@(posedge clock) q")),
+    ):
+        folder = root / name
+        folder.mkdir()
+        history_checks = """
+    h_rise: assert property (@(posedge clk) 1'b1 |=> (d === $past(d)));
+    h_fall: assert property (@(negedge clk) 1'b1 |=> (d === $past(d)));
+"""
+        mixed = project_from(folder, "fall_top", changed.replace(
+            "    p_hold: assert property (fall_hold);", "    p_hold: assert property (fall_hold);" + history_checks))
+        with mixed.open("a", encoding="utf-8") as manifest:
+            manifest.write("option profile Q3A-FOUR-STATE-DEVELOPMENT\n")
+        lowered = claim("dev-lower-four-state", mixed, cwd=folder)
+        assert lowered["four_state_sampling_edge"] == "mixed"
+        assert {p["name"]: p["sampling_edge"] for p in lowered["properties"]}["p_reset"] == (
+            "posedge" if name == "mixed_check" else "negedge")
+        states = {e["target"]: e["sampling_edge"] for e in lowered["next_state_equations"]}
+        assert states["u_leaf.__state_output.q"] == ("posedge" if name == "mixed_process" else "negedge")
+        assert states["u_leaf.__state_output.a"] == states["u_leaf.__state_output.b"] == "negedge"
+        assert {edge for target, edge in states.items() if target.startswith("__q3a_history_data_")} == {
+            "posedge", "negedge"}
+
+    replay_root = root / "mixed-stimulus"
+    replay_root.mkdir()
+    mixed_source = '''
+module top(input logic clk, rst_n, d, output logic p, n);
+    always_ff @(posedge clk) p <= d;
+    always_ff @(negedge clk or negedge rst_n)
+        if (!rst_n) n <= 1'b0; else n <= p;
+    a_rise: assert property (@(posedge clk) 1'b1 |=> (p === $past(d)));
+    a_fall: assert property (@(negedge clk) disable iff (!rst_n) 1'b1 |=> (n === $past(p)));
+    known_p: assume property (@(negedge clk) !$isunknown(p));
+    known_d_at_rise: assume property (@(posedge clk) !$isunknown(d));
+    c_fall: cover property (@(negedge clk) (n === 1'b1) ##1 (n === 1'b0 && p === 1'b0));
+    c_opposite_input: cover property (@(negedge clk) (d === 1'bx));
+endmodule
+'''
+    mixed = project_from(replay_root, "top", mixed_source)
+    with mixed.open("a", encoding="utf-8") as manifest:
+        manifest.write("option profile Q3A-FOUR-STATE-DEVELOPMENT\n")
+    model = claim("dev-lower-four-state", mixed, cwd=replay_root)
+    assert {e["target"]: e.get("async_reset") for e in model["next_state_equations"]}["n"] == "rst_n"
+    inputs = [signal["name"] for signal in model["signals"] if signal["role"] == "input" and signal["name"] != "clk"]
+    stimulus = replay_root / "stimulus.txt"
+    rows = []
+    for data, pulse in zip("1x1z0z1", "0000100"):
+        row = {"d": data, "rst_n": "1", "__q3a_async_reset_between_rst_n": pulse}
+        rows.append("".join(row[name] for name in inputs))
+    stimulus.write_bytes(("Q3A_FOUR_STATE_STIMULUS_2\n" + "\n".join(rows) + "\n").encode())
+    wave = replay_root / "mixed.vcd"
+    args = (mixed, "--property", "c_fall", "--stimulus", stimulus, "--steps", "6",
+            "--assume-binary-async-reset", "--check-assertions")
+    covered = claim("dev-replay-four-state", *args, "--vcd", wave, cwd=replay_root)
+    assert covered["status"] == "TRACE_COVERED" and covered["step_unit"] == "clock_edge"
+    assert (covered["attempt_sample"], covered["match_sample"]) == (3, 5)
+    assert covered["assertion_failures"] == 0
+    checked = {a["name"]: a["checked_obligations"] for a in covered["assertions"]}
+    assert checked == {"a_rise": 3, "a_fall": 1}
+    vcd = wave.read_text(encoding="utf-8")
+    assert "alternating positive and negative edge samples" in vcd
+    clock_id = next(line.split()[3] for line in vcd.splitlines() if line.endswith(r"\clk $end"))
+    assert [line[0] for line in vcd.splitlines() if line[1:] == clock_id] == list("1010101")
+    assert claim("trace", "import-vcd", wave, cwd=replay_root)["four_state"]
+    for prop in ("a_rise", "a_fall", "c_fall", "c_opposite_input"):
+        evidence = replay_root / ("sat-" + prop)
+        sat_args = (mixed, "--property", prop, "--evidence-dir", evidence,
+                    "--steps", "6", "--assume-binary-async-reset")
+        cover = prop.startswith("c_")
+        proved = claim("dev-prove-four-state", *sat_args, cwd=replay_root)
+        assert proved["status"] == ("COVERED" if cover else "BOUNDED_PASS")
+        assert proved["step_unit"] == "clock_edge"
+        verified = claim("dev-verify-four-state", *sat_args, cwd=replay_root)
+        assert verified["status"] == ("COVERED" if cover else "REVALIDATED")
+        if cover:
+            assert verified["witness_revalidated"] and verified["match_sample"] % 2 == 1
+            if prop == "c_opposite_input":
+                assert verified["signals"]["d"] == "x"
+    no_edge = claim("dev-prove-four-state", mixed, "--property", "a_fall",
+                    "--evidence-dir", replay_root / "empty-edge", "--steps", "0",
+                    "--assume-binary-async-reset", cwd=replay_root, code=2)
+    assert no_edge["status"] == "REJECTED"
+    rtl = replay_root / "top.sv"
+    rtl.write_text(mixed_source.replace("(n === $past(p))", "(n !== $past(p))"), encoding="utf-8")
+    failed = claim("dev-replay-four-state", *args, cwd=replay_root, code=1)
+    assert failed["status"] == "TRACE_ASSERTION_FAILURE"
+    assert failed["first_assertion_failure_sample"] == 3
+    mutant_args = (mixed, "--property", "a_fall", "--evidence-dir", replay_root / "sat-mutant",
+                   "--steps", "6", "--assume-binary-async-reset")
+    assert claim("dev-prove-four-state", *mutant_args, "--save-witness", cwd=replay_root)["status"] == "COUNTEREXAMPLE"
+    counterexample = claim("dev-verify-four-state", *mutant_args, cwd=replay_root)
+    assert counterexample["status"] == "COUNTEREXAMPLE" and counterexample["witness_revalidated"]
+    assert counterexample["failure_sample"] in (3, 5)
+    rtl.write_text(mixed_source, encoding="utf-8")
+    stimulus.write_bytes(stimulus.read_bytes().replace(b"STIMULUS_2", b"STIMULUS_1"))
+    assert claim("dev-replay-four-state", *args, cwd=replay_root, code=2)["status"] == "REJECTED"
+
+def extended_packed_width(cwd, width=4608):
+    name = "extended_packed"
+    project = project_from(cwd, name, f'''
+module {name}(input logic clk, input logic [{width - 1}:0] d, output logic [{width - 1}:0] q);
+    always_ff @(posedge clk) q <= d;
+    p_hold: assert property (@(posedge clk) d[{width - 1}] |=> q[{width - 1}]);
+    p_bad: assert property (@(posedge clk) d[{width - 1}] |=> !q[{width - 1}]);
+endmodule
+''')
+    proof = cwd / "extended-packed-pdr"
+    assert claim("prove", project, "--engine", "pdr", "--property", "p_hold",
+                 "--evidence-dir", proof, cwd=cwd)["status"] == "PROVEN"
+    assert "Q3A_PDR_CERTIFICATE VERIFIED" in run(
+        "verify-pdr", project, "--property", "p_hold", "--evidence-dir", proof, cwd=cwd)
+    bundle = cwd / "extended-packed-bundle"
+    wave = cwd / "extended-packed.vcd"
+    failed = claim("prove", project, "--engine", "bmc", "--property", "p_bad", "--frames", "1",
+                   "--bundle-dir", bundle, "--vcd", wave, cwd=cwd)
+    assert failed["status"] == "BOUNDED_FAIL"
+    assert "Q3A_BUNDLE_STATUS REVALIDATED" in run(
+        "--verify-bundle", bundle, "--require-source-model", cwd=cwd)
+    trace = json.loads((bundle / "properties/p_bad/trace.json").read_text(encoding="utf-8"))
+    assert any(int(frame["signals"]["q"], 16) >> (width - 1) == 1 for frame in trace["frames"])
+    assert f"$var wire {width} " in wave.read_text(encoding="utf-8")
+
+    name = "extended_four_state_packed"
+    project = project_from(cwd, name, f'''
+module {name}(input logic clk, input logic [{width - 1}:0] d, output logic [{width - 1}:0] q);
+    always_ff @(posedge clk) q <= d;
+    c_high: cover property (@(posedge clk) d[{width - 1} -: 2] === 2'bxz
+                                      |=> q[{width - 1} -: 2] === 2'bxz);
+endmodule
+''')
+    with project.open("a", encoding="utf-8") as manifest:
+        manifest.write("option profile Q3A-FOUR-STATE-DEVELOPMENT\n")
+    witness = cwd / "extended-packed-four"
+    wave = cwd / "extended-packed-four.vcd"
+    args = (project, "--property", "c_high", "--evidence-dir", witness, "--steps", "1")
+    assert claim("dev-prove-four-state", *args, cwd=cwd)["status"] == "COVERED"
+    replay = claim("dev-verify-four-state", *args, "--vcd", wave, cwd=cwd)
+    assert replay["witness_revalidated"] and replay["trace"][1]["q"].startswith("xz")
+    assert claim("trace", "import-vcd", wave, cwd=cwd)["four_state"]
+
+    for width in (8192, 8193):
+        name = f"packed_limit_{width}"
+        project = project_from(cwd, name, f'''
+module {name}(input logic [{width - 1}:0] d, output logic [{width - 1}:0] q);
+    assign q = d;
+endmodule
+''')
+        result = subprocess.run([SOURCE, "--elaborate-project", project], cwd=cwd,
+                                capture_output=True, encoding="utf-8", timeout=60)
+        if width == 8192:
+            assert result.returncode == 0, result.stderr
+        else:
+            assert result.returncode != 0
+            assert "8193 exceeds the 8192-bit packed profile limit" in result.stderr
+
 def wide_equivalence_witness(cwd):
     def design(name, value):
         return project_from(cwd, name, f"""
@@ -8191,7 +8395,7 @@ module typed_constants import constants::AFTER_CARRY; (
     localparam logic [31:0] PART = SHIFTED[127:96];
     localparam logic [127:0] CONCAT = {PART, 96'd1};
     localparam logic [127:0] SMALL_DIMENSION = 128'd3;
-    localparam logic [4095:0] MAX_WIDTH = 4096'd1 << 4095;
+    localparam logic [8191:0] MAX_WIDTH = 8192'd1 << 8191;
     logic [SMALL_DIMENSION:0] local_bits;
     assign local_bits = 4'hb;
     assign fragment = SHIFTED[127:96];
@@ -8211,7 +8415,7 @@ module typed_constants import constants::AFTER_CARRY; (
         && fragment == 32'd1 && local_bits == 4'hb && EXTENDED == 128'hffffffffffffffffffffffffffffffff
         && local_bits[(SHIFTED >> 96) + 128'd1] == 1'b0
         && local_bits[(SHIFTED >> 96) | 128'd2] == 1'b1
-        && MAX_WIDTH[4095:4095] == 1'b1
+        && MAX_WIDTH[8191:8191] == 1'b1
         && state == (d ? 128'h00000000000000010000000000000000 : 128'h0000000000000000ffffffffffffffff));
     p_injected: assert property (@(posedge clk) !y[96]);
 endmodule
@@ -8383,6 +8587,7 @@ with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     four_state_named_cast_and_split_drivers(root)
     four_state_struct_input_and_display(root)
     four_state_binary_async_reset(root)
+    four_state_falling_edge(root)
     four_state_dynamic_array_element_writes(root)
     four_state_generated_array_reset(root)
     four_state_dynamic_bit_writes(root)
@@ -8395,6 +8600,7 @@ with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     packed_expression_width_queries(root)
     static_indexed_part_selects(root)
     wide_packed_trace_replay(root)
+    extended_packed_width(root)
     wide_equivalence_witness(root)
     wide_four_state_witnesses(root)
     wide_parameters_and_enum_encodings(root)

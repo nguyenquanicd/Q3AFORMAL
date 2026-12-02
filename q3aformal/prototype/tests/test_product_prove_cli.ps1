@@ -106,6 +106,59 @@ try {
     $badCounter = Join-Path $prototype 'counter4-fail.q3a'
     $scalar = Join-Path $prototype 'bmc-scalar.q3a'
     $sequence = Join-Path $prototype 'lower-sva-sequences.q3a'
+    function Check-Inspection($Action, $Manifest, $ExpectedExit, $ExpectedStatus, $DiagnosticCode = '') {
+        $line = @(& $exe $Action $Manifest --json 2> $stderr)
+        if ($LASTEXITCODE -ne $ExpectedExit -or $line.Count -ne 1) {
+            throw "$Action --json returned an unexpected result: $($line -join ' ')"
+        }
+        $result = $line[0] | ConvertFrom-Json
+        if ($result.status -cne $ExpectedStatus -or $result.exit_code -ne $ExpectedExit -or $result.schema_version -ne 1) {
+            throw "$Action --json returned an unexpected status: $($line[0])"
+        }
+        if ($DiagnosticCode -and ($result.diagnostics.Count -ne 1 -or
+            $result.diagnostics[0].code -cne $DiagnosticCode -or !$result.diagnostics[0].message)) {
+            throw "$Action --json did not report the expected diagnostic: $($line[0])"
+        }
+        $result
+    }
+
+    $inspectionManifest = Join-Path $scratch.FullName 'inspection.q3a'
+    $inspectionSource = Join-Path $scratch.FullName 'inspection.sv'
+    @('Q3AFORMAL_PROJECT 2', 'top top', 'source systemverilog "inspection.sv"') |
+        Set-Content -LiteralPath $inspectionManifest -Encoding ascii
+    @('module top(input logic clk);',
+      '  a_ok: assert property (@(posedge clk) clk);',
+      'endmodule') | Set-Content -LiteralPath $inspectionSource -Encoding ascii
+    $parsed = Check-Inspection '--parse-project' $inspectionManifest 0 'PARSED'
+    $elaborated = Check-Inspection '--elaborate-project' $inspectionManifest 0 'ELABORATED'
+    $inventory = Check-Inspection 'properties' $inspectionManifest 0 'PROPERTIES'
+    if ($parsed.source_count -ne 1 -or $parsed.top -cne 'top' -or
+        $parsed.source_set_sha256 -cne $elaborated.source_set_sha256 -or
+        $parsed.source_set_sha256 -cne $inventory.source_set_sha256 -or $inventory.properties[0].name -cne 'a_ok') {
+        throw 'Inspection stages disagree on project identity or omitted the assertion.'
+    }
+    'module top(input logic clk); assign invalid = ; endmodule' |
+        Set-Content -LiteralPath $inspectionSource -Encoding ascii
+    foreach ($action in '--parse-project','--elaborate-project','properties') {
+        $result = Check-Inspection $action $inspectionManifest 2 'SETUP_ERROR' 'Q3A_PARSE_ERROR'
+        if ($result.diagnostics[0].location.file -cne 'inspection.sv' -or $result.diagnostics[0].location.line -ne 1) {
+            throw "$action --json did not retain the source location."
+        }
+    }
+    'class candidate; endclass' | Set-Content -LiteralPath $inspectionSource -Encoding ascii
+    foreach ($action in '--parse-project','--elaborate-project','properties') {
+        $null = Check-Inspection $action $inspectionManifest 2 'UNSUPPORTED' 'Q3A_PARSE_ERROR'
+        $null = & $exe $action $inspectionManifest 2> $stderr
+        $expectedLegacyCode = if ($action -ceq 'properties') { 2 } else { 1 }
+        if ($LASTEXITCODE -ne $expectedLegacyCode) { throw "$action legacy code changed." }
+    }
+    'module different(input logic clk); endmodule' | Set-Content -LiteralPath $inspectionSource -Encoding ascii
+    $null = Check-Inspection '--parse-project' $inspectionManifest 0 'PARSED'
+    $null = Check-Inspection '--elaborate-project' $inspectionManifest 2 'ELABORATION_ERROR' 'Q3A_ELABORATION_ERROR'
+    $null = Check-Inspection 'properties' $inspectionManifest 2 'ELABORATION_ERROR' 'Q3A_ELABORATION_ERROR'
+    $null = Check-Inspection '--parse-project' (Join-Path $scratch.FullName 'missing-inspection.q3a') 2 'SETUP_ERROR' 'Q3A_INSPECT_ERROR'
+    'PASS JSON inspection contract, source-located diagnostics, and legacy exit codes.'
+
     $proof = Join-Path $scratch.FullName 'proof'
     $missingParent = Join-Path $scratch.FullName 'missing/proof'
     $missingManifest = Join-Path $scratch.FullName 'missing.q3a'
@@ -248,6 +301,37 @@ try {
     Check-Prove 'deadline after engine options' 0 'BOUNDED_FAIL' 'p_wraps_to_zero' @(
         $badCounter, '--engine', 'bmc', '--property', 'p_wraps_to_zero', '--frames', '1',
         '--bundle-dir', $lateDeadlineBundle, '--timeout-ms', '30000') -ExpectedTimeout 30000
+
+    $parameterManifest = Join-Path $scratch.FullName 'parameters.q3a'
+    @('Q3AFORMAL_PROJECT 2', 'top configured', 'source systemverilog "parameters.sv"',
+      'option engine pdr', 'option property p_config') | Set-Content -LiteralPath $parameterManifest -Encoding ascii
+    @('module configured #(parameter A = 0, parameter B = 0)(input logic clk);',
+      '  p_config: assert property (@(posedge clk) (A == 7) && (B == 5));',
+      'endmodule') | Set-Content -LiteralPath (Join-Path $scratch.FullName 'parameters.sv') -Encoding ascii
+    $parameterEvidence = Join-Path $scratch.FullName 'parameter-proof'
+    $parameterRecord = Join-Path $scratch.FullName 'parameter-run.json'
+    Check-Prove 'interleaved parameters and controls' 0 'PROVEN' 'p_config' @(
+        $parameterManifest, '--timeout-ms', '30000', '--parameter', 'A', '7', '--engine', 'pdr',
+        '--run-record', $parameterRecord, '--property', 'p_config', '--evidence-dir', $parameterEvidence,
+        '--parameter', 'B', '5') -ExpectedTimeout 30000
+    if (!(Test-Path -LiteralPath $parameterRecord -PathType Leaf)) { throw 'The requested run record was not written.' }
+    $reopened = @(& $exe verify-pdr $parameterManifest --parameter A 7 --parameter B 5 --property p_config --evidence-dir $parameterEvidence 2> $stderr)
+    if ($LASTEXITCODE -ne 0 -or $reopened -notcontains 'Q3A_PDR_CERTIFICATE VERIFIED') {
+        throw 'The interleaved parameter proof did not revalidate with the canonical argument order.'
+    }
+    Check-Prove 'manifest engine with a late parameter' 0 'PROVEN' 'p_config' @(
+        $parameterManifest, '--parameter', 'A', '7', '--evidence-dir',
+        (Join-Path $scratch.FullName 'parameter-default-proof'), '--timeout-ms', '30000',
+        '--parameter', 'B', '5') -ExpectedTimeout 30000
+    Check-Prove 'duplicate parameter across option groups' 2 'SETUP_ERROR' '' @(
+        $parameterManifest, '--parameter', 'A', '7', '--timeout-ms', '30000', '--parameter', 'A', '8') -ExpectedTimeout 30000
+    Check-Prove 'missing parameter before another option' 2 'SETUP_ERROR' '' @(
+        $parameterManifest, '--parameter', 'A', '--timeout-ms', '30000')
+    Check-Prove 'missing run record path before a parameter' 2 'SETUP_ERROR' '' @(
+        $parameterManifest, '--run-record', '--parameter', 'A', '7')
+    Check-Prove 'engine option cannot consume a parameter flag' 2 'SETUP_ERROR' '' @(
+        $parameterManifest, '--evidence-dir', '--parameter', 'A', '7',
+        (Join-Path $scratch.FullName 'unexpected-proof'))
 
     $timedWave = Join-Path $scratch.FullName 'timed.vcd'
     $timedBundle = Join-Path $scratch.FullName 'timed-bundle'

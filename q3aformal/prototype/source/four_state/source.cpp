@@ -62,10 +62,13 @@ Word evaluate(const TypedExpression& expression, const Frame& frame) {
         lowering::PackedValue meta(width, 0), data(width, 0);
         const auto lower = std::min(bounds.first, bounds.second);
         const auto upper = std::max(bounds.first, bounds.second);
-        const auto stride = kind == "indexed_element" ? width : 1U;
+        const auto stride = kind == "indexed_element" ? width :
+            (operands.size() == 5 ? static_cast<unsigned>(std::stoul(operands.at(4).value)) : 1U);
+        if (stride == 0 || width % stride != 0 || value.width() % stride != 0)
+            throw std::invalid_argument("invalid packed element width");
         for (unsigned bit = 0; bit < width; ++bit) {
-            const auto delta = kind == "indexed_element" ? 0 :
-                indexed_result_delta(bounds.first >= bounds.second, op != "-:", width, bit);
+            const auto delta = indexed_result_delta(bounds.first >= bounds.second, op != "-:",
+                width / stride, bit / stride);
             const auto index = offset_packed_index(base, operands.at(1).is_signed, delta);
             if (!index || *index < lower || *index > upper) {
                 meta.set_bit(bit);
@@ -536,8 +539,15 @@ std::string disable_reset_marker(const lowering::TIRModule& model, const lowerin
 
 Frame advance_state(const lowering::TIRModule& model, const Frame& sample) {
     Frame next;
+    const auto mixed = model.four_state_mixed_edges();
+    const bool falling = mixed && truth(sample.at(model.clocks.front())) == Logic::Zero;
     for (const auto& equation : model.next_state_equations) {
-        auto value = evaluate(equation.expression, sample);
+        const auto& reset = equation.four_state_async_reset;
+        const bool asynchronous = mixed && reset &&
+            (truth(sample.at(reset->signal)) == (reset->active_high ? Logic::One : Logic::Zero) ||
+             truth(sample.at(lowering::four_state_reset_marker(reset->signal))) == Logic::One);
+        auto value = !mixed || equation.falling_edge == falling || asynchronous ?
+            evaluate(equation.expression, sample) : sample.at(equation.target);
         if (value.width() != equation.target_width || !next.emplace(equation.target, std::move(value)).second) {
             throw std::invalid_argument("invalid four-state next-state equation");
         }

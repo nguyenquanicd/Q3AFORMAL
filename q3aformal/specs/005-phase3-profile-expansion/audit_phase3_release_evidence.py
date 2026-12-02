@@ -133,7 +133,7 @@ def audit(path):
     require(all(not item["delay_imports"] for item in runtime["executables"]),
             "Package runtime includes unexpected delay imports")
 
-    specification = REPO.parent / "Q3AFORMAL_SPECIFICATION.md"
+    specification = REPO / "docs" / "Q3AFORMAL_SPECIFICATION.md"
     criteria = re.findall(r"^\| (Q3AF-AC-\d{2}) \|", specification.read_text(encoding="utf-8-sig"), re.MULTILINE)
     require(sorted(criteria) == [f"Q3AF-AC-{i:02d}" for i in range(1, 21)], "The product acceptance criteria changed")
     return {"status": "PHASE3_EVIDENCE_RECONCILED_FOR_REVIEW", "archive_sha256": archive_sha,

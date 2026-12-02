@@ -110,8 +110,10 @@ TIRModule lower_exact_memory_source(const SyntaxUnit& unit, const elaboration::E
         reject(selected->location, "development memory lowering requires one flat module with one memory");
     }
     const auto& memory = design.top.memories.front();
-    const auto first = std::min(memory.left, memory.right);
-    const auto last = std::max(memory.left, memory.right);
+    if (memory.left < 0 || memory.right < 0)
+        reject(memory.element.location, "exact-memory development requires nonnegative bounds");
+    const auto first = static_cast<std::uint64_t>(std::min(memory.left, memory.right));
+    const auto last = static_cast<std::uint64_t>(std::max(memory.left, memory.right));
     if (last - first >= max_cells) {
         reject(memory.element.location, "development memory exceeds the caller's cell budget");
     }

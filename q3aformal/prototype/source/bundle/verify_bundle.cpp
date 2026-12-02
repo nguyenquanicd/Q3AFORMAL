@@ -820,6 +820,15 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
         }
         source_project.top_module = project.at("top_module").string();
         source_project.manifest_version = project.at("manifest_schema").string() == "Q3AFORMAL_PROJECT_2" ? 2 : 1;
+        restore_initial_directives(source_project, read_verified(project_path), std::filesystem::u8path(project_path));
+        if (const auto roots = project.object().find("external_source_root_count");
+            roots != project.object().end()) {
+            const auto count = roots->second.number();
+            if (source_project.manifest_version != 2 || count > source_project.external_source_root_count) {
+                throw std::runtime_error("bundle external source root count does not match the project manifest");
+            }
+            source_project.external_source_root_count = static_cast<std::size_t>(count);
+        }
         if ((header_field != project.object().end() || include_field != project.object().end()) &&
             source_project.manifest_version != 2) {
             throw std::runtime_error("bundle includes require a version 2 project manifest");
@@ -885,25 +894,12 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
                 manifest.at("profile").at("source_set_sha256").string()) {
             throw std::runtime_error("bundle resolved RTL source-set identity does not match");
         }
-        std::vector<frontend::SyntaxUnit> units;
-        frontend::PackageTypeContext package_types;
-        if (!source_project.preprocessed_units.empty()) {
-            for (auto& tokens : source_project.preprocessed_units) {
-                units.push_back(frontend::parse_source(std::move(tokens), source_project.manifest_version == 2, *syntax_profile, &package_types));
-            }
-        } else {
-            frontend::Preprocessor preprocessor(source_project.macros);
-            for (const auto& source : source_project.sources) {
-                const std::string text(source.contents.begin(), source.contents.end());
-                auto tokens = source_project.manifest_version == 2 ? preprocessor.tokenize_unit(text, source.relative_path)
-                    : frontend::tokenize(text, source.relative_path);
-                units.push_back(frontend::parse_source(std::move(tokens), source_project.manifest_version == 2, *syntax_profile, &package_types));
-            }
-        }
+        const auto units = q3a::parse_project_sources(std::move(source_project), *syntax_profile);
         const auto elaborated = elaboration::elaborate_top(
             units, source_project.top_module, source_project.parameters,
             source_project.profile_id, source_project.input_hash);
         auto regenerated = lowering::lower_continuous_assignments(units, elaborated);
+        apply_initial_state_constraints(regenerated, source_project);
         if (q3a::sha256_hex(lowering::serialize_tir(regenerated)) != model_found->second.sha256) {
             throw std::runtime_error("regenerated T-IR differs from the saved model");
         }
@@ -988,7 +984,9 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
     }
     const auto property_report = JsonParser(read_verified(report->first)).parse();
     check_assumptions(property_report, "property report");
-    if (manifest.at("reset_initial_policy").string() != kResetInitialPolicy) {
+    const auto expected_reset_policy = reset_initial_policy(std::any_of(saved_model.signals.begin(),
+        saved_model.signals.end(), [](const auto& signal) { return signal.role == "initial_predicate"; }));
+    if (manifest.at("reset_initial_policy").string() != expected_reset_policy) {
         throw std::runtime_error("bundle reset and initial-state policy does not match the supported model");
     }
     const auto target = std::find_if(saved_model.properties.begin(), saved_model.properties.end(),
@@ -1054,7 +1052,7 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
             config.at("property").string() != run_property ||
             config.at("property_kind").string() != target->kind ||
             config.at("clock").string() != target->clock ||
-            config.at("reset_initial_policy").string() != kResetInitialPolicy ||
+            config.at("reset_initial_policy").string() != expected_reset_policy ||
             config.at("workers").number() != 1 || config.at("timeout_ms").number() > 86400000 ||
             (goal != (target->kind == "cover" ? "cover" : "safety") &&
              !(goal == "activation" && target->kind == "assert" && engine == "pdr" &&
@@ -1134,24 +1132,25 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
     // evaluating saved evidence, even across encoder builds.
     const bool can_rebuild_queries = require_source_model || component_fingerprint_matches(
         manifest, "sat_bit_blaster", q3a::build_info::kComponentHash_sat_bit_blaster);
-    const auto induction_model = [&]() -> const lowering::TIRModule& {
+    const auto checked_model = [&](const char* command_name) -> const lowering::TIRModule& {
         if (saved_model.name != project.at("top_module").string() ||
             saved_model.semantic_profile != manifest.at("profile").at("id").string() ||
             saved_model.input_hash != manifest.at("profile").at("source_set_sha256").string()) {
-            throw std::runtime_error("induction T-IR identity does not match the bundle project profile");
+            throw std::runtime_error(std::string(command_name) + " T-IR identity does not match the bundle project profile");
         }
         return saved_model;
     };
+    const auto induction_assertion = [&](const lowering::TIRModule& tir) -> const lowering::TIRProperty& {
+        const auto target = std::find_if(tir.properties.begin(), tir.properties.end(), [&](const auto& property) {
+            return property.name == run_property && property.kind == "assert";
+        });
+        if (target == tir.properties.end()) throw std::runtime_error("induction assertion is missing from the saved model");
+        return *target;
+    };
     if (command == "k-induction" && run_result.at("status").string() == "PROVEN") {
-        const auto& tir = induction_model();
-        const auto target = std::find_if(tir.properties.begin(), tir.properties.end(),
-            [&](const auto& property) {
-                return property.name == run_property && property.kind == "assert";
-            });
-        if (target == tir.properties.end()) {
-            throw std::runtime_error("induction assertion is missing from the saved model");
-        }
-        const auto bound = q3a::induction_feasibility_bound(tir, *target, depth);
+        const auto& tir = checked_model("induction");
+        const auto& target = induction_assertion(tir);
+        const auto bound = q3a::induction_feasibility_bound(tir, target, depth);
         sat::Solver solver([&memory_budget](std::uint64_t pending) { memory_budget.check(pending); });
         sat::TransitionCnfEncoder encoder(solver, tir);
         encoder.encode(bound);
@@ -1166,19 +1165,13 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
         output << "Q3A_BUNDLE_INDUCTION_FEASIBILITY VERIFIED bound=" << bound << '\n';
     }
     const auto check_induction_cnf = [&](const std::string& id, const JsonValue& query) {
-        const auto& tir = induction_model();
-        const auto target = std::find_if(tir.properties.begin(), tir.properties.end(),
-            [&](const lowering::TIRProperty& property) {
-                return property.name == run_property && property.kind == "assert";
-            });
-        if (target == tir.properties.end()) {
-            throw std::runtime_error("induction assertion is missing from the saved model");
-        }
+        const auto& tir = checked_model("induction");
+        const auto& target = induction_assertion(tir);
         sat::Solver solver([&memory_budget](std::uint64_t pending) {
             memory_budget.check(pending);
         });
         sat::TransitionCnfEncoder encoder(solver, tir);
-        encoder.encode_induction_obligation(*target, depth, id == "base");
+        encoder.encode_induction_obligation(target, depth, id == "base");
         const auto regenerated_hash = q3a::sha256_generated(
             [&](std::ostream& cnf) { solver.write_dimacs(cnf); });
         if (regenerated_hash != query.at("cnf_sha256").string()) {
@@ -1324,7 +1317,7 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
         }
         const auto& model_hash = model.at("sha256").string();
         const auto& cnf_hash = query->at("cnf_sha256").string();
-        const auto& tir = induction_model();
+        const auto& tir = checked_model("induction");
         if (entry.second.index.empty()) {
             replay_induction_witness(read_verified(entry.second.text), tir, run_property, id,
                                      depth, model_hash, cnf_hash);
@@ -1368,7 +1361,7 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
     }
     if (!induction_capture_path.empty()) {
         if (replayed_induction.empty()) throw std::runtime_error("waveform capture requires a replay witness");
-        verify_capture(induction_capture_path, induction_model(), run_property, "assert");
+        verify_capture(induction_capture_path, checked_model("induction"), run_property, "assert");
     }
     bool induction_witness_revalidated = false;
     if (command == "k-induction") {
@@ -1474,12 +1467,7 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
                 bound >= std::numeric_limits<std::size_t>::max()) {
                 throw std::runtime_error("BMC trace frame count does not match the recorded bound");
             }
-            const auto& tir = saved_model;
-            if (tir.name != project.at("top_module").string() ||
-                tir.semantic_profile != manifest.at("profile").at("id").string() ||
-                tir.input_hash != manifest.at("profile").at("source_set_sha256").string()) {
-                throw std::runtime_error("BMC T-IR identity does not match the bundle project profile");
-            }
+            const auto& tir = checked_model("BMC");
             std::optional<lowering::TIRModule> derived;
             if (activation_witness) {
                 memory_budget.check();
@@ -1633,12 +1621,7 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
                     if (bound != property_query->at("bound").number()) {
                         throw std::runtime_error("BMC query bound does not match the recorded run bound");
                     }
-                    const auto& tir = saved_model;
-                    if (tir.name != project.at("top_module").string() ||
-                        tir.semantic_profile != manifest.at("profile").at("id").string() ||
-                        tir.input_hash != manifest.at("profile").at("source_set_sha256").string()) {
-                        throw std::runtime_error("BMC T-IR identity does not match the bundle project profile");
-                    }
+                    const auto& tir = checked_model("BMC");
                     sat::Solver solver([&memory_budget](std::uint64_t pending) {
                         memory_budget.check(pending);
                     });
@@ -1948,7 +1931,9 @@ std::optional<std::string> verify_pdr_run_configuration(const std::filesystem::p
             config.at("project_manifest_sha256").string() != project.manifest_sha256)) ||
         config.at("semantic_profile").string() != original.semantic_profile ||
         config.at("top_module").string() != original.name ||
-        config.at("reset_initial_policy").string() != kResetInitialPolicy ||
+        config.at("reset_initial_policy").string() != reset_initial_policy(std::any_of(
+            original.signals.begin(), original.signals.end(),
+            [](const auto& signal) { return signal.role == "initial_predicate"; })) ||
         (version != 1 && version != 2) || depth == 0 || depth > pdr::kMaximumDepth ||
         config.at("maximum_search_queries").number() == 0 ||
         config.at("minimum_feasibility_bound").number() > pdr::kMaximumDepth ||

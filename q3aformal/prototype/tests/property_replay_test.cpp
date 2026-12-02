@@ -10,6 +10,10 @@
 
 namespace {
 
+void flip_low_bit(q3a::lowering::PackedValue& value) {
+    value = value ^ q3a::lowering::PackedValue(value.width(), 1);
+}
+
 q3a::lowering::TypedExpression signal(const std::string& name) {
     q3a::lowering::TypedExpression expression;
     expression.kind = "signal";
@@ -191,7 +195,7 @@ void check_arithmetic_replay() {
                             std::string(op) + ": " + replay.message);
 
                         auto mutated = trace;
-                        mutated.front()["result"] ^= 1U;
+                        flip_low_bit(mutated.front()["result"]);
                         const auto mutated_replay =
                             q3a::replay::validate_bounded_counterexample(
                                 module, mutated, "p_fail", 0);
@@ -300,7 +304,7 @@ void check_unary_and_shift_replay() {
                     require(replay.validated,
                         "arithmetic-right-shift replay rejected oracle trace: " +
                         std::string(op) + ": " + replay.message);
-                    trace.front()["result"] ^= 1U;
+                    flip_low_bit(trace.front()["result"]);
                     require(!q3a::replay::validate_bounded_counterexample(
                                 shift_module, trace, "p_fail", 0).validated,
                         "replay accepted a corrupted arithmetic-right-shift result");
@@ -474,7 +478,7 @@ void check_implication_cover_replay() {
         "same-sample cover should replay with a complete boundary");
     for (const auto* name : {"req", "ack"}) {
         auto mutated = matching_overlap;
-        mutated.front()[name] ^= 1U;
+        flip_low_bit(mutated.front()[name]);
         require(!q3a::replay::validate_bounded_cover(
                     module, mutated, "c_overlap", 0).validated,
             "replay accepted an overlapped-cover witness mutation of " +
@@ -535,7 +539,7 @@ void check_implication_cover_replay() {
              std::pair<std::size_t, const char*>{0, "req"},
              {1, "ack"}}) {
         auto mutated = matching_nonoverlap;
-        mutated[mutation.first][mutation.second] ^= 1U;
+        flip_low_bit(mutated[mutation.first][mutation.second]);
         require(!q3a::replay::validate_bounded_cover(
                     module, mutated, "c_nonoverlap", 1).validated,
             "replay accepted a non-overlapped-cover witness mutation of " +
@@ -572,7 +576,7 @@ void check_implication_cover_replay() {
              {1, "ack"},
              {1, "done"}}) {
         auto mutated = matching_delayed_antecedent;
-        mutated[mutation.first][mutation.second] ^= 1U;
+        flip_low_bit(mutated[mutation.first][mutation.second]);
         require(!q3a::replay::validate_bounded_cover(
                     module, mutated, "c_delayed_antecedent", 1).validated,
             "replay accepted a delayed-sequence cover mutation of " +
@@ -604,7 +608,7 @@ void check_implication_cover_replay() {
              {1, "ack"},
              {2, "done"}}) {
         auto mutated = matching_delayed_nonoverlap;
-        mutated[mutation.first][mutation.second] ^= 1U;
+        flip_low_bit(mutated[mutation.first][mutation.second]);
         require(!q3a::replay::validate_bounded_cover(
                     module, mutated, "c_delayed_nonoverlapped", 2).validated,
             "replay accepted a delayed |=> cover mutation of " +
@@ -645,14 +649,14 @@ void check_implication_cover_replay() {
             std::array<bool, samples> expected_hits{};
             std::array<bool, samples> expected_failures{};
             for (std::size_t start = 0; start < samples; ++start) {
-                if (!trace[start].at("antecedent_valid") || !trace[start].at("req")) continue;
+                if (!trace[start].at("antecedent_valid").any() || !trace[start].at("req").any()) continue;
                 for (std::size_t extra = 0; extra <= 1 && start + extra < samples; ++extra) {
-                    if (!trace[start + extra].at("req")) break;
+                    if (!trace[start + extra].at("req").any()) break;
                     const auto target = start + extra + delta;
-                    if (target >= samples || !trace[target].at("consequent_valid")) continue;
-                    if (trace[target].at("ack")) {
+                    if (target >= samples || !trace[target].at("consequent_valid").any()) continue;
+                    if (trace[target].at("ack").any()) {
                         expected_hits[target] = true;
-                        if (target + 1 < samples && trace[target + 1].at("ack")) {
+                        if (target + 1 < samples && trace[target + 1].at("ack").any()) {
                             expected_hits[target + 1] = true;
                         }
                     } else if (target + 1 < samples) {
@@ -790,7 +794,7 @@ void check_frame_by_frame_mutation_replay() {
     for (std::size_t frame = 0; frame < trace.size(); ++frame) {
         for (const auto* signal_name : {"a", "q", "y"}) {
             auto mutated = trace;
-            mutated[frame][signal_name] ^= 1U;
+            flip_low_bit(mutated[frame][signal_name]);
             const auto replay = q3a::replay::validate_bounded_counterexample(
                 module, mutated, "p_not_y", 0);
             require(!replay.validated,

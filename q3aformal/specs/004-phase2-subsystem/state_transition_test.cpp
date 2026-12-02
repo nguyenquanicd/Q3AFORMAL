@@ -48,7 +48,8 @@ TIRModule global_model() {
     return model;
 }
 
-void pin(std::vector<Literal>& assumptions, const std::vector<Literal>& bits, const PackedValue& value) {
+template <typename Bits>
+void pin(std::vector<Literal>& assumptions, const Bits& bits, const PackedValue& value) {
     for (std::size_t bit = 0; bit < bits.size(); ++bit) {
         assumptions.push_back(bit < value.width() && value.bit(bit) ? bits[bit] : -bits[bit]);
     }

@@ -3,6 +3,7 @@
 #include "../lowering/event_mask_source.hpp"
 #include "../replay/property_replay.hpp"
 
+#include <functional>
 #include <iosfwd>
 
 namespace q3a {
@@ -28,7 +29,8 @@ EventWitnessLocation write_event_witness(std::ostream& indexed, std::ostream& sc
 
 EventWitnessLocation verify_event_witness(std::istream& indexed, std::istream& schedule,
     const lowering::EventMaskModel& model, const std::string& property, const MemoryBudget& memory,
-    EventCursorSamples* samples = nullptr);
+    EventCursorSamples* samples = nullptr,
+    const std::function<void(const replay::FrameView&, std::size_t)>& on_verified = {});
 
 } // namespace trace
 } // namespace q3a
