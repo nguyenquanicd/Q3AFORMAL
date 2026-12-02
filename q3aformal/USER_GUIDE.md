@@ -169,7 +169,7 @@ job fixed induction p_hold 2 30000 param DROP_STALL 0
 job faulty bmc p_hold 8 30000 param DROP_STALL 1
 ```
 
-Chạy bằng `prove-batch`. Báo cáo giữ giá trị khai báo và giá trị thực tế giải quyết được cho từng job. Khi tiếp tục batch, công cụ dựng lại đúng cấu hình trước khi kiểm tra bằng chứng. Kết luận chỉ áp dụng cho các cấu hình liệt kê trong kế hoạch. [Hợp đồng quét tham số](specs/005-phase3-profile-expansion/parameter-sweep.md) · [Bằng chứng Windows](evidence/r-p3-sweep/qualification.json)
+Chạy bằng `prove-batch`. Báo cáo giữ giá trị khai báo và giá trị thực tế giải quyết được cho từng job. Khi tiếp tục batch, công cụ dựng lại đúng cấu hình trước khi kiểm tra bằng chứng. Kết luận chỉ áp dụng cho các cấu hình liệt kê trong kế hoạch. [Hợp đồng quét tham số](specs/005-phase3-profile-expansion/parameter-sweep.md) · [Bộ kiểm thử quét tham số / Parameter sweep tests](specs/005-phase3-profile-expansion/test_parameter_sweep.ps1)
 
 ### Các profile trong R17 Preview
 
@@ -216,7 +216,7 @@ Bản thử nghiệm Phase 2 có hai tùy chọn bổ sung cho `prove-batch`. Th
 .\q3aformal-sourcecheck.exe prove-batch design.q3a --plan jobs.q3b --output-dir proof-results --resume
 ```
 
-Giữ nguyên đường dẫn tuyệt đối của thư mục kết quả, mã nguồn, manifest, kế hoạch và bản build. Q3AFormal kiểm tra lại bằng chứng từ nguồn trước khi sử dụng kết quả đã ghi nhận. Job chưa hoàn tất hoặc chưa kết luận được chạy lại. Mỗi lần gọi giữ một thư mục `attempt-N` riêng và ghi các kết quả tái sử dụng bằng trường `reused`. Gói Windows Phase 1 vẫn dùng cách chạy batch được mô tả ở trên. [Đặc tả checkpoint](specs/004-phase2-subsystem/batch-scheduling-resume-review.md#serial-checkpoint-interface) · [Kết quả kiểm thử](evidence/r-p2-resume/qualification.json)
+Giữ nguyên đường dẫn tuyệt đối của thư mục kết quả, mã nguồn, manifest, kế hoạch và bản build. Q3AFormal kiểm tra lại bằng chứng từ nguồn trước khi sử dụng kết quả đã ghi nhận. Job chưa hoàn tất hoặc chưa kết luận được chạy lại. Mỗi lần gọi giữ một thư mục `attempt-N` riêng và ghi các kết quả tái sử dụng bằng trường `reused`. Gói Windows Phase 1 vẫn dùng cách chạy batch được mô tả ở trên. [Đặc tả checkpoint](specs/004-phase2-subsystem/batch-scheduling-resume-review.md#serial-checkpoint-interface) · [Bộ kiểm thử checkpoint / Checkpoint tests](specs/004-phase2-subsystem/test_batch_checkpoint.ps1)
 
 ### Chạy batch song song trong bản thử nghiệm Phase 2
 
@@ -226,7 +226,7 @@ Thêm `--workers 2` vào lệnh khởi tạo hoặc tiếp tục batch có check
 .\q3aformal-sourcecheck.exe prove-batch design.q3a --plan jobs.q3b --output-dir proof-results --checkpoint --workers 2
 ```
 
-Giá trị `memory_mib` trong kế hoạch bao gồm phần điều phối và các worker. Phần điều phối giữ tối thiểu 64 MiB hoặc một phần tư ngân sách, tùy mức nào lớn hơn. Phần còn lại chia đều theo MiB cho các worker, với ít nhất 32 MiB cho mỗi worker. Windows giới hạn bộ nhớ cam kết của từng cây tiến trình. Khi bộ nhớ vật lý còn ít, bộ điều phối hoãn nhận job mới. Kết quả vẫn được ghi theo thứ tự trong kế hoạch. [Thiết kế tài nguyên](specs/004-phase2-subsystem/batch-scheduling-resume-review.md#optional-parallel-workers) · [Kiểm thử Windows](evidence/r-p2-workers/qualification.json)
+Giá trị `memory_mib` trong kế hoạch bao gồm phần điều phối và các worker. Phần điều phối giữ tối thiểu 64 MiB hoặc một phần tư ngân sách, tùy mức nào lớn hơn. Phần còn lại chia đều theo MiB cho các worker, với ít nhất 32 MiB cho mỗi worker. Windows giới hạn bộ nhớ cam kết của từng cây tiến trình. Khi bộ nhớ vật lý còn ít, bộ điều phối hoãn nhận job mới. Kết quả vẫn được ghi theo thứ tự trong kế hoạch. [Thiết kế tài nguyên](specs/004-phase2-subsystem/batch-scheduling-resume-review.md#optional-parallel-workers) · [Bộ kiểm thử worker song song / Parallel worker tests](specs/004-phase2-subsystem/test_parallel_batch.ps1)
 
 ### Chứng minh hợp thành trong bản thử nghiệm Phase 2
 
@@ -237,7 +237,7 @@ Dùng `prove-composition` với kế hoạch `.q3c` để chứng minh các bả
 .\q3aformal-sourcecheck.exe verify-composition design.q3a --plan plan.q3c --evidence-dir certificate
 ```
 
-Phạm vi hiện tại là một clock, thuộc tính an toàn theo từng mẫu và quy nạp một bước. `UNPROVEN` chỉ ra nghĩa vụ còn mở ở mô hình của khối. Có thể dùng lệnh `prove` trên mô hình toàn thiết kế và phát lại witness để kiểm chứng một vi phạm cụ thể. [Cú pháp kế hoạch và giới hạn](specs/004-phase2-subsystem/proof-composition-review.md#q3aformal-composition-plan-and-source-checks) · [Bằng chứng Windows](evidence/r-p2-composition-qualified/all-standalone-proofs.json)
+Phạm vi hiện tại là một clock, thuộc tính an toàn theo từng mẫu và quy nạp một bước. `UNPROVEN` chỉ ra nghĩa vụ còn mở ở mô hình của khối. Có thể dùng lệnh `prove` trên mô hình toàn thiết kế và phát lại witness để kiểm chứng một vi phạm cụ thể. [Cú pháp kế hoạch và giới hạn](specs/004-phase2-subsystem/proof-composition-review.md#q3aformal-composition-plan-and-source-checks) · [Bộ kiểm thử chứng minh hợp thành / Proof composition tests](specs/004-phase2-subsystem/test_proof_composition.ps1)
 
 ### Kiểm tra tương đương trong bản thử nghiệm Phase 2
 
@@ -248,11 +248,11 @@ Dùng `check-equivalence` để so sánh hai dự án RTL với kế hoạch `.q
 .\q3aformal-sourcecheck.exe verify-equivalence ref.q3a imp.q3a --plan pair.q3e --evidence-dir evidence
 ```
 
-`EQUIVALENT` đi kèm chứng chỉ. `NOT_EQUIVALENT` đi kèm trace phát lại được, số mẫu sai lệch và giá trị ở hai đầu ra. Cả hai là kết quả đã xác minh và trả mã thoát 0. Phạm vi hiện tại là một clock, logic hai giá trị và so sánh đầu ra tại cùng một mẫu. [Cú pháp kế hoạch](specs/004-phase2-subsystem/memory-and-equivalence-review.md#q3aformal-equivalence-plan) · [Kết quả Windows](evidence/r-p2-equivalence/qualification.json)
+`EQUIVALENT` đi kèm chứng chỉ. `NOT_EQUIVALENT` đi kèm trace phát lại được, số mẫu sai lệch và giá trị ở hai đầu ra. Cả hai là kết quả đã xác minh và trả mã thoát 0. Phạm vi hiện tại là một clock, logic hai giá trị và so sánh đầu ra tại cùng một mẫu. [Cú pháp kế hoạch](specs/004-phase2-subsystem/memory-and-equivalence-review.md#q3aformal-equivalence-plan) · [Bộ kiểm thử tương đương / Equivalence tests](specs/004-phase2-subsystem/test_equivalence.ps1)
 
 Có thể thêm dòng `state y encoded invert` vào kế hoạch để yêu cầu hai thanh ghi tương ứng bù bit cho nhau. Dùng `equal` để yêu cầu bằng nhau. Công cụ kiểm tra quan hệ trạng thái trên mô hình từ nguồn bằng chứng chỉ riêng. `STATE_RELATION_VIOLATED` đi kèm trace và phân biệt sai lệch ở mẫu quan sát đầu tiên với sai lệch ở những mẫu sau. [Cú pháp quan hệ trạng thái](specs/004-phase2-subsystem/memory-and-equivalence-review.md#declared-state-correspondence)
 
-Khi có sai lệch đã phát lại, công cụ tạo `paired-witness.vcd` cho đầu ra hoặc `state-witness.vcd` cho quan hệ trạng thái. Các tín hiệu nằm trong nhóm `shared`, `reference` và `implementation`. Tín hiệu `failure_sample` đánh dấu mẫu sai lệch. Dùng lệnh sau để tạo trang xem offline. [Kiểm thử waveform](evidence/r-paired-wave/qualification.json)
+Khi có sai lệch đã phát lại, công cụ tạo `paired-witness.vcd` cho đầu ra hoặc `state-witness.vcd` cho quan hệ trạng thái. Các tín hiệu nằm trong nhóm `shared`, `reference` và `implementation`. Tín hiệu `failure_sample` đánh dấu mẫu sai lệch. Dùng lệnh sau để tạo trang xem offline. [Bộ kiểm thử waveform đối chiếu / Paired waveform tests](specs/005-phase3-profile-expansion/test_paired_waveform.ps1)
 
 ```powershell
 .\q3aformal-sourcecheck.exe trace view-vcd evidence/paired-witness.vcd > paired-waveform.html
@@ -454,6 +454,12 @@ Use a separate executable for a build that enables the development profiles. The
 
 A source build has its own build identity. Ubuntu and macOS use CMake 3.20 or later, a C++17 compiler and Python 3. / Bản tự build có định danh riêng. Trên Ubuntu và macOS, dùng CMake 3.20 trở lên, trình biên dịch C++17 và Python 3. [Ubuntu build / Build trên Ubuntu](docs/linux.md#build-and-validate) · [macOS build / Build trên macOS](docs/macos.md#build-and-package) · [AXI2TLUL example / Ví dụ AXI2TLUL](../example/README.md)
 
+### R151 Windows source provenance / Nguồn build R151 trên Windows
+
+The verified R151 Windows Event Mask executable reported base commit `445cd6639aa5f24845bf138821e1d12c63349a45` and `source_dirty: true` in `--version`. The build included local source changes. There is no verified GitHub commit or tag for the complete R151 source snapshot. The source-build commands above build the selected checkout. Recreating the verified executable requires the exact local snapshot and build configuration, including the GNU Compiler Collection (GCC) 16.2.0 MinGW-w64 toolchain, `-Compact` and the five development switches shown above. Use `--version` to compare build identities. The verified Event Mask build ID was `411196afdbc2d04f3ca1358d0a0d5ff4bccb0563242e978988455a51e8f7af61`.
+
+Bản Event Mask R151 trên Windows đã kiểm chứng báo commit nền `445cd6639aa5f24845bf138821e1d12c63349a45` và `source_dirty: true` khi chạy `--version`. Bản build có thay đổi mã nguồn cục bộ. Hiện chưa có commit hoặc tag GitHub đã xác minh cho toàn bộ mã nguồn R151. Các lệnh build ở trên dùng mã nguồn của checkout đang chọn. Để tái tạo đúng bản đã kiểm chứng, cần snapshot cục bộ chính xác và cấu hình tương ứng, gồm bộ biên dịch MinGW-w64 GCC 16.2.0, cờ `-Compact` và năm cờ phát triển ở trên. Chạy `--version` để đối chiếu build ID với giá trị đã ghi ở trên.
+
 ### macOS 15 trên Apple silicon và Intel
 
 Repo có bản build phát triển cho macOS 15. Dùng CMake để build từ mã nguồn hoặc tải artifact phù hợp với kiến trúc của máy từ workflow macOS. Giải nén artifact, giữ `install.py`, `INSTALL_SHA256SUMS` và gói `.tar.gz` trong cùng thư mục rồi chạy `python3 install.py`. Dùng các lệnh Linux trong mục chạy thử ở trên và mở waveform bằng `open cover-witness.html`. [Hướng dẫn build và chạy macOS](docs/macos.md) · [Workflow macOS](https://github.com/nguyenquanicd/Q3AFORMAL/actions/workflows/macos-cli.yml)
@@ -652,7 +658,7 @@ Mỗi source được parse theo thứ tự trong manifest. Nếu một source l
 
 #### Truy vết macro
 
-Dùng tệp thực thi từ [gói Windows hiện tại](dist/q3aformal-phase1-windows-x64-native-dialog-candidate.zip). Chạy lệnh với manifest phiên bản 2. Đầu ra JSON chứa các token đã tiền xử lý và nguồn gốc macro theo thứ tự tệp trong manifest.
+Đặt `$q3a` trỏ đến tệp thực thi đã build từ mã nguồn, rồi chạy lệnh với manifest phiên bản 2. Đầu ra JSON chứa các token đã tiền xử lý và nguồn gốc macro theo thứ tự tệp trong manifest. [Build trên Windows / Windows source build](#build-từ-mã-nguồn)
 
 ```powershell
 & $q3a --preprocess-project .\prototype\pdr-pipeline.q3a > preprocess.json
