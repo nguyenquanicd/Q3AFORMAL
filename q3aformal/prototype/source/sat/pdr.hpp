@@ -18,6 +18,7 @@ namespace q3a::pdr {
 // Literals identify one-based state bit positions in next-state equation order.
 using Invariant = std::set<std::vector<sat::Literal>>;
 enum class Status { InvariantFound, CounterexampleCandidate, Inconsistent, Unknown, ResourceLimited };
+inline constexpr unsigned kPropertyConeInvariantSchema = 3;
 inline constexpr std::size_t kMaximumDepth = 128;
 inline constexpr std::size_t kDefaultSearchQueries = 10000;
 

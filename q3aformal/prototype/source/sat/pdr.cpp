@@ -1095,7 +1095,8 @@ std::string invariant_header(const Problem& problem, const std::string& digest,
             std::string(invariant_signal) + "\n";
     }
     if (property_cone) {
-        return "Q3A_PDR_INVARIANT 3\n" + digest + "\n" + problem.property +
+        return "Q3A_PDR_INVARIANT " + std::to_string(kPropertyConeInvariantSchema) +
+            "\n" + digest + "\n" + problem.property +
             "\nproperty-cone-v1\n";
     }
     return "Q3A_PDR_INVARIANT 1\n" + digest + "\n" + problem.property + "\n";
@@ -1408,7 +1409,8 @@ std::optional<CheckedCertificate> verify(const lowering::TIRModule& model, const
         recorded_digest = {digest_line.data(), digest_line.size() - 1};
     }
     invariant_input.rewind();
-    const bool use_property_cone = invariant_version == "Q3A_PDR_INVARIANT 3" &&
+    const bool use_property_cone =
+        invariant_version == "Q3A_PDR_INVARIANT " + std::to_string(kPropertyConeInvariantSchema) &&
         invariant_signal.empty();
     std::unique_ptr<Problem> legacy;
     if (!use_property_cone && !current.prepared.startup_state.empty() && invariant_signal.empty()) {

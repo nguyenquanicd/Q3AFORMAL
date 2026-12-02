@@ -1029,10 +1029,11 @@ void TransitionCnfEncoder::encode(
     // validity. An induction step is intentionally unconstrained at frame
     // zero, including those initial constraints, so it covers every state
     // satisfying the induction hypothesis.
-    if (initialize_history_validity) {
+    const auto constrain_initial_values = [&](bool combinational_aliases) {
         for (const auto& initial : module_.initial_values) {
-            // A PDR property cone may omit an unrelated initialized signal.
-            if (!frames_.front().contains(initial.signal)) continue;
+            const bool aliased = compact_frames &&
+                (compact_target_flags[signal_indices_.at(initial.signal)] & kCombinationalTarget) != 0;
+            if (aliased != combinational_aliases) continue;
             const auto& signal = frames_.front().at(initial.signal);
             if (signal.size() != initial.value.width()) {
                 throw std::invalid_argument("T-IR initial value width does not match signal '" +
@@ -1044,6 +1045,9 @@ void TransitionCnfEncoder::encode(
                     static_cast<Literal>(-literal)});
             }
         }
+    };
+    if (initialize_history_validity) {
+        constrain_initial_values(false);
         for (const auto& guard : module_.history_guards) {
             for (const auto& name : guard.state_chain) {
                 solver_.add_clause({static_cast<Literal>(-frames_.front().at(name).front())});
@@ -1203,6 +1207,8 @@ void TransitionCnfEncoder::encode(
             }
         }
         if (compact_frames) {
+            // Constrain frame-zero aliases after their combinational drivers bind them.
+            if (frame == 0 && initialize_history_validity) constrain_initial_values(true);
             if (frame < transition_count) encode_next_state(frame);
             bitblaster.release_gate_caches();
         }

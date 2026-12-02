@@ -977,6 +977,10 @@ Các lệnh ghi kết quả thông thường ra standard output và diagnostic r
 
 The `--version` command also reports `version`, `source_commit`, and `source_dirty`. The version comes from an exact checkout tag when available and otherwise reads `development`. The source fields identify the build checkout and whether it contained source changes. They can be `null` for a build from an exported source archive.
 
+In current source builds, the `--version` JSON field `proof_artifact_schema` reports the standalone Deletion Resolution Asymmetric Tautology (DRAT) record format. `pdr_invariant_schema` reports the current property-cone invariant format used by Property Directed Reachability (PDR). The formats have separate version numbers, currently 2 and 3 respectively.
+
+Với bản build từ mã nguồn hiện tại, trong JSON của `--version`, `proof_artifact_schema` là phiên bản định dạng bản ghi DRAT độc lập, hiện là 2. `pdr_invariant_schema` là phiên bản định dạng invariant theo cone của PDR, hiện là 3.
+
 Các lệnh sản phẩm `prove` và `prove-batch` dùng mã thoát ổn định:
 
 | Exit code | Ý nghĩa |

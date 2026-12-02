@@ -6,6 +6,16 @@ The owner accepted **R151** on **2026-12-02** as the Windows development-build c
 
 **Open work.** Q3A-05 and performance benchmarking remain deferred. The original nine-transition bounded model checking (BMC) workload still lacks a conclusive result. Its recorded attempts reached a time limit or the host memory reserve. The earlier 30% source-line reduction target is retained as historical context. The owner removed source-line reduction from the functional closeout scope. Size and runtime measurements apply to the candidate, workload, and platform recorded with each result. [Resource optimization](#resource-optimization-plan-and-targeted-results) · [Footprint measurements](#source-and-package-footprint-measurements)
 
+### Product startup reset and BMC bundle review (2026-12-03)
+
+The retained R151 build reproduced both reported failures at the eight-transition boundary. Compact Bounded Model Checking (BMC) allocated aliases for combinational targets after it processed the initial-value list, so generated startup-reset predicates were skipped. Independent replay rejected the resulting counterexamples and cover witnesses. The fixed encoder constrains those predicates once their frame-zero literals exist.
+
+The bundle verifier rebuilt bounded queries using ordinary frame allocation at all depths. It now uses the same clause storage and frame aliasing policy as the producer for both witness and no-witness queries, and still compares the exact Conjunctive Normal Form (CNF) hash. The CLI option `--frames N` denotes N transitions and N+1 sampled frames. Regenerate affected startup-reset bundles with the fixed build.
+
+The existing `proof_artifact_schema` field continues to identify the standalone proof record format (2). `pdr_invariant_schema` identifies the Property Directed Reachability (PDR) property-cone invariant format (3). The SAT core notes now list restart encodings `compact-v2` through `compact-v6`. The conformance matrix lists division, remainder and integral power for the opt-in two-state profile and retains baseline rejection.
+
+Windows validation on the fixed build covered 4, 5, 7, 8 and 9 transitions, with and without startup reset. The bounded and PDR counterexamples and cover witnesses replayed, and the PDR proofs of safety and unreachability revalidated. Native debugger smoke tests loaded both eight-transition reset witnesses. Strict source verification regenerated the exact saved query for a retained eight-transition R151 bundle and reopened the seven-transition startup-reset bundle. The product CLI and packed arithmetic regression suites passed.
+
 ## Review chronology
 
 | Milestone | Record |

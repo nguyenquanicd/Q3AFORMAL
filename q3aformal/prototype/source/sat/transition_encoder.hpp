@@ -12,6 +12,15 @@
 
 namespace q3a::sat {
 
+// Bundle revalidation must regenerate the same bounded encoding as proof search.
+inline constexpr bool use_compact_bmc_clause_storage(std::uint64_t transitions) {
+    return transitions >= 5;
+}
+
+inline constexpr bool use_compact_bmc_frame_aliasing(std::uint64_t transitions) {
+    return transitions >= 8;
+}
+
 // Encodes the bounded, synchronous transition relation in a lowered Q3A TIR
 // module. Frame zero has unconstrained state, matching the Phase 0 contract.
 class TransitionCnfEncoder {

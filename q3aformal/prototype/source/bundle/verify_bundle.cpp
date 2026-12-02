@@ -1555,9 +1555,9 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
                 check_boundary(replay_result.boundary_incomplete);
                 sat::Solver solver([&memory_budget](std::uint64_t pending) {
                     memory_budget.check(pending);
-                });
+                }, sat::use_compact_bmc_clause_storage(bound));
                 sat::TransitionCnfEncoder encoder(solver, query_model);
-                encoder.encode(bound);
+                encoder.encode(bound, true, sat::use_compact_bmc_frame_aliasing(bound));
                 encoder.constrain_assumptions();
                 const auto goal = result_status == "COVERED"
                     ? encoder.add_cover_hit(property_name).hit_literals
@@ -1624,9 +1624,9 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
                     const auto& tir = checked_model("BMC");
                     sat::Solver solver([&memory_budget](std::uint64_t pending) {
                         memory_budget.check(pending);
-                    });
+                    }, sat::use_compact_bmc_clause_storage(bound));
                     sat::TransitionCnfEncoder encoder(solver, tir);
-                    encoder.encode(bound);
+                    encoder.encode(bound, true, sat::use_compact_bmc_frame_aliasing(bound));
                     encoder.constrain_assumptions();
                     const auto target = std::find_if(tir.properties.begin(), tir.properties.end(),
                         [&](const lowering::TIRProperty& property) {

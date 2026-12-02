@@ -83,16 +83,8 @@ pid_t gBatchCoordinator = 0;
 #endif
 
 enum class ProofExit { Conclusive = 0, Inconclusive = 1, SetupError = 2, EngineError = 3 };
-constexpr std::uint64_t kCompactBmcClauseStorageTransitionThreshold = 5;
-constexpr std::uint64_t kCompactBmcFrameAliasTransitionThreshold = 8;
-
-bool use_compact_bmc_clause_storage(std::uint64_t transitions) {
-    return transitions >= kCompactBmcClauseStorageTransitionThreshold;
-}
-
-bool use_compact_bmc_frame_aliasing(std::uint64_t transitions) {
-    return transitions >= kCompactBmcFrameAliasTransitionThreshold;
-}
+using q3a::sat::use_compact_bmc_clause_storage;
+using q3a::sat::use_compact_bmc_frame_aliasing;
 
 // A run-control signal bypasses component error translators and unwinds staged evidence.
 enum class ProofStop { Timeout, CancelFile, CtrlC, CtrlBreak, ControlError };
@@ -4531,7 +4523,7 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
         stage = "bounded_search";
         q3a::sat::Limits event_limits;
         event_limits.restart_search = (bounded || cover_fallback_reason) &&
-            steps >= kCompactBmcClauseStorageTransitionThreshold;
+            use_compact_bmc_clause_storage(steps);
         auto result = q3a::sat::classify_event_window(model, property, encoder, solver, event_limits);
         using q3a::sat::EventWindowOutcome;
         if (proving && result.outcome != EventWindowOutcome::Witness) {
@@ -5128,7 +5120,8 @@ void write_product_version(std::ostream& out) {
         << ",\"compiler\":" << json_string(q3a::build_info::kCompiler)
         << ",\"build_configuration\":" << json_string(q3a::build_info::kBuildConfiguration)
         << ",\"checker_id\":" << json_string(q3a::checker::kCheckerId)
-        << ",\"proof_artifact_schema\":" << q3a::checker::kProofArtifactSchema << "}\n";
+        << ",\"proof_artifact_schema\":" << q3a::checker::kProofArtifactSchema
+        << ",\"pdr_invariant_schema\":" << q3a::pdr::kPropertyConeInvariantSchema << "}\n";
 }
 
 } // namespace
