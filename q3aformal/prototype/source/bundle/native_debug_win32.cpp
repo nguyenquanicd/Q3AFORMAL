@@ -1029,12 +1029,14 @@ LRESULT CALLBACK on_message(HWND handle, UINT message, WPARAM wp, LPARAM lp) {
                 return TRUE;
             }
             break;
-        case WM_COMMAND:
-            if (HIWORD(wp) == 0 && LOWORD(wp) == ToggleFullscreen) {
+        case WM_COMMAND: {
+            // Menus use notification 0, accelerators use 1, and both have no control HWND.
+            const bool menu_or_shortcut = lp == 0 && (HIWORD(wp) == 0 || HIWORD(wp) == 1);
+            if (menu_or_shortcut && LOWORD(wp) == ToggleFullscreen) {
                 state->toggle_fullscreen(handle);
                 return 0;
             }
-            if (HIWORD(wp) == 0 && LOWORD(wp) == ExitFullscreen) {
+            if (menu_or_shortcut && LOWORD(wp) == ExitFullscreen) {
                 state->exit_fullscreen(handle);
                 return 0;
             }
@@ -1045,6 +1047,7 @@ LRESULT CALLBACK on_message(HWND handle, UINT message, WPARAM wp, LPARAM lp) {
             state->command(handle, LOWORD(wp), HIWORD(wp));
             InvalidateRect(handle, &state->plot, FALSE);
             return 0;
+        }
         case WM_PAINT: {
             PAINTSTRUCT paint{};
             const auto dc = BeginPaint(handle, &paint);
@@ -1137,7 +1140,7 @@ HWND create_debug_window(Window& state) {
     return handle;
 }
 
-int run_debug_message_loop(HWND handle) {
+auto create_debug_shortcuts() {
     ACCEL shortcuts[]{
         {FVIRTKEY, VK_F11, ToggleFullscreen},
         {FVIRTKEY, VK_ESCAPE, ExitFullscreen}
@@ -1145,16 +1148,21 @@ int run_debug_message_loop(HWND handle) {
     const auto accelerator = CreateAcceleratorTableW(shortcuts,
         static_cast<int>(sizeof(shortcuts) / sizeof(shortcuts[0])));
     if (!accelerator) throw std::runtime_error("cannot create native GUI keyboard shortcuts");
+    return std::unique_ptr<std::remove_pointer_t<HACCEL>, decltype(&DestroyAcceleratorTable)>(
+        accelerator, &DestroyAcceleratorTable);
+}
+
+int run_debug_message_loop(HWND handle) {
+    const auto accelerator = create_debug_shortcuts();
     MSG incoming{};
     BOOL status;
     while ((status = GetMessageW(&incoming, nullptr, 0, 0)) > 0) {
-        if (TranslateAcceleratorW(handle, accelerator, &incoming)) continue;
+        if (TranslateAcceleratorW(handle, accelerator.get(), &incoming)) continue;
         if (!IsDialogMessageW(handle, &incoming)) {
             TranslateMessage(&incoming);
             DispatchMessageW(&incoming);
         }
     }
-    DestroyAcceleratorTable(accelerator);
     if (status < 0) DestroyWindow(handle);
     return status < 0 ? 1 : 0;
 }
@@ -1324,6 +1332,43 @@ int qualify_native_debug_empty(const std::filesystem::path& bundle_path) {
     const auto archive_root = TreeView_GetRoot(state.project.control);
     const bool archive_expanded = archive_root &&
         (TreeView_GetItemState(state.project.control, archive_root, TVIS_EXPANDED) & TVIS_EXPANDED);
+    const auto shortcuts = create_debug_shortcuts();
+    const auto press = [&](WPARAM key, bool fullscreen) {
+        MSG message{};
+        message.hwnd = state.search;
+        message.message = WM_KEYDOWN;
+        message.wParam = key;
+        const bool translated = TranslateAcceleratorW(handle, shortcuts.get(), &message) != 0;
+        if (translated && state.fullscreen == fullscreen && state.failure.empty()) return true;
+        std::cerr << "Q3A_NATIVE_GUI_SHORTCUT key=" << (key == VK_F11 ? "F11" : "Esc")
+                  << " translated=" << translated << " fullscreen=" << state.fullscreen
+                  << " expected=" << fullscreen << " window_error=" << !state.failure.empty() << '\n';
+        return false;
+    };
+    // A hidden test window may become visible when Windows restores SW_SHOWNORMAL.
+    const auto decorations = [&] { return GetWindowLongPtrW(handle, GWL_STYLE) & WS_OVERLAPPEDWINDOW; };
+    const auto windowed = decorations();
+    WINDOWPLACEMENT before{};
+    before.length = sizeof(before);
+    WINDOWPLACEMENT after = before;
+    const bool shortcuts_work = GetWindowPlacement(handle, &before) &&
+        press(VK_ESCAPE, false) &&
+        press(VK_F11, true) &&
+        press(VK_F11, false) &&
+        press(VK_F11, true) &&
+        press(VK_ESCAPE, false) &&
+        GetWindowPlacement(handle, &after) &&
+        EqualRect(&before.rcNormalPosition, &after.rcNormalPosition) &&
+        before.showCmd == after.showCmd &&
+        decorations() == windowed &&
+        GetMenu(handle) == state.menu_bar && state.failure.empty();
+    if (!shortcuts_work) {
+        std::cerr << "Q3A_NATIVE_GUI_PLACEMENT windows=" << before.showCmd << '/' << after.showCmd
+                  << " rect_equal=" << EqualRect(&before.rcNormalPosition, &after.rcNormalPosition)
+                  << " style_equal=" << (decorations() == windowed)
+                  << " menu_restored=" << (GetMenu(handle) == state.menu_bar) << '\n';
+    }
+    ShowWindow(handle, SW_HIDE);
     const bool archive_opened = loaded && archive_expanded && select_manifest();
     bool local_opened = false;
     if (archive_opened) {
@@ -1362,6 +1407,9 @@ int qualify_native_debug_empty(const std::filesystem::path& bundle_path) {
     const bool fits_small_window = state.plot.right <= client.right &&
         state.run_splitter.bottom < client.bottom && state.plot.bottom > state.plot.top;
     DestroyWindow(handle);
+    if (!shortcuts_work)
+        throw std::runtime_error("native GUI F11 or Escape fullscreen shortcut failed");
+    std::cout << "Q3A_NATIVE_GUI_FULLSCREEN_SHORTCUTS VERIFIED\n";
     if (!archive_opened || !local_opened || !read_only || !grid || !state.logo ||
         !workspace_resized || !project_resized || !columns_resized || !fits_small_window)
         throw std::runtime_error("native project tree, read-only preview, or responsive layout failed");
