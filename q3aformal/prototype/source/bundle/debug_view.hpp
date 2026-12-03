@@ -34,6 +34,8 @@ struct VerifiedDebugSession {
                        const std::vector<std::string>&)> write_window;
     std::function<std::optional<std::uint64_t>(const std::string&, std::uint64_t, bool)> find_transition;
     std::function<std::string(std::uint64_t)> describe_cursor;
+    std::vector<std::string> project_files;
+    std::function<std::string(const std::string&)> read_project_file;
 };
 
 void write_debug_page(std::ostream& output, const DebugView& view);

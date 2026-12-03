@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <iomanip>
+#include <array>
+#include <fstream>
 #include <ostream>
 #include <sstream>
 #include <type_traits>
@@ -31,7 +33,7 @@ namespace {
 constexpr wchar_t window_class[] = L"Q3AFormalNativeDebug";
 constexpr wchar_t about_window_class[] = L"Q3AFormalNativeAbout";
 constexpr wchar_t github_repository[] = L"https://github.com/nguyenquanicd/Q3AFORMAL";
-enum Button : int { Previous = 101, Next, Witness, ZoomIn, ZoomOut, SignalList, OpenSession, SaveSession, ShowSignal, PreviousChange, NextChange, Radix, ToggleMarker, GoToMarker, SignalSearch, GroupName, SaveGroup, UseGroup, OpenBundle };
+enum Button : int { Previous = 101, Next, Witness, ZoomIn, ZoomOut, SignalList, OpenSession, SaveSession, ShowSignal, PreviousChange, NextChange, Radix, ToggleMarker, GoToMarker, SignalSearch, GroupName, SaveGroup, UseGroup, OpenBundle, OpenProject, FullscreenButton, ProjectTree };
 enum MenuCommand : int { ToggleFullscreen = 301, ExitFullscreen, ShowAbout };
 constexpr int about_github_link = 401;
 constexpr int about_close = 402;
@@ -108,7 +110,7 @@ std::optional<std::filesystem::path> session_path(HWND owner, bool save) {
     return std::filesystem::path(path.c_str());
 }
 
-std::optional<std::filesystem::path> bundle_directory(HWND owner) {
+std::optional<std::filesystem::path> pick_directory(HWND owner, const wchar_t* title) {
     const auto apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE)
         throw std::runtime_error("cannot initialize the Windows folder picker");
@@ -119,14 +121,14 @@ std::optional<std::filesystem::path> bundle_directory(HWND owner) {
 
     BROWSEINFOW dialog{};
     dialog.hwndOwner = owner;
-    dialog.lpszTitle = L"Select a Q3AFORMAL witness bundle folder";
+    dialog.lpszTitle = title;
     dialog.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX;
     const auto item = SHBrowseForFolderW(&dialog);
     if (!item) return std::nullopt;
     std::unique_ptr<ITEMIDLIST, decltype(&CoTaskMemFree)> item_owner(item, &CoTaskMemFree);
     std::wstring path(32768, L'\0');
     if (!SHGetPathFromIDListW(item_owner.get(), path.data()))
-        throw std::runtime_error("cannot resolve the selected bundle folder");
+        throw std::runtime_error("cannot resolve the selected folder");
     path.resize(std::wcslen(path.c_str()));
     return std::filesystem::path(path);
 }
@@ -268,6 +270,16 @@ void show_about_dialog(HWND owner) {
     if (status < 0) throw std::runtime_error("the About window message loop failed");
 }
 
+constexpr COLORREF purple_ink = RGB(41, 24, 69);
+constexpr COLORREF purple_accent = RGB(78, 32, 150);
+constexpr COLORREF purple_panel = RGB(249, 245, 255);
+constexpr COLORREF purple_divider = RGB(193, 170, 230);
+constexpr int toolbar_columns = 8;
+constexpr int content_top = 116;
+enum class Splitter { None, Columns, Workspace, Project, Run };
+
+#include "native_project_tree_win32.inc"
+
 struct Window {
     Window() = default;
     explicit Window(const bundle::VerifiedDebugSession& input, std::uint64_t initial_span = 32)
@@ -284,6 +296,14 @@ struct Window {
     std::uint64_t span = 32;
     RECT plot{};
     HWND run{};
+    HWND run_label{};
+    HWND signal_label{};
+    HWND project_label{};
+    HWND wave_label{};
+    ProjectTreeView project;
+    HBITMAP logo = nullptr;
+    HBRUSH surface = CreateSolidBrush(purple_panel);
+    bool project_preview = false;
     HWND signals{};
     HWND search{};
     HWND group_name{};
@@ -297,13 +317,19 @@ struct Window {
     HMENU view_menu{};
     std::wstring failure;
     bool closed = false;
-    int left_pane_width = 242;
+    ~Window() {
+        if (logo) DeleteObject(logo);
+        if (surface) DeleteObject(surface);
+    }
+    double left_pane_ratio = 0.25;
+    double project_split_ratio = 0.34;
+    double run_split_ratio = 0.76;
     double horizontal_split_ratio = 2.0 / 3.0;
-    int horizontal_split_y = 0;
     RECT vertical_splitter{};
     RECT horizontal_splitter{};
-    bool dragging_vertical_splitter = false;
-    bool dragging_horizontal_splitter = false;
+    RECT project_splitter{};
+    RECT run_splitter{};
+    Splitter dragging = Splitter::None;
     bool fullscreen = false;
     LONG_PTR windowed_style{};
     LONG_PTR windowed_ex_style{};
@@ -333,6 +359,7 @@ struct Window {
             update_run_panel();
             update_signal_list();
             update_group_list();
+            project.show_archive(input);
             show_source(input.view.assertion);
             update_loaded_controls();
             InvalidateRect(GetParent(run), nullptr, TRUE);
@@ -385,22 +412,20 @@ struct Window {
     }
 
     void show_source(const frontend::SourceLocation& at) {
+        project_preview = false;
         active_source = at;
         auto title = widen(at.file) + L":" + std::to_wstring(at.line);
         SetWindowTextW(location, title.c_str());
         const auto found = session->view.sources.find(at.file);
-        if (found == session->view.sources.end()) {
+        if (found != session->view.sources.end()) {
+            set_project_text(source, found->second);
+        } else if (session->read_project_file &&
+                   std::binary_search(session->project_files.begin(), session->project_files.end(), "rtl/" + at.file)) {
+            set_project_text(source, session->read_project_file("rtl/" + at.file));
+        } else {
             SetWindowTextW(source, L"Source text unavailable in this bundle.");
             return;
         }
-        auto text = widen(found->second);
-        for (std::size_t i = 0; i < text.size(); ++i) {
-            if (text[i] == L'\n' && (i == 0 || text[i - 1] != L'\r')) {
-                text.insert(i, 1, L'\r');
-                ++i;
-            }
-        }
-        SetWindowTextW(source, text.c_str());
         if (at.line == 0 || at.line > static_cast<std::size_t>(std::numeric_limits<int>::max())) return;
         const auto start = SendMessageW(source, EM_LINEINDEX, at.line - 1, 0);
         if (start < 0) return;
@@ -448,7 +473,35 @@ struct Window {
         SetWindowTextW(group_name, widen(retained.group).c_str());
     }
 
+    void show_project_entry(const ProjectTreeView::Entry& entry) {
+        if (entry.directory) return;
+        if (session && entry.local.empty() && entry.archive.compare(0, 4, "rtl/") == 0) {
+            show_source({entry.archive.substr(4), 1, 1, 0});
+            return;
+        }
+        project_preview = true;
+        const auto title = entry.local.empty() ? widen(entry.archive) : entry.local.wstring();
+        SetWindowTextW(location, title.c_str());
+        if (!entry.local.empty()) {
+            set_project_text(source, read_local_project_preview(entry.local));
+        } else if (session && session->read_project_file) {
+            set_project_text(source, session->read_project_file(entry.archive));
+        }
+    }
+
     void create(HWND host) {
+        logo = static_cast<HBITMAP>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101),
+            IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION));
+        if (!logo) throw std::runtime_error("cannot load the embedded Q3AFORMAL logo");
+        run_label = widget(host, L"STATIC", 0, L"Run details");
+        signal_label = widget(host, L"STATIC", 0, L"Signals");
+        project_label = widget(host, L"STATIC", 0, L"Project files");
+        wave_label = widget(host, L"STATIC", 0, L"Waveform");
+        project.control = widget(host, WC_TREEVIEWW, WS_BORDER | WS_TABSTOP | TVS_HASBUTTONS |
+            TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS, L"", ProjectTree);
+        TreeView_SetBkColor(project.control, purple_panel);
+        TreeView_SetTextColor(project.control, purple_ink);
+        TreeView_SetLineColor(project.control, purple_divider);
         run = widget(host, L"EDIT", WS_BORDER | ES_MULTILINE | ES_READONLY | WS_VSCROLL);
         signals = widget(host, L"LISTBOX", WS_BORDER | WS_VSCROLL | LBS_NOTIFY |
             LBS_NOINTEGRALHEIGHT | WS_TABSTOP, L"", SignalList);
@@ -458,20 +511,30 @@ struct Window {
         SendMessageW(group_name, CB_SETCUEBANNER, 0, reinterpret_cast<LPARAM>(L"Signal group name"));
         save_group = widget(host, L"BUTTON", BS_PUSHBUTTON | WS_TABSTOP, L"Save group", SaveGroup);
         use_group = widget(host, L"BUTTON", BS_PUSHBUTTON | WS_TABSTOP, L"Use group", UseGroup);
-        location = widget(host, L"STATIC", SS_LEFTNOWORDWRAP);
+        location = widget(host, L"STATIC", SS_LEFTNOWORDWRAP | SS_PATHELLIPSIS);
         source = widget(host, L"EDIT", WS_BORDER | ES_MULTILINE | ES_READONLY | WS_VSCROLL |
             WS_HSCROLL | ES_AUTOHSCROLL | ES_NOHIDESEL | WS_TABSTOP);
         SendMessageW(source, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(ANSI_FIXED_FONT)), FALSE);
-        const int actions[]{OpenBundle, Previous, Next, Witness, ZoomIn, ZoomOut, OpenSession, SaveSession, ShowSignal, PreviousChange, NextChange, Radix, ToggleMarker, GoToMarker};
-        const wchar_t* labels[]{L"Open bundle", L"Previous", L"Next", L"Witness", L"Zoom in", L"Zoom out", L"Open", L"Save", L"Show signal", L"Prev change", L"Next change", L"Radix", L"Mark/clear", L"Next marker"};
-        for (std::size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); ++i)
-            buttons.push_back(widget(host, L"BUTTON", BS_PUSHBUTTON | WS_TABSTOP, labels[i], actions[i]));
+        const std::pair<int, const wchar_t*> actions[]{
+            {OpenBundle, L"Open bundle"}, {Previous, L"Previous"}, {Next, L"Next"},
+            {Witness, L"Witness"}, {ZoomIn, L"Zoom in"}, {ZoomOut, L"Zoom out"},
+            {OpenSession, L"Open session"}, {SaveSession, L"Save session"},
+            {OpenProject, L"Project folder"}, {ShowSignal, L"Show signal"},
+            {PreviousChange, L"Prev change"}, {NextChange, L"Next change"},
+            {Radix, L"Radix"}, {ToggleMarker, L"Mark/clear"}, {GoToMarker, L"Next marker"},
+            {FullscreenButton, L"Full screen"}
+        };
+        for (const auto& [action, label] : actions)
+            buttons.push_back(widget(host, L"BUTTON", BS_OWNERDRAW | WS_TABSTOP, label, action));
 
         update_run_panel();
         update_signal_list();
         update_group_list();
         update_loaded_controls();
-        if (session) show_source(session->view.assertion);
+        if (session) {
+            project.show_archive(*session);
+            show_source(session->view.assertion);
+        }
     }
 
     void update_run_panel() {
@@ -490,8 +553,10 @@ struct Window {
 
     void update_loaded_controls() {
         const bool enabled = loaded();
-        for (std::size_t index = 0; index < buttons.size(); ++index)
-            EnableWindow(buttons[index], enabled || index == 0);
+        for (const auto button : buttons) {
+            const auto id = GetDlgCtrlID(button);
+            EnableWindow(button, enabled || id == OpenBundle || id == OpenProject || id == FullscreenButton);
+        }
         for (const auto control : {signals, search, group_name, save_group, use_group})
             if (control) EnableWindow(control, enabled);
         if (!enabled) {
@@ -500,26 +565,80 @@ struct Window {
         }
     }
 
-    void paint_splitters(HDC dc) const {
-        const auto brush = CreateSolidBrush(RGB(185, 193, 201));
-        if (!brush) return;
-        FillRect(dc, &vertical_splitter, brush);
-        FillRect(dc, &horizontal_splitter, brush);
-        RECT vertical_grip = vertical_splitter;
-        const int vertical_center = (vertical_grip.top + vertical_grip.bottom) / 2;
-        vertical_grip.top = vertical_center - 15;
-        vertical_grip.bottom = vertical_center + 15;
-        vertical_grip.left += 1;
-        vertical_grip.right -= 1;
-        FillRect(dc, &vertical_grip, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
-        RECT horizontal_grip = horizontal_splitter;
-        const int horizontal_center = (horizontal_grip.left + horizontal_grip.right) / 2;
-        horizontal_grip.left = horizontal_center - 20;
-        horizontal_grip.right = horizontal_center + 20;
-        horizontal_grip.top += 1;
-        horizontal_grip.bottom -= 1;
-        FillRect(dc, &horizontal_grip, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
-        DeleteObject(brush);
+    void paint_chrome(HDC dc, const RECT& client) const {
+        const RECT header{0, 0, client.right, 42};
+        FillRect(dc, &header, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+        BITMAP bitmap{};
+        if (logo && GetObjectW(logo, sizeof(bitmap), &bitmap)) {
+            if (const auto src = CreateCompatibleDC(dc)) {
+                const auto previous = SelectObject(src, logo);
+                constexpr int logo_height = 34;
+                StretchBlt(dc, 12, 4, MulDiv(bitmap.bmWidth, logo_height, bitmap.bmHeight), logo_height,
+                    src, 0, 0, bitmap.bmWidth, bitmap.bmHeight, SRCCOPY);
+                SelectObject(src, previous);
+                DeleteDC(src);
+            }
+        }
+        SetDCBrushColor(dc, purple_divider);
+        const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+        for (const auto& split : {vertical_splitter, horizontal_splitter, project_splitter, run_splitter})
+            FillRect(dc, &split, brush);
+    }
+
+    static void paint_button(const DRAWITEMSTRUCT& item) {
+        const auto id = GetDlgCtrlID(item.hwndItem);
+        const bool disabled = (item.itemState & ODS_DISABLED) != 0;
+        const bool primary = id == OpenBundle && !disabled;
+        const auto fill = disabled ? RGB(238, 232, 245) :
+            (item.itemState & ODS_SELECTED) ? purple_divider :
+            primary ? purple_accent : RGB(236, 222, 253);
+        SetDCBrushColor(item.hDC, fill);
+        const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+        FillRect(item.hDC, &item.rcItem, brush);
+        SetDCBrushColor(item.hDC, purple_divider);
+        FrameRect(item.hDC, &item.rcItem, brush);
+        SetBkMode(item.hDC, TRANSPARENT);
+        SetTextColor(item.hDC, disabled ? RGB(115, 104, 128) :
+            primary && !(item.itemState & ODS_SELECTED) ? RGB(255, 255, 255) : purple_ink);
+        const auto label = control_text(item.hwndItem);
+        const auto font = SelectObject(item.hDC, GetStockObject(DEFAULT_GUI_FONT));
+        auto area = item.rcItem;
+        InflateRect(&area, -4, 0);
+        DrawTextW(item.hDC, label.c_str(), -1, &area, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(item.hDC, font);
+        if (item.itemState & ODS_FOCUS) {
+            auto inner = item.rcItem;
+            InflateRect(&inner, -3, -3);
+            DrawFocusRect(item.hDC, &inner);
+        }
+    }
+
+    Splitter splitter_at(POINT point) const {
+        if (PtInRect(&vertical_splitter, point)) return Splitter::Columns;
+        if (PtInRect(&horizontal_splitter, point)) return Splitter::Workspace;
+        if (PtInRect(&project_splitter, point)) return Splitter::Project;
+        if (PtInRect(&run_splitter, point)) return Splitter::Run;
+        return Splitter::None;
+    }
+
+    static void splitter_cursor(Splitter split) {
+        SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(split == Splitter::Columns ? 32644 : 32645)));
+    }
+
+    void drag_splitter(const RECT& client, int x, int y) {
+        if (dragging == Splitter::Columns) {
+            left_pane_ratio = static_cast<double>(x) / std::max(1L, client.right);
+        } else {
+            const auto ratio = static_cast<double>(y - content_top) / std::max(1L, client.bottom - content_top);
+            switch (dragging) {
+            case Splitter::Workspace: horizontal_split_ratio = ratio; break;
+            case Splitter::Project: project_split_ratio = ratio; break;
+            case Splitter::Run: run_split_ratio = ratio; break;
+            default: break;
+            }
+        }
+        layout(client.right, client.bottom);
+        splitter_cursor(dragging);
     }
 
     void toggle_fullscreen(HWND handle) {
@@ -571,38 +690,50 @@ struct Window {
     }
 
     void layout(int width, int height) {
-        if (!source || width < 520 || height < 340) return;
-        constexpr int min_left_pane = 180;
-        constexpr int min_right_pane = 390;
-        left_pane_width = std::clamp(left_pane_width, min_left_pane,
-            std::max(min_left_pane, width - min_right_pane - 31));
-        const int split_min = 145;
-        const int split_max = std::max(split_min, height - 135);
-        const int vertical_split = std::clamp(
-            static_cast<int>(height * horizontal_split_ratio), split_min, split_max);
-        horizontal_split_y = vertical_split;
-        const int right_x = left_pane_width + 21;
-        const int right = width - 10;
-        MoveWindow(run, 10, 10, left_pane_width, vertical_split - 20, TRUE);
-        MoveWindow(search, 10, vertical_split + 6, left_pane_width, 24, TRUE);
-        MoveWindow(signals, 10, vertical_split + 32, left_pane_width,
-            std::max(1, height - vertical_split - 106), TRUE);
-        MoveWindow(group_name, 10, height - 68, left_pane_width, 120, TRUE);
-        const int group_button_width = std::max(70, (left_pane_width - 17) / 2);
-        MoveWindow(save_group, 10, height - 34, group_button_width, 24, TRUE);
-        MoveWindow(use_group, 17 + group_button_width, height - 34,
-            left_pane_width - group_button_width - 7, 24, TRUE);
-        for (std::size_t i = 0; i < buttons.size(); ++i)
-            MoveWindow(buttons[i], right_x + static_cast<int>(i % 4) * 86,
-                10 + static_cast<int>(i / 4) * 27, 82, 25, TRUE);
-        plot = {right_x, 119, right, vertical_split - 7};
-        MoveWindow(location, right_x, vertical_split + 7, right - right_x, 22, TRUE);
-        MoveWindow(source, right_x, vertical_split + 29, right - right_x,
-            height - vertical_split - 39, TRUE);
-        vertical_splitter = {left_pane_width + 12, 119, left_pane_width + 19, height - 10};
-        horizontal_splitter = {10, vertical_split - 4, right, vertical_split + 4};
-    }
+        constexpr int margin = 10;
+        constexpr int gap = 6;
+        if (!source || width < 650 || height < 420) return;
+        const int right = width - margin;
+        const int bottom = height - margin;
+        const int content_height = bottom - content_top;
+        const auto split_at = [&](double ratio) {
+            return content_top + static_cast<int>(content_height * ratio);
+        };
+        const int left_edge = std::clamp(static_cast<int>(width * left_pane_ratio), 180, width - 320);
+        const int left_width = left_edge - margin;
+        const int right_x = left_edge + 9;
+        const int workspace_split = std::clamp(split_at(horizontal_split_ratio), content_top + 95, bottom - 103);
+        const int project_split = std::clamp(split_at(project_split_ratio), content_top + 67, bottom - 201);
+        const int run_split = std::clamp(split_at(run_split_ratio), project_split + 133, bottom - 67);
+        vertical_splitter = {left_edge + 1, content_top, right_x - 1, bottom};
+        horizontal_splitter = {right_x, workspace_split - 3, right, workspace_split + 3};
+        project_splitter = {margin, project_split - 3, left_edge, project_split + 3};
+        run_splitter = {margin, run_split - 3, left_edge, run_split + 3};
 
+        const int available = width - 2 * margin - (toolbar_columns - 1) * gap;
+        for (std::size_t i = 0; i < buttons.size(); ++i) {
+            const auto column = static_cast<int>(i % toolbar_columns);
+            const auto row = static_cast<int>(i / toolbar_columns);
+            const int x = margin + column * gap + column * available / toolbar_columns;
+            const int size = (column + 1) * available / toolbar_columns - column * available / toolbar_columns;
+            MoveWindow(buttons[i], x, 48 + row * 31, size, 26, TRUE);
+        }
+        MoveWindow(project_label, margin + 2, content_top, left_width - 2, 18, TRUE);
+        MoveWindow(project.control, margin, content_top + 19, left_width, project_split - content_top - 24, TRUE);
+        MoveWindow(signal_label, margin + 2, project_split + 7, left_width - 2, 18, TRUE);
+        MoveWindow(search, margin, project_split + 26, left_width, 23, TRUE);
+        MoveWindow(signals, margin, project_split + 53, left_width, run_split - project_split - 107, TRUE);
+        MoveWindow(group_name, margin, run_split - 50, left_width, 120, TRUE);
+        const int group_width = (left_width - gap) / 2;
+        MoveWindow(save_group, margin, run_split - 26, group_width, 22, TRUE);
+        MoveWindow(use_group, margin + group_width + gap, run_split - 26, left_width - group_width - gap, 22, TRUE);
+        MoveWindow(run_label, margin + 2, run_split + 7, left_width - 2, 18, TRUE);
+        MoveWindow(run, margin, run_split + 26, left_width, bottom - run_split - 26, TRUE);
+        MoveWindow(wave_label, right_x + 2, content_top, right - right_x - 2, 18, TRUE);
+        plot = {right_x, content_top + 19, right, workspace_split - 5};
+        MoveWindow(location, right_x + 2, workspace_split + 7, right - right_x - 2, 20, TRUE);
+        MoveWindow(source, right_x, workspace_split + 27, right - right_x, bottom - workspace_split - 27, TRUE);
+    }
 
     bundle::DebugSessionState snapshot() const {
         auto state = retained;
@@ -632,6 +763,10 @@ struct Window {
     }
 
     void show_signal_at_source() {
+        if (project_preview) {
+            SetWindowTextW(location, L"Waveform navigation is available for verified RTL source locations.");
+            return;
+        }
         const auto line = SendMessageW(source, EM_LINEFROMCHAR, static_cast<WPARAM>(-1), 0);
         if (line < 0) return;
         const auto& signals_by_source = session->view.signals;
@@ -658,11 +793,21 @@ struct Window {
     void command(HWND owner, int action, int notification) {
         if (action == OpenBundle) {
             const auto directory = test_bundle_path.empty()
-                ? bundle_directory(owner) : std::optional<std::filesystem::path>{test_bundle_path};
+                ? pick_directory(owner, L"Select a Q3AFORMAL witness bundle folder") :
+                    std::optional<std::filesystem::path>{test_bundle_path};
             if (!directory) return;
             SetWindowTextW(location, L"Verifying bundle and witness. Please wait...");
             UpdateWindow(location);
             load_bundle(*directory);
+            return;
+        }
+        if (action == OpenProject) {
+            if (const auto directory = pick_directory(owner, L"Select a project directory to browse"))
+                project.show_local(*directory);
+            return;
+        }
+        if (action == FullscreenButton) {
+            toggle_fullscreen(owner);
             return;
         }
         if (!session) return;
@@ -793,7 +938,7 @@ LRESULT CALLBACK on_message(HWND handle, UINT message, WPARAM wp, LPARAM lp) {
         }
         case WM_GETMINMAXINFO: {
             auto* limits = reinterpret_cast<MINMAXINFO*>(lp);
-            limits->ptMinTrackSize = {660, 440};
+            limits->ptMinTrackSize = {682, 505};
             return 0;
         }
         case WM_SIZE:
@@ -802,16 +947,10 @@ LRESULT CALLBACK on_message(HWND handle, UINT message, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_LBUTTONDOWN: {
             const POINT at{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            if (PtInRect(&state->vertical_splitter, at)) {
-                state->dragging_vertical_splitter = true;
+            state->dragging = state->splitter_at(at);
+            if (state->dragging != Splitter::None) {
                 SetCapture(handle);
-                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32644)));
-                return 0;
-            }
-            if (PtInRect(&state->horizontal_splitter, at)) {
-                state->dragging_horizontal_splitter = true;
-                SetCapture(handle);
-                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32645)));
+                state->splitter_cursor(state->dragging);
                 return 0;
             }
             if (state->session && PtInRect(&state->plot, at)) {
@@ -821,61 +960,73 @@ LRESULT CALLBACK on_message(HWND handle, UINT message, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        case WM_MOUSEMOVE: {
-            if (state->dragging_vertical_splitter || state->dragging_horizontal_splitter) {
+        case WM_MOUSEMOVE:
+            if (state->dragging != Splitter::None) {
                 RECT client{};
                 GetClientRect(handle, &client);
-                if (state->dragging_vertical_splitter) {
-                    state->left_pane_width = GET_X_LPARAM(lp) - 16;
-                    SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32644)));
-                } else {
-                    const int min_y = 145;
-                    const int max_y = std::max(min_y, static_cast<int>(client.bottom) - 135);
-                    const int y = std::clamp(GET_Y_LPARAM(lp), min_y, max_y);
-                    state->horizontal_split_ratio = static_cast<double>(y) /
-                        std::max(1, static_cast<int>(client.bottom));
-                    SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32645)));
-                }
-                state->layout(client.right, client.bottom);
+                state->drag_splitter(client, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
                 InvalidateRect(handle, nullptr, TRUE);
                 return 0;
             }
-            const POINT at{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            if (PtInRect(&state->vertical_splitter, at)) {
-                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32644)));
-                return 0;
-            }
-            if (PtInRect(&state->horizontal_splitter, at)) {
-                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32645)));
-                return 0;
-            }
             break;
-        }
         case WM_LBUTTONUP:
-            if (state->dragging_vertical_splitter || state->dragging_horizontal_splitter) {
-                state->dragging_vertical_splitter = false;
-                state->dragging_horizontal_splitter = false;
+            if (state->dragging != Splitter::None) {
+                state->dragging = Splitter::None;
                 if (GetCapture() == handle) ReleaseCapture();
                 return 0;
             }
             break;
         case WM_CAPTURECHANGED:
-            state->dragging_vertical_splitter = false;
-            state->dragging_horizontal_splitter = false;
+            state->dragging = Splitter::None;
             return 0;
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT) {
                 POINT at{};
                 if (GetCursorPos(&at) && ScreenToClient(handle, &at)) {
-                    if (PtInRect(&state->vertical_splitter, at)) {
-                        SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32644)));
-                        return TRUE;
-                    }
-                    if (PtInRect(&state->horizontal_splitter, at)) {
-                        SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32645)));
+                    const auto split = state->splitter_at(at);
+                    if (split != Splitter::None) {
+                        state->splitter_cursor(split);
                         return TRUE;
                     }
                 }
+            }
+            break;
+        case WM_NOTIFY: {
+            const auto& notification = *reinterpret_cast<const NMHDR*>(lp);
+            if (notification.hwndFrom != state->project.control) break;
+            if (notification.code == TVN_ITEMEXPANDINGW) {
+                const auto& node = *reinterpret_cast<const NMTREEVIEWW*>(lp);
+                if (node.action == TVE_EXPAND) state->project.populate(node.itemNew.hItem, node.itemNew.lParam);
+            } else if (notification.code == TVN_SELCHANGEDW) {
+                const auto& node = *reinterpret_cast<const NMTREEVIEWW*>(lp);
+                if (const auto entry = state->project.entry(node.itemNew.lParam))
+                    state->show_project_entry(*entry);
+            }
+            return 0;
+        }
+        case WM_ERASEBKGND: {
+            RECT client{};
+            GetClientRect(handle, &client);
+            if (state->surface) {
+                FillRect(reinterpret_cast<HDC>(wp), &client, state->surface);
+                return TRUE;
+            }
+            break;
+        }
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX:
+            if (state->surface) {
+                const auto dc = reinterpret_cast<HDC>(wp);
+                SetBkColor(dc, purple_panel);
+                SetTextColor(dc, purple_ink);
+                return reinterpret_cast<LRESULT>(state->surface);
+            }
+            break;
+        case WM_DRAWITEM:
+            if (reinterpret_cast<const DRAWITEMSTRUCT*>(lp)->CtlType == ODT_BUTTON) {
+                state->paint_button(*reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
+                return TRUE;
             }
             break;
         case WM_COMMAND:
@@ -906,12 +1057,16 @@ LRESULT CALLBACK on_message(HWND handle, UINT message, WPARAM wp, LPARAM lp) {
             } else if (dc && state->plot.right > state->plot.left) {
                 FillRect(dc, &state->plot, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
                 SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, RGB(92, 105, 118));
+                SetTextColor(dc, purple_accent);
                 RECT message = state->plot;
                 DrawTextW(dc, L"Open a verified Q3AFORMAL bundle to view its waveform and RTL source.",
                     -1, &message, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
-            if (dc) state->paint_splitters(dc);
+            if (dc) {
+                RECT client{};
+                GetClientRect(handle, &client);
+                state->paint_chrome(dc, client);
+            }
             EndPaint(handle, &paint);
             return 0;
         }
@@ -960,6 +1115,8 @@ HMENU create_debug_menu(Window& state) {
 }
 
 HWND create_debug_window(Window& state) {
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_TREEVIEW_CLASSES};
+    if (!InitCommonControlsEx(&controls)) throw std::runtime_error("cannot initialize the native project tree");
     WNDCLASSW kind{};
     kind.lpfnWndProc = on_message;
     kind.hInstance = GetModuleHandleW(nullptr);
@@ -1146,7 +1303,69 @@ int qualify_native_debug_empty(const std::filesystem::path& bundle_path) {
         !state.selected.empty() && !state.window_cache.empty() &&
         SendMessageW(state.signals, LB_GETCOUNT, 0, 0) > 0 &&
         IsWindowEnabled(state.buttons.at(1)) && state.failure.empty();
+    const auto select_manifest = [&]() {
+        const auto root = TreeView_GetRoot(state.project.control);
+        for (auto item = TreeView_GetChild(state.project.control, root); item;
+             item = TreeView_GetNextSibling(state.project.control, item)) {
+            wchar_t label[32]{};
+            TVITEMW details{};
+            details.hItem = item;
+            details.mask = TVIF_TEXT;
+            details.pszText = label;
+            details.cchTextMax = 32;
+            if (SendMessageW(state.project.control, TVM_GETITEMW, 0, reinterpret_cast<LPARAM>(&details)) &&
+                std::wstring_view(label) == L"project.q3a") {
+                return TreeView_SelectItem(state.project.control, item) &&
+                    control_text(state.source).find(L"Q3AFORMAL_PROJECT") != std::wstring::npos;
+            }
+        }
+        return false;
+    };
+    const auto archive_root = TreeView_GetRoot(state.project.control);
+    const bool archive_expanded = archive_root &&
+        (TreeView_GetItemState(state.project.control, archive_root, TVIS_EXPANDED) & TVIS_EXPANDED);
+    const bool archive_opened = loaded && archive_expanded && select_manifest();
+    bool local_opened = false;
+    if (archive_opened) {
+        state.project.show_local(bundle_path / "source-snapshot");
+        local_opened = select_manifest();
+    }
+    const bool read_only = (GetWindowLongPtrW(state.source, GWL_STYLE) & ES_READONLY) != 0;
+    const bool grid = state.buttons.size() == 16 && [&] {
+        RECT first{}, eighth{}, ninth{}, last{}, client{};
+        GetWindowRect(state.buttons[0], &first);
+        GetWindowRect(state.buttons[7], &eighth);
+        GetWindowRect(state.buttons[8], &ninth);
+        GetWindowRect(state.buttons[15], &last);
+        GetClientRect(handle, &client);
+        return first.top == eighth.top && ninth.top == last.top && first.left == ninth.left &&
+            ninth.top > first.bottom && last.right - first.left <= client.right;
+    }();
+    RECT client{};
+    GetClientRect(handle, &client);
+    const auto right_split = state.horizontal_splitter.top;
+    const auto left_split = state.project_splitter.top;
+    state.dragging = Splitter::Workspace;
+    state.drag_splitter(client, 0, content_top + 120);
+    const bool workspace_resized =
+        state.horizontal_splitter.top != right_split && state.project_splitter.top == left_split;
+    state.dragging = Splitter::Project;
+    state.drag_splitter(client, 0, content_top + 75);
+    const bool project_resized = state.project_splitter.top != left_split;
+    const auto column = state.vertical_splitter.left;
+    state.dragging = Splitter::Columns;
+    state.drag_splitter(client, client.right / 3, 0);
+    const bool columns_resized = state.vertical_splitter.left != column;
+    state.dragging = Splitter::None;
+    SetWindowPos(handle, nullptr, 0, 0, 690, 515, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    GetClientRect(handle, &client);
+    const bool fits_small_window = state.plot.right <= client.right &&
+        state.run_splitter.bottom < client.bottom && state.plot.bottom > state.plot.top;
     DestroyWindow(handle);
+    if (!archive_opened || !local_opened || !read_only || !grid || !state.logo ||
+        !workspace_resized || !project_resized || !columns_resized || !fits_small_window)
+        throw std::runtime_error("native project tree, read-only preview, or responsive layout failed");
+    std::cout << "Q3A_NATIVE_GUI_PROJECT_AND_LAYOUT VERIFIED\n";
     if (!starts_empty || !loaded || !state.closed)
         throw std::runtime_error("standalone native GUI did not open empty and load a verified bundle");
     std::cout << "Q3A_NATIVE_GUI_EMPTY_LOAD VERIFIED\n";

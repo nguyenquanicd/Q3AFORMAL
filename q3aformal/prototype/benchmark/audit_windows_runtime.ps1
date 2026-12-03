@@ -26,6 +26,8 @@ $allowedImports = @(
 )
 
 $nativeGuiImports = @('comdlg32.dll', 'gdi32.dll', 'user32.dll')
+$folderPickerImports = @('ole32.dll', 'shell32.dll')
+$projectTreeImports = @('comctl32.dll')
 
 function Invoke-Isolated([string]$Name, [string]$Arguments, [int]$ExpectedExit = 0) {
     $start = [Diagnostics.ProcessStartInfo]::new()
@@ -72,10 +74,18 @@ try {
             ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() } | Sort-Object -Unique)
         $allowedForExecutable = $allowedImports
         if ($name -ceq 'q3aformal-sourcecheck.exe') {
-            $allowedForExecutable += $nativeGuiImports
+            $allowedForExecutable += $nativeGuiImports + $folderPickerImports + $projectTreeImports
             $guiImports = @($imports | Where-Object { $_ -cin $nativeGuiImports })
             if ($guiImports.Count -gt 0 -and $guiImports.Count -ne $nativeGuiImports.Count) {
                 throw 'The native debug client has an incomplete Windows interface dependency set.'
+            }
+            if ('comctl32.dll' -cin $imports -and $guiImports.Count -ne $nativeGuiImports.Count) {
+                throw 'The project tree requires the native debug client.'
+            }
+            $pickerImports = @($imports | Where-Object { $_ -cin $folderPickerImports })
+            if ($pickerImports.Count -gt 0 -and
+                ($pickerImports.Count -ne $folderPickerImports.Count -or $guiImports.Count -ne $nativeGuiImports.Count)) {
+                throw 'The native folder picker requires both Shell and COM imports and the native debug client.'
             }
         }
         $unexpected = @($imports | Where-Object { $_ -notin $allowedForExecutable })
@@ -256,7 +266,9 @@ bZ A
     }
     if ($nativeGui -and $BatchProfile) {
         $result['native_debug_gui'] = 'VERIFIED_WINDOW_EVENTS_WITH_SESSION_ROUNDTRIP'
-        $result['native_debug_system_imports'] = $nativeGuiImports
+        $result['native_debug_system_imports'] = @($inventory[0].direct_imports | Where-Object {
+            $_ -cin ($nativeGuiImports + $folderPickerImports + $projectTreeImports)
+        })
     }
     $result = $result | ConvertTo-Json -Depth 5
     if ($Output) {

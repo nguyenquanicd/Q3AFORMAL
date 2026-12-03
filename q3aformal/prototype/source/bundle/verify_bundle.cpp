@@ -1865,6 +1865,29 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
         {"Trace", std::filesystem::path(trace_path).filename().u8string()},
         {"Decision limit", std::to_string(limits.at("decisions").number())},
         {"Propagation limit", std::to_string(limits.at("propagations").number())}};
+    const std::string snapshot_prefix = "source-snapshot/";
+    std::map<std::string, VerifiedArtifact> project_files;
+    for (const auto& [path, record] : artifacts) {
+        if (path.compare(0, snapshot_prefix.size(), snapshot_prefix) == 0) {
+            const auto name = path.substr(snapshot_prefix.size());
+            session->project_files.push_back(name);
+            project_files.emplace(name, record);
+        }
+    }
+    session->read_project_file = [root, project_files = std::move(project_files), snapshot_prefix](
+                                      const std::string& name) {
+        const auto& record = project_files.at(name);
+        constexpr std::size_t preview_limit = 2 * 1024 * 1024;
+        WriteLockedInput input(checked_artifact_path(root, snapshot_prefix + name));
+        if (q3a::sha256_stream(input.stream(), record.size) != record.sha256)
+            throw std::runtime_error("archived project file changed after verification: " + name);
+        input.rewind();
+        std::string preview(static_cast<std::size_t>(std::min<std::uint64_t>(record.size, preview_limit)), '\0');
+        if (!preview.empty() && !input.stream().read(preview.data(), preview.size()))
+            throw std::runtime_error("cannot read archived project file: " + name);
+        return preview;
+    };
+
     constexpr std::uint64_t kSourceBudget = 8 * 1024 * 1024;
     std::uint64_t remaining = kSourceBudget;
     for (bool property_file : {true, false}) {

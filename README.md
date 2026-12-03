@@ -1,8 +1,22 @@
 # Q3AFORMAL
 
+<img src="q3aformal/docs/images/q3aformal-logo.png" alt="Q3AFORMAL logo" width="440">
+
 Q3AFORMAL verifies application-specific integrated circuit (ASIC) register-transfer level (RTL) designs written in SystemVerilog. It checks properties from the supported SystemVerilog Assertions (SVA) profiles, produces independently checkable proofs, and replays counterexamples and cover witnesses from source.
 
 Q3AFORMAL là công cụ formal verification cho thiết kế RTL ASIC viết bằng SystemVerilog. Tool kiểm tra các thuộc tính SystemVerilog Assertions (SVA) trong profile được hỗ trợ, tạo chứng minh có thể kiểm tra độc lập, và phát lại counterexample/cover witness từ source.
+
+[Downloads / Gói tải](#platforms-and-downloads--nền-tảng-và-gói-tải) · [Quick start / Chạy thử](#quick-start--chạy-thử-nhanh) · [Native Windows GUI](#native-windows-gui--giao-diện-windows) · [User Guide / Hướng dẫn sử dụng](q3aformal/USER_GUIDE.md) · [AXI2TLUL example / Ví dụ AXI2TLUL](#axi2tlul-bridge-example--ví-dụ-bridge-axi2tlul)
+
+## Native Windows GUI / Giao diện Windows
+
+![Q3AFORMAL native Windows debugger showing the purple toolbar, expanded project tree, startup-reset waveform and linked RTL source](q3aformal/docs/images/native-debug-gui-purple.png)
+
+*The current Windows source build displaying a startup-reset counterexample at transition 8. / Bản Windows build từ mã nguồn hiện tại đang hiển thị phản ví dụ startup reset tại transition 8.*
+
+Run `q3aformal-sourcecheck.exe gui` to start the debugger. Select **Open bundle** to load a verified witness, or **Project folder** to browse project files in a read-only preview. The toolbar has two rows of eight controls. Drag the dividers to resize the panels and use `F11` for full screen.
+
+Chạy `q3aformal-sourcecheck.exe gui` để mở GUI. Chọn **Open bundle** để nạp witness đã xác minh, hoặc **Project folder** để duyệt và xem tệp ở chế độ chỉ đọc. Thanh công cụ có hai hàng, mỗi hàng tám nút. Kéo vạch chia để đổi kích thước các khung và nhấn `F11` để mở toàn màn hình. [Hướng dẫn debug / Debug instructions](q3aformal/USER_GUIDE.md#mở-giao-diện-debug-native)
 
 ## Version and documentation / Phiên bản và tài liệu
 
@@ -37,14 +51,6 @@ Bảng dùng số liệu gói Windows/Linux đã phát hành và các bài nghi�
 The archive-plus-install figures are a storage floor for keeping both the downloaded package and installed files; they exclude generated evidence, source snapshots, witness bundles and waveforms. Q3AFORMAL has no single RAM minimum that applies to every RTL design. The executable package is small, but formal proof workloads can require much more memory than the bundled examples. For large blocks such as Secure Ibex, qualification runs have used a 4 GiB per-property search budget; this is a configured limit, not a claim that every run consumes 4 GiB. For larger proofs, run fewer properties concurrently and keep sufficient free memory for the model and proof search. The tool can report resource-limited outcomes when a configured budget is reached.
 
 Dung lượng “tải gói + cài đặt” là mức sàn nếu giữ lại cả archive và thư mục đã cài; chưa tính chứng cứ, source snapshot, witness bundle và waveform. Q3AFORMAL không có một mức RAM tối thiểu áp dụng cho mọi thiết kế RTL. Gói thực thi nhỏ, nhưng các proof lớn có thể cần nhiều bộ nhớ hơn các ví dụ đi kèm. Qualification trên Secure Ibex từng dùng ngân sách tìm kiếm 4 GiB cho mỗi thuộc tính; đây là giới hạn cấu hình, không có nghĩa mỗi lượt dùng hết 4 GiB. Với proof lớn, hãy giảm số thuộc tính chạy song song và dành đủ RAM trống cho mô hình cùng quá trình tìm kiếm. Tool báo trạng thái giới hạn tài nguyên nếu chạm ngân sách đã cấu hình.
-
-On a Windows build with the standalone debugger, run `q3aformal-sourcecheck.exe gui`, then select **Open bundle**. Drag the panel dividers to resize them and press `F11` for full screen. Use the offline HTML viewer on Ubuntu or macOS. / Với bản Windows có GUI độc lập, chạy `q3aformal-sourcecheck.exe gui`, rồi chọn **Open bundle**. Kéo thanh chia để đổi kích thước các khung và nhấn `F11` để mở toàn màn hình. Trên Ubuntu hoặc macOS, dùng trình xem HTML ngoại tuyến. [Waveform debugging / Debug waveform](q3aformal/USER_GUIDE.md#chạy-thử-và-xem-waveform)
-
-![Illustrative layout of the Q3AFORMAL native Windows waveform debugger](q3aformal/docs/images/native-debug-gui.svg)
-
-*Illustration of the native viewer's panels and controls; it is a layout guide, not a captured application screenshot. See the [debugging instructions](q3aformal/USER_GUIDE.md).*
-
-*Hình minh họa các vùng và nút điều khiển của viewer native, không phải ảnh chụp ứng dụng. Xem [hướng dẫn debug](q3aformal/USER_GUIDE.md).*
 
 ## Capabilities / Chức năng
 

@@ -281,19 +281,19 @@ Bundle k-induction có `base.trace.q3atrace` cho phản ví dụ bước cơ s�
 
 Các lệnh `trace window`, `trace import-vcd` và `trace view-vcd` hỗ trợ đường dẫn dài trên Windows. Đặt đường dẫn trong dấu ngoặc kép nếu có khoảng trắng.
 
-### Mở giao diện debug bốn khung
+### Mở giao diện debug native
 
-**English: Open the four-panel debug GUI.**
+The toolbar groups controls in two rows of eight. **Project files** lists the verified project snapshot, including its manifest and archived RTL. Select **Project folder** to browse another local directory. Click a file to preview it read-only. Large files show a bounded preview, and binary or non-UTF-8 files show hexadecimal bytes. Drag the separators to size the project tree, signals, run details, waveform, or source preview.
+
+Thanh công cụ bố trí hai hàng, mỗi hàng tám nút. **Project files** hiển thị snapshot đã xác minh, gồm manifest và RTL lưu trong bundle. Chọn **Project folder** để duyệt thư mục khác trên máy. Bấm tên tệp để xem ở chế độ chỉ đọc. Tệp lớn hiển thị phần đầu và tệp nhị phân hoặc khác UTF-8 hiển thị dạng HEX. Kéo các vạch chia để chỉnh kích thước cây project, danh sách tín hiệu, thông tin lượt chạy, waveform hoặc khung đọc tệp.
 
 Trên Windows, chạy `q3aformal-sourcecheck.exe gui` để mở cửa sổ debug độc lập, không cần bundle lúc khởi chạy. Cửa sổ bắt đầu ở trạng thái rỗng; bấm **Open bundle** rồi chọn thư mục witness bundle để công cụ xác minh bundle và tái tạo mô hình trước khi hiển thị. Lệnh `gui <bundle-directory>` vẫn được hỗ trợ để mở thẳng một bundle. Kéo thanh chia dọc để đổi độ rộng panel trái và vùng waveform/source; kéo thanh chia ngang để đổi chiều cao vùng trên và dưới. Tỷ lệ panel được giữ hợp lý khi resize cửa sổ. Chọn **View → Full Screen** hoặc nhấn `F11` để phủ kín màn hình đang chứa cửa sổ; nhấn `Esc` hoặc `F11` để khôi phục vị trí và kích thước trước đó. **Help → About Q3AFORMAL** mở hộp thoại tiếng Anh, nêu nguồn gốc tool, trạng thái phiên bản development, build ID, tác giả Nguyen Quan và Codex, cùng liên kết GitHub có thể bấm. Dùng các nút điều hướng để đổi vùng xem hoặc trở về mẫu witness. Chọn tín hiệu để mở dòng RTL tương ứng, hoặc chọn một dòng RTL và bấm **Show signal**. **Open** và **Save** lưu/mở trạng thái JSON cho bundle đang mở; dùng **Open bundle** để nạp bundle khác. **Prev change** và **Next change** chuyển tới mẫu đổi giá trị của tín hiệu đang chọn. **Radix** lần lượt hiển thị giá trị ở hệ thập lục phân, nhị phân và thập phân không dấu. Dùng **Mark/clear** và **Next marker** để đánh dấu và duyệt các mẫu. Nhập tên nhóm rồi bấm **Save group** để lưu bộ tín hiệu đang hiển thị. **Use group** áp dụng nhóm đã lưu. Phiên JSON giữ viewport, marker và nhóm của cùng bundle.
 
 **English.** On Windows, run `q3aformal-sourcecheck.exe gui` to open the native debugger without supplying a bundle. The window starts empty; click **Open bundle**, choose a witness-bundle directory, and let Q3AFORMAL verify it before displaying its waveform and RTL source. The existing `gui <bundle-directory>` command remains available. Drag the vertical splitter to resize the left panel relative to the waveform/source area; drag the horizontal splitter to resize the upper and lower regions. The layout keeps minimum panel sizes as the main window changes size. Select **View → Full Screen** or press `F11` to fill the monitor containing the window; press `Esc` or `F11` to restore the previous window placement. **Help → About Q3AFORMAL** opens an English dialog with the tool's origin, development version and build ID, authors Nguyen Quan and Codex, and a clickable link to the GitHub repository. Use the navigation buttons to change the displayed trace window or return to the witness sample. Select a signal to navigate to its RTL source line, or select an RTL line and click **Show signal**. **Open** and **Save** load and save the JSON debug session for the current bundle; use **Open bundle** to load a different bundle. **Prev change** and **Next change** navigate to the nearest value transition of the selected signal. **Radix** cycles through hexadecimal, binary, and unsigned decimal display. Use **Mark/clear** and **Next marker** to save and visit sample markers. Enter a group name and click **Save group** to save the displayed signal set; **Use group** applies a saved group. A session JSON preserves the viewport, markers, and groups for the same bundle.
 
-![Sơ đồ bố cục giao diện debug native trên Windows](docs/images/native-debug-gui.svg)
+![Giao diện tím của Q3AFORMAL với cây project và waveform trên Windows](docs/images/native-debug-gui-purple.png)
 
-*Hình minh họa các vùng chức năng; đây không phải ảnh chụp ứng dụng. Cửa sổ thật sử dụng dữ liệu và kích thước trace của bundle đang mở.*
-
-*English: The figure illustrates the functional panels; it is not an application screenshot. The actual window displays the signals, source and trace from the opened bundle.*
+*Ảnh chụp bản Windows build từ mã nguồn hiện tại, hiển thị cây project và phản ví dụ startup reset tại transition 8. / Screenshot of the current Windows source build with its project tree and a startup-reset counterexample at transition 8.*
 
 Khởi chạy GUI rỗng bằng lệnh dưới đây; sau đó bấm **Open bundle** trong cửa sổ và chọn thư mục bundle. Có thể kéo thanh chia để điều chỉnh panel; dùng `F11`/`Esc` cho chế độ fullscreen.
 
@@ -421,7 +421,7 @@ q3a=./prototype/bin/q3aformal-sourcecheck
 
 Mở `cover-witness.html` bằng trình duyệt, hoặc sao chép tệp sang máy có trình duyệt nếu Linux chạy qua terminal từ xa. Nếu đã có tệp Value Change Dump (VCD) riêng, dùng `& $q3a trace view-vcd input.vcd > input.html` trên PowerShell 7.4 trở lên hoặc `"$q3a" trace view-vcd input.vcd > input.html` trên Linux.
 
-Ví dụ an toàn trả `PROVEN` và lưu chứng chỉ vào `safety-proof`. Ví dụ cover trả `COVERED`. Lệnh xác minh bundle trả `Q3A_BUNDLE_STATUS REVALIDATED` sau khi xác minh lại mô hình từ nguồn và phát lại witness. [Điều hướng waveform và phiên debug](#mở-giao-diện-debug-bốn-khung)
+Ví dụ an toàn trả `PROVEN` và lưu chứng chỉ vào `safety-proof`. Ví dụ cover trả `COVERED`. Lệnh xác minh bundle trả `Q3A_BUNDLE_STATUS REVALIDATED` sau khi xác minh lại mô hình từ nguồn và phát lại witness. [Điều hướng waveform và phiên debug](#mở-giao-diện-debug-native)
 
 ### Kiểm thử gói Linux bằng GitHub Actions
 
@@ -434,7 +434,7 @@ Workflow tải lại gói R17 Preview công khai, cài vào thư mục mới tr�
 
 ### Build từ mã nguồn
 
-Use PowerShell 7 and an x64 MinGW-w64 C++17 compiler on Windows. Add `g++` and `objdump` to `PATH`. If needed, pass `-Compiler '<path-to-g++.exe>'` to the build scripts. Run the following from the repository root. / Trên Windows, dùng PowerShell 7 và trình biên dịch MinGW-w64 x64 hỗ trợ C++17. Thêm `g++` và `objdump` vào `PATH`. Nếu cần, truyền `-Compiler '<path-to-g++.exe>'` vào script. Chạy từ thư mục gốc của repo.
+Use PowerShell 7 and an x64 MinGW-w64 C++17 compiler on Windows. Add `g++`, `windres`, and `objdump` to `PATH`. If needed, pass `-Compiler '<path-to-g++.exe>'` to the build scripts. Run the following from the repository root. / Trên Windows, dùng PowerShell 7 và trình biên dịch MinGW-w64 x64 hỗ trợ C++17. Thêm `g++`, `windres` và `objdump` vào `PATH`. Nếu cần, truyền `-Compiler '<path-to-g++.exe>'` vào script. Chạy từ thư mục gốc của repo.
 
 ~~~powershell
 Set-Location q3aformal

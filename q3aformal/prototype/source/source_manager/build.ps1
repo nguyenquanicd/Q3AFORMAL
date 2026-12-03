@@ -6,7 +6,8 @@ param(
     [switch]$EnableDevelopmentEventMask,
     [switch]$EnableDevelopmentSampledValues,
     [switch]$EnableDevelopmentLiveness,
-    [switch]$EnableDevelopmentFourState
+    [switch]$EnableDevelopmentFourState,
+    [string]$ResourceCompiler = 'windres'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,7 +54,7 @@ foreach ($component in $componentDefinitions) {
         @($component.Files | ForEach-Object { Get-Item -LiteralPath $_ })
     } else {
         @(Get-ChildItem -LiteralPath $component.Root -Recurse -File |
-            Where-Object { $_.Extension -in @('.cpp', '.hpp', '.inc') })
+            Where-Object { $_.Extension -in @('.cpp', '.hpp', '.inc', '.rc', '.bmp') })
     }
     $canonicalParts = foreach ($file in ($componentFiles | Sort-Object FullName)) {
         $relative = $file.FullName.Substring($prototypeRoot.Length).TrimStart('\', '/').Replace('\', '/')
@@ -123,7 +124,11 @@ $(($componentFingerprints.GetEnumerator() | ForEach-Object { "inline constexpr c
 "@
 $buildInfoPath = Join-Path $outputRoot 'q3a_build_info.hpp'
 Set-Content -LiteralPath $buildInfoPath -Value $header -NoNewline -Encoding ascii
-& $Compiler @buildFlags @livenessSources @fourStateSources (Join-Path $sourceRoot 'equivalence.cpp') (Join-Path $sourceRoot 'proof_composition.cpp') (Join-Path $sourceRoot 'memory_proof.cpp') (Join-Path $sourceRoot 'batch_worker.cpp') (Join-Path $sourceRoot 'platform_support.cpp') (Join-Path $sourceRoot 'source_manager.cpp') (Join-Path $frontendRoot 'lexer.cpp') (Join-Path $frontendRoot 'parser.cpp') (Join-Path $frontendRoot 'preprocessor.cpp') (Join-Path $elaboratorRoot 'elaborator.cpp') (Join-Path $loweringRoot 'lowering.cpp') (Join-Path $loweringRoot 'horizon.cpp') (Join-Path $loweringRoot 'state_transition.cpp') (Join-Path $loweringRoot 'exact_memory_source.cpp') (Join-Path $loweringRoot 'event_mask_source.cpp') (Join-Path $loweringRoot 'sequence_monitor.cpp') (Join-Path $satRoot 'sat_solver.cpp') (Join-Path $satRoot 'dimacs.cpp') (Join-Path $satRoot 'tir_bit_blaster.cpp') (Join-Path $satRoot 'transition_encoder.cpp') (Join-Path $satRoot 'event_window.cpp') (Join-Path $satRoot 'pdr.cpp') (Join-Path $replayRoot 'property_replay.cpp') (Join-Path $checkerRoot 'drat_checker.cpp') (Join-Path $checkerRoot 'drat_prover.cpp') (Join-Path $checkerRoot 'proof_artifact.cpp') (Join-Path $cacheRoot 'proof_cache.cpp') (Join-Path $sourceRoot 'main.cpp') (Join-Path $sourceRoot 'vcd_import.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\run_bundle.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\verify_bundle.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\indexed_trace.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\event_witness.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\event_debug.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\memory_debug.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\trace_capture.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\debug_view.cpp') -I $sourceRoot -I $frontendRoot -I $elaboratorRoot -I $loweringRoot -I $satRoot -I $cacheRoot -I $replayRoot -I $checkerRoot -I (Join-Path $prototypeRoot 'prototype\source\bundle') -I $outputRoot (Join-Path $prototypeRoot 'prototype/source/bundle/waveform_win32.cpp') (Join-Path $prototypeRoot 'prototype/source/bundle/native_debug_win32.cpp') -lbcrypt -luser32 -lgdi32 -lcomdlg32 -lshell32 -lole32 -o $outputPath
+$bundleSource = Join-Path $prototypeRoot 'prototype/source/bundle'
+$guiResource = Join-Path $outputRoot 'q3aformal-gui-resource.o'
+& $ResourceCompiler --include-dir $bundleSource --input (Join-Path $bundleSource 'native_debug_win32.rc') --output $guiResource --output-format coff
+if ($LASTEXITCODE -ne 0) { throw "Windows resource compiler failed with exit code $LASTEXITCODE" }
+& $Compiler @buildFlags @livenessSources @fourStateSources (Join-Path $sourceRoot 'equivalence.cpp') (Join-Path $sourceRoot 'proof_composition.cpp') (Join-Path $sourceRoot 'memory_proof.cpp') (Join-Path $sourceRoot 'batch_worker.cpp') (Join-Path $sourceRoot 'platform_support.cpp') (Join-Path $sourceRoot 'source_manager.cpp') (Join-Path $frontendRoot 'lexer.cpp') (Join-Path $frontendRoot 'parser.cpp') (Join-Path $frontendRoot 'preprocessor.cpp') (Join-Path $elaboratorRoot 'elaborator.cpp') (Join-Path $loweringRoot 'lowering.cpp') (Join-Path $loweringRoot 'horizon.cpp') (Join-Path $loweringRoot 'state_transition.cpp') (Join-Path $loweringRoot 'exact_memory_source.cpp') (Join-Path $loweringRoot 'event_mask_source.cpp') (Join-Path $loweringRoot 'sequence_monitor.cpp') (Join-Path $satRoot 'sat_solver.cpp') (Join-Path $satRoot 'dimacs.cpp') (Join-Path $satRoot 'tir_bit_blaster.cpp') (Join-Path $satRoot 'transition_encoder.cpp') (Join-Path $satRoot 'event_window.cpp') (Join-Path $satRoot 'pdr.cpp') (Join-Path $replayRoot 'property_replay.cpp') (Join-Path $checkerRoot 'drat_checker.cpp') (Join-Path $checkerRoot 'drat_prover.cpp') (Join-Path $checkerRoot 'proof_artifact.cpp') (Join-Path $cacheRoot 'proof_cache.cpp') (Join-Path $sourceRoot 'main.cpp') (Join-Path $sourceRoot 'vcd_import.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\run_bundle.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\verify_bundle.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\indexed_trace.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\event_witness.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\event_debug.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\memory_debug.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\trace_capture.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\debug_view.cpp') -I $sourceRoot -I $frontendRoot -I $elaboratorRoot -I $loweringRoot -I $satRoot -I $cacheRoot -I $replayRoot -I $checkerRoot -I (Join-Path $prototypeRoot 'prototype\source\bundle') -I $outputRoot (Join-Path $prototypeRoot 'prototype/source/bundle/waveform_win32.cpp') (Join-Path $prototypeRoot 'prototype/source/bundle/native_debug_win32.cpp') $guiResource -lbcrypt -luser32 -lgdi32 -lcomdlg32 -lshell32 -lole32 -lcomctl32 -o $outputPath
 if ($LASTEXITCODE -ne 0) {
     throw "C++ compiler failed with exit code $LASTEXITCODE"
 }

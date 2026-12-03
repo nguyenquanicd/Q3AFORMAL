@@ -20,9 +20,9 @@ int lane_height_for_plot(const RECT& bounds, std::size_t lanes) {
     const auto count = static_cast<int>(std::max<std::size_t>(1, std::min<std::size_t>(lanes, 16)));
     return std::clamp(static_cast<int>(available) / count, minimum_lane_height, maximum_lane_height);
 }
-constexpr COLORREF waveform_color = RGB(26, 85, 130);
+constexpr COLORREF waveform_color = RGB(101, 42, 175);
 constexpr COLORREF witness_color = RGB(172, 65, 39);
-constexpr COLORREF cursor_color = RGB(91, 50, 148);
+constexpr COLORREF cursor_color = RGB(76, 32, 145);
 
 int plot_left(const RECT& bounds) { return bounds.left + label_width; }
 
@@ -122,7 +122,7 @@ void paint_waveform(HDC context, const RECT& bounds, const WaveViewport& view) {
     SelectObject(context, GetStockObject(DC_PEN));
     SelectObject(context, GetStockObject(DEFAULT_GUI_FONT));
     SetBkMode(context, TRANSPARENT);
-    SetTextColor(context, RGB(26, 36, 48));
+    SetTextColor(context, RGB(41, 24, 69));
 
     const auto first_label = std::to_wstring(view.first);
     const auto last_label = std::to_wstring(view.last);
@@ -147,7 +147,7 @@ void paint_waveform(HDC context, const RECT& bounds, const WaveViewport& view) {
         }
     }
 
-    SetDCPenColor(context, RGB(215, 222, 230));
+    SetDCPenColor(context, RGB(224, 211, 241));
     line(context, plot, top, plot, bounds.bottom);
     line(context, bounds.left, top - 1, bounds.right, top - 1);
     const auto lane_height = lane_height_for_plot(bounds, view.signals.size());
@@ -182,7 +182,7 @@ void paint_waveform(HDC context, const RECT& bounds, const WaveViewport& view) {
         }
         draw_text(context, signal.name + L"  " + (view.cursor >= view.first && view.cursor <= view.last ? format_value(selected, signal.width, view.radix) : L"-"),
                   {bounds.left + 8, row, plot - 6, row + lane_height});
-        SetDCPenColor(context, RGB(215, 222, 230));
+        SetDCPenColor(context, RGB(224, 211, 241));
         line(context, bounds.left, row + lane_height - 1, bounds.right, row + lane_height - 1);
         row += lane_height;
     }
