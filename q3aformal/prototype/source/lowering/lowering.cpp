@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cctype>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -281,6 +282,7 @@ TypedExpression lower_function_body(
 
 TypedExpression process_slice(const TypedExpression& value, std::uint64_t offset,
                               std::uint64_t width, const frontend::SourceLocation& location);
+bool same_loop_value(const TypedExpression& a, const TypedExpression& b);
 
 TypedExpression memory_index_matches(const TypedExpression& address, std::int64_t element,
                                      const frontend::SourceLocation& location) {
@@ -2167,9 +2169,11 @@ TypedExpression process_slice(const TypedExpression& value, std::uint64_t offset
         return process_concatenation(std::move(parts), width, location);
     }
     if (value.kind == "conditional") {
+        auto yes = process_slice(value.operands[1], offset, width, location);
+        auto no = process_slice(value.operands[2], offset, width, location);
+        if (same_loop_value(yes, no)) return yes;
         return {"conditional", value.value, width, false, value.location,
-            {value.operands[0], process_slice(value.operands[1], offset, width, location),
-             process_slice(value.operands[2], offset, width, location)}};
+            {value.operands[0], std::move(yes), std::move(no)}};
     }
     if (value.kind == "select") {
         return process_slice(value.operands[0], std::stoull(value.operands[1].value) + offset, width, location);
@@ -2483,6 +2487,8 @@ struct SubprogramExit {
     std::map<std::string, ProcessCoverage> effects;
 };
 
+using LoopValueWriter = std::function<TypedExpression(TypedExpression)>;
+
 struct CombinationalEnvironment {
     // An exit with no guard leaves no continuing execution paths.
     std::optional<SubprogramExit> subprogram_exit;
@@ -2496,6 +2502,7 @@ struct CombinationalEnvironment {
     std::optional<TypedExpression> loop_break;
     std::optional<TypedExpression> loop_skip;
     bool compact_loop_reads = false;
+    const LoopValueWriter* loop_value_writer = nullptr;
 
     void record_write(const std::string& name, frontend::PackedSelection selection, std::uint64_t width) {
         if (touched && !locals.count(name)) (*touched)[name].write(selection, width);
@@ -2834,6 +2841,7 @@ CombinationalEnvironment merge_combinational_environments(
     result.touched = when_false.touched;
     result.task_effects = when_false.task_effects;
     result.compact_loop_reads = when_false.compact_loop_reads;
+    result.loop_value_writer = when_false.loop_value_writer;
     result.loop_break = merge_loop_flag(condition, when_true.loop_break, when_false.loop_break, location);
     result.loop_skip = merge_loop_flag(condition, when_true.loop_skip, when_false.loop_skip, location);
     for (const auto& [name, false_value] : when_false.values) {
@@ -4889,6 +4897,31 @@ bool exhaustive_two_state_case(const frontend::StatementSyntax& statement,
     }) && width != 0 && encodings.size() == (std::uint64_t{1} << width);
 }
 
+bool contains_procedural_branch(const frontend::StatementSyntax& statement) {
+    if (statement.kind == frontend::StatementKind::If || is_case_statement(statement.kind)) return true;
+    return std::any_of(statement.body.begin(), statement.body.end(), contains_procedural_branch);
+}
+
+bool loop_value_needs_definition(const TypedExpression& value) {
+    // Keep small expressions inline so the solver can share them structurally
+    // with expressions outside the loop. Spill before another iteration can
+    // duplicate a substantial tree.
+    std::size_t inline_nodes = 224;
+    const auto fits = [&](const auto& self, const TypedExpression& node) -> bool {
+        if (inline_nodes == 0) return false;
+        --inline_nodes;
+        return std::all_of(node.operands.begin(), node.operands.end(),
+            [&](const auto& operand) { return self(self, operand); });
+    };
+    if (fits(fits, value)) return false;
+    const auto has_model_reference = [](const auto& self, const TypedExpression& node) -> bool {
+        return node.kind == "signal" || node.kind == "packed_invalid" || node.kind == "memory_invalid" ||
+            std::any_of(node.operands.begin(), node.operands.end(),
+                [&](const auto& operand) { return self(self, operand); });
+    };
+    return has_model_reference(has_model_reference, value);
+}
+
 void lower_combinational_statement(
     const frontend::StatementSyntax& statement,
     const std::set<std::string>& targets,
@@ -4913,13 +4946,48 @@ void lower_combinational_statement(
         return;
     }
     if (statement.kind == frontend::StatementKind::For || statement.kind == frontend::StatementKind::Foreach) {
+        const auto* writer = environment.loop_value_writer;
+        const bool share_values = writer && contains_procedural_branch(statement.body.front());
+        const auto finish_value = [&](const std::string& name, CombinationalEnvironment& active) {
+            auto& value = active.values.at(name);
+            budget.check_expression(value, statement.location);
+            if (!share_values) return;
+            const auto& coverage = active.assigned.at(name);
+            if (coverage.whole) {
+                if (loop_value_needs_definition(value)) value = (*writer)(std::move(value));
+                return;
+            }
+
+            const auto ranges = coverage.ranges(value.width);
+            if (ranges.empty()) return;
+            // Share only definitely assigned slices. Leave untouched bits as
+            // slices of the prior value, without introducing a feedback edge.
+            std::vector<TypedExpression> parts;
+            auto high = value.width;
+            for (auto range = ranges.rbegin(); range != ranges.rend(); ++range) {
+                const auto end = range->offset + range->width;
+                if (end < high) parts.push_back(process_slice(value, end, high - end, statement.location));
+                auto piece = process_slice(value, range->offset, range->width, statement.location);
+                if (loop_value_needs_definition(piece)) piece = (*writer)(std::move(piece));
+                parts.push_back(std::move(piece));
+                high = range->offset;
+            }
+            if (high != 0) parts.push_back(process_slice(value, 0, high, statement.location));
+            auto shared = process_concatenation(std::move(parts), value.width, statement.location);
+            shared.is_signed = value.is_signed;
+            shared.enum_type = value.enum_type;
+            value = std::move(shared);
+        };
         std::monostate no_pending_write;
         lower_static_loop(statement, tokens, signals, constants, budget, environment, no_pending_write,
             [&](const auto& scoped, auto& active, auto&) {
                 lower_combinational_statement(statement.body.front(), targets, tokens, signals,
                     scoped, active, four_state, &budget);
-                for (const auto& target : targets) {
-                    budget.check_expression(active.values.at(target), statement.location);
+                for (const auto& target : targets) finish_value(target, active);
+                if (share_values) {
+                    for (const auto& name : active.locals) {
+                        if (targets.count(name) == 0) finish_value(name, active);
+                    }
                 }
             }, merge_loop_values);
         return;
@@ -7315,6 +7383,24 @@ static TIRModule lower_module(
         return packed_reads == PackedReadEncoding::Product && !signal.unpacked_array && !signal.packed_members.empty();
     };
     std::set<std::string> split_comb_targets;
+    std::size_t next_loop_value = 0;
+    const LoopValueWriter emit_loop_value = [&](TypedExpression value) {
+        std::string name;
+        do {
+            name = "__q3a_loop_value_" + std::to_string(next_loop_value++);
+        } while (signals.count(name) || constants.count(name));
+        auto reference = TypedExpression{"signal", name, value.width, value.is_signed,
+            value.location, {}, value.enum_type};
+        // Preserve source type on the reference. Model storage itself is a
+        // combinational wire, so it introduces no state or clock dependency.
+        result.signals.emplace_back(name, value.width, value.is_signed, "internal", value.location);
+        result.combinational_equations.push_back({name, value.width, std::move(value), reference.location});
+        return reference;
+    };
+    const auto share_process_loop_values = [&](const frontend::ProcessSyntax& process) {
+        return (dynamic_packed_reads || four_state) && !process.wildcard_sensitivity &&
+            process.sensitivity.empty();
+    };
     const auto register_comb_driver = [&](const std::string& key, const TIRSignal& signal,
             const ProcessCoverage& writes, CombinationalEnvironment& environment,
             const frontend::SourceLocation& location) {
@@ -7591,6 +7677,7 @@ static TIRModule lower_module(
             std::map<std::string, ProcessCoverage> writes;
             CombinationalEnvironment environment;
             environment.subprograms = &top_functions;
+            if (share_process_loop_values(process)) environment.loop_value_writer = &emit_loop_value;
             if (dynamic_packed_reads || four_state || std::any_of(process_targets.begin(), process_targets.end(),
                 [&](const auto& name) { return product_struct_driver(signals.at(name)); })) environment.touched = &writes;
             for (const auto& [name, signal] : signals) {
@@ -7840,9 +7927,25 @@ static TIRModule lower_module(
             }
             return environment;
         };
+        std::set<std::string> generated_loop_values;
+        const auto qualify_expression = [&](const auto& self, TypedExpression& node) -> void {
+            if (node.kind == "signal" && !generated_loop_values.count(node.value))
+                node.value = scoped_reads.at(node.value).name;
+            if (node.kind == "packed_invalid" || node.kind == "memory_invalid")
+                node.value = scope.path + "." + node.value;
+            for (auto& operand : node.operands) self(self, operand);
+        };
+        const LoopValueWriter emit_generated_loop_value = [&](TypedExpression value) {
+            qualify_expression(qualify_expression, value);
+            auto reference = emit_loop_value(std::move(value));
+            generated_loop_values.insert(reference.value);
+            return reference;
+        };
         CombinationalEnvironment combinational;
         if (!sequential) {
             combinational = make_environment();
+            if (share_process_loop_values(*process))
+                combinational.loop_value_writer = &emit_generated_loop_value;
             lower_combinational_statement(process->body, targets, selected_unit->tokens,
                 scoped_reads, process_constants, combinational, four_state);
         }
@@ -7883,13 +7986,7 @@ static TIRModule lower_module(
                 sensitivity_values.values.emplace(name,
                     process_concatenation(std::move(active_values), active_width, location));
             }
-            const auto rewrite = [&](const auto& self, TypedExpression& node) -> void {
-                if (node.kind == "signal") node.value = scoped_reads.at(node.value).name;
-                if (node.kind == "packed_invalid" || node.kind == "memory_invalid")
-                    node.value = scope.path + "." + node.value;
-                for (auto& operand : node.operands) self(self, operand);
-            };
-            rewrite(rewrite, expression);
+            qualify_expression(qualify_expression, expression);
             const auto add_state = [&](const std::string& storage, std::uint64_t width, TypedExpression value) {
                 // A generated process may drive only one slice. Its reset
                 // obligation applies to that slice, after removing other holds.
@@ -9899,6 +9996,7 @@ static TIRModule lower_module(
             std::map<std::string, ProcessCoverage> writes;
             CombinationalEnvironment environment;
             environment.subprograms = &child_functions;
+            if (share_process_loop_values(child_process)) environment.loop_value_writer = &emit_loop_value;
             if (dynamic_packed_reads || std::any_of(child_targets.begin(), child_targets.end(),
                 [&](const auto& name) { return product_struct_driver(child_signals.at(name)); })) environment.touched = &writes;
             for (const auto& [name, signal] : child_signals) {
