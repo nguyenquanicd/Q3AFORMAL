@@ -1,7 +1,7 @@
 # Q3AFORMAL Rust Port Handoff
 
 **Branch:** `codex/rust-port-q3aformal`
-**Checkpoint:** standalone Rust DIMACS reader foundation
+**Checkpoint:** standalone Rust DIMACS reader and initial CDCL core
 **Product status:** Not a Rust replacement; three of seven recorded CLI cases are native (`--help`, valid `--lex`, missing-file `--lex`), and four still fall back to C++.
 
 ## Completed at this checkpoint
@@ -13,17 +13,17 @@
 - Rust implements exact `--help` and `--lex FILE` command forms; help matches the C++ Windows output byte-for-byte including CRLF, and lex matches baseline stdout, stderr, and exit codes for its recorded cases.
 - Formatting, Clippy with warnings denied, and offline tests pass for JSON, model, four-state, and CLI crates.
 - Rust Anything CLI replay passes 7/7 cases. Three (`--help`, valid `--lex`, and missing-file `--lex`) are native Rust; four still use C++ (57.1% fallback), so this is not broad product parity evidence.
-- `rust/sat` parses and normalizes the existing DIMACS CNF profile, using a flat literal arena and no per-line token vector. It matches clause ordering, duplicate removal, tautology elimination, and single-empty-clause behavior from the C++ solver. Its 9 unit tests and Clippy with warnings denied pass. It is not wired into the CLI and does not contain the CDCL solver, assumptions, resource limits, incremental learning, or DRAT generation.
+- `rust/sat` parses and normalizes the existing DIMACS CNF profile into flat literal storage. Its standalone CDCL core has compact watched-literal links, 1-UIP learning, assumptions, decision/propagation limits, and optional geometric restarts. Watch positions use byte storage with a sparse overflow map. All 16 unit tests and Clippy with warnings denied pass, including exhaustive 2-variable and 4,096 deterministic 3-variable truth-table comparisons, a 300-literal clause, and five fixed CNF scenarios matching C++ status and core counters. The Rust solver is not wired into the product CLI and cannot emit DRAT proofs; incremental learning, C++ memory callbacks, compression, and scratch-file spilling remain open.
 
 ## Limits to preserve
 
 - The T-IR reader is intentionally the C++ replay-reader field subset, not a full T-IR schema reader or bundle verifier.
 - Rust rejects malformed raw UTF-8 JSON strings; the current C++ parser copies raw string bytes without validating UTF-8. Resolve or explicitly exclude this compatibility difference before integrating the Rust reader into product bundle verification.
-- No preprocessing, syntax parser/AST, elaboration, RTL/SVA lowering, SAT/CDCL, BMC, induction, PDR, independent DRAT checking, bundle verification, trace replay, GUI, packaging, or platform cutover has been ported. The DIMACS parser is only an input decoder, not a proof capability.
+- No preprocessing, syntax parser/AST, elaboration, RTL/SVA lowering, bit-blasting, BMC, induction, PDR, independent DRAT checking, bundle verification, trace replay, GUI, packaging, or platform cutover has been ported. The current CDCL core is not an approved product proof engine until DRAT generation/checking and resource behavior are ported and gated.
 - No speed, memory, or binary-size improvement has been measured.
 
 ## Next work
 
-Continue Wave 3 with preprocessing and syntax parsing, preserving semantic-profile accept/reject behavior and macro/include source provenance. Keep the C++ frontend as the oracle and expand app replay with corpus-driven cases. The SAT foundation must later grow into a native solver that preserves limits, assumptions, incremental learning, models, and proof-record behavior; do not expose the DIMACS parser as a user-facing SAT command until that solver is gated.
+Continue Wave 3 with preprocessing and syntax parsing, preserving semantic-profile accept/reject behavior and macro/include source provenance. Keep the C++ frontend as the oracle and expand app replay with corpus-driven cases. For SAT, port proof recording and the independent checker as separate units, then incremental learning and memory policies; do not expose the current solver as a product proof command until those gates and larger reference workloads pass.
 
 Read [MAP.md](MAP.md), [PORT_PLAN.md](PORT_PLAN.md), [DECISIONS.md](DECISIONS.md), [GLOSSARY.md](GLOSSARY.md), and [T-IR model research](research/tir-model.md) before continuing.
