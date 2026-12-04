@@ -65,6 +65,7 @@ struct Token {
     std::shared_ptr<const AssignmentPatternSyntax> assignment_pattern = {};
     // Number of tokens in a size cast's constant prefix, excluding the apostrophe.
     std::size_t size_cast_prefix = 0;
+    bool implicit_net_disabled = false;
 };
 
 class LexError : public std::runtime_error {

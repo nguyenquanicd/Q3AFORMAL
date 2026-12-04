@@ -76,6 +76,7 @@ private:
                         StepSink* steps, const Bindings& bindings = {}) const;
     std::map<std::string, Macro> macros_;
     IncludeResolver include_resolver_;
+    bool implicit_net_disabled_ = false;
 };
 
 } // namespace q3a::frontend

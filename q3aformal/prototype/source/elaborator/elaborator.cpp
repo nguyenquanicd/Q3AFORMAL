@@ -1982,6 +1982,12 @@ void resolve_generate_node(
             throw ElaborationError(node.location, "active elaboration $fatal" +
                 (node.elaboration_fatal->empty() ? std::string{} : ": " + *node.elaboration_fatal));
         }
+        for (const auto& check : node.startup_parameter_checks) {
+            if (ConstantExpression(tokens, check.failure_condition, environment, &types).evaluate(false) != 0) {
+                throw ElaborationError(check.location, "startup parameter check triggered $fatal" +
+                    (check.message.empty() ? std::string{} : ": " + check.message));
+            }
+        }
         if (node.function) {
             const auto& name = node.function->result.name;
             output.push_back(GenerateResolution{"function", child_path(prefix, name), true,

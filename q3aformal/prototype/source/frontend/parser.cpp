@@ -1280,7 +1280,11 @@ private:
             if (span.after_last_token != span.first_token + 1) return;
             const auto& token = tokens_[span.first_token];
             if (token.kind != TokenKind::Identifier || token.text.front() == '$' ||
-                find_packed_type(token.text) || !declared.insert(token.text).second) return;
+                find_packed_type(token.text) || declared.count(token.text)) return;
+            if (token.implicit_net_disabled) {
+                fail(token, "implicit net '" + token.text + "' is forbidden by default_nettype none");
+            }
+            declared.insert(token.text);
             SignalSyntax signal;
             signal.name = token.text;
             signal.location = token.location;
@@ -1522,6 +1526,8 @@ private:
             parse_falling_edge_display();
         } else if (at("always_comb") || at("always_ff") || at("always") || at("always_latch")) {
             current_module_.processes.push_back(parse_process());
+        } else if (at("initial") && starts_startup_parameter_check()) {
+            current_module_.generate_items.push_back(parse_startup_parameter_checks());
         } else if (at("initial") && (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment ||
                                     profile_ == SyntaxProfile::FourStateDevelopment)) {
             current_module_.generate_items.push_back(parse_startup_assertion());
@@ -3058,6 +3064,7 @@ private:
                 return std::nullopt;
             }
         }
+        if (at("initial") && starts_startup_parameter_check()) return parse_startup_parameter_checks();
         if (at("initial") && (synthesis || profile_ == SyntaxProfile::FourStateDevelopment))
             return parse_startup_assertion();
         if (at("$fatal") && (synthesis || profile_ == SyntaxProfile::FourStateDevelopment)) {
@@ -3157,6 +3164,55 @@ private:
         node.first_token = first;
         node.after_last_token = index_;
         return node;
+    }
+
+    bool starts_startup_parameter_check() const {
+        auto cursor = index_ + 1;
+        if (tokens_[cursor].text == "begin") {
+            ++cursor;
+            if (tokens_[cursor].text == ":") cursor += 2;
+        }
+        if (cursor + 1 >= source_end_ || tokens_[cursor].text != "if" ||
+            tokens_[cursor + 1].text != "(") return false;
+        std::size_t depth = 1;
+        cursor += 2;
+        while (cursor < source_end_ && depth != 0) {
+            const auto& token = tokens_[cursor++].text;
+            if (token == "(") ++depth;
+            else if (token == ")") --depth;
+        }
+        if (cursor < source_end_ && tokens_[cursor].text == "begin") ++cursor;
+        return cursor < source_end_ && tokens_[cursor].text == "$fatal";
+    }
+
+    GenerateSyntax parse_startup_parameter_checks() {
+        GenerateSyntax item;
+        item.first_token = index_;
+        item.location = expect("initial").location;
+        const bool block = accept("begin");
+        std::optional<std::string> label;
+        if (block && accept(":")) label = expect_identifier("startup block label").text;
+        do {
+            expect("if");
+            expect("(");
+            const auto condition = parse_constant_expression_span();
+            expect(")");
+            const bool branch_block = accept("begin");
+            const auto fatal = current().location;
+            auto message = parse_elaboration_fatal();
+            if (branch_block) expect("end");
+            item.startup_parameter_checks.push_back({fatal, condition, std::move(message)});
+        } while (block && at("if"));
+        if (block) {
+            expect("end");
+            if (accept(":")) {
+                const auto& end_label = expect_identifier("startup end block label");
+                if (!label || end_label.text != *label)
+                    fail(end_label, "startup end block label differs from declaration");
+            }
+        }
+        item.after_last_token = index_;
+        return item;
     }
 
     GenerateSyntax parse_startup_assertion() {
@@ -3581,13 +3637,16 @@ private:
         if (end >= source_end_ || tokens_[end].text != "'") return false;
         if (!tokens_[start].packed_cast) {
             std::size_t owner_depth = 0;
-            const auto* type = find_packed_type(name, &owner_depth);
+            const bool builtin_int = name == "int";
+            const PackedType int_type{ScalarType::Integer, true, std::nullopt, std::nullopt, {}, {}};
+            const auto* type = builtin_int ? &int_type : find_packed_type(name, &owner_depth);
             if (!type) return false;
-            const bool product_enum_cast = profile_ == SyntaxProfile::ExpandedReleased && type->enum_type;
+            const bool product_cast = profile_ == SyntaxProfile::ExpandedReleased &&
+                (builtin_int || type->enum_type);
             if ((profile_ != SyntaxProfile::EventMaskSynthesisDevelopment &&
-                 profile_ != SyntaxProfile::FourStateDevelopment && !product_enum_cast) ||
+                 profile_ != SyntaxProfile::FourStateDevelopment && !product_cast) ||
                 (active_package_.empty() && !current_module_active_)) {
-                fail(current(), "static packed casts require module or package scope and a supporting profile (R0.10 for enum casts)",
+                fail(current(), "static packed casts require module or package scope and a supporting profile (R0.10 for int and enum casts)",
                      InputDiagnosticKind::Unsupported);
             }
             const auto location = current().location;

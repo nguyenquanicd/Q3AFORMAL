@@ -388,6 +388,12 @@ struct StartupAssertionSyntax {
     std::optional<StatementSyntax> setup = std::nullopt;
 };
 
+struct StartupParameterCheck {
+    SourceLocation location;
+    ExpressionSpan failure_condition;
+    std::string message;
+};
+
 enum class GenerateKind { Block, Conditional, Case, Loop, Instance, Other };
 
 struct GenerateSyntax {
@@ -415,6 +421,7 @@ struct GenerateSyntax {
     std::optional<PropertyCheckSyntax> property_check;
     std::optional<StartupAssertionSyntax> startup_assertion;
     std::optional<std::string> elaboration_fatal;
+    std::vector<StartupParameterCheck> startup_parameter_checks;
 };
 
 struct ParsedModule {
