@@ -2,8 +2,8 @@
 
 Build: `rust/app/target/debug/q3aformal-sourcecheck.exe`
 
-Passed: 5/5
+Passed: 7/7
 
-Fallback rate: 80.0% (4/5 cases answered by the original)
+Fallback rate: 57.1% (4/7 cases answered by the original)
 
 Every case matches.

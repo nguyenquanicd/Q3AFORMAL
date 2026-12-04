@@ -1,0 +1,13 @@
+[package]
+name = "q3aformal-frontend"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "SystemVerilog lexical frontend foundation for Q3AFORMAL"
+
+[lib]
+name = "q3aformal_frontend"
+path = "src/lib.rs"
+
+[dependencies]
+q3aformal-model = { path = "../model" }
