@@ -7,6 +7,7 @@ pub mod expression;
 pub mod module_body;
 pub mod module_header;
 pub mod preprocessor;
+pub mod procedural;
 
 pub use expression::{
     DiagnosticKind as ParseDiagnosticKind, ExpressionContext, ExpressionSpan,
@@ -24,6 +25,10 @@ pub use module_header::{
 pub use preprocessor::{
     DiagnosticKind as PreprocessDiagnosticKind, Include, MacroExpansion, MacroExpansionStep,
     MacroUse, PreprocessError, PreprocessedUnit, Preprocessor,
+};
+pub use procedural::{
+    AsyncResetSyntax, CaseItemSyntax, CaseKindSyntax, LoopUpdateSyntax, ProcessKindSyntax,
+    ProcessSyntax, StatementSyntax,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

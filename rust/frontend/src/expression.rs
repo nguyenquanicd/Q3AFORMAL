@@ -176,6 +176,12 @@ impl Parser<'_> {
     fn parse_expr(&mut self, minimum: i32) -> Result<(), ParseError> {
         self.parse_unary()?;
         loop {
+            // `end` is exclusive. The fallback token returned by `current`
+            // exists only to produce useful diagnostics at a boundary and
+            // must never be interpreted as an operator in this expression.
+            if self.index >= self.end {
+                break;
+            }
             let op = self.current().text.as_slice();
             if self.unsupported_binary(op) {
                 return self.fail(
@@ -524,6 +530,24 @@ mod tests {
         assert_eq!(span.first_token, 0);
         assert_eq!(span.after_last_token, index);
         assert_eq!(tokens[index].text, b";");
+    }
+
+    #[test]
+    fn bounded_expression_does_not_consume_the_operator_at_its_end() {
+        let tokens = tokenize(b"q <= d;", "bounded.sv").unwrap();
+        let mut index = 0;
+        let expression = parse_expression(
+            &tokens,
+            &mut index,
+            1,
+            SyntaxProfile::Released,
+            super::ExpressionContext::default(),
+        )
+        .unwrap();
+        assert_eq!(expression.first_token, 0);
+        assert_eq!(expression.after_last_token, 1);
+        assert_eq!(index, 1);
+        assert_eq!(tokens[index].text, b"<=");
     }
 
     #[test]

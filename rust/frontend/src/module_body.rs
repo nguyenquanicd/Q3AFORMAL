@@ -1,13 +1,14 @@
 //! Structural SystemVerilog module-body parser for the Rust frontend.
 //!
-//! This stage handles parameters, packed scalar declarations, continuous
-//! assignments, and module instances. Procedural blocks, generate constructs,
-//! declarations with aggregate types, and properties remain explicit profile
-//! gaps rather than being skipped.
+//! This stage handles parameters, scalar declarations, continuous assignments,
+//! instances, and selected procedural processes. Generate constructs, aggregate
+//! declarations, and properties remain explicit profile gaps rather than being
+//! skipped.
 
 use crate::module_header::{
     ModuleHeaderSyntax, PackedRangeSyntax, ParameterHeaderSyntax, ScalarType, parse_module_headers,
 };
+use crate::procedural::{ProcessSyntax, parse_process};
 use crate::{
     ExpressionContext, ExpressionSpan, ParseDiagnosticKind, SyntaxParseError, SyntaxProfile, Token,
     TokenKind, parse_expression,
@@ -75,6 +76,7 @@ pub struct ModuleBodySyntax {
     pub signals: Vec<SignalSyntax>,
     pub continuous_assignments: Vec<ContinuousAssignmentSyntax>,
     pub instances: Vec<InstanceSyntax>,
+    pub processes: Vec<ProcessSyntax>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -210,6 +212,20 @@ impl ModuleBodyParser<'_> {
             if self.at(b"assign") {
                 body.continuous_assignments
                     .push(self.parse_continuous_assignment()?);
+            } else if self.at(b"initial") {
+                return self.fail(
+                    ParseDiagnosticKind::Unsupported,
+                    "initial procedural blocks are outside the current RTL parser stage",
+                );
+            } else if self.at(b"always_ff")
+                || self.at(b"always_comb")
+                || self.at(b"always_latch")
+                || self.at(b"always")
+            {
+                let (process, after_process) =
+                    parse_process(self.tokens, self.index, self.end, self.profile)?;
+                body.processes.push(process);
+                self.index = after_process;
             } else if self.at(b"parameter") || self.at(b"localparam") {
                 self.parse_parameter_declaration(&mut body.localparams)?;
             } else if self.at(b"wire") || self.at(b"reg") || self.starts_builtin_scalar_signal() {
@@ -734,12 +750,136 @@ mod tests {
 
     #[test]
     fn body_construct_outside_this_stage_is_reported_as_unsupported() {
+        let source = "module m(input logic clk); initial begin end endmodule";
+        let tokens = tokenize(source.as_bytes(), "initial.sv").unwrap();
+        let error = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap_err();
+        assert_eq!(error.kind, ParseDiagnosticKind::Unsupported);
+        assert!(error.message.contains("initial"));
+    }
+
+    #[test]
+    fn parses_always_ff_if_else_and_nonblocking_assignments() {
+        let source = "module counter(input logic clk, input logic rst_n, input logic en, output logic [3:0] q); always_ff @(posedge clk) begin if (!rst_n) q <= 0; else if (en) q <= q + 1; end endmodule";
+        let tokens = tokenize(source.as_bytes(), "counter.sv").unwrap();
+        let modules = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap();
+        let process = &modules[0].body.processes[0];
+        assert_eq!(process.kind, crate::procedural::ProcessKindSyntax::AlwaysFf);
+        assert_eq!(process.clock.as_deref(), Some("clk"));
+        assert!(process.async_reset.is_none());
+        assert!(!process.falling_edge);
+        assert!(matches!(
+            process.body,
+            crate::procedural::StatementSyntax::Block { .. }
+        ));
+    }
+
+    #[test]
+    fn parses_checked_in_sequential_counter_rtl() {
         let source = include_str!(
             "../../../q3aformal/prototype/corpus/source-model-vectors/counter4_sequential.sv"
         );
         let tokens = tokenize(source.as_bytes(), "counter4_sequential.sv").unwrap();
+        let modules = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap();
+        assert_eq!(modules.len(), 1);
+        assert_eq!(modules[0].header.name, "counter4_sequential");
+        assert_eq!(modules[0].body.processes.len(), 1);
+        let process = &modules[0].body.processes[0];
+        assert_eq!(process.clock.as_deref(), Some("clk"));
+        let crate::procedural::StatementSyntax::Block { statements, .. } = &process.body else {
+            panic!("expected sequential process block");
+        };
+        assert_eq!(statements.len(), 1);
+        assert!(matches!(
+            statements[0],
+            crate::procedural::StatementSyntax::If { .. }
+        ));
+    }
+
+    #[test]
+    fn parses_always_comb_casez_and_default_branch() {
+        let source = "module decoder(input logic [1:0] sel, output logic hit); always_comb begin hit = 0; casez (sel) 2'b00: hit = 0; 2'b1?: hit = 1; default hit = 0; endcase end endmodule";
+        let tokens = tokenize(source.as_bytes(), "decoder.sv").unwrap();
+        let modules = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap();
+        let process = &modules[0].body.processes[0];
+        assert_eq!(
+            process.kind,
+            crate::procedural::ProcessKindSyntax::AlwaysComb
+        );
+        let crate::procedural::StatementSyntax::Block { statements, .. } = &process.body else {
+            panic!("expected process block");
+        };
+        let crate::procedural::StatementSyntax::Case {
+            kind,
+            items,
+            selector,
+            ..
+        } = &statements[1]
+        else {
+            panic!("expected case statement");
+        };
+        assert_eq!(*kind, crate::procedural::CaseKindSyntax::CaseZ);
+        assert_eq!(tokens[selector.first_token].text, b"sel");
+        assert_eq!(items.len(), 3);
+        assert!(items[2].is_default);
+    }
+
+    #[test]
+    fn parses_async_reset_with_comma_or_event_separator() {
+        for separator in [",", "or"] {
+            let source = format!(
+                "module m(input logic clk, input logic rst_n, output logic q); always_ff @(posedge clk {separator} negedge rst_n) if (!rst_n) q <= 0; else q <= 1; endmodule"
+            );
+            let tokens = tokenize(source.as_bytes(), "async_reset.sv").unwrap();
+            let modules =
+                parse_module_bodies(&tokens, SyntaxProfile::FourStateDevelopment).unwrap();
+            let process = &modules[0].body.processes[0];
+            assert_eq!(process.clock.as_deref(), Some("clk"));
+            assert_eq!(
+                process.async_reset,
+                Some(crate::procedural::AsyncResetSyntax {
+                    signal: "rst_n".to_owned(),
+                    active_high: false,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn parses_generic_always_sensitivity_list_in_development_profile() {
+        let source = "module m(input logic a, input logic b, input logic c, output logic q); always @(a or b or c) q = a; endmodule";
+        let tokens = tokenize(source.as_bytes(), "sensitivity.sv").unwrap();
+        let modules =
+            parse_module_bodies(&tokens, SyntaxProfile::EventMaskSynthesisDevelopment).unwrap();
+        let process = &modules[0].body.processes[0];
+        assert_eq!(
+            process.kind,
+            crate::procedural::ProcessKindSyntax::AlwaysComb
+        );
+        assert_eq!(process.sensitivity.len(), 3);
+        assert!(!process.wildcard_sensitivity);
+    }
+
+    #[test]
+    fn parses_procedural_for_loop_and_reports_unsupported_profile_events() {
+        let source = "module m(input logic clk, output logic [3:0] q); always_ff @(posedge clk) begin for (int i = 0; i < 4; i++) q[i] <= 1'b1; end endmodule";
+        let tokens = tokenize(source.as_bytes(), "loop.sv").unwrap();
+        let modules = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap();
+        let process = &modules[0].body.processes[0];
+        let crate::procedural::StatementSyntax::Block { statements, .. } = &process.body else {
+            panic!("expected process block");
+        };
+        assert!(matches!(
+            statements[0],
+            crate::procedural::StatementSyntax::For {
+                declares_variable: true,
+                ..
+            }
+        ));
+
+        let bad = "module m(input logic clk, input logic rst_n); always_ff @(posedge clk, posedge rst_n) begin end endmodule";
+        let tokens = tokenize(bad.as_bytes(), "async_profile.sv").unwrap();
         let error = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap_err();
         assert_eq!(error.kind, ParseDiagnosticKind::Unsupported);
-        assert!(error.message.contains("always_ff"));
+        assert!(error.message.contains("asynchronous reset"));
     }
 }
