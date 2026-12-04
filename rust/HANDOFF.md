@@ -13,7 +13,7 @@
 - Rust implements exact `--help` and `--lex FILE` command forms; help matches the C++ Windows output byte-for-byte including CRLF, and lex matches baseline stdout, stderr, and exit codes for its recorded cases.
 - Formatting, Clippy with warnings denied, and offline tests pass for JSON, model, four-state, and CLI crates.
 - Rust Anything CLI replay passes 7/7 cases. Three (`--help`, valid `--lex`, and missing-file `--lex`) are native Rust; four still use C++ (57.1% fallback), so this is not broad product parity evidence.
-- `rust/sat` now parses the existing DIMACS CNF input profile into raw clauses. Its 8 unit tests and Clippy with warnings denied pass. It is not wired into the CLI and does not contain the CDCL solver, assumptions, resource limits, incremental learning, or DRAT generation.
+- `rust/sat` parses and normalizes the existing DIMACS CNF profile, using a flat literal arena and no per-line token vector. It matches clause ordering, duplicate removal, tautology elimination, and single-empty-clause behavior from the C++ solver. Its 9 unit tests and Clippy with warnings denied pass. It is not wired into the CLI and does not contain the CDCL solver, assumptions, resource limits, incremental learning, or DRAT generation.
 
 ## Limits to preserve
 
