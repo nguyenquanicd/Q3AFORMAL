@@ -27,8 +27,8 @@ pub use preprocessor::{
     MacroUse, PreprocessError, PreprocessedUnit, Preprocessor,
 };
 pub use procedural::{
-    AsyncResetSyntax, CaseItemSyntax, CaseKindSyntax, LoopUpdateSyntax, ProcessKindSyntax,
-    ProcessSyntax, StatementSyntax,
+    AsyncResetSyntax, CaseItemSyntax, CaseKindSyntax, LocalSignalSyntax, LoopUpdateSyntax,
+    ProcessKindSyntax, ProcessSyntax, StatementSyntax,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

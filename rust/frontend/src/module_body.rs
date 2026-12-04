@@ -860,6 +860,40 @@ mod tests {
     }
 
     #[test]
+    fn parses_block_local_scalar_and_scoped_alias_declarations() {
+        let source = "module m(input logic a, output logic q); always_comb begin logic [7:0] data; reg logic valid; types_pkg::word_t typed; q = a; end endmodule";
+        let tokens = tokenize(source.as_bytes(), "local_declarations.sv").unwrap();
+        let modules = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap();
+        let crate::procedural::StatementSyntax::Block {
+            local_declarations,
+            statements,
+            ..
+        } = &modules[0].body.processes[0].body
+        else {
+            panic!("expected process block");
+        };
+        assert_eq!(local_declarations.len(), 3);
+        assert_eq!(local_declarations[0].name, "data");
+        assert_eq!(local_declarations[0].scalar_type, Some(ScalarType::Logic));
+        assert_eq!(local_declarations[0].packed_ranges.len(), 1);
+        assert!(local_declarations[1].is_reg);
+        assert_eq!(
+            local_declarations[2].type_name.as_deref(),
+            Some("types_pkg::word_t")
+        );
+        assert_eq!(statements.len(), 1);
+    }
+
+    #[test]
+    fn rejects_unmodeled_block_local_initializers_explicitly() {
+        let source = "module m(input logic a, output logic q); always_comb begin logic tmp = a; q = tmp; end endmodule";
+        let tokens = tokenize(source.as_bytes(), "local_initializer.sv").unwrap();
+        let error = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap_err();
+        assert_eq!(error.kind, ParseDiagnosticKind::Unsupported);
+        assert!(error.message.contains("initializers"));
+    }
+
+    #[test]
     fn parses_procedural_for_loop_and_reports_unsupported_profile_events() {
         let source = "module m(input logic clk, output logic [3:0] q); always_ff @(posedge clk) begin for (int i = 0; i < 4; i++) q[i] <= 1'b1; end endmodule";
         let tokens = tokenize(source.as_bytes(), "loop.sv").unwrap();

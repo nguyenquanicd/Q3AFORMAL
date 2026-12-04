@@ -5,6 +5,7 @@
 //! statements, bounded-loop syntax, and block structure. Elaboration and
 //! assignment scheduling are later stages and are not implied by this AST.
 
+use crate::module_header::{PackedRangeSyntax, ScalarType};
 use crate::{
     ExpressionContext, ExpressionSpan, ParseDiagnosticKind, SyntaxParseError, SyntaxProfile, Token,
     TokenKind, parse_expression,
@@ -58,6 +59,17 @@ pub struct CaseItemSyntax {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalSignalSyntax {
+    pub name: String,
+    pub location: SourceLocation,
+    pub scalar_type: Option<ScalarType>,
+    pub type_name: Option<String>,
+    pub is_signed: bool,
+    pub packed_ranges: Vec<PackedRangeSyntax>,
+    pub is_reg: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LoopUpdateSyntax {
     Increment {
         delta: i8,
@@ -76,6 +88,7 @@ pub enum StatementSyntax {
     Block {
         location: SourceLocation,
         label: Option<String>,
+        local_declarations: Vec<LocalSignalSyntax>,
         statements: Vec<StatementSyntax>,
     },
     If {
@@ -591,17 +604,10 @@ impl ProcessParser<'_> {
                 "immediate procedural assertions are outside the current RTL parser stage",
             );
         }
-        if self.at(b"logic")
-            || self.at(b"bit")
-            || self.at(b"wire")
-            || self.at(b"reg")
-            || self.at(b"int")
-            || self.at(b"integer")
-            || self.at(b"typedef")
-        {
+        if self.starts_block_declaration() {
             return self.fail(
                 ParseDiagnosticKind::Unsupported,
-                "procedural block-local declarations are not yet represented by the Rust AST",
+                "block-local declarations are only allowed at the start of a begin/end block",
             );
         }
         if self.current().kind == TokenKind::Identifier
@@ -624,6 +630,10 @@ impl ProcessParser<'_> {
         } else {
             None
         };
+        let mut local_declarations = Vec::new();
+        while self.starts_block_declaration() {
+            local_declarations.extend(self.parse_local_declaration()?);
+        }
         let mut statements = Vec::new();
         while self.index < self.end && !self.at(b"end") {
             statements.push(self.parse_statement(depth + 1)?);
@@ -641,8 +651,147 @@ impl ProcessParser<'_> {
         Ok(StatementSyntax::Block {
             location: begin.location,
             label,
+            local_declarations,
             statements,
         })
+    }
+
+    fn starts_block_declaration(&self) -> bool {
+        if matches!(
+            self.current().text.as_slice(),
+            b"logic"
+                | b"bit"
+                | b"reg"
+                | b"int"
+                | b"integer"
+                | b"enum"
+                | b"struct"
+                | b"union"
+                | b"typedef"
+        ) {
+            return true;
+        }
+        if self.current().kind != TokenKind::Identifier {
+            return false;
+        }
+        let mut next = self.index + 1;
+        while next + 1 < self.end && self.tokens[next].text == b"::" {
+            next += 2;
+        }
+        self.tokens.get(next).is_some_and(|token| {
+            token.kind == TokenKind::Identifier
+                && !matches!(token.text.as_slice(), b"signed" | b"unsigned")
+        })
+    }
+
+    fn parse_local_declaration(&mut self) -> Result<Vec<LocalSignalSyntax>, SyntaxParseError> {
+        if self.accept(b"typedef") {
+            return self.fail(
+                ParseDiagnosticKind::Unsupported,
+                "block-local typedef declarations are not yet modeled by the Rust frontend",
+            );
+        }
+        if self.at(b"enum") || self.at(b"struct") || self.at(b"union") {
+            return self.fail(
+                ParseDiagnosticKind::Unsupported,
+                "aggregate block-local types are not yet modeled by the Rust frontend",
+            );
+        }
+        let is_reg = self.accept(b"reg");
+        let mut scalar_type = None;
+        let mut type_name = None;
+        let mut is_signed = false;
+        if self.accept(b"logic") {
+            scalar_type = Some(ScalarType::Logic);
+        } else if self.accept(b"bit") {
+            scalar_type = Some(ScalarType::Bit);
+        } else if self.accept(b"int") || self.accept(b"integer") {
+            scalar_type = Some(ScalarType::Integer);
+            is_signed = !self.accept(b"unsigned");
+            if is_signed {
+                self.accept(b"signed");
+            }
+        } else if is_reg && self.at(b"[") {
+            scalar_type = Some(ScalarType::Logic);
+        } else if self.current().kind == TokenKind::Identifier {
+            type_name = Some(self.parse_scoped_type_name()?);
+        } else {
+            return self.fail(
+                ParseDiagnosticKind::InvalidInput,
+                format!(
+                    "expected a block-local data type, found {}",
+                    self.describe()
+                ),
+            );
+        }
+        if self.accept(b"signed") {
+            is_signed = true;
+        } else if self.accept(b"unsigned") {
+            is_signed = false;
+        }
+        let mut packed_ranges = Vec::new();
+        while self.accept(b"[") {
+            if self.at(b"]") {
+                return self.fail(
+                    ParseDiagnosticKind::Unsupported,
+                    "unsized packed dimensions are not supported in block-local declarations",
+                );
+            }
+            let left = self.parse_expression(true)?;
+            self.expect(b":")?;
+            let right = self.parse_expression(true)?;
+            self.expect(b"]")?;
+            packed_ranges.push(PackedRangeSyntax { left, right });
+            if packed_ranges.len() > 32 {
+                return self.fail(
+                    ParseDiagnosticKind::Unsupported,
+                    "more than 32 packed dimensions exceed the parser limit",
+                );
+            }
+        }
+
+        let mut declarations = Vec::new();
+        loop {
+            let name = self.expect_identifier("block-local signal name")?;
+            if self.at(b"[") {
+                return self.fail(
+                    ParseDiagnosticKind::Unsupported,
+                    "unpacked block-local arrays are not yet modeled by the Rust frontend",
+                );
+            }
+            let declaration = LocalSignalSyntax {
+                name: display(&name.text),
+                location: name.location,
+                scalar_type,
+                type_name: type_name.clone(),
+                is_signed,
+                packed_ranges: packed_ranges.clone(),
+                is_reg,
+            };
+            if self.accept(b"=") {
+                return self.fail(
+                    ParseDiagnosticKind::Unsupported,
+                    "block-local declaration initializers are not yet modeled by the Rust frontend",
+                );
+            }
+            declarations.push(declaration);
+            if !self.accept(b",") {
+                break;
+            }
+        }
+        self.expect(b";")?;
+        Ok(declarations)
+    }
+
+    fn parse_scoped_type_name(&mut self) -> Result<String, SyntaxParseError> {
+        let mut name = display(&self.expect_identifier("block-local type name")?.text);
+        while self.accept(b"::") {
+            name.push_str("::");
+            name.push_str(&display(
+                &self.expect_identifier("scoped block-local type name")?.text,
+            ));
+        }
+        Ok(name)
     }
 
     fn parse_if(
