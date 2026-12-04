@@ -70,6 +70,40 @@ pub struct InstanceSyntax {
     pub wildcard_port_connection: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TypeAliasSyntax {
+    pub name: String,
+    pub location: SourceLocation,
+    pub packed_type: PackedTypeSyntax,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackedTypeSyntax {
+    pub scalar_type: Option<ScalarType>,
+    pub type_name: Option<String>,
+    pub is_signed: bool,
+    pub packed_ranges: Vec<PackedRangeSyntax>,
+    pub is_enum: bool,
+    pub enum_members: Vec<EnumMemberSyntax>,
+    pub is_struct: bool,
+    pub is_union: bool,
+    pub fields: Vec<PackedFieldSyntax>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnumMemberSyntax {
+    pub name: String,
+    pub location: SourceLocation,
+    pub explicit_value: Option<ExpressionSpan>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackedFieldSyntax {
+    pub name: String,
+    pub location: SourceLocation,
+    pub packed_type: PackedTypeSyntax,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ModuleBodySyntax {
     pub localparams: Vec<ParameterHeaderSyntax>,
@@ -77,6 +111,7 @@ pub struct ModuleBodySyntax {
     pub continuous_assignments: Vec<ContinuousAssignmentSyntax>,
     pub instances: Vec<InstanceSyntax>,
     pub processes: Vec<ProcessSyntax>,
+    pub typedefs: Vec<TypeAliasSyntax>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -228,6 +263,8 @@ impl ModuleBodyParser<'_> {
                 self.index = after_process;
             } else if self.at(b"parameter") || self.at(b"localparam") {
                 self.parse_parameter_declaration(&mut body.localparams)?;
+            } else if self.at(b"typedef") {
+                self.parse_type_alias(&mut body.typedefs)?;
             } else if self.at(b"wire") || self.at(b"reg") || self.starts_builtin_scalar_signal() {
                 self.parse_signal_declaration(&mut body)?;
             } else if self.current().kind == TokenKind::Identifier && self.looks_like_instance() {
@@ -247,6 +284,281 @@ impl ModuleBodyParser<'_> {
             }
         }
         Ok(body)
+    }
+
+    fn parse_type_alias(
+        &mut self,
+        output: &mut Vec<TypeAliasSyntax>,
+    ) -> Result<(), SyntaxParseError> {
+        let location = self.current().location.clone();
+        self.expect(b"typedef")?;
+        let packed_type = self.parse_packed_type(0)?;
+        let name = self.expect_identifier("typedef name")?;
+        if output.iter().any(|alias| alias.name == display(&name.text)) {
+            return self.fail(
+                ParseDiagnosticKind::InvalidInput,
+                format!("duplicate typedef name '{}'", display(&name.text)),
+            );
+        }
+        self.expect(b";")?;
+        output.push(TypeAliasSyntax {
+            name: display(&name.text),
+            location,
+            packed_type,
+        });
+        if output.len() > MAX_DECLARATORS {
+            return self.fail(
+                ParseDiagnosticKind::Unsupported,
+                "module typedef declarations exceed the parser item limit",
+            );
+        }
+        Ok(())
+    }
+
+    fn parse_packed_type(&mut self, depth: usize) -> Result<PackedTypeSyntax, SyntaxParseError> {
+        if depth > 32 {
+            return self.fail(
+                ParseDiagnosticKind::Unsupported,
+                "packed type nesting exceeds the parser limit of 32",
+            );
+        }
+        if self.at(b"enum") {
+            return self.parse_enum_type(depth);
+        }
+        if self.at(b"struct") || self.at(b"union") {
+            return self.parse_packed_aggregate_type(depth);
+        }
+
+        let mut scalar_type = None;
+        let mut type_name = None;
+        let mut is_signed = false;
+        if self.accept(b"logic") {
+            scalar_type = Some(ScalarType::Logic);
+        } else if self.accept(b"bit") {
+            scalar_type = Some(ScalarType::Bit);
+        } else if self.accept(b"int") || self.accept(b"integer") {
+            if !matches!(
+                self.profile,
+                SyntaxProfile::FourStateDevelopment
+                    | SyntaxProfile::EventMaskDevelopment
+                    | SyntaxProfile::EventMaskSynthesisDevelopment
+            ) {
+                return self.fail(
+                    ParseDiagnosticKind::Unsupported,
+                    "integer typedefs require a development syntax profile",
+                );
+            }
+            scalar_type = Some(ScalarType::Integer);
+            is_signed = !self.accept(b"unsigned");
+            if is_signed {
+                self.accept(b"signed");
+            }
+        } else if self.current().kind == TokenKind::Identifier && self.looks_like_user_type() {
+            type_name = Some(self.parse_scoped_name()?);
+        } else {
+            return self.fail(
+                ParseDiagnosticKind::Unsupported,
+                format!("expected a packed typedef type, found {}", self.describe()),
+            );
+        }
+        if self.accept(b"signed") {
+            is_signed = true;
+        } else if self.accept(b"unsigned") {
+            is_signed = false;
+        }
+        let packed_ranges = self.parse_ranges()?;
+        Ok(PackedTypeSyntax {
+            scalar_type,
+            type_name,
+            is_signed,
+            packed_ranges,
+            is_enum: false,
+            enum_members: Vec::new(),
+            is_struct: false,
+            is_union: false,
+            fields: Vec::new(),
+        })
+    }
+
+    fn parse_enum_type(&mut self, depth: usize) -> Result<PackedTypeSyntax, SyntaxParseError> {
+        self.expect(b"enum")?;
+        let mut base = if self.accept(b"int") || self.accept(b"integer") {
+            let is_signed = if self.accept(b"unsigned") {
+                false
+            } else {
+                self.accept(b"signed");
+                true
+            };
+            PackedTypeSyntax {
+                scalar_type: Some(ScalarType::Integer),
+                type_name: None,
+                is_signed,
+                packed_ranges: Vec::new(),
+                is_enum: false,
+                enum_members: Vec::new(),
+                is_struct: false,
+                is_union: false,
+                fields: Vec::new(),
+            }
+        } else if self.at(b"logic") || self.at(b"bit") {
+            self.parse_packed_type(depth + 1)?
+        } else {
+            PackedTypeSyntax {
+                scalar_type: Some(ScalarType::Integer),
+                type_name: None,
+                is_signed: true,
+                packed_ranges: Vec::new(),
+                is_enum: false,
+                enum_members: Vec::new(),
+                is_struct: false,
+                is_union: false,
+                fields: Vec::new(),
+            }
+        };
+        if base.is_enum || base.is_struct || base.is_union || base.packed_ranges.len() > 1 {
+            return self.fail(
+                ParseDiagnosticKind::Unsupported,
+                "enum base must be an integral type with at most one packed dimension",
+            );
+        }
+        self.expect(b"{")?;
+        let mut enum_members = Vec::new();
+        loop {
+            let member = self.expect_identifier("enum member")?;
+            if enum_members
+                .iter()
+                .any(|existing: &EnumMemberSyntax| existing.name == display(&member.text))
+            {
+                return self.fail(
+                    ParseDiagnosticKind::InvalidInput,
+                    format!("duplicate enum member '{}'", display(&member.text)),
+                );
+            }
+            let explicit_value = if self.accept(b"=") {
+                Some(self.parse_expression(true)?)
+            } else {
+                None
+            };
+            enum_members.push(EnumMemberSyntax {
+                name: display(&member.text),
+                location: member.location,
+                explicit_value,
+            });
+            if enum_members.len() > MAX_DECLARATORS {
+                return self.fail(
+                    ParseDiagnosticKind::Unsupported,
+                    "enum exceeds the parser member limit",
+                );
+            }
+            if !self.accept(b",") {
+                break;
+            }
+        }
+        self.expect(b"}")?;
+        if enum_members.is_empty() {
+            return self.fail(
+                ParseDiagnosticKind::InvalidInput,
+                "enum must contain at least one member",
+            );
+        }
+        base.is_enum = true;
+        base.enum_members = enum_members;
+        Ok(base)
+    }
+
+    fn parse_packed_aggregate_type(
+        &mut self,
+        depth: usize,
+    ) -> Result<PackedTypeSyntax, SyntaxParseError> {
+        let keyword = self.advance();
+        let is_union = keyword.text == b"union";
+        if is_union
+            && !matches!(
+                self.profile,
+                SyntaxProfile::ExpandedReleased
+                    | SyntaxProfile::EventMaskSynthesisDevelopment
+                    | SyntaxProfile::FourStateDevelopment
+            )
+        {
+            return self.fail(
+                ParseDiagnosticKind::Unsupported,
+                "packed union requires an expanded or development syntax profile",
+            );
+        }
+        if !self.accept(b"packed") {
+            return self.fail(
+                ParseDiagnosticKind::Unsupported,
+                "aggregate typedefs must use packed struct or a profile-supported packed union",
+            );
+        }
+        if is_union && self.at(b"tagged") {
+            return self.fail(
+                ParseDiagnosticKind::Unsupported,
+                "tagged packed unions are outside the supported RTL profile",
+            );
+        }
+        let is_signed = if self.accept(b"signed") {
+            true
+        } else {
+            self.accept(b"unsigned");
+            false
+        };
+        self.expect(b"{")?;
+        let mut fields = Vec::new();
+        while !self.at(b"}") && self.index < self.end {
+            let field_type = self.parse_packed_type(depth + 1)?;
+            loop {
+                let name = self.expect_identifier("packed aggregate field")?;
+                if fields
+                    .iter()
+                    .any(|field: &PackedFieldSyntax| field.name == display(&name.text))
+                {
+                    return self.fail(
+                        ParseDiagnosticKind::InvalidInput,
+                        format!("duplicate packed aggregate field '{}'", display(&name.text)),
+                    );
+                }
+                if self.at(b"[") {
+                    return self.fail(
+                        ParseDiagnosticKind::Unsupported,
+                        "unpacked dimensions are not allowed on packed aggregate fields",
+                    );
+                }
+                fields.push(PackedFieldSyntax {
+                    name: display(&name.text),
+                    location: name.location,
+                    packed_type: field_type.clone(),
+                });
+                if fields.len() > 1024 {
+                    return self.fail(
+                        ParseDiagnosticKind::Unsupported,
+                        "packed aggregate exceeds the 1024-field parser limit",
+                    );
+                }
+                if !self.accept(b",") {
+                    break;
+                }
+            }
+            self.expect(b";")?;
+        }
+        if fields.is_empty() {
+            return self.fail(
+                ParseDiagnosticKind::InvalidInput,
+                "packed aggregate must contain at least one field",
+            );
+        }
+        self.expect(b"}")?;
+        Ok(PackedTypeSyntax {
+            scalar_type: Some(ScalarType::Logic),
+            type_name: None,
+            is_signed,
+            packed_ranges: Vec::new(),
+            is_enum: false,
+            enum_members: Vec::new(),
+            is_struct: !is_union,
+            is_union,
+            fields,
+        })
     }
 
     fn starts_builtin_scalar_signal(&self) -> bool {
@@ -891,6 +1203,39 @@ mod tests {
         let error = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap_err();
         assert_eq!(error.kind, ParseDiagnosticKind::Unsupported);
         assert!(error.message.contains("initializers"));
+    }
+
+    #[test]
+    fn parses_scalar_enum_and_packed_struct_typedefs() {
+        let source = "module m(input logic clk, output logic q); typedef logic [7:0] byte_t; typedef enum logic [1:0] {IDLE = 0, BUSY = 2, DONE} state_t; typedef struct packed {logic valid; byte_t data; logic [3:0] tag;} packet_t; state_t state; packet_t packet; endmodule";
+        let tokens = tokenize(source.as_bytes(), "typedefs.sv").unwrap();
+        let modules = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap();
+        let body = &modules[0].body;
+        assert_eq!(body.typedefs.len(), 3);
+        assert_eq!(body.typedefs[0].name, "byte_t");
+        assert_eq!(body.typedefs[0].packed_type.packed_ranges.len(), 1);
+        let enumeration = &body.typedefs[1].packed_type;
+        assert!(enumeration.is_enum);
+        assert_eq!(enumeration.enum_members.len(), 3);
+        assert!(enumeration.enum_members[2].explicit_value.is_none());
+        let packet = &body.typedefs[2].packed_type;
+        assert!(packet.is_struct);
+        assert_eq!(packet.fields.len(), 3);
+        assert_eq!(
+            packet.fields[1].packed_type.type_name.as_deref(),
+            Some("byte_t")
+        );
+        assert_eq!(body.signals[0].type_name.as_deref(), Some("state_t"));
+        assert_eq!(body.signals[1].type_name.as_deref(), Some("packet_t"));
+    }
+
+    #[test]
+    fn rejects_unpacked_aggregate_typedef_with_profile_diagnostic() {
+        let source = "module m; typedef struct {logic value;} item_t; endmodule";
+        let tokens = tokenize(source.as_bytes(), "unpacked_struct.sv").unwrap();
+        let error = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap_err();
+        assert_eq!(error.kind, ParseDiagnosticKind::Unsupported);
+        assert!(error.message.contains("packed struct"));
     }
 
     #[test]

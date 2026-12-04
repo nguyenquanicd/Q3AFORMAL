@@ -14,9 +14,9 @@ pub use expression::{
     ParseError as SyntaxParseError, SyntaxProfile, parse_expression,
 };
 pub use module_body::{
-    ContinuousAssignmentSyntax, InstanceSyntax, ModuleBodySyntax, ParameterOverrideSyntax,
-    ParsedModuleSyntax, PortConnectionSyntax, SignalStorageSyntax, SignalSyntax,
-    parse_module_bodies,
+    ContinuousAssignmentSyntax, EnumMemberSyntax, InstanceSyntax, ModuleBodySyntax,
+    PackedFieldSyntax, PackedTypeSyntax, ParameterOverrideSyntax, ParsedModuleSyntax,
+    PortConnectionSyntax, SignalStorageSyntax, SignalSyntax, TypeAliasSyntax, parse_module_bodies,
 };
 pub use module_header::{
     ModuleHeaderSyntax, PackedRangeSyntax, ParameterHeaderSyntax, PortDirection, PortHeaderSyntax,
