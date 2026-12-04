@@ -88,11 +88,33 @@ public:
     };
 
     TransitionCnfEncoder(Solver& solver, const lowering::TIRModule& module);
+    enum class StartupFrameUse { EveryFrame, ReducedQuery, FullTrace };
+    struct DeferredStartup {
+        std::vector<const lowering::TIRSignal*> free_signals;
+        std::vector<const lowering::TIREquation*> equations;
+        bool expressions_consumed = false;
+    };
+    const DeferredStartup& deferred_startup() const noexcept { return deferred_startup_; }
+    using AllocationMasks = std::unordered_map<std::string, std::vector<bool>>;
+    // Cyclic one-bit levels. A question mark keeps that frame symbolic.
+    using InputPatterns = std::unordered_map<std::string, std::string>;
+    using InputSeed = std::unordered_map<std::string, std::vector<lowering::PackedValue>>;
 
     // Bounded witnesses may use literal aliases and discard frame caches.
     // Proof obligations retain their canonical variable and clause order.
+    // An owned startup query can discard startup expressions after frame zero.
+    // Full traces then need the original expressions reloaded for replay.
     void encode(std::uint64_t transition_count, bool initialize_history_validity = true,
-                bool compact_bounded_frames = false);
+                bool compact_bounded_frames = false,
+                StartupFrameUse startup = StartupFrameUse::EveryFrame,
+                const std::vector<std::string_view>& retained_frame_signals = {},
+                const AllocationMasks& allocation_masks = {},
+                lowering::TIRModule* consume = nullptr,
+                const InputPatterns& input_patterns = {}, const InputSeed& input_seed = {},
+                std::string_view frame_local_assertion = {});
+    // Start at frame zero and append exactly one transition at each call.
+    // This mode owns its assumptions and must use a fresh encoder and solver.
+    void extend_bounded(std::uint64_t transition_count);
     // Release frame values, bit-blaster caches, and signal indices after a
     // bounded witness has been fully decoded. No further property query may
     // be encoded after this call.
@@ -113,8 +135,10 @@ public:
     // Builds bounded violation goals for scalar and standalone linear
     // sequence assertions, plus linear implication assertions. Sequence
     // starts without a complete horizon are reported as boundary-incomplete.
+    // skip_closed_attempts requires a goal miss at every earlier bound with
+    // the same permanent assumptions and transition semantics.
     AssertionQuery add_assertion_violation(
-        const std::string& property_name);
+        const std::string& property_name, bool skip_closed_attempts = false);
     // The assignment must be a SAT witness for the encoded model and assumptions.
     // A witness satisfying any activation literal makes another solve unnecessary.
     Status assertion_activity(const AssertionQuery& query,
@@ -128,8 +152,10 @@ public:
         const std::string& property_name, std::size_t frame);
     std::vector<Literal> encode_induction_obligation(
         const lowering::TIRProperty& property, std::uint64_t depth, bool base);
-    CoverQuery add_cover_hit(const std::string& property_name);
+    CoverQuery add_cover_hit(
+        const std::string& property_name, bool skip_closed_attempts = false);
 
+    std::size_t completed_frames() const noexcept { return completed_frames_; }
     const std::vector<FrameSignals>& frames() const {
         return frames_;
     }
@@ -137,7 +163,15 @@ public:
 private:
     void constrain_assumptions(
         std::size_t last_relevant_frame,
-        bool truncate_open_temporal_tail);
+        bool truncate_open_temporal_tail,
+        std::size_t first_start = 0);
+    void encode_frames(std::uint64_t transition_count, bool initialize_history_validity,
+                       bool compact_frames, bool incremental,
+                       StartupFrameUse startup = StartupFrameUse::EveryFrame,
+                       const std::vector<std::string_view>& retained_frame_signals = {},
+                       const AllocationMasks& allocation_masks = {},
+                       lowering::TIRModule* consume = nullptr,
+                       const InputPatterns& input_patterns = {}, const InputSeed& input_seed = {});
 
     struct SequenceMatch {
         std::size_t end_frame = 0;
@@ -158,7 +192,7 @@ private:
     const lowering::TIRProperty* bounded_property(const std::string& name, std::string_view kind) const;
     template<class Visitor>
     void visit_implication_matches(const lowering::TIRProperty& property, bool cover,
-                                   bool& boundary, Visitor visit);
+                                   bool skip_closed_attempts, bool& boundary, Visitor visit);
     Literal apply_implication_guards(const lowering::TIRProperty& property, Literal match,
                                      std::size_t start, std::size_t consequent_start);
     Literal make_and(Literal left, Literal right);
@@ -167,12 +201,21 @@ private:
                 const std::vector<Literal>& right,
                 const lowering::TIREquation& equation);
 
+    Literal encode_query_predicate(std::size_t frame, const lowering::TypedExpression& predicate);
+    const lowering::TypedExpression* frame_local_predicate_ = nullptr;
+    std::vector<Literal> frame_local_literals_;
+
     Solver& solver_;
     const lowering::TIRModule& module_;
     std::unordered_map<std::string_view, std::size_t> signal_indices_;
     std::vector<std::unique_ptr<TirBitBlaster>> bitblasters_;
     std::vector<FrameSignals> frames_;
+    std::size_t completed_frames_ = 0;
     bool assumptions_boundary_incomplete_ = false;
+    DeferredStartup deferred_startup_;
+    bool incremental_ = false;
+    std::vector<std::uint8_t> incremental_target_flags_;
+    std::vector<const lowering::TIREquation*> incremental_equation_order_;
 };
 
 } // namespace q3a::sat

@@ -303,7 +303,7 @@ Select **Full screen** on the toolbar, choose **View → Full Screen**, or press
 
 Select a signal to navigate to its RTL line, or select an RTL line and click **Show signal**. Use **Prev change** and **Next change** to visit signal transitions or **Radix** to change value display. **Mark/clear** and **Next marker** manage sample markers. **Save group** and **Use group** save and apply signal groups. **Save session** and **Open session** save or reopen the JSON state for the same bundle.
 
-![Giao diện tím của Q3AFORMAL với cây project và waveform trên Windows](docs/images/native-debug-gui-purple.png)
+![Giao diện tím của Q3AFORMAL với cây project và waveform trên Windows](docs/images/native-debug-gui-vlsit.png)
 
 *Ảnh chụp bản Windows build từ mã nguồn hiện tại, hiển thị cây project và phản ví dụ startup reset tại transition 8. / Screenshot of the current Windows source build with its project tree and a startup-reset counterexample at transition 8.*
 
@@ -533,8 +533,13 @@ In the event-mask synthesis development profile, use `reset SIGNAL active_low|ac
 reset src_rst_n active_low cycles 1 clock src_clk
 reset dst_rst active_high cycles 2 clock dst_clk
 reset_step src_clk dst_clk
+reset_step none
 reset_step dst_clk
 ```
+
+Nếu lịch sự kiện dùng mức clock, cần một bước để clock xuống thấp giữa hai cạnh lên liên tiếp. Thêm `option startup_image sliced-v1` để chỉ dựng các biểu thức cần cho trạng thái sau reset và điều kiện lịch clock. Khi dùng cùng `--model cone`, công cụ thu gọn mô hình tại chỗ. Nếu tìm thấy witness, công cụ dựng lại mô hình đầy đủ để kiểm tra witness. Khi phát lại trace, dùng lại manifest đã tạo trace.
+
+When the schedule derives events from clock levels, allow an intervening step for the clock to go low between rising edges. Add `option startup_image sliced-v1` to build only the expressions needed for the post-reset state and clock schedule constraints. With `--model cone`, Q3AFORMAL reduces the model in place. When search finds a witness, Q3AFORMAL rebuilds the full model to check it. Use the original manifest when replaying a trace.
 
 Trong profile phát triển event-mask synthesis, thêm `input_domain i_ack clk_dst` vào manifest phiên bản 2 để giữ đầu vào dữ liệu `i_ack` ổn định giữa các cạnh của `clk_dst`. Trước cạnh đầu tiên, giá trị giữ là tự do. Tại bước có cạnh của miền đã khai báo, giá trị mới có thể được lấy mẫu bởi mọi miền cùng có cạnh. Clock, tín hiệu dùng để tạo clock và reset bất đồng bộ không dùng directive này.
 
@@ -759,6 +764,29 @@ Cover scalar property, linear finite sequence, và linear implication goal có t
 - `UNKNOWN` kèm `Q3A_BMC_COVER_RESULT NOT_FOUND_WITHIN_BOUND`: không tìm thấy witness trong giới hạn tìm kiếm. Đây không phải `UNREACHABLE`.
 
 Linear implication cover yêu cầu có antecedent match và consequent match hoàn chỉnh trong bound; vacuous success không tính là reachability witness. Non-linear sequence forms và các dạng temporal ngoài automaton tuyến tính được hỗ trợ sẽ bị từ chối. Sequence expansion bị giới hạn ở 4,096 đường và 1,000,000 lần đánh giá predicate/frame. Output `Q3A_BMC_BOUNDARY_OBLIGATIONS` cho biết các assertion obligation bị bỏ qua vì consequent chưa đủ horizon trong bound. `BOUNDED_PASS` chỉ áp dụng cho obligation đầy đủ trong bound; không xem nó là `PROVEN`.
+
+### Bounded model checking tăng dần / Incremental bounded model checking
+
+`bmc-sweep` kiểm tra lần lượt từ 0 đến `N` transition của một assertion hoặc cover trong profile `Q3A-P0-R0.9.1` hoặc `Q3A-P0-R0.10`. Lệnh dùng lại mô hình và các frame đã mã hóa bằng bộ giải tích hợp. Khi tìm thấy ứng viên đầu tiên, Q3AFORMAL kiểm tra lại bằng BMC chuẩn để replay và xuất bundle. Nếu project có assumption nhiều mẫu, dùng `prove --engine bmc`.
+
+`bmc-sweep` checks one assertion or cover at each depth from zero through `N` transitions in the `Q3A-P0-R0.9.1` or `Q3A-P0-R0.10` profile. It extends the existing encoded frames using the built-in solver. The first candidate is checked again in canonical BMC for replay and optional bundle export. For temporal assumptions, use `prove --engine bmc`.
+
+```powershell
+& $q3a bmc-sweep .\project.q3a --property p_example --frames 12 --timeout-ms 60000 --memory-mib 1024 --bundle-dir .\witness
+& $q3a --verify-bundle .\witness --require-source-model
+```
+
+`stdout` trả một đối tượng JSON trên mỗi dòng. `BOUNDED_PASS` và `BOUNDED_COVER_MISS` giới hạn trong độ sâu đã kiểm tra. `boundary_incomplete` báo các nghĩa vụ còn mở tại biên. Mã thoát 0 là đã replay kết quả `BOUNDED_FAIL` hoặc `COVERED`. Mã 1 là chưa có kết luận ngoài phạm vi hữu hạn hoặc đã chạm giới hạn chạy. Mã 2 là lỗi đầu vào và mã 3 là lỗi engine.
+
+Standard output contains one JSON object per line. `BOUNDED_PASS` and `BOUNDED_COVER_MISS` apply to the reported depth. `boundary_incomplete` identifies unfinished boundary obligations. Exit code 0 means a replayed `BOUNDED_FAIL` or `COVERED`. Code 1 indicates a bounded-only or interrupted result. Codes 2 and 3 indicate input and engine errors respectively. An explicit `--bundle-dir` saves the witness for either property kind. Without it, a replayed counterexample follows the existing default bundle location.
+
+Dùng `--model cone` với `bmc-sweep` hoặc `dev-check-events` để bật mô hình rút gọn theo thuộc tính. JSON có `cone_signal_bits` và `full_signal_bits` cho các lượt chạy rút gọn. Công cụ chạy lại trên mô hình đầy đủ trước khi xuất witness để giữ nguyên quy trình replay.
+
+Use `--model cone` with `bmc-sweep` or `dev-check-events` to enable property-directed model reduction. Qualified records include `cone_signal_bits` and `full_signal_bits`. Q3AFORMAL reruns candidate hits against the full model before publishing replay evidence.
+
+Kết quả `dev-check-events` có trường `phase_us`, ghi thời gian theo micro giây cho các bước đã chạy, gồm dựng mô hình, cắt mô hình, mã hóa, giải và replay. Với ca dừng sớm, xem thêm `stop_detail`.
+
+`dev-check-events` reports elapsed time in microseconds in `phase_us` for the stages reached, including source-model construction, projection, encoding, search and witness replay. Interrupted runs also report `stop_detail`.
 
 ### 5.8 Giải file SAT theo DIMACS CNF
 

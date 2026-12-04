@@ -44,37 +44,180 @@ const TypedExpression* first_clock_read(const TIRModule& model,
     return nullptr;
 }
 
-void resolve_reset_aliases(EventMaskModel& model, const std::set<std::string>& clocks,
-    const std::map<std::string, TIRSignal>& signals) {
+struct ResetSources {
+    std::map<std::string, std::string> aliases;
+    std::map<std::string, TypedExpression> registered_bits;
+};
+
+struct WireSlice {
+    std::string signal;
+    std::uint64_t offset;
+};
+
+// Recognize unchanged wiring even when generate lowering assembles the public
+// vector from separately owned storage slices.
+template <typename Definition>
+std::optional<WireSlice> wire_slice(const TypedExpression& value, std::uint64_t offset,
+    std::uint64_t width, const Definition& definition, std::set<std::string>& visiting) {
+    if (offset >= value.width || width > value.width - offset) return std::nullopt;
+    if (value.kind == "signal") {
+        const auto* driver = definition(value.value);
+        if (!driver) return WireSlice{value.value, offset};
+        if (driver->width != value.width || !visiting.insert(value.value).second) return std::nullopt;
+        auto slice = wire_slice(*driver, offset, width, definition, visiting);
+        visiting.erase(value.value);
+        return slice;
+    }
+    if (value.kind == "assignment_resize" && value.width == value.operands.front().width)
+        return wire_slice(value.operands.front(), offset, width, definition, visiting);
+    if (value.kind == "select" && value.operands[1].kind == "constant")
+        return wire_slice(value.operands.front(), offset + std::stoull(value.operands[1].value),
+            width, definition, visiting);
+    if (value.kind != "concatenation") return std::nullopt;
+    std::uint64_t position = 0;
+    std::optional<WireSlice> origin;
+    for (auto it = value.operands.rbegin(); it != value.operands.rend(); ++it) {
+        const auto start = std::max(position, offset);
+        const auto end = std::min(position + it->width, offset + width);
+        if (end > start) {
+            auto part = wire_slice(*it, start - position, end - start, definition, visiting);
+            if (!part) return std::nullopt;
+            if (!origin) origin = std::move(part);
+            else if (part->signal != origin->signal || part->offset != origin->offset + start - offset)
+                return std::nullopt;
+        }
+        position += it->width;
+        if (position >= offset + width) break;
+    }
+    return origin;
+}
+
+ResetSources resolve_reset_aliases(EventMaskModel& model, const std::set<std::string>& clocks,
+    const std::map<std::string, TIRSignal>& signals, bool allow_registered) {
     std::map<std::string, const TypedExpression*> definitions;
     for (const auto& equation : model.transition.combinational_equations) {
         definitions.emplace(equation.target, &equation.expression);
     }
-    std::map<std::string, std::string> resolved;
+    const auto driver = [&](const std::string& name) -> const TypedExpression* {
+        const auto it = definitions.find(name);
+        return it == definitions.end() ? nullptr : it->second;
+    };
+    ResetSources sources;
+    const auto unwrap = [](const TypedExpression* value) {
+        while (value->kind == "assignment_resize" && value->width == value->operands.front().width)
+            value = &value->operands.front();
+        return value;
+    };
+    const auto is_register = [&](const std::string& name) {
+        const auto domain = model.state_domains.find(name);
+        return domain != model.state_domains.end() && domain->second != kGlobalEventStep &&
+            signals.at(name).role == "state";
+    };
     for (auto& [target, reset] : model.async_resets) {
-        auto [entry, inserted] = resolved.try_emplace(reset.signal, reset.signal);
-        if (inserted) {
-            std::set<std::string> visited;
-            auto& name = entry->second;
-            while (signals.at(name).role != "input") {
-                const auto definition = definitions.find(name);
-                if (!visited.insert(name).second || definition == definitions.end() ||
-                    definition->second->kind != "signal" || definition->second->width != 1 ||
-                    !signals.count(definition->second->value)) {
-                    throw LoweringError(signals.at(name).location,
-                        "asynchronous reset must resolve to a one-bit input through direct wire aliases",
-                        frontend::InputDiagnosticKind::Unsupported);
-                }
-                name = definition->second->value;
-            }
-            if (signals.at(name).width != 1 || clocks.count(name)) {
-                throw LoweringError(signals.at(name).location,
-                    "asynchronous reset must resolve to a distinct one-bit non-clock input",
+        std::set<std::string> visited;
+        auto name = reset.signal;
+        while (!sources.aliases.count(name)) {
+            const auto& signal = signals.at(name);
+            if (signal.width != 1 || clocks.count(name) || !visited.insert(name).second) {
+                throw LoweringError(signal.location, "asynchronous reset requires a distinct one-bit non-clock source",
                     frontend::InputDiagnosticKind::Unsupported);
             }
+            if (signal.role == "input") break;
+            if (allow_registered && is_register(name)) {
+                sources.registered_bits.emplace(name,
+                    TypedExpression{"signal", name, 1, signal.is_signed, signal.location, {}});
+                break;
+            }
+            const auto definition = definitions.find(name);
+            const auto* value = definition == definitions.end() ? nullptr : unwrap(definition->second);
+            if (value && value->width == 1 && value->kind == "signal" && signals.count(value->value)) {
+                name = value->value;
+                continue;
+            }
+            if (allow_registered && value && value->kind == "select" && value->width == 1 &&
+                value->operands[1].kind == "constant") {
+                std::set<std::string> base_aliases;
+                const auto bit = wire_slice(*value, 0, 1, driver, base_aliases);
+                if (bit && is_register(bit->signal)) {
+                    const auto& reg = signals.at(bit->signal);
+                    auto projected = *value;
+                    projected.operands = {
+                        {"signal", reg.name, reg.width, reg.is_signed, reg.location, {}},
+                        {"constant", std::to_string(bit->offset), 32, false, signal.location, {}}};
+                    sources.registered_bits.emplace(name, std::move(projected));
+                    break;
+                }
+            }
+            throw LoweringError(signal.location,
+                "asynchronous reset must resolve through direct wire aliases to an input or supported register bit: " + name,
+                frontend::InputDiagnosticKind::Unsupported);
         }
-        reset.signal = entry->second;
+        if (sources.aliases.count(name)) name = sources.aliases.at(name);
+        for (const auto& alias : visited) sources.aliases.emplace(alias, name);
+        reset.signal = name;
     }
+    return sources;
+}
+
+// Evaluate only the reset branch. A generated reset is a second event after
+// the clock updates. Inputs still have their current values, but a held slice
+// retains the target's value after its first update.
+template <typename Definition>
+TypedExpression registered_reset_image(const TypedExpression& source, const ResetSources& sources,
+    const frontend::AsyncResetSyntax& reset, const std::map<std::string, TIRSignal>& signals,
+    const TIRSignal& target, const std::string& updated_target, const Definition& definition,
+    bool& uses_updated_target) {
+    const auto reset_level = [&](const auto& self, const TypedExpression& expression) -> std::optional<bool> {
+        if (expression.width != 1) return std::nullopt;
+        if (expression.kind == "signal") {
+            const auto alias = sources.aliases.find(expression.value);
+            if (alias != sources.aliases.end() && alias->second == reset.signal) return reset.active_high;
+        }
+        if (expression.kind == "assignment_resize") return self(self, expression.operands.front());
+        if (expression.kind == "unary" && (expression.value == "!" || expression.value == "~")) {
+            const auto operand = self(self, expression.operands.front());
+            if (operand) return !*operand;
+        }
+        return std::nullopt;
+    };
+    const auto image = [&](const auto& self, const TypedExpression& expression) -> TypedExpression {
+        if (expression.kind == "conditional") {
+            if (const auto level = reset_level(reset_level, expression.operands.front())) {
+                auto selected = self(self, expression.operands[*level ? 1 : 2]);
+                if (selected.width != expression.width || selected.is_signed != expression.is_signed)
+                    return {"assignment_resize", "", expression.width, expression.is_signed,
+                        expression.location, {std::move(selected)}};
+                return selected;
+            }
+        }
+        if (const auto level = reset_level(reset_level, expression))
+            return {"constant", *level ? "1" : "0", 1, expression.is_signed, expression.location, {}};
+        if (expression.kind == "signal" || expression.kind == "select") {
+            std::set<std::string> visiting;
+            const auto part = wire_slice(expression, 0, expression.width, definition, visiting);
+            if (part && part->signal == target.name) {
+                uses_updated_target = true;
+                TypedExpression held{"signal", updated_target, target.width, target.is_signed, expression.location, {}};
+                if (part->offset || expression.width != target.width)
+                    return {"select", expression.width == 1 ? "bit" : "part", expression.width,
+                        expression.is_signed, expression.location,
+                        {std::move(held), {"constant", std::to_string(part->offset), 32, false, expression.location, {}}}};
+                if (expression.is_signed != target.is_signed)
+                    return {"assignment_resize", "", target.width, expression.is_signed, expression.location, {std::move(held)}};
+                return held;
+            }
+            if (expression.kind == "signal" && signals.at(expression.value).role != "input")
+                throw LoweringError(expression.location,
+                    "registered asynchronous reset of " + target.name + " reads changing RTL data: " + expression.value,
+                    frontend::InputDiagnosticKind::Unsupported);
+        }
+        TypedExpression result{expression.kind, expression.value, expression.width, expression.is_signed,
+            expression.location, {}};
+        result.operands.reserve(expression.operands.size());
+        for (const auto& operand : expression.operands) result.operands.push_back(self(self, operand));
+        return result;
+    };
+    return image(image, source);
 }
 
 // Resolve identity aliases without erasing the one-bit clock image.
@@ -547,13 +690,15 @@ void materialize_product_packed_reads(TIRModule& model) {
 }
 
 EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& units,
-                                    const elaboration::ElaborationResult& design, std::string_view cnf_encoding) {
+                                    const elaboration::ElaborationResult& design, std::string_view cnf_encoding,
+                                    const std::function<void()>& checkpoint) {
     EventMaskModel result;
     auto& model = result.transition;
     auto packed_reads = PackedReadEncoding::Legacy;
     if (cnf_encoding == "compact-v5") packed_reads = PackedReadEncoding::Complete;
     if (cnf_encoding == "compact-v6" || cnf_encoding == "compact-v7") packed_reads = PackedReadEncoding::Checked;
-    model = lower_event_domain_equations(units, design, result, packed_reads);
+    model = lower_event_domain_equations(units, design, result, packed_reads, checkpoint);
+    if (checkpoint) checkpoint();
     model.cnf_encoding = cnf_encoding;
     materialize_invalid_reads(result.transition, &result);
     if (model.clocks.empty() || model.next_state_equations.size() != result.state_domains.size()) {
@@ -572,7 +717,8 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
             frontend::InputDiagnosticKind::Unsupported);
     }
 
-    resolve_reset_aliases(result, clocks, signals);
+    const auto reset_sources = resolve_reset_aliases(result, clocks, signals,
+        design.profile_id == frontend::kEventMaskSynthesisProfile);
     if (signals.count(kGlobalEventStep)) {
         throw std::invalid_argument("the global event step name conflicts with an RTL signal");
     }
@@ -586,7 +732,8 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
             [&](const auto& signal) { return clocks.count(signal.name) != 0; }), model.signals.end());
     }
     std::map<std::string, std::size_t> definitions;
-    if (physical_clocks || std::any_of(model.properties.begin(), model.properties.end(),
+    if (physical_clocks || !reset_sources.registered_bits.empty() ||
+        std::any_of(model.properties.begin(), model.properties.end(),
             [](const auto& property) { return property.disable_iff.has_value(); })) {
         for (std::size_t index = 0; index < model.combinational_equations.size(); ++index)
             definitions.emplace(model.combinational_equations[index].target, index);
@@ -596,6 +743,10 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
             throw LoweringError(signal.location, "generated event signal name conflicts with RTL: " + signal.name);
         }
         model.signals.push_back(std::move(signal));
+    };
+    const auto driver = [&](const std::string& name) -> const TypedExpression* {
+        const auto it = definitions.find(name);
+        return it == definitions.end() ? nullptr : &model.combinational_equations[it->second].expression;
     };
 
     for (const auto& domain : model.clocks) {
@@ -674,7 +825,10 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
         for (const auto& operand : expression.operands) self(self, operand, domain);
     };
     std::map<std::string, TIRSignal> reset_history;
+    std::map<std::string, TypedExpression> late_reset_images;
+    std::set<std::string> late_reset_holds;
     for (auto& equation : model.next_state_equations) {
+        if (checkpoint) checkpoint();
         const auto& domain = result.state_domains.at(equation.target);
         const auto& location = equation.location;
         if (physical_clocks) {
@@ -688,7 +842,16 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
         TypedExpression enable{"signal", result.edge_signals.at(event_domain), 1, false,
             signals.at(domain).location, {}};
         const auto found = result.async_resets.find(equation.target);
-        if (found != result.async_resets.end()) {
+        if (found != result.async_resets.end() && reset_sources.registered_bits.count(found->second.signal)) {
+            bool uses_updated_target = false;
+            const auto updated_target = "__q3a_before_reset_" + equation.target;
+            auto image = registered_reset_image(equation.expression, reset_sources, found->second, signals,
+                signals.at(equation.target), updated_target, driver, uses_updated_target);
+            if (image.kind != "signal" || image.value != updated_target) {
+                late_reset_images.emplace(equation.target, std::move(image));
+                if (uses_updated_target) late_reset_holds.insert(equation.target);
+            }
+        } else if (found != result.async_resets.end()) {
             const auto& reset = found->second;
             const auto& input = signals.at(reset.signal);
             const auto name = "__q3a_reset_previous_" + reset.signal;
@@ -706,6 +869,53 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
         }
         equation = sampled_assignment(signals.at(equation.target), std::move(enable),
                                       std::move(equation.expression), location);
+    }
+    if (!late_reset_images.empty()) {
+        std::map<std::string, const TIREquation*> updates;
+        for (const auto& equation : model.next_state_equations) updates.emplace(equation.target, &equation);
+        std::map<std::string, std::string> updated_registers;
+        std::map<std::pair<std::string, bool>, std::string> assertions;
+        for (auto& equation : model.next_state_equations) {
+            if (checkpoint) checkpoint();
+            const auto image = late_reset_images.find(equation.target);
+            if (image == late_reset_images.end()) continue;
+            const auto& reset = result.async_resets.at(equation.target);
+            const auto& location = equation.location;
+            const auto& target = signals.at(equation.target);
+            auto [assertion, inserted] = assertions.try_emplace({reset.signal, reset.active_high},
+                "__q3a_registered_reset_" + std::to_string(assertions.size()));
+            if (inserted) {
+                auto after = reset_sources.registered_bits.at(reset.signal);
+                auto& reg = after.kind == "select" ? after.operands.front() : after;
+                if (late_reset_images.count(reg.value)) {
+                    throw LoweringError(location, "cascaded registered asynchronous resets need multiple update phases",
+                        frontend::InputDiagnosticKind::Unsupported);
+                }
+                auto [updated, first_use] = updated_registers.try_emplace(reg.value, "__q3a_reset_source_next_" + reg.value);
+                if (first_use) {
+                    add_signal({updated->second, reg.width, reg.is_signed, "internal", reg.location});
+                    model.combinational_equations.push_back(
+                        {updated->second, reg.width, updates.at(reg.value)->expression, reg.location});
+                }
+                reg.value = updated->second;
+                TypedExpression before{"signal", reset.signal, 1, false, location, {}};
+                auto& inactive = reset.active_high ? before : after;
+                inactive = {"unary", "!", 1, false, location, {std::move(inactive)}};
+                add_signal({assertion->second, 1, false, "internal", location});
+                model.combinational_equations.push_back({assertion->second, 1,
+                    {"binary", "&&", 1, false, location, {std::move(before), std::move(after)}}, location});
+            }
+            auto first_update = std::move(equation.expression);
+            if (late_reset_holds.count(equation.target)) {
+                const auto name = "__q3a_before_reset_" + equation.target;
+                add_signal({name, target.width, target.is_signed, "internal", location});
+                model.combinational_equations.push_back({name, target.width, std::move(first_update), location});
+                first_update = {"signal", name, target.width, target.is_signed, location, {}};
+            }
+            equation.expression = {"conditional", "?:", target.width, target.is_signed, location,
+                {{"signal", assertion->second, 1, false, location, {}},
+                 std::move(image->second), std::move(first_update)}};
+        }
     }
     if (derived_clocks) {
         // Edge events use settled pre-NBA clocks. Open latches also see
@@ -746,6 +956,7 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
             return true;
         };
         for (auto& equation : model.next_state_equations) {
+            if (checkpoint) checkpoint();
             if (result.state_domains.at(equation.target) != kGlobalEventStep) continue;
             const auto& visible = model.combinational_equations[definitions.at(equation.expression.value)].expression;
             auto guard = visible.operands.front();
@@ -786,6 +997,7 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
     };
     std::size_t monitor_signals = 0;
     for (auto& property : model.properties) {
+        if (checkpoint) checkpoint();
         const auto domain = property.clock;
         result.property_domains.emplace(property.name, domain);
         auto& sequence = property.antecedent;

@@ -582,10 +582,15 @@ Result validate_decoded_trace(
     bool require_initial_history_validity = true,
     bool truncate_open_temporal_tail = false) {
     if (trace.empty()) return {false, "decoded trace has no frames"};
+    // A lazy trace can discard its previous frame on every lookup. Keep
+    // only the expected next-state values when advancing to the next frame.
+    std::vector<PackedValue> expected_state;
+    if (trace.size() > 1) expected_state.reserve(module.next_state_equations.size());
     for (std::size_t frame = 0; frame < trace.size(); ++frame) {
+        const auto& values = trace[frame];
         for (const auto& signal : module.signals) {
-            const auto value = trace[frame].find(signal.name);
-            if (value == trace[frame].end()) {
+            const auto value = values.find(signal.name);
+            if (value == values.end()) {
                 return {false, "decoded frame is missing signal '" + signal.name + "'"};
             }
             if (!value->second.fits(signal.width)) {
@@ -593,46 +598,46 @@ Result validate_decoded_trace(
                     signal.name + "'"};
             }
         }
-        if (!module.signals.empty() && trace[frame].size() != module.signals.size()) {
+        if (!module.signals.empty() && values.size() != module.signals.size()) {
             return {false, "decoded frame contains signals outside the transition model at frame " +
                 std::to_string(frame)};
         }
-    }
-    if (require_initial_history_validity) {
-        for (const auto& initial : module.initial_values) {
-            const auto signal = trace.front().find(initial.signal);
-            if (signal == trace.front().end()) {
-                return {false, "initial-value signal is missing at frame zero: '" + initial.signal + "'"};
+        if (frame == 0 && require_initial_history_validity) {
+            for (const auto& initial : module.initial_values) {
+                const auto signal = values.find(initial.signal);
+                if (signal == values.end()) {
+                    return {false, "initial-value signal is missing at frame zero: '" + initial.signal + "'"};
+                }
+                if (signal->second != initial.value) {
+                    return {false, "initial-value constraint is violated at frame zero for '" +
+                        initial.signal + "'"};
+                }
             }
-            if (signal->second != initial.value) {
-                return {false, "initial-value constraint is violated at frame zero for '" +
-                    initial.signal + "'"};
-            }
-        }
-        for (const auto& guard : module.history_guards) {
-            for (const auto& state : guard.state_chain) {
-                if (trace.front().at(state) != 0) {
-                    return {false, "generated history-valid state is not initially false: '" +
-                        state + "'"};
+            for (const auto& guard : module.history_guards) {
+                for (const auto& state : guard.state_chain) {
+                    if (values.at(state) != 0) {
+                        return {false, "generated history-valid state is not initially false: '" + state + "'"};
+                    }
                 }
             }
         }
-    }
-    for (std::size_t frame = 0; frame < trace.size(); ++frame) {
+        for (std::size_t i = 0; i < expected_state.size(); ++i) {
+            const auto& equation = module.next_state_equations[i];
+            if (expected_state[i] != values.at(equation.target)) {
+                return {false, "next-state equation replay mismatch for '" +
+                    equation.target + "' at frame " + std::to_string(frame - 1)};
+            }
+        }
         for (const auto& equation : module.combinational_equations) {
-            if (evaluate(equation.expression, trace[frame]) !=
-                trace[frame].at(equation.target)) {
+            if (evaluate(equation.expression, values) != values.at(equation.target)) {
                 return {false, "combinational equation replay mismatch for '" +
                     equation.target + "' at frame " + std::to_string(frame)};
             }
         }
         if (frame + 1 == trace.size()) continue;
+        expected_state.clear();
         for (const auto& equation : module.next_state_equations) {
-            if (evaluate(equation.expression, trace[frame]) !=
-                trace[frame + 1].at(equation.target)) {
-                return {false, "next-state equation replay mismatch for '" +
-                    equation.target + "' at frame " + std::to_string(frame)};
-            }
+            expected_state.push_back(evaluate(equation.expression, values));
         }
     }
     validate_assumptions(module, trace, truncate_open_temporal_tail);
@@ -640,6 +645,10 @@ Result validate_decoded_trace(
 }
 
 } // namespace
+
+lowering::PackedValue evaluate_packed(const lowering::TypedExpression& expression, const Frame& frame) {
+    return evaluate(expression, frame);
+}
 
 std::uint64_t evaluate_word(const lowering::TypedExpression& expression, const Frame& frame) {
     return evaluate(expression, frame).to_uint64();

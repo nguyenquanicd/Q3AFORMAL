@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../lowering/event_mask_source.hpp"
-#include "../replay/property_replay.hpp"
+#include "indexed_trace.hpp"
 
 #include <functional>
 #include <iosfwd>
@@ -26,6 +26,11 @@ struct EventWitnessLocation {
 EventWitnessLocation write_event_witness(std::ostream& indexed, std::ostream& schedule,
     const lowering::EventMaskModel& model, const std::string& property,
     const std::vector<replay::Frame>& frames, std::size_t candidate, const MemoryBudget& memory);
+
+EventWitnessLocation write_event_witness(std::ostream& indexed, std::ostream& schedule,
+    const lowering::EventMaskModel& model, const std::string& property,
+    const replay::FrameView& frames, const TraceValueReader& read,
+    std::size_t candidate, const MemoryBudget& memory);
 
 EventWitnessLocation verify_event_witness(std::istream& indexed, std::istream& schedule,
     const lowering::EventMaskModel& model, const std::string& property, const MemoryBudget& memory,

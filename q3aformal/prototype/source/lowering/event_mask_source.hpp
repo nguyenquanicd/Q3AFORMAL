@@ -2,6 +2,7 @@
 
 #include "lowering.hpp"
 
+#include <functional>
 #include <map>
 #include <set>
 
@@ -41,7 +42,8 @@ inline constexpr const char* kGlobalEventStep = "__q3a_global_event_step";
 // active domain with a common pre-state. The synthesis profile can derive
 // events from clock levels when the source reads a clock pin as data.
 EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& units,
-                                    const elaboration::ElaborationResult& design, std::string_view cnf_encoding = {});
+                                    const elaboration::ElaborationResult& design, std::string_view cnf_encoding = {},
+                                    const std::function<void()>& checkpoint = {});
 
 // Internal extraction used by the event-mask adapter. Each state equation gets
 // its owning source clock from the normal always_ff compiler.
@@ -51,6 +53,6 @@ bool fold_product_static_arithmetic(TypedExpression& expression);
 
 TIRModule lower_event_domain_equations(const std::vector<frontend::SyntaxUnit>& units,
     const elaboration::ElaborationResult& design, EventStateBindings& bindings,
-    PackedReadEncoding packed_reads = PackedReadEncoding::Legacy);
+    PackedReadEncoding packed_reads = PackedReadEncoding::Legacy, const std::function<void()>& checkpoint = {});
 
 } // namespace q3a::lowering

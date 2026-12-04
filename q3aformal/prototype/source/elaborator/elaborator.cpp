@@ -219,6 +219,14 @@ public:
         return parse_complete_expression().type;
     }
 
+    PackedValue comparison_bits(ConstantType type) {
+        const auto expression = parse_complete_expression();
+        if (!types_complete_) {
+            fail_at(expression.token, "generate case requires resolved constant operand widths");
+        }
+        return evaluate_bits(expression, type).resized(type.width);
+    }
+
     ConstantValue initialize(ConstantType destination) {
         const auto expression = parse_complete_expression();
         if (destination.enum_type && expression.type.enum_type != destination.enum_type) {
@@ -2053,6 +2061,46 @@ void resolve_generate_node(
         const auto& branch = selected ? node.body : node.else_body;
         resolve_generate_list(branch, tokens, environment, types, prefix, output,
                               instances, scoped_constants, generate_variables);
+        return;
+    }
+
+    if (node.kind == frontend::GenerateKind::Case) {
+        if (!node.condition || node.case_labels.size() != node.body.size()) {
+            throw ElaborationError(node.location, "malformed generate case");
+        }
+        const auto type_of = [&](const auto& span) {
+            return ConstantExpression(tokens, span, environment, &types).expression_type();
+        };
+        const auto select_type = type_of(*node.condition);
+        ConstantType comparison{select_type.width, select_type.is_signed};
+        for (const auto& group : node.case_labels) {
+            for (const auto& label : group) {
+                const auto type = type_of(label);
+                comparison.width = std::max(comparison.width, type.width);
+                comparison.is_signed = comparison.is_signed && type.is_signed;
+            }
+        }
+        const auto bits = [&](const auto& span) {
+            return ConstantExpression(tokens, span, environment, &types).comparison_bits(comparison);
+        };
+        const auto selector = bits(*node.condition);
+        const frontend::GenerateSyntax* selected = nullptr;
+        const frontend::GenerateSyntax* default_arm = nullptr;
+        for (std::size_t index = 0; index < node.case_labels.size(); ++index) {
+            const auto& labels = node.case_labels[index];
+            if (labels.empty()) default_arm = &node.body[index];
+            for (const auto& label : labels) {
+                if (bits(label) == selector && !selected) selected = &node.body[index];
+            }
+        }
+        if (!selected) selected = default_arm;
+        const auto decision_path = child_path(prefix, "case@" + std::to_string(node.location.line));
+        output.push_back(GenerateResolution{"case", decision_path, selected != nullptr,
+                                            std::nullopt, 0, node.location, {}});
+        if (selected) {
+            resolve_generate_node(*selected, tokens, environment, types, prefix, output,
+                                  instances, scoped_constants, generate_variables);
+        }
         return;
     }
 

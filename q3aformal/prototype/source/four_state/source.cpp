@@ -220,7 +220,7 @@ void require_combinational_project(const std::vector<frontend::SyntaxUnit>& unit
             return std::all_of(item.declarations.begin(), item.declarations.end(), variable);
         }
         if (item.kind != GenerateKind::Block && item.kind != GenerateKind::Conditional &&
-            item.kind != GenerateKind::Loop) return false;
+            item.kind != GenerateKind::Case && item.kind != GenerateKind::Loop) return false;
         const auto nested = [&](const auto& child) { return self(self, child); };
         return std::all_of(item.body.begin(), item.body.end(), nested) &&
             std::all_of(item.else_body.begin(), item.else_body.end(), nested);

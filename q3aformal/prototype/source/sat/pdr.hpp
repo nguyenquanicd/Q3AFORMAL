@@ -10,6 +10,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -40,6 +41,21 @@ struct Result {
 // Violation of the derived assertion is exactly activation of the source
 // assertion. The derived model has a different proof identity.
 lowering::TIRModule activation_model(const lowering::TIRModule& model, const std::string& property);
+
+struct BoundedCone {
+    lowering::TIRModule model;
+    std::size_t signal_bits;
+    std::size_t full_signal_bits;
+    std::unordered_map<std::string, std::vector<bool>> allocation_masks;
+};
+
+// Checked signal-level projection. Extra roots identify engine metadata
+// consulted outside of the Transition Intermediate Representation properties.
+BoundedCone project_bounded_model(const lowering::TIRModule& model, std::string_view property,
+                                  const std::vector<std::string_view>& extra_roots = {});
+// Consume an already validated source model and move the retained equations.
+BoundedCone project_bounded_model(lowering::TIRModule&& model, std::string_view property,
+                                  const std::vector<std::string_view>& extra_roots = {});
 
 Result search(const lowering::TIRModule& model, const std::string& property,
               std::size_t maximum_depth, std::size_t maximum_search_queries,

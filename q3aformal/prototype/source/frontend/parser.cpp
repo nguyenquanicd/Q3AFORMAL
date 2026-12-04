@@ -1540,7 +1540,7 @@ private:
             parse_property_check(label);
         } else if (at("generate")) {
             parse_generate_region();
-        } else if (at("if") || at("for")) {
+        } else if (at("if") || at("for") || at("case")) {
             ++generate_depth_;
             auto item = parse_generate_item();
             --generate_depth_;
@@ -1658,6 +1658,14 @@ private:
     }
 
     std::vector<ArgumentSyntax> parse_subprogram_arguments(const Token& name, bool task) {
+        if (!task && (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment ||
+                profile_ == SyntaxProfile::FourStateDevelopment) && accept(";")) {
+            if (at("input") || at("output") || at("inout") || at("ref")) {
+                fail(current(), "functions with non-ANSI argument declarations are outside the supported profile",
+                     InputDiagnosticKind::Unsupported);
+            }
+            return {};
+        }
         expect("(");
         std::set<std::string> names{name.text};
         std::optional<PortSyntax> argument_type;
@@ -2496,7 +2504,13 @@ private:
                 case_pattern_ = previous;
                 expect(":");
             }
+            auto* enclosing_default = deferred_case_default_;
+            if (item.is_default && keyword == "casez" &&
+                profile_ == SyntaxProfile::EventMaskSynthesisDevelopment) {
+                deferred_case_default_ = &item;
+            }
             item.statements.push_back(parse_statement());
+            deferred_case_default_ = enclosing_default;
             result.case_items.push_back(std::move(item));
             saw_item = true;
         }
@@ -2573,8 +2587,8 @@ private:
 
     std::optional<ExpressionSpan> parse_disable_iff(std::string_view terminator) {
         if (!at("disable") || look().text != "iff") return std::nullopt;
-        if (!current_module_active_ || (profile_ != SyntaxProfile::EventMaskSynthesisDevelopment &&
-                profile_ != SyntaxProfile::FourStateDevelopment)) {
+        if (profile_ != SyntaxProfile::EventMaskSynthesisDevelopment &&
+                profile_ != SyntaxProfile::FourStateDevelopment) {
             fail(look(), "expected '" + std::string(terminator) + "', found 'iff'",
                  InputDiagnosticKind::Unsupported);
         }
@@ -2969,6 +2983,38 @@ private:
             if (accept("else")) {
                 node.else_body.push_back(parse_generate_branch());
             }
+            node.after_last_token = index_;
+            return node;
+        }
+        if (accept("case")) {
+            if (!synthesis && profile_ != SyntaxProfile::FourStateDevelopment) {
+                fail(tokens_[first], "generate case requires the event-mask or four-state development profile",
+                     InputDiagnosticKind::Unsupported);
+            }
+            expect("(");
+            GenerateSyntax node;
+            node.kind = GenerateKind::Case;
+            node.location = location;
+            node.condition = parse_control();
+            node.first_token = first;
+            expect(")");
+            bool seen_default = false;
+            while (!at_end() && !at("endcase")) {
+                auto& labels = node.case_labels.emplace_back();
+                if (accept("default")) {
+                    if (seen_default) fail(tokens_[index_ - 1], "generate case has multiple default arms");
+                    seen_default = true;
+                    accept(":");
+                } else {
+                    do {
+                        labels.push_back(parse_control());
+                    } while (accept(","));
+                    expect(":");
+                }
+                node.body.push_back(parse_generate_branch());
+            }
+            if (node.body.empty()) fail(current(), "generate case requires at least one arm");
+            expect("endcase");
             node.after_last_token = index_;
             return node;
         }
@@ -3936,6 +3982,13 @@ private:
     }
 
     void validate_number(const Token& token, std::string_view case_pattern) const {
+        const auto defer_case_default = [&] {
+            if (!deferred_case_default_ || !case_pattern.empty()) return false;
+            if (!deferred_case_default_->deferred_unknown_literal) {
+                deferred_case_default_->deferred_unknown_literal = token.location;
+            }
+            return true;
+        };
         const auto quote = token.text.find('\'');
         if (token.text == "'0" || token.text == "'1") {
             return;
@@ -3951,7 +4004,8 @@ private:
                 (std::tolower(static_cast<unsigned char>(token.text[1])) == 'x' ||
                  std::tolower(static_cast<unsigned char>(token.text[1])) == 'z')) {
                 if (profile_ == SyntaxProfile::FourStateDevelopment ||
-                    (inout_driver_expression_ && (token.text[1] == 'z' || token.text[1] == 'Z'))) return;
+                    (inout_driver_expression_ && (token.text[1] == 'z' || token.text[1] == 'Z')) ||
+                    defer_case_default()) return;
                 fail(token,
                     "unbased unsized X/Z fill literals are unsupported; only '0 and '1 are supported",
                     InputDiagnosticKind::Unsupported);
@@ -3989,9 +4043,10 @@ private:
                 continue;
             }
             if (digit == 'x' || digit == 'z' || digit == '?') {
-                if ((profile_ == SyntaxProfile::FourStateDevelopment ||
-                     (inout_driver_expression_ && (digit == 'z' || digit == '?'))) &&
-                    (base == 'b' || base == 'o' || base == 'h')) continue;
+                if ((base == 'b' || base == 'o' || base == 'h') &&
+                    (profile_ == SyntaxProfile::FourStateDevelopment ||
+                     (inout_driver_expression_ && (digit == 'z' || digit == '?')) ||
+                     defer_case_default())) continue;
                 fail(token, "X/Z data and wildcard digits are allowed only as static casez patterns",
                      InputDiagnosticKind::Unsupported);
             }
@@ -4023,6 +4078,7 @@ private:
     std::size_t runtime_assignment_pattern_depth_ = 0;
     std::optional<std::size_t> initializer_order_;
     std::string case_pattern_;
+    CaseItemSyntax* deferred_case_default_ = nullptr;
     bool inout_driver_expression_ = false;
     std::vector<std::pair<std::size_t, ExpressionSpan>> pending_inout_literals_;
     bool current_module_active_ = false;

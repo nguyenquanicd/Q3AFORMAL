@@ -3,11 +3,14 @@
 #include "../lowering/event_mask_source.hpp"
 #include "transition_encoder.hpp"
 
+#include <functional>
 #include <optional>
 
 namespace q3a::sat {
 
 enum class EventWindowOutcome { Witness, Complete, Incomplete, Inconsistent, Inconclusive };
+
+enum class EventQuery { Feasibility, Property, Boundary };
 
 struct EventWindowResult {
     EventWindowOutcome outcome = EventWindowOutcome::Inconclusive;
@@ -21,6 +24,7 @@ struct EventWindowResult {
 // Complete means no completed witness and no reachable pending obligation.
 EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
     const std::string& property, TransitionCnfEncoder& encoder, Solver& solver,
-    const Limits& limits = {});
+    const Limits& limits = {}, bool witness_first = false,
+    const std::function<void(EventQuery)>& before_query = {});
 
 } // namespace q3a::sat

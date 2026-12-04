@@ -608,7 +608,8 @@ int parse_and_report(const std::string& source, const std::string& name) {
 
 std::vector<q3a::frontend::SyntaxUnit> parse_project_units(
     const q3a::ProjectInput& project,
-    std::optional<q3a::frontend::SyntaxProfile> requested_profile = std::nullopt) {
+    std::optional<q3a::frontend::SyntaxProfile> requested_profile = std::nullopt,
+    const std::function<void()>& checkpoint = {}) {
     const auto declared_profile = q3a::frontend::project_syntax_profile(project.profile_id).value();
     using q3a::frontend::SyntaxProfile;
     if (declared_profile == SyntaxProfile::EventMaskSynthesisDevelopment) {
@@ -620,7 +621,7 @@ std::vector<q3a::frontend::SyntaxUnit> parse_project_units(
     } else if (requested_profile && declared_profile != SyntaxProfile::Released) {
         throw std::invalid_argument("the selected command requires a baseline project profile");
     }
-    return q3a::parse_project_sources(project, requested_profile.value_or(declared_profile));
+    return q3a::parse_project_sources(project, requested_profile.value_or(declared_profile), checkpoint);
 }
 
 int elaborate_and_report(const q3a::ProjectInput& project) {
@@ -2675,7 +2676,9 @@ void write_property_inventory(std::ostream& output, const q3a::lowering::TIRModu
 }
 
 #ifdef Q3A_ENABLE_DEVELOPMENT_EVENT_MASK
-q3a::lowering::EventMaskModel lower_event_project(const q3a::ProjectInput& project);
+q3a::lowering::EventMaskModel lower_event_project(const q3a::ProjectInput& project,
+                                                  bool build_startup_image = true,
+                                                  const std::function<void()>& checkpoint = {});
 #endif
 
 void write_project_property_inventory(std::ostream& output, const q3a::ProjectInput& project,
@@ -2805,17 +2808,64 @@ int product_prove(int argc, const char* const* argv, std::ostream& output, bool 
         command.cancel_file = cancel_file;
         command.run_record = run_record;
     };
-    const auto invoke = [&](const std::string& engine, std::vector<const char*> options,
+    const char* selection_reason = nullptr;
+    const auto invoke = [&](std::string engine, std::vector<const char*> options,
                             const q3a::ProjectInput* preloaded,
-                            const std::map<std::string, std::string>& overrides = {}) {
+                            const std::map<std::string, std::string>& overrides = {},
+                            std::optional<std::uint64_t> auto_depth = std::nullopt) {
         if (property.empty() || !std::all_of(property.begin(), property.end(), [](unsigned char ch) {
                 return ch >= 0x21 && ch <= 0x7e;
             })) {
             property.clear();
             throw std::invalid_argument("expected a printable nonempty property name");
         }
+        std::string manifest_depth;
+        if (engine == "auto") {
+            const auto find_option = [&](std::string_view key) {
+                return std::find_if(options.begin(), options.end(),
+                    [&](std::string_view argument) { return argument == key; });
+            };
+            const auto has_option = [&](std::string_view key) { return find_option(key) != options.end(); };
+            const auto move_option_first = [&](std::string_view key) {
+                const auto found = find_option(key);
+                if (found != options.end()) std::rotate(options.begin(), found, found + 2);
+            };
+            const bool bounded = has_option("--frames");
+            const bool induction = has_option("--k") || has_option("--output-prefix") ||
+                has_option("--cache-dir");
+            const bool pdr_options = has_option("--evidence-dir") || has_option("--max-depth") ||
+                has_option("--max-queries") || has_option("--feasibility-frames") ||
+                has_option("--check-activation");
+            if (static_cast<int>(bounded) + static_cast<int>(induction) +
+                static_cast<int>(pdr_options) > 1) {
+                throw std::invalid_argument("automatic engine selection received conflicting BMC, induction, or PDR options");
+            }
+
+            if (bounded) {
+                engine = "bmc";
+                selection_reason = "bounded_window";
+                move_option_first("--frames");
+            } else if (induction) {
+                engine = "induction";
+                selection_reason = "induction_requested";
+                move_option_first("--output-prefix");
+                if (has_option("--k")) {
+                    move_option_first("--k");
+                } else if (auto_depth) {
+                    manifest_depth = std::to_string(*auto_depth);
+                    options.insert(options.begin(), {"--k", manifest_depth.c_str()});
+                }
+            } else {
+                engine = "pdr";
+                selection_reason = "unbounded_reachability";
+                if (auto_depth && !has_option("--max-depth")) {
+                    manifest_depth = std::to_string(*auto_depth);
+                    options.insert(options.end(), {"--max-depth", manifest_depth.c_str()});
+                }
+            }
+        }
         if (engine != "bmc" && engine != "induction" && engine != "pdr") {
-            throw std::invalid_argument("expected bmc, induction, or pdr engine");
+            throw std::invalid_argument("expected bmc, induction, pdr, or auto engine");
         }
         command.engine = engine;
         std::optional<q3a::ProjectInput> overridden_project;
@@ -2883,15 +2933,19 @@ int product_prove(int argc, const char* const* argv, std::ostream& output, bool 
                 throw std::invalid_argument("provide --engine and --property, or select both in the version 2 manifest");
             }
             property = project.default_property;
-            const bool bounded = project.default_engine == "bmc";
-            if (bounded && !project.default_depth) {
-                throw std::invalid_argument("manifest-selected bmc requires option depth");
+            if (project.default_engine == "auto") {
+                invoke("auto", std::move(remaining), &project, {}, project.default_depth);
+            } else {
+                const bool bounded = project.default_engine == "bmc";
+                if (bounded && !project.default_depth) {
+                    throw std::invalid_argument("manifest-selected bmc requires option depth");
+                }
+                const bool pdr = project.default_engine == "pdr";
+                const auto depth = std::to_string(project.default_depth.value_or(pdr ? 32 : 1));
+                std::vector<const char*> options{bounded ? "--frames" : pdr ? "--max-depth" : "--k", depth.c_str()};
+                options.insert(options.end(), remaining.begin(), remaining.end());
+                invoke(project.default_engine, std::move(options), &project);
             }
-            const bool pdr = project.default_engine == "pdr";
-            const auto depth = std::to_string(project.default_depth.value_or(pdr ? 32 : 1));
-            std::vector<const char*> options{bounded ? "--frames" : pdr ? "--max-depth" : "--k", depth.c_str()};
-            options.insert(options.end(), remaining.begin(), remaining.end());
-            invoke(project.default_engine, std::move(options), &project);
         } else {
             throw std::invalid_argument("expected prove <project.q3a> [--parameter NAME VALUE] [--timeout-ms N] [--cancel-file PATH] [--run-record PATH] [--engine <mode> --property <name>] <engine options>");
         }
@@ -2924,6 +2978,10 @@ int product_prove(int argc, const char* const* argv, std::ostream& output, bool 
         std::ostringstream out;
         out << "{\"schema_version\":1,\"exit_code\":" << static_cast<int>(command.exit)
             << ",\"status\":" << std::quoted(command.status);
+        if (selection_reason) {
+            out << ",\"engine_selection\":{\"requested\":\"auto\",\"selected\":" << std::quoted(command.engine)
+                << ",\"reason\":" << std::quoted(selection_reason) << '}';
+        }
         if (!stop && !command.saved_bundle.empty()) {
             out << ",\"bundle_dir\":" << q3a::bundle::json_string(command.saved_bundle.u8string());
         }
@@ -3674,6 +3732,161 @@ int product_batch(int argc, const char* const* argv) {
     }
 }
 
+
+int product_bmc_sweep(int argc, const char* const* argv) {
+    ProofCommand control(true);
+    control.console_control = install_console_control();
+    control.engine = "bmc";
+    std::uint64_t bound = 0;
+    std::optional<q3a::pdr::BoundedCone> cone;
+    const auto report = [&](std::string_view status, ProofExit exit) {
+        std::cout << "{\"schema_version\":1,\"transitions\":" << bound
+                  << ",\"status\":" << std::quoted(status)
+                  << ",\"exit_code\":" << static_cast<int>(exit);
+        if (!control.saved_bundle.empty()) {
+            std::cout << ",\"bundle\":" << q3a::bundle::json_string(control.saved_bundle.u8string());
+        }
+        std::cout << "}\n";
+        return static_cast<int>(exit);
+    };
+    try {
+        if (argc < 7 || std::string_view(argv[3]) != "--property" || !*argv[4] ||
+            std::string_view(argv[5]) != "--frames") {
+            throw std::invalid_argument("expected PROJECT --property NAME --frames N");
+        }
+        std::uint64_t maximum = 0;
+        if (!parse_limit(argv[6], maximum) || maximum > 10000) {
+            throw std::invalid_argument("--frames must be an integer in 0..10000");
+        }
+        std::filesystem::path bundle;
+        bool reduce_model = false;
+        for (int i = 7; i < argc; i += 2) {
+            if (i + 1 == argc || !*argv[i + 1]) {
+                throw std::invalid_argument("missing incremental BMC option value");
+            }
+            const std::string_view option(argv[i]);
+            if (option == "--bundle-dir" && bundle.empty()) {
+                bundle = std::filesystem::u8path(argv[i + 1]);
+                continue;
+            }
+            if (option == "--model" && !reduce_model && std::string_view(argv[i + 1]) == "cone") {
+                reduce_model = true;
+                continue;
+            }
+            std::uint64_t limit = 0;
+            if (!parse_limit(argv[i + 1], limit) || limit == 0) {
+                throw std::invalid_argument("expected a positive incremental BMC resource limit");
+            }
+            if (option == "--timeout-ms" && control.timeout.count() == 0 && limit <= 86400000) {
+                control.timeout = std::chrono::milliseconds(limit);
+            } else if (option == "--memory-mib" && control.job_memory_mib == 0 && limit <= 65536) {
+                control.job_memory_mib = limit;
+            } else {
+                throw std::invalid_argument("unknown, repeated or out-of-range incremental BMC option");
+            }
+        }
+        const auto manifest = std::filesystem::u8path(argv[2]);
+        const std::string name(argv[4]);
+        const auto project = load_proof_project(manifest, control);
+        using q3a::frontend::SyntaxProfile;
+        const auto profile = q3a::frontend::project_syntax_profile(project.profile_id);
+        if (profile != SyntaxProfile::Released && profile != SyntaxProfile::ExpandedReleased) {
+            throw std::invalid_argument("bmc-sweep requires a two-state product profile");
+        }
+        control.enter_stage("elaboration");
+        const auto model = lower_project_tir(project);
+        const auto target = std::find_if(model.properties.begin(), model.properties.end(),
+            [&](const auto& item) {
+                return item.name == name && (item.kind == "assert" || item.kind == "cover");
+            });
+        if (target == model.properties.end()) {
+            throw std::invalid_argument("unknown assertion or cover '" + name + "'");
+        }
+        const bool cover = target->kind == "cover";
+        const auto memory = control.budget();
+        if (reduce_model) {
+            control.enter_stage("property_cone");
+            q3a::sat::Solver validation([&](std::uint64_t bytes) { memory.check(bytes); });
+            q3a::sat::TransitionCnfEncoder validate(validation, model);
+            cone.emplace(q3a::pdr::project_bounded_model(model, name));
+            memory.check();
+        }
+        {
+            q3a::sat::Solver solver([&](std::uint64_t pending) { memory.check(pending); }, true);
+            q3a::sat::TransitionCnfEncoder encoder(solver, cone ? cone->model : model);
+            for (; bound <= maximum; ++bound) {
+                control.enter_stage("incremental_encoding");
+                encoder.extend_bounded(bound);
+                const auto encoded_clauses = solver.clause_count();
+                control.enter_stage("incremental_feasibility");
+                const auto feasibility = solver.solve_incremental().status;
+                if (feasibility == q3a::sat::Status::Unsatisfiable) {
+                    return report("INCONSISTENT_MODEL_OR_ASSUMPTIONS", ProofExit::Inconclusive);
+                }
+                if (feasibility == q3a::sat::Status::Unknown) {
+                    return report("UNKNOWN", ProofExit::Inconclusive);
+                }
+                control.enter_stage("incremental_goal");
+                bool incomplete = false;
+                std::vector<q3a::sat::Literal> goals;
+                if (cover) {
+                    auto query = encoder.add_cover_hit(name, true);
+                    incomplete = encoder.boundary_incomplete(query);
+                    goals = std::move(query.hit_literals);
+                } else {
+                    auto query = encoder.add_assertion_violation(name, true);
+                    incomplete = encoder.boundary_incomplete(query);
+                    goals = std::move(query.violation_literals);
+                }
+                q3a::sat::Result result;
+                result.status = q3a::sat::Status::Unsatisfiable;
+                if (!goals.empty()) result = solver.solve_with_temporary_clause(goals, {}, true);
+                if (result.status == q3a::sat::Status::Unknown) {
+                    return report("UNKNOWN", ProofExit::Inconclusive);
+                }
+                if (result.status == q3a::sat::Status::Satisfiable) break;
+                std::cout << "{\"schema_version\":1,\"transitions\":" << bound
+                          << ",\"status\":"
+                          << (cover ? "\"BOUNDED_COVER_MISS\"" : "\"BOUNDED_PASS\"")
+                          << ",\"boundary_incomplete\":" << (incomplete ? "true" : "false")
+                          << ",\"clauses_before_goal\":" << encoded_clauses
+                          << ",\"variables\":" << solver.variable_count()
+                          << ",\"reused_goal_clauses\":" << result.reused_clauses;
+                if (cone) {
+                    std::cout << ",\"cone_signal_bits\":" << cone->signal_bits
+                              << ",\"full_signal_bits\":" << cone->full_signal_bits;
+                }
+                std::cout << ",\"exit_code\":1}\n";
+                if (bound == maximum) return static_cast<int>(ProofExit::Inconclusive);
+            }
+        }
+        // Publish only a canonical witness after releasing the reduced model and solver.
+        cone.reset();
+        bounded_check_project(project, manifest, name, bound, {}, {}, bundle, {}, control, nullptr, &model);
+        if (control.exit == ProofExit::Inconclusive && control.resource_limit.empty()) {
+            std::cerr << "Q3A_BMC_SWEEP_ERROR incremental goal did not reproduce in canonical BMC\n";
+            return report("ENGINE_ERROR", ProofExit::EngineError);
+        }
+        return report(control.status, control.exit);
+    } catch (ProofStop stop) {
+        if (stop == ProofStop::ControlError) return report("ENGINE_ERROR", ProofExit::EngineError);
+        return report(stop == ProofStop::Timeout ? "TIMEOUT" : "CANCELLED", ProofExit::Inconclusive);
+    } catch (const q3a::MemoryBudgetExceeded& error) {
+        std::cerr << "Q3A_BMC_SWEEP_MEMORY " << error.what() << '\n';
+        return report("RESOURCE_LIMIT", ProofExit::Inconclusive);
+    } catch (const std::bad_alloc&) {
+        return report("RESOURCE_LIMIT", ProofExit::Inconclusive);
+    } catch (const std::logic_error& error) {
+        std::cerr << "Q3A_BMC_SWEEP_ERROR " << error.what() << '\n';
+        const bool input = dynamic_cast<const std::invalid_argument*>(&error) != nullptr;
+        return report(input ? "SETUP_ERROR" : "ENGINE_ERROR",
+                      input ? ProofExit::SetupError : ProofExit::EngineError);
+    } catch (const std::exception&) {
+        finish_proof_diagnostic(control, ProofOperation::Product);
+        return report(control.status, control.exit);
+    }
+}
+
 int product_composition(int argc, const char* const* argv, bool reopen) {
     try {
         const auto directory_option = reopen ? "--evidence-dir" : "--output-dir";
@@ -4070,25 +4283,353 @@ void apply_initial_reset_constraints(q3a::lowering::EventMaskModel& model,
     }
 }
 
-q3a::lowering::EventMaskModel lower_event_project(const q3a::ProjectInput& project) {
+q3a::lowering::EventMaskModel lower_event_project(const q3a::ProjectInput& project,
+                                                  bool build_startup_image, const std::function<void()>& checkpoint) {
     const bool synthesis = project.profile_id == q3a::frontend::kEventMaskSynthesisProfile;
     const auto profile = synthesis ? q3a::frontend::kEventMaskSynthesisProfile : q3a::lowering::kFreeEventMaskProfile;
     const auto input_identity = q3a::sha256_hex(std::string(profile) + "\n" + project.input_hash +
                                                "\n" + project.manifest_sha256);
-    const auto units = parse_project_units(project, synthesis
-        ? q3a::frontend::SyntaxProfile::EventMaskSynthesisDevelopment
-        : q3a::frontend::SyntaxProfile::EventMaskDevelopment);
-    auto design = q3a::elaboration::elaborate_top(units, project.top_module,
-        project.parameters, profile, input_identity);
-    design.allow_undriven_packed = project.allow_undriven_packed;
-    auto model = q3a::lowering::lower_free_event_mask(units, design, project.event_cnf_encoding);
-    apply_initial_reset_constraints(model, project);
-    apply_input_domain_bindings(model, project, design.top);
-    apply_initial_state_constraints(model.transition, project, &model);
+    // Release the parsed and elaborated source before constructing the reset image.
+    auto model = [&] {
+        const auto units = parse_project_units(project, synthesis
+            ? q3a::frontend::SyntaxProfile::EventMaskSynthesisDevelopment
+            : q3a::frontend::SyntaxProfile::EventMaskDevelopment, checkpoint);
+        if (checkpoint) checkpoint();
+        auto design = q3a::elaboration::elaborate_top(units, project.top_module,
+            project.parameters, profile, input_identity);
+        design.allow_undriven_packed = project.allow_undriven_packed;
+        if (checkpoint) checkpoint();
+        auto result = q3a::lowering::lower_free_event_mask(units, design, project.event_cnf_encoding, checkpoint);
+        apply_initial_reset_constraints(result, project);
+        apply_input_domain_bindings(result, project, design.top);
+        return result;
+    }();
+    if (checkpoint) checkpoint();
+    if (build_startup_image) apply_initial_state_constraints(model.transition, project, &model);
+    if (checkpoint) checkpoint();
     return model;
 }
 
 enum class DevelopmentEventMode { Check, Replay, ExportVcd, Prove, VerifyProof, Debug };
+
+// Own the decoded values across source-model reload without keeping a map per
+// frame. Missing startup-only values are marked until rebuilt from equations.
+class PackedEventFrames {
+public:
+    PackedEventFrames(const q3a::lowering::TIRModule& model, std::size_t count,
+                      const q3a::MemoryBudget& memory) {
+        std::size_t frame_bits = 0;
+        fields_.reserve(model.signals.size());
+        for (const auto& signal : model.signals) {
+            const auto inserted = fields_.emplace(signal.name, Field{
+                fields_.size(), frame_bits, signal.width});
+            if (!inserted.second) throw std::logic_error("duplicate event frame signal");
+            frame_bits += signal.width;
+        }
+        frame_words_ = word_count(frame_bits);
+        if (count == 0 || frame_words_ > words_.max_size() / count ||
+            fields_.size() > present_.max_size() / count) {
+            throw std::length_error("event frame storage exceeds container limits");
+        }
+        memory.check((count * frame_words_ + word_count(count * fields_.size())) *
+            sizeof(std::uint64_t));
+        words_.resize(count * frame_words_);
+        present_.resize(count * fields_.size());
+    }
+
+    void put(std::size_t frame, const std::string& name, const q3a::lowering::PackedValue& value) {
+        const auto& field = fields_.at(name);
+        if (!value.fits(field.width)) throw std::logic_error("event frame value exceeds signal width");
+        if (has(frame, field)) throw std::logic_error("duplicate event frame value");
+        const auto start = frame * frame_words_ + field.offset / 64;
+        const auto shift = field.offset % 64;
+        for (std::size_t word = 0; word < word_count(field.width); ++word) {
+            const auto data = value.limb(word);
+            words_[start + word] |= data << shift;
+            if (limb_bits(field, word) > 64 - shift)
+                words_[start + word + 1] |= data >> (64 - shift);
+        }
+        present_[frame * fields_.size() + field.index] = true;
+    }
+
+    q3a::lowering::PackedValue get(std::size_t frame, const std::string& name) const {
+        const auto& field = fields_.at(name);
+        if (!has(frame, field)) throw std::logic_error("missing event frame value");
+        return value(frame, field);
+    }
+
+    q3a::replay::Frame unpack(std::size_t frame) const {
+        q3a::replay::Frame result;
+        for (const auto& [name, field] : fields_)
+            if (has(frame, field)) result.emplace(name, value(frame, field));
+        return result;
+    }
+
+private:
+    struct Field { std::size_t index, offset, width; };
+
+    static std::size_t word_count(std::size_t bits) { return bits / 64 + (bits % 64 != 0); }
+    static std::size_t limb_bits(const Field& field, std::size_t word) {
+        return std::min<std::size_t>(64, field.width - word * 64);
+    }
+
+    bool has(std::size_t frame, const Field& field) const {
+        return present_[frame * fields_.size() + field.index] != 0;
+    }
+
+    q3a::lowering::PackedValue value(std::size_t frame, const Field& field) const {
+        const auto start = frame * frame_words_ + field.offset / 64;
+        const auto shift = field.offset % 64;
+        return q3a::lowering::PackedValue::from_limbs(field.width, [&](std::size_t word) {
+            const auto bits = limb_bits(field, word);
+            auto data = words_[start + word] >> shift;
+            if (bits > 64 - shift) data |= words_[start + word + 1] << (64 - shift);
+            return bits == 64 ? data : data & ((std::uint64_t{1} << bits) - 1);
+        });
+    }
+
+    std::unordered_map<std::string, Field> fields_;
+    std::vector<std::uint64_t> words_;
+    std::vector<bool> present_;
+    std::size_t frame_words_ = 0;
+};
+
+using EventInputSeed = q3a::sat::TransitionCnfEncoder::InputSeed;
+
+struct EventInitialSeed {
+    q3a::lowering::PackedValue value;
+    std::vector<bool> mask;
+};
+
+using EventInitialSeeds = std::unordered_map<std::string, EventInitialSeed>;
+
+bool event_state_role(std::string_view role) {
+    return role == "state" || role == "history_data" || role == "history_valid";
+}
+
+q3a::lowering::PackedValue decode_event_bits(q3a::sat::TransitionCnfEncoder::LiteralView bits,
+                                              const std::vector<std::int8_t>& assignment) {
+    q3a::lowering::PackedValue value(bits.size(), 0);
+    for (std::size_t bit = 0; bit < bits.size(); ++bit) {
+        const auto literal = static_cast<std::int64_t>(bits[bit]);
+        const auto assigned = assignment.at(static_cast<std::size_t>(literal < 0 ? -literal : literal));
+        if (assigned < 0) throw std::invalid_argument("event seed has an unassigned bit");
+        if ((literal > 0) == (assigned == 1)) value.set_bit(bit);
+    }
+    return value;
+}
+
+std::vector<const q3a::lowering::TIREquation*> order_event_equations(
+    const q3a::lowering::TIRModule& model, const q3a::MemoryBudget& memory) {
+    std::unordered_map<std::string_view, std::size_t> drivers;
+    const auto& equations = model.combinational_equations;
+    for (std::size_t i = 0; i < equations.size(); ++i) {
+        if (!drivers.emplace(equations[i].target, i).second)
+            throw std::invalid_argument("duplicate driver: " + equations[i].target);
+    }
+    std::vector<std::uint8_t> marks(equations.size(), 0);
+    std::vector<const q3a::lowering::TIREquation*> ordered;
+    ordered.reserve(equations.size());
+    const auto visit = [&](const auto& self, std::size_t i, std::size_t depth) -> void {
+        if (depth > 512) throw std::invalid_argument("forward event dependency depth exceeds limit");
+        if (marks[i] == 2) return;
+        if (marks[i] == 1) throw std::invalid_argument("combinational cycle: " + equations[i].target);
+        marks[i] = 1;
+        const auto dependencies = [&](const auto& inspect, const q3a::lowering::TypedExpression& operand) -> void {
+            if (operand.kind == "signal" || operand.kind == "history_ref") {
+                const auto driver = drivers.find(operand.value);
+                if (driver != drivers.end()) self(self, driver->second, depth + 1);
+            }
+            for (const auto& arg : operand.operands) inspect(inspect, arg);
+        };
+        dependencies(dependencies, equations[i].expression);
+        marks[i] = 2;
+        ordered.push_back(&equations[i]);
+    };
+    for (std::size_t i = 0; i < equations.size(); ++i) {
+        memory.check();
+        visit(visit, i, 0);
+    }
+    return ordered;
+}
+
+std::optional<PackedEventFrames> extend_event_witness(const q3a::lowering::TIRModule& model,
+    const EventInputSeed& inputs, const EventInitialSeeds& initial_seeds, std::size_t count,
+    const q3a::MemoryBudget& memory) {
+    namespace sat = q3a::sat;
+    namespace lowering = q3a::lowering;
+    using q3a::lowering::TIREquation;
+    using q3a::lowering::TypedExpression;
+    using q3a::replay::Frame;
+    if (model.cnf_encoding != "compact-v7" || initial_seeds.empty()) return std::nullopt;
+    const auto ordered = order_event_equations(model, memory);
+    Frame states, startup_inputs;
+    {
+        // Keep only the combinational closure of frame-zero constraints. A
+        // generated reset equality may be evaluated after the solve when its
+        // state is neither seeded nor read by another initial constraint.
+        sat::Solver solver([&](std::uint64_t bytes) { memory.check(bytes); }, true, true, 16);
+        const auto shapes = std::make_shared<sat::TirBitBlaster::MuxShapes>();
+        sat::TirBitBlaster blaster(solver, true, true, true, shapes);
+        for (const auto& [name, values] : inputs)
+            blaster.bind_packed_input(name, values.front());
+        for (const auto& [name, seed] : initial_seeds) {
+            if (seed.mask.empty()) blaster.bind_packed_input(name, seed.value);
+        }
+        std::unordered_map<std::string_view, const TIREquation*> drivers;
+        for (const auto* equation : ordered) drivers.emplace(equation->target, equation);
+        std::unordered_map<std::string_view, const lowering::TIRSignal*> declarations;
+        for (const auto& signal : model.signals) declarations.emplace(signal.name, &signal);
+        for (const auto& [name, seed] : initial_seeds) {
+            const auto it = declarations.find(name);
+            if (it == declarations.end() || !event_state_role(it->second->role) ||
+                it->second->width != seed.value.width() ||
+                (!seed.mask.empty() && seed.mask.size() != seed.value.width())) return std::nullopt;
+        }
+        struct ResetAlias { std::string_view predicate; std::string_view value; };
+        std::map<std::string_view, ResetAlias> aliases;
+        std::set<std::string_view> explicit_states, duplicates, skipped;
+        for (const auto& value : model.initial_values) explicit_states.insert(value.signal);
+        for (const auto& guard : model.history_guards)
+            for (const auto& name : guard.state_chain) explicit_states.insert(name);
+        for (const auto& initial : model.initial_values) {
+            if (initial.value != 1 || initial.signal.rfind("__q3a_startup_reset_", 0) != 0) continue;
+            const auto it = drivers.find(initial.signal);
+            if (it == drivers.end()) continue;
+            const auto& predicate = it->second->expression;
+            if (predicate.kind != "binary" || predicate.value != "==" || predicate.operands.size() != 2) continue;
+            const auto& lhs = predicate.operands[0];
+            const auto& rhs = predicate.operands[1];
+            if (lhs.kind != "signal" || rhs.kind != "signal" || lhs.width != rhs.width ||
+                rhs.value.rfind("__q3a_startup_reset_", 0) != 0 ||
+                explicit_states.count(lhs.value) || initial_seeds.count(lhs.value) ||
+                declarations.at(lhs.value)->role != "state") continue;
+            if (!aliases.emplace(lhs.value, ResetAlias{initial.signal, rhs.value}).second)
+                duplicates.insert(lhs.value);
+        }
+        for (const auto name : duplicates) aliases.erase(name);
+        for (const auto& [name, binding] : aliases) skipped.insert(binding.predicate);
+        for (const auto& [name, seed] : initial_seeds) {
+            if (seed.mask.empty()) continue;
+            const auto& signal = *declarations.at(name);
+            const auto& literals = blaster.encode_signal(name, signal.width, signal.is_signed, signal.location);
+            for (std::size_t bit = 0; bit < literals.size(); ++bit)
+                if (seed.mask.at(bit)) solver.add_clause({seed.value.bit(bit) ? literals[bit] : -literals[bit]});
+        }
+        std::set<std::string_view> needed;
+        const auto demand = [&](const auto& self, std::string_view name, std::size_t depth) -> void {
+            if (depth > 512) throw std::invalid_argument("startup dependency depth exceeds limit");
+            const auto alias = aliases.find(name);
+            if (alias != aliases.end()) self(self, alias->second.predicate, depth + 1);
+            const auto found = drivers.find(name);
+            if (found == drivers.end() || !needed.insert(name).second) return;
+            const auto walk = [&](const auto& visit, const TypedExpression& value) -> void {
+                if (value.kind == "signal" || value.kind == "history_ref") self(self, value.value, depth + 1);
+                for (const auto& child : value.operands) visit(visit, child);
+            };
+            walk(walk, found->second->expression);
+        };
+        for (const auto& value : model.initial_values)
+            if (!skipped.count(value.signal)) demand(demand, value.signal, 0);
+        for (const auto* equation : ordered) {
+            if (!needed.count(equation->target)) continue;
+            memory.check();
+            blaster.bind_combinational_signal(equation->target, blaster.encode_bits(equation->expression));
+        }
+        for (const auto& initial : model.initial_values) {
+            if (skipped.count(initial.signal) && !needed.count(initial.signal)) continue;
+            const auto* signal = declarations.at(initial.signal);
+            const auto& values = blaster.encode_signal(signal->name, signal->width, signal->is_signed, signal->location);
+            for (std::size_t bit = 0; bit < values.size(); ++bit)
+                solver.add_clause({initial.value.bit(bit) ? values[bit] : -values[bit]});
+        }
+        for (const auto& guard : model.history_guards) {
+            for (const auto& name : guard.state_chain)
+                solver.add_clause({-blaster.encode_signal(name, 1, false).front()});
+        }
+        blaster.release_gate_caches();
+        decltype(shapes->gates){}.swap(shapes->gates);
+        std::unordered_set<std::string_view> retained;
+        for (const auto& signal : model.signals) {
+            if (signal.role == "input" || event_state_role(signal.role)) retained.insert(signal.name);
+        }
+        blaster.retain_signal_values(retained);
+        sat::Limits startup_limits;
+        startup_limits.watch_scratch_minimum_bytes = 1;
+        const auto assignment = solver.solve(startup_limits);
+        if (assignment.status != sat::Status::Satisfiable) return std::nullopt;
+        for (const auto& signal : model.signals) {
+            if (signal.role != "input" && !event_state_role(signal.role)) continue;
+            const auto variables = blaster.signal_variables().find(signal.name);
+            lowering::PackedValue value(signal.width, 0);
+            if (variables != blaster.signal_variables().end()) {
+                const auto& values = variables->second;
+                for (std::size_t bit = 0; bit < values.size(); ++bit) {
+                    const auto literal = static_cast<std::int64_t>(values[bit]);
+                    if ((literal > 0) == (assignment.assignment.at(literal > 0 ? literal : -literal) == 1))
+                        value.set_bit(bit);
+                }
+            }
+            (signal.role == "input" ? startup_inputs : states).emplace(signal.name, std::move(value));
+        }
+        solver.release_clause_storage();
+        Frame startup = startup_inputs;
+        startup.insert(states.begin(), states.end());
+        std::set<std::string_view> resolved_aliases, active;
+        const auto resolve = [&](const auto& self, std::string_view name, std::size_t depth) -> void {
+            if (depth > 512) throw std::invalid_argument("startup value dependency depth exceeds limit");
+            const auto alias = aliases.find(name);
+            if (alias != aliases.end() && !needed.count(alias->second.predicate)) {
+                if (!resolved_aliases.insert(name).second) {
+                    if (active.count(name)) throw std::invalid_argument("cyclic reset alias");
+                    return;
+                }
+                active.insert(name);
+                self(self, alias->second.value, depth + 1);
+                states.at(std::string(name)) = startup.at(std::string(alias->second.value));
+                startup.insert_or_assign(std::string(name), states.at(std::string(name)));
+                active.erase(name);
+                return;
+            }
+            if (startup.find(std::string(name)) != startup.end()) return;
+            if (!active.insert(name).second) throw std::invalid_argument("cyclic startup equation");
+            const auto& expression = drivers.at(name)->expression;
+            const auto walk = [&](const auto& visit, const TypedExpression& node) -> void {
+                if (node.kind == "signal" || node.kind == "history_ref") self(self, node.value, depth + 1);
+                for (const auto& child : node.operands) visit(visit, child);
+            };
+            walk(walk, expression);
+            startup.emplace(name, q3a::replay::evaluate_packed(expression, startup));
+            active.erase(name);
+        };
+        for (const auto& [name, alias] : aliases) resolve(resolve, name, 0);
+    }
+    PackedEventFrames result(model, count, memory);
+    for (std::size_t index = 0; index < count; ++index) {
+        memory.check();
+        Frame frame;
+        frame.swap(states);
+        for (const auto& signal : model.signals) {
+            if (signal.role != "input") continue;
+            if (index == 0) {
+                frame.emplace(signal.name, startup_inputs.at(signal.name));
+            } else {
+                const auto seed = inputs.find(signal.name);
+                if (seed != inputs.end()) frame.emplace(signal.name, seed->second.at(index));
+                else frame.emplace(signal.name, lowering::PackedValue(signal.width, 0));
+            }
+        }
+        for (const auto* equation : ordered)
+            frame.emplace(equation->target, q3a::replay::evaluate_packed(equation->expression, frame));
+        if (frame.size() != model.signals.size()) return std::nullopt;
+        if (index + 1 < count) {
+            for (const auto& equation : model.next_state_equations)
+                states.emplace(equation.target, q3a::replay::evaluate_packed(equation.expression, frame));
+        }
+        for (const auto& [name, value] : frame) result.put(index, name, value);
+    }
+    return result;
+}
 
 int development_events(int argc, const char* const* argv, DevelopmentEventMode mode) {
     const bool bounded = mode == DevelopmentEventMode::Check;
@@ -4099,6 +4640,40 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
         mode == DevelopmentEventMode::VerifyProof;
     std::optional<q3a::MemoryBudget> resource_budget;
     const char* stage = "setup";
+    auto stage_started = std::chrono::steady_clock::now();
+    std::map<std::string_view, std::int64_t> phase_us, window_phase_us;
+    if (bounded) phase_us.emplace(stage, 0);
+    const char* stage_detail = nullptr;
+    const auto enter_stage = [&](const char* next, const char* detail = nullptr) {
+        if (bounded) {
+            const auto now = std::chrono::steady_clock::now();
+            const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - stage_started).count();
+            phase_us.at(stage) += elapsed;
+            if (stage_detail) window_phase_us.at(stage_detail) += elapsed;
+            phase_us.try_emplace(next, 0);
+            if (detail) window_phase_us.try_emplace(detail, 0);
+            stage_started = now;
+        }
+        stage = next;
+        stage_detail = detail;
+    };
+    const auto emit_phases = [&](std::ostream& out) {
+        if (!bounded) return;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - stage_started).count();
+        const auto emit = [&](const char* field, const auto& times, const char* active) {
+            if (times.empty()) return;
+            const char* separator = "";
+            out << ',' << std::quoted(field) << ":{";
+            for (const auto& [name, time] : times) {
+                out << separator << std::quoted(name) << ':' << (time + (active && name == active ? elapsed : 0));
+                separator = ",";
+            }
+            out << '}';
+        };
+        emit("phase_us", phase_us, stage);
+        emit("window_phase_us", window_phase_us, stage_detail);
+    };
     const auto emit_stop_detail = [&](const char* reason, const char* obligation,
                                       const std::string* detail = nullptr) {
         if ((!proving && !bounded) || !reason) return;
@@ -4130,6 +4705,47 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
             << ",\"search_private_limit_policy\":\"min(configured, baseline + available_at_start / 2)\""
             << ",\"search_physical_reserve_policy\":\"min(512 MiB, available_at_start / 4)\"}";
     };
+    std::size_t cone_signal_bits = 0;
+    std::size_t full_signal_bits = 0;
+    std::size_t pre_startup_source_bits = 0;
+    std::size_t pre_startup_cone_bits = 0;
+    std::size_t projected_constant_bits = 0;
+    std::uint32_t reduced_sat_variables = 0;
+    std::size_t reduced_sat_clauses = 0;
+    std::size_t reduced_encoded_frames = 0;
+    q3a::sat::Solver::LiteralStorage reduced_literals;
+    std::uint64_t watch_scratch_bytes = 0;
+    q3a::sat::TransitionCnfEncoder::InputPatterns input_patterns;
+    std::size_t seed_input_count = 0;
+    bool seed_fallback = false;
+    const char* reduced_window_outcome = nullptr;
+    const auto emit_cone_metrics = [&](std::ostream& out) {
+        if (reduced_window_outcome)
+            out << ",\"reduced_window_outcome\":" << std::quoted(reduced_window_outcome);
+        if (watch_scratch_bytes)
+            out << ",\"watch_scratch_bytes\":" << watch_scratch_bytes;
+        if (!input_patterns.empty())
+            out << ",\"pattern_inputs\":" << input_patterns.size();
+        if (seed_input_count != 0)
+            out << ",\"seed_inputs\":" << seed_input_count
+                << ",\"seed_fallback\":" << (seed_fallback ? "true" : "false");
+        if (full_signal_bits != 0)
+            out << ",\"cone_signal_bits\":" << cone_signal_bits
+                << ",\"full_signal_bits\":" << full_signal_bits;
+        if (pre_startup_source_bits != 0)
+            out << ",\"pre_startup_source_bits\":" << pre_startup_source_bits
+                << ",\"pre_startup_cone_bits\":" << pre_startup_cone_bits;
+        if (projected_constant_bits != 0)
+            out << ",\"projected_constant_bits\":" << projected_constant_bits;
+        if (reduced_sat_variables != 0)
+            out << ",\"reduced_sat_variables\":" << reduced_sat_variables
+                << ",\"reduced_sat_clauses\":" << reduced_sat_clauses
+                << ",\"reduced_encoded_frames\":" << reduced_encoded_frames
+                << ",\"reduced_stored_literals\":" << reduced_literals.literals
+                << ",\"reduced_compressed_literals\":" << reduced_literals.compressed
+                << ",\"reduced_literal_capacity_bytes\":" << reduced_literals.allocated_bytes
+                << ",\"reduced_literal_scratch_bytes\":" << reduced_literals.scratch_bytes;
+    };
     const auto plain = [&](const char* status, int code, const char* reason = nullptr) {
         if (export_vcd) {
             std::cerr << "Q3A_EVENT_VCD " << status << '\n';
@@ -4137,7 +4753,9 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
         }
         std::cout << "{\"schema_version\":1,\"status\":" << std::quoted(status)
                   << ",\"exit_code\":" << code;
+        emit_cone_metrics(std::cout);
         emit_resource_budget(std::cout);
+        emit_phases(std::cout);
         emit_stop_detail(reason, nullptr);
         std::cout << "}\n";
         return code;
@@ -4150,6 +4768,7 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
         bool have_property = false;
         bool have_evidence_path = false;
         bool have_frames = false;
+        bool reduce_model = false;
         ProofCommand control(true);
         control.console_control = install_console_control();
         std::set<std::string_view> seen;
@@ -4176,6 +4795,27 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                 evidence_path = argv[i + 1];
                 if (evidence_path.empty()) throw std::invalid_argument("expected a nonempty event evidence path");
                 have_evidence_path = true;
+                continue;
+            }
+            if (bounded && option == "--cover-input-pattern") {
+                std::string_view remainder(argv[i + 1]);
+                for (;;) {
+                    const auto comma = remainder.find(',');
+                    const auto item = remainder.substr(0, comma);
+                    const auto equal = item.find('=');
+                    if (equal == std::string_view::npos || equal == 0 || equal + 1 == item.size() ||
+                        item.size() - equal - 1 > 10001 ||
+                        item.substr(equal + 1).find_first_not_of("01?") != std::string_view::npos ||
+                        !input_patterns.emplace(item.substr(0, equal), item.substr(equal + 1)).second) {
+                        throw std::invalid_argument("expected unique NAME=LEVELS input patterns with levels 0, 1, or ?");
+                    }
+                    if (comma == std::string_view::npos) break;
+                    remainder.remove_prefix(comma + 1);
+                }
+                continue;
+            }
+            if (bounded && option == "--model" && std::string_view(argv[i + 1]) == "cone") {
+                reduce_model = true;
                 continue;
             }
             if (bounded && option == "--frames") {
@@ -4218,11 +4858,19 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
         resource_budget.emplace(control.budget());
         const auto& memory = *resource_budget;
         memory.check();
-        stage = "source_model";
+        enter_stage("source_model");
         const auto project = load_proof_project(std::filesystem::u8path(argv[2]), control);
-        auto model = lower_event_project(project);
-        const auto& profile = model.transition.semantic_profile;
-        const auto& input_identity = model.transition.input_hash;
+        const bool consume_model = reduce_model && project.slice_startup_image;
+        const std::function<void()> source_checkpoint = [&control] { control.check_control(); };
+        auto model = lower_event_project(project, !consume_model, source_checkpoint);
+        // A top-level RTL name in the startup namespace requires the original
+        // numbering and collision checks before any source signals are erased.
+        const bool early_startup = consume_model && std::none_of(model.transition.signals.begin(),
+            model.transition.signals.end(),
+            [](const auto& signal) { return signal.name.rfind("__q3a_startup_reset_", 0) == 0; });
+        if (consume_model && !early_startup) apply_initial_state_constraints(model.transition, project, &model);
+        const auto profile = model.transition.semantic_profile;
+        const auto input_identity = model.transition.input_hash;
         if (bounded && steps >= 4 && model.transition.cnf_encoding.empty()) {
             model.transition.cnf_encoding = use_compact_bmc_frame_aliasing(steps) ? "compact-v8" : "compact-v7";
         }
@@ -4264,6 +4912,7 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                 }
                 std::cout << ']';
             }
+            emit_cone_metrics(std::cout);
             if (witness || bounded) {
                 std::cout << ",\"global_frames\":" << (witness ? witness->frame_count : steps + 1);
             }
@@ -4287,6 +4936,7 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                           << ",\"open_assumption\":" << (witness->open_assumption ? "true" : "false");
             }
             emit_resource_budget(std::cout);
+            emit_phases(std::cout);
             emit_stop_detail(reason, obligation, detail);
             std::cout << "}\n";
             return code;
@@ -4366,26 +5016,26 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
             // and certificate identity; explicit manifest choices still win.
             model.transition.cnf_encoding = "compact-v1";
         }
-        const auto publish_bounded_witness = [&](q3a::sat::TransitionCnfEncoder& encoder,
-                                                 const std::vector<std::int8_t>& assignment,
-                                                 std::size_t witness_frame,
-                                                 bool expected_open_assumption) {
-            std::vector<q3a::replay::Frame> frames(encoder.frames().size());
-            for (std::size_t frame = 0; frame < frames.size(); ++frame) {
-                memory.check();
-                encoder.frames()[frame].for_each([&](const auto& name, const auto& bits) {
-                    q3a::lowering::PackedValue value(bits.size(), 0);
-                    for (std::size_t bit = 0; bit < bits.size(); ++bit) {
-                        const auto literal = static_cast<std::int64_t>(bits[bit]);
-                        const auto assigned = assignment.at(
-                            static_cast<std::size_t>(literal < 0 ? -literal : literal));
-                        if (assigned < 0) throw std::runtime_error("event witness has an unassigned bit");
-                        if ((literal > 0) == (assigned == 1)) value.set_bit(bit);
-                    }
-                    frames[frame].emplace(name, value);
-                });
-            }
-            encoder.release_frame_storage();
+        const auto write_packed_trace = [&](std::ostream& indexed, std::ostream& schedule,
+                                            const PackedEventFrames& packed, std::size_t count,
+                                            std::size_t witness_frame) {
+            std::array<std::pair<std::size_t, q3a::replay::Frame>, 2> cache;
+            for (auto& slot : cache) slot.first = count;
+            const q3a::replay::FrameView view(count, [&](std::size_t frame) -> const q3a::replay::Frame& {
+                auto& [loaded, values] = cache[frame % cache.size()];
+                if (loaded != frame) {
+                    memory.check();
+                    values.clear();
+                    values = packed.unpack(frame);
+                    loaded = frame;
+                }
+                return values;
+            });
+            return q3a::trace::write_event_witness(indexed, schedule, model, property, view,
+                [&](std::size_t frame, const std::string& name) { return packed.get(frame, name); },
+                witness_frame, memory);
+        };
+        const auto publish_event_files = [&](const auto& write, bool expected_open_assumption) {
             std::error_code evidence_error;
             if (std::filesystem::exists(evidence, evidence_error)) {
                 if (evidence_error || !std::filesystem::is_directory(evidence, evidence_error) || evidence_error ||
@@ -4397,25 +5047,175 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                        evidence_error) {
                 throw std::invalid_argument("cannot create event witness output directory");
             }
-            std::ofstream indexed(evidence / "witness.q3t", std::ios::binary);
-            std::ofstream schedule(evidence / "witness.schedule", std::ios::binary);
-            const auto location = q3a::trace::write_event_witness(indexed, schedule, model, property,
-                frames, witness_frame, memory);
-            indexed.close();
-            schedule.close();
-            if (!indexed || !schedule || location.open_assumption != expected_open_assumption) {
-                throw std::runtime_error("event witness publication or assumption replay failed");
+            const auto indexed_path = evidence / "witness.q3t";
+            const auto schedule_path = evidence / "witness.schedule";
+            try {
+                std::ofstream indexed(indexed_path, std::ios::binary);
+                std::ofstream schedule(schedule_path, std::ios::binary);
+                if (!indexed || !schedule) throw std::runtime_error("cannot open event witness outputs");
+                const auto location = write(indexed, schedule);
+                indexed.close();
+                schedule.close();
+                if (!indexed || !schedule || location.open_assumption != expected_open_assumption) {
+                    throw std::runtime_error("event witness publication or assumption replay failed");
+                }
+                return location;
+            } catch (...) {
+                std::filesystem::remove(indexed_path, evidence_error);
+                std::filesystem::remove(schedule_path, evidence_error);
+                throw;
             }
-            return location;
         };
+        const auto publish_bounded_witness = [&](q3a::sat::TransitionCnfEncoder& encoder,
+                                                 std::vector<std::int8_t>& assignment,
+                                                 std::size_t witness_frame,
+                                                 bool expected_open_assumption) {
+            const auto& deferred = encoder.deferred_startup();
+            std::vector<std::pair<std::size_t, std::string>> rebuild_equations;
+            if (deferred.expressions_consumed && encoder.frames().size() > 1) {
+                for (const auto* equation : deferred.equations) {
+                    const auto index = equation - model.transition.combinational_equations.data();
+                    rebuild_equations.emplace_back(static_cast<std::size_t>(index), equation->target);
+                }
+            }
+            const auto count = encoder.frames().size();
+            std::optional<PackedEventFrames> packed;
+            q3a::replay::Frame fixed_startup;
+            if (deferred.expressions_consumed) {
+                packed.emplace(model.transition, count, memory);
+                for (const auto* signal : deferred.free_signals)
+                    fixed_startup.emplace(signal->name, q3a::lowering::PackedValue(signal->width, 0));
+            }
+            std::vector<q3a::replay::Frame> frames(packed ? 0 : count);
+            const auto store = [&](std::size_t frame, const std::string& name,
+                                   q3a::lowering::PackedValue value) {
+                if (packed) packed->put(frame, name, value);
+                else frames[frame].emplace(name, std::move(value));
+            };
+            for (std::size_t frame = 0; frame < count; ++frame) {
+                memory.check();
+                encoder.frames()[frame].for_each([&](const auto& name, const auto& bits) {
+                    q3a::lowering::PackedValue value(bits.size(), 0);
+                    for (std::size_t bit = 0; bit < bits.size(); ++bit) {
+                        const auto literal = static_cast<std::int64_t>(bits[bit]);
+                        const auto assigned = assignment.at(
+                            static_cast<std::size_t>(literal < 0 ? -literal : literal));
+                        if (assigned < 0) throw std::runtime_error("event witness has an unassigned bit");
+                        if ((literal > 0) == (assigned == 1)) value.set_bit(bit);
+                    }
+                    store(frame, name, std::move(value));
+                });
+                if (frame != 0) {
+                    // Extend runtime samples with the initialization-only
+                    // subgraph before the full source-model replay.
+                    for (const auto* signal : deferred.free_signals)
+                        store(frame, signal->name, q3a::lowering::PackedValue(signal->width, 0));
+                    if (!deferred.expressions_consumed) {
+                        for (const auto* equation : deferred.equations)
+                            frames[frame].emplace(equation->target,
+                                q3a::replay::evaluate_packed(equation->expression, frames[frame]));
+                    }
+                }
+            }
+            encoder.release_frame_storage();
+            std::vector<std::int8_t>().swap(assignment);
+            if (packed) {
+                // The decoded runtime bindings no longer need the solver or the
+                // consumed model. Restore the original startup graph for replay.
+                enter_stage("source_model_for_replay");
+                const auto replay_encoding = model.transition.cnf_encoding;
+                model = {};
+                model = lower_event_project(project, true, source_checkpoint);
+                if (model.transition.input_hash != input_identity)
+                    throw std::runtime_error("source identity changed before event witness replay");
+                model.transition.cnf_encoding = replay_encoding;
+                enter_stage("bounded_replay");
+                // Later frames share the same zero extension of startup-only
+                // inputs. Reconstruct the invariant part once; the independent
+                // replay still validates every complete frame against source.
+                const auto visit_inputs = [&](const auto& self,
+                                              const q3a::lowering::TypedExpression& expression,
+                                              const auto& visit) -> void {
+                    if (expression.kind == "signal" || expression.kind == "history_ref")
+                        visit(expression.value);
+                    for (const auto& operand : expression.operands) self(self, operand, visit);
+                };
+                std::vector<const q3a::lowering::TIREquation*> dynamic_equations;
+                std::set<std::string_view> dynamic_outputs;
+                std::set<std::string_view> runtime_inputs;
+                for (const auto& [index, target] : rebuild_equations) {
+                    memory.check();
+                    const auto& equation = model.transition.combinational_equations.at(index);
+                    if (equation.target != target)
+                        throw std::runtime_error("event startup equation order changed before replay");
+                    bool fixed = true;
+                    visit_inputs(visit_inputs, equation.expression, [&](const std::string& name) {
+                        if (!fixed_startup.count(name)) fixed = false;
+                    });
+                    if (fixed) {
+                        const auto value = q3a::replay::evaluate_packed(equation.expression, fixed_startup);
+                        fixed_startup.emplace(target, value);
+                        for (std::size_t frame = 1; frame < count; ++frame) packed->put(frame, target, value);
+                    } else {
+                        visit_inputs(visit_inputs, equation.expression, [&](std::string_view name) {
+                            if (!dynamic_outputs.count(name)) runtime_inputs.insert(name);
+                        });
+                        dynamic_equations.push_back(&equation);
+                        dynamic_outputs.insert(equation.target);
+                    }
+                }
+                fixed_startup.clear();
+                for (std::size_t frame = 1; frame < count; ++frame) {
+                    memory.check();
+                    q3a::replay::Frame values;
+                    for (const auto name : runtime_inputs) {
+                        const std::string key(name);
+                        values.emplace(key, packed->get(frame, key));
+                    }
+                    for (const auto* equation : dynamic_equations) {
+                        auto value = q3a::replay::evaluate_packed(equation->expression, values);
+                        packed->put(frame, equation->target, value);
+                        values.emplace(equation->target, std::move(value));
+                    }
+                }
+            }
+            return publish_event_files([&](std::ostream& indexed, std::ostream& schedule) {
+                if (packed) return write_packed_trace(indexed, schedule, *packed, count, witness_frame);
+                return q3a::trace::write_event_witness(indexed, schedule, model, property, frames, witness_frame, memory);
+            }, expected_open_assumption);
+        };
+        const bool target_is_cover = selected->kind == "cover";
+        if (!input_patterns.empty() && (!target_is_cover || profile != q3a::frontend::kEventMaskSynthesisProfile)) {
+            throw std::invalid_argument("--cover-input-pattern requires a synthesis-profile cover");
+        }
+        if (!input_patterns.empty()) {
+            q3a::sat::TransitionCnfEncoder::InputPatterns resolved;
+            for (const auto& [name, pattern] : input_patterns) {
+                const auto edge = model.edge_signals.find(name);
+                // Free event-mask clocks are represented by event inputs.
+                // Physical clock levels remain separate input signals.
+                const auto& input = model.clock_history.empty() && edge != model.edge_signals.end()
+                    ? edge->second : name;
+                const auto declared = std::find_if(model.transition.signals.begin(),
+                    model.transition.signals.end(), [&](const auto& signal) {
+                        return signal.name == input && signal.role == "input";
+                    });
+                if (declared == model.transition.signals.end()) {
+                    throw std::invalid_argument("cover input pattern references a non-input signal '" + name + "'");
+                }
+                if (!resolved.emplace(input, pattern).second) {
+                    throw std::invalid_argument("multiple cover input patterns resolve to '" + input + "'");
+                }
+            }
+            input_patterns = std::move(resolved);
+        }
         const auto finish_bounded_witness = [&](q3a::sat::Solver& solver, q3a::sat::TransitionCnfEncoder& encoder,
                                                  q3a::sat::EventWindowResult& result) {
             solver.release_clause_storage();
             const auto location = publish_bounded_witness(encoder, result.assignment,
                 result.witness_frame.value(), result.witness_has_open_assumption);
-            std::vector<std::int8_t>().swap(result.assignment);
             if (location.open_assumption) return report("WITNESS_PENDING_ASSUMPTION", 1, &location);
-            return report(selected->kind == "cover" ? "COVERED" : "FAIL", 0, &location);
+            return report(target_is_cover ? "COVERED" : "FAIL", 0, &location);
         };
         if (proving && !invariant_signal.empty()) {
             if (seen.count("--max-depth") || seen.count("--max-queries") || seen.count("--feasibility-frames")) {
@@ -4423,7 +5223,7 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
             }
             set_proof_configuration(control, project, model.transition, *selected, memory,
                 "pdr", maximum_depth, false, maximum_queries, feasibility_bound);
-            stage = "pdr_certificate";
+            enter_stage("pdr_certificate");
             q3a::pdr::CertificateLimit limit;
             const auto certificate = q3a::pdr::certify(model.transition, property, {},
                 requested_evidence, memory, control.run_configuration, &limit, invariant_signal);
@@ -4446,19 +5246,19 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                 bool seed_witness_found = false;
                 try {
                     const auto seed_depth = std::min<std::size_t>(maximum_depth, 4);
-                    stage = "cover_seed_encode";
+                    enter_stage("cover_seed_encode");
                     q3a::sat::Solver seed_solver(
                         [&](std::uint64_t bytes) { memory.check(bytes); },
                         use_compact_bmc_clause_storage(seed_depth));
                     q3a::sat::TransitionCnfEncoder seed_encoder(seed_solver, model.transition);
                     seed_encoder.encode(seed_depth, true, use_compact_bmc_frame_aliasing(seed_depth));
                     seed_encoder.constrain_assumptions();
-                    stage = "cover_seed_search";
+                    enter_stage("cover_seed_search");
                     auto seed_result = q3a::sat::classify_event_window(
                         model, property, seed_encoder, seed_solver);
                     if (seed_result.outcome == q3a::sat::EventWindowOutcome::Witness) {
                         seed_witness_found = true;
-                        stage = "cover_seed_replay";
+                        enter_stage("cover_seed_replay");
                         return finish_bounded_witness(seed_solver, seed_encoder, seed_result);
                     }
                 } catch (const q3a::MemoryBudgetExceeded&) {
@@ -4471,14 +5271,14 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                     if (seed_witness_found) throw;
                 }
             }
-            stage = "pdr_search";
+            enter_stage("pdr_search");
             const auto proof = q3a::pdr::search(model.transition, property, maximum_depth,
                 maximum_queries, memory, feasibility_bound);
             switch (proof.status) {
             case q3a::pdr::Status::InvariantFound: {
                 set_proof_configuration(control, project, model.transition, *selected, memory,
                     "pdr", maximum_depth, false, maximum_queries, feasibility_bound);
-                stage = "pdr_certificate";
+                enter_stage("pdr_certificate");
                 q3a::pdr::CertificateLimit limit;
                 const auto certificate = q3a::pdr::certify(model.transition, property, proof.invariant,
                     requested_evidence, memory, control.run_configuration, &limit);
@@ -4507,30 +5307,307 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
             }
         }
 
-        stage = "bounded_encode";
+        enter_stage("bounded_encode");
         constexpr std::uint64_t compact_window_threshold = 128;
         const bool compact_window = bounded && steps >= compact_window_threshold;
         const bool compact_sat_storage = (bounded || proving) &&
             (use_compact_bmc_clause_storage(steps) || compact_window);
-        q3a::sat::Solver solver([&](std::uint64_t bytes) { memory.check(bytes); }, compact_sat_storage);
-        q3a::sat::TransitionCnfEncoder encoder(solver, model.transition);
         const bool compact_frames = compact_window ||
             (bounded && (model.transition.cnf_encoding == "compact-v7" ||
                          model.transition.cnf_encoding == "compact-v8")) ||
             ((bounded || cover_fallback_reason) && use_compact_bmc_frame_aliasing(steps));
-        encoder.encode(steps, true, compact_frames);
-        encoder.constrain_assumptions();
-        stage = "bounded_search";
         q3a::sat::Limits event_limits;
         event_limits.restart_search = (bounded || cover_fallback_reason) &&
             use_compact_bmc_clause_storage(steps);
-        auto result = q3a::sat::classify_event_window(model, property, encoder, solver, event_limits);
+        if (consume_model) {
+            event_limits.watch_scratch_minimum_bytes = 192 * 1024 * 1024;
+            event_limits.watch_scratch_cache_fits = [&](std::uint64_t pending_bytes) {
+                try {
+                    memory.check(pending_bytes);
+                    return true;
+                } catch (const q3a::MemoryBudgetExceeded&) {
+                    return false;
+                }
+            };
+        }
+        using StartupFrameUse = q3a::sat::TransitionCnfEncoder::StartupFrameUse;
+        using InputSeed = q3a::sat::TransitionCnfEncoder::InputSeed;
+        InputSeed witness_seed;
+        EventInitialSeeds initial_seeds;
+        std::optional<std::size_t> forward_candidate;
+        const auto pending_roots = [&]() {
+            std::vector<std::string_view> roots;
+            for (const auto& check : model.transition.properties) {
+                if (check.name != property && check.kind != "assume") continue;
+                const auto pending = model.pending_at_boundary.find(check.name);
+                if (pending != model.pending_at_boundary.end()) roots.push_back(pending->second);
+            }
+            for (const auto& [name, pattern] : input_patterns) roots.push_back(name);
+            return roots;
+        };
+        const auto solve_window = [&](q3a::sat::TransitionCnfEncoder& encoder, q3a::sat::Solver& solver,
+                                      StartupFrameUse startup = StartupFrameUse::EveryFrame,
+                                      const std::vector<std::string_view>& retained_frame_signals = {},
+                                      const q3a::sat::TransitionCnfEncoder::AllocationMasks& allocation_masks = {},
+                                      const InputSeed& input_seed = {}) {
+            const bool reduced_query = startup == StartupFrameUse::ReducedQuery;
+            const bool seeded_query = !input_seed.empty();
+            enter_stage("bounded_encode", reduced_query ? "cone_encode" : seeded_query ? "seeded_encode" : nullptr);
+            const auto record_reduced_encoding = [&]() {
+                if (startup == StartupFrameUse::ReducedQuery) {
+                    reduced_sat_variables = solver.variable_count();
+                    reduced_sat_clauses = solver.clause_count();
+                    reduced_encoded_frames = encoder.completed_frames();
+                    reduced_literals = solver.literal_storage();
+                }
+            };
+            try {
+                const bool consume_startup = startup == StartupFrameUse::ReducedQuery ||
+                    (startup == StartupFrameUse::FullTrace && steps != 0 &&
+                     (!input_patterns.empty() || !input_seed.empty()));
+                encoder.encode(steps, true, compact_frames || startup != StartupFrameUse::EveryFrame,
+                    startup, retained_frame_signals, allocation_masks,
+                    consume_startup ? &model.transition : nullptr, input_patterns, input_seed,
+                    bounded && !target_is_cover ? std::string_view(property) : std::string_view{});
+                encoder.constrain_assumptions();
+            } catch (...) {
+                record_reduced_encoding();
+                throw;
+            }
+            record_reduced_encoding();
+            if (startup == StartupFrameUse::ReducedQuery) {
+                // This query owns the projected model. Search still needs
+                // its properties and frame bindings; a witness rebuilds
+                // the full transition relation from source below.
+                std::vector<q3a::lowering::TIREquation>().swap(model.transition.combinational_equations);
+                std::vector<q3a::lowering::TIREquation>().swap(model.transition.next_state_equations);
+            }
+            auto search_limits = event_limits;
+            if (encoder.deferred_startup().expressions_consumed) {
+                // Full witness replay reloads the original equations. Keep
+                // the equation entries stable for deferred trace indices.
+                for (auto& equation : model.transition.combinational_equations) equation.expression = {};
+                std::vector<q3a::lowering::TIREquation>().swap(model.transition.next_state_equations);
+                search_limits.watch_scratch_minimum_bytes = 96 * 1024 * 1024;
+            }
+            enter_stage("bounded_search");
+            try {
+                auto outcome = q3a::sat::classify_event_window(model, property, encoder, solver, search_limits,
+                    target_is_cover && startup != StartupFrameUse::EveryFrame,
+                    [&](q3a::sat::EventQuery query) {
+                        using q3a::sat::EventQuery;
+                        switch (query) {
+                        case EventQuery::Feasibility: enter_stage("bounded_feasibility"); break;
+                        case EventQuery::Property:
+                            enter_stage("bounded_property_search", reduced_query ? "cone_property_search"
+                                : seeded_query ? "seeded_property_search" : nullptr);
+                            break;
+                        case EventQuery::Boundary: enter_stage("bounded_boundary_search"); break;
+                        }
+                    });
+                watch_scratch_bytes = std::max(watch_scratch_bytes, solver.watch_scratch_bytes());
+                return outcome;
+            } catch (...) {
+                watch_scratch_bytes = std::max(watch_scratch_bytes, solver.watch_scratch_bytes());
+                throw;
+            }
+        };
         using q3a::sat::EventWindowOutcome;
+        const auto encoding = model.transition.cnf_encoding;
+        if (reduce_model) {
+            enter_stage("property_cone");
+            auto extra_roots = pending_roots();
+            q3a::sat::Solver cone_solver([&](std::uint64_t bytes) { memory.check(bytes); },
+                compact_sat_storage, consume_model, consume_model ? 128 : 0);
+            {
+                q3a::sat::TransitionCnfEncoder validate(cone_solver, model.transition);
+            }
+            if (early_startup) {
+                if (std::none_of(model.transition.signals.begin(), model.transition.signals.end(),
+                        [](const auto& signal) { return signal.role == "state"; }))
+                    throw std::invalid_argument("reset requires clocked RTL state");
+                // Schedule constraints, reset inputs and explicit initial
+                // values remain roots, even outside the property's data path.
+                auto startup_roots = extra_roots;
+                for (const auto& [domain, edge] : model.edge_signals) startup_roots.push_back(edge);
+                for (const auto& [name, reset] : project.startup_resets) startup_roots.push_back(name);
+                for (const auto& [name, value] : project.initial_state_values) startup_roots.push_back(name);
+                auto source_cone = q3a::pdr::project_bounded_model(std::move(model.transition),
+                    property, startup_roots);
+                pre_startup_source_bits = source_cone.full_signal_bits;
+                pre_startup_cone_bits = source_cone.signal_bits;
+                model.transition = std::move(source_cone.model);
+                enter_stage("startup_image");
+                apply_initial_state_constraints(model.transition, project, &model, true);
+                enter_stage("property_cone");
+            }
+            auto cone = consume_model
+                ? q3a::pdr::project_bounded_model(std::move(model.transition), property, extra_roots)
+                : q3a::pdr::project_bounded_model(model.transition, property, extra_roots);
+            cone_signal_bits = cone.signal_bits;
+            full_signal_bits = cone.full_signal_bits;
+            if (consume_model) model.transition = std::move(cone.model);
+            std::vector<std::string_view> seed_names;
+            if (early_startup && target_is_cover) {
+                for (const auto& signal : model.transition.signals) {
+                    if (signal.role == "input" && signal.name.rfind("__q3a_startup_reset_", 0) != 0) {
+                        seed_names.push_back(signal.name);
+                        extra_roots.push_back(signal.name);
+                    }
+                }
+            }
+            q3a::sat::TransitionCnfEncoder cone_encoder(cone_solver, consume_model ? model.transition : cone.model);
+            for (const auto& [name, mask] : cone.allocation_masks)
+                projected_constant_bits += std::count(mask.begin(), mask.end(), false);
+            const auto result = solve_window(cone_encoder, cone_solver,
+                consume_model ? StartupFrameUse::ReducedQuery : StartupFrameUse::EveryFrame,
+                extra_roots, cone.allocation_masks);
+            if (!input_patterns.empty() && result.outcome != EventWindowOutcome::Witness &&
+                result.outcome != EventWindowOutcome::Inconclusive)
+                return report("PATTERN_MISS", 1, nullptr);
+            switch (result.outcome) {
+            case EventWindowOutcome::Complete:
+                reduced_window_outcome = "BOUNDED_COMPLETE";
+                return report("BOUNDED_COMPLETE", 1, nullptr);
+            case EventWindowOutcome::Inconsistent:
+                reduced_window_outcome = "INCONSISTENT";
+                return report("INCONSISTENT", 1, nullptr);
+            case EventWindowOutcome::Incomplete:
+                reduced_window_outcome = "BOUNDED_INCOMPLETE";
+                // The consumed cone retains every pending-obligation root.
+                // This outcome publishes neither a witness nor a proof.
+                if (consume_model) return report("BOUNDED_INCOMPLETE", 1, nullptr);
+                break;
+            case EventWindowOutcome::Inconclusive:
+                reduced_window_outcome = "INCONCLUSIVE";
+                break;
+            case EventWindowOutcome::Witness:
+                reduced_window_outcome = "WITNESS";
+                for (const auto name : seed_names) {
+                    std::vector<q3a::lowering::PackedValue> values;
+                    values.reserve(cone_encoder.frames().size());
+                    for (const auto& frame : cone_encoder.frames()) {
+                        memory.check();
+                        values.push_back(decode_event_bits(frame.at(name), result.assignment));
+                    }
+                    witness_seed.emplace(name, std::move(values));
+                }
+                seed_input_count = witness_seed.size();
+                if (bounded && early_startup && target_is_cover && encoding == "compact-v7" &&
+                    !result.witness_has_open_assumption && input_patterns.empty() && !witness_seed.empty()) {
+                    const auto& first_frame = cone_encoder.frames().front();
+                    for (const auto& signal : model.transition.signals) {
+                        if (!event_state_role(signal.role)) continue;
+                        const auto mask = cone.allocation_masks.find(signal.name);
+                        if (mask != cone.allocation_masks.end() &&
+                            std::none_of(mask->second.begin(), mask->second.end(), [](bool kept) { return kept; })) continue;
+                        initial_seeds.emplace(signal.name, EventInitialSeed{
+                            decode_event_bits(first_frame.at(signal.name), result.assignment),
+                            mask == cone.allocation_masks.end() ? std::vector<bool>{} : mask->second});
+                    }
+                    forward_candidate = result.witness_frame;
+                }
+                break;
+            }
+        }
+        const auto rebuild_model = [&]() {
+            // Rebuild from the frozen project for the full witness or fallback.
+            // Neither the source model nor its solver stays live during reduced search.
+            enter_stage("source_model_rebuild");
+            model = {};
+            model = lower_event_project(project, true, source_checkpoint);
+            model.transition.cnf_encoding = encoding;
+            memory.check();
+        };
+        if (consume_model) rebuild_model();
+        if (!witness_seed.empty()) {
+            for (auto seed = witness_seed.begin(); seed != witness_seed.end();) {
+                const auto signal = std::find_if(model.transition.signals.begin(),
+                    model.transition.signals.end(), [&](const auto& signal) {
+                        return signal.name == seed->first;
+                    });
+                if (signal == model.transition.signals.end() || signal->role != "input" ||
+                    signal->width != seed->second.front().width()) {
+                    seed = witness_seed.erase(seed);
+                } else {
+                    ++seed;
+                }
+            }
+            seed_input_count = witness_seed.size();
+        }
+        if (forward_candidate) {
+            enter_stage("bounded_forward");
+            try {
+                auto packed = extend_event_witness(model.transition, witness_seed, initial_seeds, steps + 1, memory);
+                bool open_assumption = false;
+                if (packed) {
+                    for (const auto& check : model.transition.properties) {
+                        if (check.kind != "assume") continue;
+                        const auto pending = model.pending_at_boundary.find(check.name);
+                        if (pending != model.pending_at_boundary.end() && packed->get(steps, pending->second) != 0)
+                            open_assumption = true;
+                    }
+                }
+                if (packed && !open_assumption) {
+                    enter_stage("bounded_replay");
+                    const auto location = publish_event_files([&](std::ostream& indexed, std::ostream& schedule) {
+                        return write_packed_trace(indexed, schedule, *packed, steps + 1, *forward_candidate);
+                    }, false);
+                    return report("COVERED", 0, &location);
+                }
+            } catch (const q3a::MemoryBudgetExceeded& error) {
+                std::cerr << "Q3A_EVENT_FORWARD " << error.what() << '\n';
+            } catch (const q3a::sat::ScratchUnavailable& error) {
+                std::cerr << "Q3A_EVENT_FORWARD " << error.what() << '\n';
+            } catch (const q3a::sat::BitBlastError& error) {
+                std::cerr << "Q3A_EVENT_FORWARD " << error.what() << '\n';
+            } catch (const std::invalid_argument& error) {
+                std::cerr << "Q3A_EVENT_FORWARD " << error.what() << '\n';
+            } catch (const std::bad_alloc&) {
+                std::cerr << "Q3A_EVENT_FORWARD allocation failed\n";
+            }
+            EventInitialSeeds().swap(initial_seeds);
+        }
+        if (!witness_seed.empty()) {
+            q3a::sat::Solver seeded_solver([&](std::uint64_t bytes) { memory.check(bytes); },
+                compact_sat_storage, true, 128);
+            q3a::sat::TransitionCnfEncoder seeded_encoder(seeded_solver, model.transition);
+            std::optional<q3a::sat::EventWindowResult> candidate;
+            try {
+                candidate = solve_window(seeded_encoder, seeded_solver, StartupFrameUse::FullTrace,
+                    pending_roots(), {}, witness_seed);
+            } catch (const q3a::MemoryBudgetExceeded& error) {
+                std::cerr << "Q3A_EVENT_SEED " << error.what() << '\n';
+            } catch (const q3a::sat::ScratchUnavailable& error) {
+                std::cerr << "Q3A_EVENT_SEED " << error.what() << '\n';
+            } catch (const std::bad_alloc&) {
+                std::cerr << "Q3A_EVENT_SEED allocation failed\n";
+            }
+            if (candidate && candidate->outcome == EventWindowOutcome::Witness) {
+                InputSeed().swap(witness_seed);
+                enter_stage("bounded_replay");
+                return finish_bounded_witness(seeded_solver, seeded_encoder, *candidate);
+            }
+        }
+        if (!witness_seed.empty()) {
+            InputSeed().swap(witness_seed);
+            seed_fallback = true;
+            rebuild_model();
+        }
+        q3a::sat::Solver solver([&](std::uint64_t bytes) { memory.check(bytes); },
+            compact_sat_storage, consume_model, consume_model ? 128 : 0);
+        q3a::sat::TransitionCnfEncoder encoder(solver, model.transition);
+        auto result = early_startup
+            ? solve_window(encoder, solver, StartupFrameUse::FullTrace, pending_roots())
+            : solve_window(encoder, solver);
         if (proving && result.outcome != EventWindowOutcome::Witness) {
             if (cover_fallback_reason)
                 return report("RESOURCE_LIMIT", 1, nullptr, nullptr, nullptr, cover_fallback_reason);
             return report("INCONCLUSIVE", 1, nullptr);
         }
+        if (!input_patterns.empty() && result.outcome != EventWindowOutcome::Witness &&
+            result.outcome != EventWindowOutcome::Inconclusive)
+            return report("PATTERN_MISS", 1, nullptr);
         switch (result.outcome) {
         case EventWindowOutcome::Complete: return report("BOUNDED_COMPLETE", 1, nullptr);
         case EventWindowOutcome::Incomplete: return report("BOUNDED_INCOMPLETE", 1, nullptr);
@@ -4538,7 +5615,7 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
         case EventWindowOutcome::Inconclusive: return report("INCONCLUSIVE", 1, nullptr);
         case EventWindowOutcome::Witness: break;
         }
-        stage = "bounded_replay";
+        enter_stage("bounded_replay");
         return finish_bounded_witness(solver, encoder, result);
     } catch (ProofStop stop) {
         if (stop == ProofStop::ControlError) return plain("ENGINE_ERROR", 3);
@@ -4547,6 +5624,9 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
     } catch (const q3a::MemoryBudgetExceeded& error) {
         std::cerr << "Q3A_EVENT_RESOURCE " << error.what() << '\n';
         return plain("RESOURCE_LIMIT", 1, "memory_budget");
+    } catch (const q3a::sat::ScratchUnavailable& error) {
+        std::cerr << "Q3A_EVENT_RESOURCE " << error.what() << '\n';
+        return plain("RESOURCE_LIMIT", 1, "sat_scratch_io");
     } catch (const std::bad_alloc&) {
         return plain("RESOURCE_LIMIT", 1, "allocation_failed");
     } catch (const std::exception& error) {
@@ -5038,9 +6118,10 @@ Usage: q3aformal-sourcecheck COMMAND [options]
   properties PROJECT [--parameter NAME VALUE ...] [--json]
   --parse-project PROJECT [--json]
   --elaborate-project PROJECT [--json]
+  bmc-sweep PROJECT --property NAME --frames N [--model cone] [--bundle-dir DIR] [--timeout-ms N] [--memory-mib N]
   prove PROJECT [--parameter NAME VALUE ...] [--timeout-ms N]
         [--cancel-file PATH] [--run-record PATH]
-        [--engine bmc|induction|pdr --property NAME] ENGINE_OPTIONS
+        [--engine bmc|induction|pdr|auto --property NAME] ENGINE_OPTIONS
   prove-batch PROJECT --plan FILE --output-dir DIR [--cancel-file PATH] [--checkpoint|--resume] [--workers N]
   prove-composition PROJECT --plan FILE --output-dir DIR [--timeout-ms N] [--memory-mib N] [--cancel-file PATH]
   verify-composition PROJECT --plan FILE --evidence-dir DIR [--timeout-ms N] [--memory-mib N] [--cancel-file PATH]
@@ -5064,6 +6145,8 @@ Engine options
   induction  --k N --output-prefix PREFIX [--bundle-dir DIR] [--cache-dir DIR]
   pdr        --evidence-dir DIR [--max-depth N] [--max-queries N] [--bundle-dir DIR]
              [--feasibility-frames N] [--check-activation]
+  auto       --frames selects BMC; --k or --output-prefix selects induction;
+             other proof requests use PDR. Use the selected engine's evidence options.
 
 Version 2 project manifests can supply engine, property and depth defaults.
 Version 2 batch plans accept optional max_queries N and feasibility_frames N on PDR jobs.
@@ -5091,7 +6174,8 @@ and 3 engine or evidence error. See the User Guide for legacy commands.
 #endif
 #ifdef Q3A_ENABLE_DEVELOPMENT_EVENT_MASK
     out << "Development free-event-mask profile\n"
-           "  dev-check-events PROJECT --property NAME --output-dir DIR --frames N\n"
+           "  dev-check-events PROJECT --property NAME --output-dir DIR --frames N [--model cone]\n"
+           "      [--cover-input-pattern NAME=LEVELS[,NAME=LEVELS...]] (witness-only restriction)\n"
            "  dev-verify-events PROJECT --property NAME --evidence-dir DIR\n"
            "  dev-export-event-vcd PROJECT --property NAME --evidence-dir DIR\n"
            "  dev-gui-events PROJECT --property NAME --evidence-dir DIR\n"
@@ -5512,6 +6596,9 @@ static int cli_main(int argc, char** argv) {
     if (argc >= 2 && std::string_view(argv[1]) == "prove") {
         return product_prove(argc, argv, std::cout,
             install_console_control());
+    }
+    if (argc >= 2 && std::string_view(argv[1]) == "bmc-sweep") {
+        return product_bmc_sweep(argc, argv);
     }
     if (argc >= 2 && std::string_view(argv[1]) == "prove-batch") {
         return product_batch(argc, argv);

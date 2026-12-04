@@ -18,6 +18,7 @@
 #include <deque>
 #include <charconv>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <set>
@@ -212,19 +213,22 @@ bool read_startup_directive(const std::string& directive, std::istringstream& ro
 }
 
 template <class Project>
-std::vector<frontend::SyntaxUnit> parse_sources(Project&& project, frontend::SyntaxProfile profile) {
+std::vector<frontend::SyntaxUnit> parse_sources(Project&& project, frontend::SyntaxProfile profile,
+                                                const std::function<void()>& checkpoint = {}) {
     std::vector<frontend::SyntaxUnit> units;
     frontend::PackageTypeContext package_types;
     const bool v2 = project.manifest_version == 2;
     units.reserve(project.sources.size());
     if (!project.preprocessed_units.empty()) {
         for (auto& tokens : project.preprocessed_units) {
+            if (checkpoint) checkpoint();
             // A const project is available for later commands. Reopened snapshots own these tokens.
             units.push_back(frontend::parse_source(std::move(tokens), v2, profile, &package_types));
         }
     } else {
         frontend::Preprocessor preprocessor(project.macros);
         for (const auto& file : project.sources) {
+            if (checkpoint) checkpoint();
             const std::string text(file.contents.begin(), file.contents.end());
             auto tokens = v2 ? preprocessor.tokenize_unit(text, file.relative_path) :
                 frontend::tokenize(text, file.relative_path);
@@ -260,6 +264,7 @@ std::string canonical_input_text(const ProjectInput& project) {
         canonical << "U\n";
         for (const auto& domain : step) append_field('E', domain);
     }
+    if (project.slice_startup_image) append_field('Y', "sliced-v1");
     for (const auto& [signal, clock] : project.input_domains)
         append_binding('C', signal, clock);
     for (const auto& [name, value] : project.parameters) append_binding('A', name, value);
@@ -348,6 +353,11 @@ std::vector<frontend::SyntaxUnit> parse_project_sources(const ProjectInput& proj
     return parse_sources(project, profile);
 }
 
+std::vector<frontend::SyntaxUnit> parse_project_sources(const ProjectInput& project, frontend::SyntaxProfile profile,
+                                                       const std::function<void()>& checkpoint) {
+    return parse_sources(project, profile, checkpoint);
+}
+
 std::vector<frontend::SyntaxUnit> parse_project_sources(ProjectInput&& project, frontend::SyntaxProfile profile) {
     return parse_sources(std::move(project), profile);
 }
@@ -366,6 +376,11 @@ void restore_initial_directives(ProjectInput& project, std::string_view manifest
         // can resolve inside the project, so their total is an upper bound.
         if (directive == "source_root" && project.manifest_version == 2) {
             ++project.external_source_root_count;
+        }
+        if (directive == "option" && project.manifest_version == 2) {
+            std::string key, value;
+            if (row >> key >> value && key == "startup_image" && value == "sliced-v1")
+                project.slice_startup_image = true;
         }
         read_startup_directive(directive, row, project, manifest_path, line_number);
     }
@@ -390,7 +405,7 @@ q3a::lowering::PackedValue parse_initial_packed_value(std::string text, std::siz
 }
 
 void apply_startup_reset_constraints(lowering::TIRModule& model, const ProjectInput& project,
-                                     const lowering::EventMaskModel* events) {
+                                     const lowering::EventMaskModel* events, bool projected_startup) {
     if (project.startup_resets.empty()) return;
     const auto& steps = project.startup_reset_steps;
     if (model.clocks.size() != 1 ||
@@ -398,9 +413,9 @@ void apply_startup_reset_constraints(lowering::TIRModule& model, const ProjectIn
             (model.semantic_profile != kProfileId && model.semantic_profile != frontend::kExpandedTwoStateProfile))) {
         throw std::invalid_argument("event-mask reset requires reset_step entries; product reset requires one clock");
     }
-    const auto source_signals = model.signals;
-    const auto source_comb = model.combinational_equations;
-    const auto source_next = model.next_state_equations;
+    const auto& source_signals = model.signals;
+    const auto source_comb_count = model.combinational_equations.size();
+    const auto& source_next = model.next_state_equations;
     std::map<std::string, const lowering::TIRSignal*> symbols;
     std::set<std::string> used;
     for (const auto& signal : source_signals) {
@@ -450,12 +465,13 @@ void apply_startup_reset_constraints(lowering::TIRModule& model, const ProjectIn
     // Represent the exact image of the reset sequence. Fresh input values
     // witness the pre-reset state and the unspecified inputs at each edge.
     // The equalities are enforced only in the initial proof frame.
+    std::vector<lowering::TIRSignal> startup_signals;
     std::size_t next_name = 0;
     const auto add_signal = [&](const lowering::TIRSignal& shape, const char* role) {
         const auto name = "__q3a_startup_reset_" + std::to_string(next_name++);
         if (!used.insert(name).second)
             throw std::invalid_argument("startup reset generated signal conflicts with RTL: " + name);
-        model.signals.emplace_back(name, shape.width, shape.is_signed, role, shape.location);
+        startup_signals.emplace_back(name, shape.width, shape.is_signed, role, shape.location);
         return name;
     };
     const auto drive_level = [&](const std::string& name, const lowering::TIRSignal& shape, bool value) {
@@ -468,9 +484,11 @@ void apply_startup_reset_constraints(lowering::TIRModule& model, const ProjectIn
         model.combinational_equations.push_back({name, 1, std::move(value), location});
         model.initial_values.emplace_back(name, 1, location);
     };
-    std::set<std::string> driven;
-    for (const auto& equation : source_comb) driven.insert(equation.target);
+    std::map<std::string, std::size_t> drivers;
+    for (std::size_t index = 0; index < source_comb_count; ++index)
+        drivers.emplace(model.combinational_equations[index].target, index);
     std::map<std::string, std::string> previous_state;
+    auto previous_levels = pre_reset_levels;
     for (const auto& equation : source_next) {
         const auto& signal = *symbols.at(equation.target);
         if (signal.role != "state") continue;
@@ -479,23 +497,97 @@ void apply_startup_reset_constraints(lowering::TIRModule& model, const ProjectIn
         previous_state.emplace(signal.name, copy);
         if (level != pre_reset_levels.end()) drive_level(copy, signal, level->second);
     }
-    if (previous_state.empty()) throw std::invalid_argument("reset requires clocked RTL state");
+    if (previous_state.empty() && !projected_startup)
+        throw std::invalid_argument("reset requires clocked RTL state");
 
     for (unsigned cycle = 0; cycle < cycles; ++cycle) {
         auto names = previous_state;
+        auto levels = previous_levels;
         for (const auto& signal : source_signals) {
             if (names.count(signal.name)) continue;
             const auto reset = project.startup_resets.find(signal.name);
             const bool is_reset = reset != project.startup_resets.end();
             const bool is_clock = !events && signal.name == model.clocks.front();
-            const auto copy = add_signal(signal, is_reset || is_clock || driven.count(signal.name) ? "internal" : "input");
+            if (project.slice_startup_image && drivers.count(signal.name) && !is_reset && !is_clock) continue;
+            const auto copy = add_signal(signal, is_reset || is_clock || drivers.count(signal.name) ? "internal" : "input");
             names.emplace(signal.name, copy);
             if (is_reset || is_clock) {
                 const bool level = is_clock || (((events ? edge_counts[reset->second.clock] : cycle) <
                     reset->second.cycles) == reset->second.active_high);
                 drive_level(copy, signal, level);
+                levels.emplace(signal.name, level);
             }
         }
+        if (project.slice_startup_image) {
+            for (const auto& [domain, edge] : events->edge_signals)
+                levels.emplace(edge, std::binary_search(steps[cycle].begin(), steps[cycle].end(), domain));
+        }
+        std::map<std::string, std::optional<bool>> computed_levels;
+        const auto truth = [&](const auto& self, const lowering::TypedExpression& expression) -> std::optional<bool> {
+            if (expression.width != 1) return std::nullopt;
+            if (expression.kind == "constant" || expression.kind == "literal") {
+                if (expression.value == "0" || expression.value == "'0" || expression.value == "1'b0") return false;
+                if (expression.value == "1" || expression.value == "'1" || expression.value == "1'b1") return true;
+            }
+            if (expression.kind == "signal") {
+                if (const auto known = levels.find(expression.value); known != levels.end()) return known->second;
+                const auto driver = drivers.find(expression.value);
+                if (driver == drivers.end()) return std::nullopt;
+                auto [memo, inserted] = computed_levels.try_emplace(expression.value);
+                if (inserted) memo->second = self(self, model.combinational_equations[driver->second].expression);
+                return memo->second;
+            }
+            if (expression.kind == "assignment_resize") return self(self, expression.operands.front());
+            if (expression.kind == "unary" && (expression.value == "!" || expression.value == "~")) {
+                if (const auto operand = self(self, expression.operands.front())) return !*operand;
+            }
+            if (expression.kind == "conditional") {
+                if (const auto guard = self(self, expression.operands.front()))
+                    return self(self, expression.operands[*guard ? 1 : 2]);
+            }
+            if (expression.kind == "binary" && (expression.value == "&&" || expression.value == "||")) {
+                const auto left = self(self, expression.operands[0]);
+                const auto right = self(self, expression.operands[1]);
+                const bool controlling = expression.value == "||";
+                if (left == controlling || right == controlling) return controlling;
+                if (left && right) return !controlling;
+            }
+            return std::nullopt;
+        };
+        // Stage compact definitions separately so recursive driver visits
+        // cannot invalidate references into the original equation vector.
+        std::vector<lowering::TIREquation> sliced;
+        const auto specialize = [&](const auto& self, const lowering::TypedExpression& expression)
+                -> lowering::TypedExpression {
+            if (expression.kind == "conditional") {
+                if (const auto guard = truth(truth, expression.operands.front())) {
+                    auto selected = self(self, expression.operands[*guard ? 1 : 2]);
+                    if (selected.width != expression.width || selected.is_signed != expression.is_signed)
+                        return {"assignment_resize", "", expression.width, expression.is_signed,
+                            expression.location, {std::move(selected)}};
+                    return selected;
+                }
+            }
+            if (expression.kind == "signal") {
+                if (const auto value = truth(truth, expression))
+                    return {"constant", *value ? "1" : "0", 1, expression.is_signed, expression.location, {}};
+            }
+            lowering::TypedExpression copy{expression.kind, expression.value, expression.width,
+                expression.is_signed, expression.location, {}, expression.enum_type, expression.module_capture};
+            if (expression.kind == "signal" || expression.kind == "history_ref") {
+                auto name = names.find(expression.value);
+                if (name == names.end()) {
+                    const auto& driver = model.combinational_equations[drivers.at(expression.value)];
+                    const auto generated = add_signal(*symbols.at(expression.value), "internal");
+                    name = names.emplace(expression.value, generated).first;
+                    sliced.push_back({generated, driver.target_width, self(self, driver.expression), driver.location});
+                }
+                copy.value = name->second;
+            }
+            copy.operands.reserve(expression.operands.size());
+            for (const auto& operand : expression.operands) copy.operands.push_back(self(self, operand));
+            return copy;
+        };
         const auto remap = [&](const auto& self, lowering::TypedExpression& expression) -> void {
             if (expression.kind == "signal" || expression.kind == "history_ref")
                 expression.value = names.at(expression.value);
@@ -507,24 +599,46 @@ void apply_startup_reset_constraints(lowering::TIRModule& model, const ProjectIn
             remap(remap, copy.expression);
             model.combinational_equations.push_back(std::move(copy));
         };
-        for (const auto& equation : source_comb) emit(equation, names.at(equation.target));
+        // The generated equations can reallocate the vector. Copy just the
+        // source equation being emitted, then reacquire the next by index.
+        for (std::size_t index = 0; !project.slice_startup_image && index < source_comb_count; ++index) {
+            const auto& equation = model.combinational_equations[index];
+            emit(equation, names.at(equation.target));
+        }
         if (events) {
             const auto& step = steps[cycle];
             for (const auto& [domain, edge] : events->edge_signals) {
                 const auto& shape = *symbols.at(edge);
                 const bool active = std::binary_search(step.begin(), step.end(), domain);
+                // Keep the actual event equations in the startup predicates.
+                // Only the data-path copies may assume these predicates hold.
+                if (project.slice_startup_image && !names.count(edge)) {
+                    const auto& driver = model.combinational_equations[drivers.at(edge)];
+                    const auto generated = add_signal(shape, "internal");
+                    names.emplace(edge, generated);
+                    sliced.push_back({generated, shape.width, specialize(specialize, driver.expression), shape.location});
+                }
                 lowering::TypedExpression value{"signal", names.at(edge), 1, false, shape.location, {}};
                 if (!active) value = {"unary", "!", 1, false, shape.location, {std::move(value)}};
                 add_predicate(std::move(value));
                 if (active) ++edge_counts[domain];
             }
         }
+        previous_levels.clear();
         for (const auto& equation : source_next) {
             const auto state = previous_state.find(equation.target);
             if (state == previous_state.end()) continue;
             state->second = add_signal(*symbols.at(equation.target), "internal");
-            emit(equation, state->second);
+            if (project.slice_startup_image) {
+                if (const auto known = truth(truth, equation.expression)) previous_levels.emplace(equation.target, *known);
+                sliced.push_back({state->second, equation.target_width,
+                    specialize(specialize, equation.expression), equation.location});
+            } else {
+                emit(equation, state->second);
+            }
         }
+        model.combinational_equations.insert(model.combinational_equations.end(),
+            std::make_move_iterator(sliced.begin()), std::make_move_iterator(sliced.end()));
     }
 
     for (const auto& [name, post_reset] : previous_state) {
@@ -533,13 +647,16 @@ void apply_startup_reset_constraints(lowering::TIRModule& model, const ProjectIn
                 {"signal", name, state.width, state.is_signed, state.location, {}},
                 {"signal", post_reset, state.width, state.is_signed, state.location, {}}}});
     }
+    model.signals.insert(model.signals.end(),
+        std::make_move_iterator(startup_signals.begin()), std::make_move_iterator(startup_signals.end()));
 }
 
 } // namespace
 
 void apply_initial_state_constraints(q3a::lowering::TIRModule& model,
-                                     const q3a::ProjectInput& project, const lowering::EventMaskModel* events) {
-    apply_startup_reset_constraints(model, project, events);
+                                     const q3a::ProjectInput& project, const lowering::EventMaskModel* events,
+                                     bool projected_startup) {
+    apply_startup_reset_constraints(model, project, events, projected_startup);
     for (const auto& [name, text] : project.initial_state_values) {
         const auto signal = std::find_if(model.signals.begin(), model.signals.end(),
             [&](const auto& candidate) { return candidate.name == name; });
@@ -1159,11 +1276,13 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
                 project.profile_id = value;
             } else if (key == "undriven_packed" && value == "unconstrained") {
                 project.allow_undriven_packed = true;
+            } else if (key == "startup_image" && value == "sliced-v1") {
+                project.slice_startup_image = true;
             } else if (key == "event_cnf" && (value == "compact-v1" || value == "compact-v2" ||
                        value == "compact-v3" || value == "compact-v4" || value == "compact-v5" ||
                        value == "compact-v6" || value == "compact-v7" || value == "compact-v8")) {
                 project.event_cnf_encoding = value;
-            } else if (key == "engine" && (value == "bmc" || value == "induction" || value == "pdr")) {
+            } else if (key == "engine" && (value == "bmc" || value == "induction" || value == "pdr" || value == "auto")) {
                 project.default_engine = value;
             } else if (key == "property" && std::all_of(value.begin(), value.end(), [](unsigned char ch) {
                 return ch >= 0x21 && ch <= 0x7e;
@@ -1266,6 +1385,11 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
     if (!project.event_cnf_encoding.empty() && project.profile_id != frontend::kEventMaskSynthesisProfile) {
         throw std::runtime_error(canonical_manifest.filename().u8string() +
             ": option event_cnf " + project.event_cnf_encoding + " requires the event-mask synthesis profile");
+    }
+    if (project.slice_startup_image && (project.profile_id != frontend::kEventMaskSynthesisProfile ||
+                                       project.startup_resets.empty())) {
+        throw std::runtime_error(canonical_manifest.filename().u8string() +
+            ": option startup_image sliced-v1 requires event-mask synthesis resets");
     }
     if (!project.input_domains.empty() && project.profile_id != frontend::kEventMaskSynthesisProfile) {
         throw std::runtime_error(canonical_manifest.filename().u8string() +

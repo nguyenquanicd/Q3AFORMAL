@@ -15,7 +15,8 @@ bool holds(Literal literal, const std::vector<std::int8_t>& assignment) {
 
 EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
     const std::string& property, TransitionCnfEncoder& encoder, Solver& solver,
-    const Limits& limits) {
+    const Limits& limits, bool witness_first,
+    const std::function<void(EventQuery)>& before_query) {
     const auto& properties = model.transition.properties;
     const auto target = std::find_if(properties.begin(), properties.end(),
         [&](const auto& check) { return check.name == property; });
@@ -25,11 +26,13 @@ EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
     }
 
     EventWindowResult result;
-    const auto feasible = solver.solve(limits).status;
-    if (feasible != Status::Satisfiable) {
+    const auto check_feasibility = [&]() {
+        if (before_query) before_query(EventQuery::Feasibility);
+        const auto feasible = solver.solve(limits).status;
         if (feasible == Status::Unsatisfiable) result.outcome = EventWindowOutcome::Inconsistent;
-        return result;
-    }
+        return feasible == Status::Satisfiable;
+    };
+    if (!witness_first && !check_feasibility()) return result;
     std::vector<Literal> candidates;
     std::vector<std::size_t> candidate_frames;
     if (target->kind == "cover") {
@@ -51,7 +54,8 @@ EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
         }
     }
     if (!candidates.empty()) {
-        auto answer = solver.solve_with_temporary_clause(candidates, limits);
+        if (before_query) before_query(EventQuery::Property);
+        auto answer = solver.solve_with_temporary_clause(candidates, limits, false, witness_first);
         if (answer.status == Status::Unknown) return result;
         if (answer.status == Status::Satisfiable) {
             const auto first = std::find_if(candidates.begin(), candidates.end(),
@@ -65,11 +69,15 @@ EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
             return result;
         }
     }
+    // A witness already demonstrates feasibility. A miss still has to
+    // distinguish an infeasible model from a feasible model with no hit.
+    if (witness_first && !check_feasibility()) return result;
     auto pending = model.pending_at_boundary.find(property);
     if (pending != model.pending_at_boundary.end()) pending_assumptions.push_back(last.at(pending->second).at(0));
     if (pending_assumptions.empty()) {
         result.outcome = EventWindowOutcome::Complete;
     } else {
+        if (before_query) before_query(EventQuery::Boundary);
         const auto boundary = solver.solve_with_temporary_clause(pending_assumptions, limits).status;
         if (boundary == Status::Satisfiable) result.outcome = EventWindowOutcome::Incomplete;
         if (boundary == Status::Unsatisfiable) result.outcome = EventWindowOutcome::Complete;

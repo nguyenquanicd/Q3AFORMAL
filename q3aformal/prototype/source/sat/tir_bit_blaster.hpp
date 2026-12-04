@@ -1,5 +1,7 @@
 #pragma once
 
+#include <unordered_set>
+
 #include "sat_solver.hpp"
 #include "../lowering/lowering.hpp"
 
@@ -45,13 +47,17 @@ public:
     const std::vector<Literal>& encode_signal(const std::string& name,
                                               std::uint64_t width,
                                               bool is_signed,
-                                              frontend::SourceLocation location = {});
+                                              frontend::SourceLocation location = {},
+                                              const std::vector<bool>* allocation_mask = nullptr);
     std::vector<Literal> encode_bits(const lowering::TypedExpression& expression);
     Literal encode_predicate(const lowering::TypedExpression& expression);
     void require_true(const lowering::TypedExpression& expression);
     void require_false(const lowering::TypedExpression& expression);
     void bind_combinational_signal(const std::string& name, std::vector<Literal> bits);
+    void bind_binary_input(const std::string& name, bool value);
+    void bind_packed_input(const std::string& name, const lowering::PackedValue& value);
     void release_gate_caches();
+    void retain_signal_values(const std::unordered_set<std::string_view>& names);
 
     const SignalVariables& signal_variables() const noexcept {
         return signal_variables_;
@@ -106,6 +112,7 @@ private:
     bool canonical_parity_;
     std::shared_ptr<MuxShapes> mux_shapes_;
     SignalVariables signal_variables_;
+    bool retained_values_only_ = false;
     std::unordered_map<std::uint64_t, Literal> and_gates_;
     std::unordered_map<std::uint64_t, Literal> xor_gates_;
     std::unordered_map<Literal, std::array<Literal, 2>> xor_operands_;

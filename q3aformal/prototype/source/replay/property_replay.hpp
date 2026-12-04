@@ -17,6 +17,7 @@ namespace q3a::replay {
 using Frame = std::map<std::string, lowering::PackedValue>;
 
 // Evaluate a typed combinational value in an already decoded frame.
+lowering::PackedValue evaluate_packed(const lowering::TypedExpression& expression, const Frame& frame);
 std::uint64_t evaluate_word(const lowering::TypedExpression& expression, const Frame& frame);
 
 class FrameView {

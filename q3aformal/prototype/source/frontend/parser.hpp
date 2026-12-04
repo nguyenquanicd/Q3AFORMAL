@@ -266,6 +266,7 @@ struct StatementSyntax;
 struct CaseItemSyntax {
     bool is_default = false;
     SourceLocation location;
+    std::optional<SourceLocation> deferred_unknown_literal;
     std::vector<ExpressionSpan> labels;
     std::vector<StatementSyntax> statements;
 };
@@ -387,7 +388,7 @@ struct StartupAssertionSyntax {
     std::optional<StatementSyntax> setup = std::nullopt;
 };
 
-enum class GenerateKind { Block, Conditional, Loop, Instance, Other };
+enum class GenerateKind { Block, Conditional, Case, Loop, Instance, Other };
 
 struct GenerateSyntax {
     GenerateKind kind = GenerateKind::Other;
@@ -407,6 +408,8 @@ struct GenerateSyntax {
     std::size_t after_last_token = 0;
     std::vector<GenerateSyntax> body;
     std::vector<GenerateSyntax> else_body;
+    // Case labels are parallel to body branches. The default has no labels.
+    std::vector<std::vector<ExpressionSpan>> case_labels;
     std::optional<ProcessSyntax> process;
     std::optional<FunctionSyntax> function;
     std::optional<PropertyCheckSyntax> property_check;

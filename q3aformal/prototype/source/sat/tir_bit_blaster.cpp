@@ -492,7 +492,12 @@ std::vector<Literal>& TirBitBlaster::signal_bits(
     if (expression.width == 0 || expression.width > kMaximumBitBlastWidth) {
         fail(expression, "signal width is outside the CNF bit-blast limit");
     }
-    auto& bits = signal_variables_[expression.value];
+    auto found = signal_variables_.lower_bound(expression.value);
+    if (found == signal_variables_.end() || found->first != expression.value) {
+        if (retained_values_only_) fail(expression, "retired frame is missing required signal: " + expression.value);
+        found = signal_variables_.emplace_hint(found, expression.value, std::vector<Literal>{});
+    }
+    auto& bits = found->second;
     if (!bits.empty() && bits.size() != expression.width) {
         fail(expression, "one signal name was encountered with inconsistent widths");
     }
@@ -1052,10 +1057,33 @@ std::vector<Literal> TirBitBlaster::encode_bits(
 
 const std::vector<Literal>& TirBitBlaster::encode_signal(
     const std::string& name, std::uint64_t width, bool is_signed,
-    frontend::SourceLocation location) {
+    frontend::SourceLocation location, const std::vector<bool>* allocation_mask) {
+    if (allocation_mask) {
+        if (allocation_mask->size() != width || retained_values_only_ || signal_variables_.count(name))
+            throw std::logic_error("projected allocation requires a fresh signal and a width-matched mask");
+        solver_.preflight_memory(width * sizeof(Literal));
+        const auto zero = constant(false);
+        std::vector<Literal> bits;
+        bits.reserve(width);
+        for (const bool keep : *allocation_mask)
+            bits.push_back(keep ? static_cast<Literal>(solver_.new_variable()) : zero);
+        return signal_variables_.emplace(name, std::move(bits)).first->second;
+    }
     const lowering::TypedExpression signal{
         "signal", name, width, is_signed, std::move(location), {}};
     return signal_bits(signal);
+}
+
+void TirBitBlaster::bind_binary_input(const std::string& name, bool value) {
+    bind_combinational_signal(name, {constant(value)});
+}
+
+void TirBitBlaster::bind_packed_input(const std::string& name, const lowering::PackedValue& value) {
+    std::vector<Literal> bits;
+    bits.reserve(value.width());
+    for (std::size_t bit = 0; bit < value.width(); ++bit)
+        bits.push_back(constant(value.bit(bit)));
+    bind_combinational_signal(name, std::move(bits));
 }
 
 void TirBitBlaster::bind_combinational_signal(const std::string& name, std::vector<Literal> bits) {
@@ -1067,6 +1095,14 @@ void TirBitBlaster::release_gate_caches() {
     decltype(xor_gates_){}.swap(xor_gates_);
     decltype(xor_operands_){}.swap(xor_operands_);
     decltype(mux_gates_){}.swap(mux_gates_);
+}
+
+void TirBitBlaster::retain_signal_values(const std::unordered_set<std::string_view>& names) {
+    for (auto it = signal_variables_.begin(); it != signal_variables_.end();) {
+        if (names.count(it->first)) ++it;
+        else it = signal_variables_.erase(it);
+    }
+    retained_values_only_ = true;
 }
 
 Literal TirBitBlaster::encode_predicate(

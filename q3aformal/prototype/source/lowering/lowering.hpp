@@ -3,9 +3,11 @@
 #include "../elaborator/elaborator.hpp"
 
 #include <cstdint>
+#include <iosfwd>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -19,6 +21,8 @@ struct TypedExpression {
     frontend::SourceLocation location;
     std::vector<TypedExpression> operands;
     std::optional<std::string> enum_type = std::nullopt;
+    // Source-only binding for reads crossing a function's lexical boundary.
+    bool module_capture = false;
 };
 
 // Stable recursive key used to compare typed expression structures in T-IR.
@@ -258,5 +262,6 @@ TIRModule lower_continuous_assignments(
     const elaboration::ElaborationResult& elaborated);
 
 std::string serialize_tir(const TIRModule& module);
+void write_tir(std::ostream& output, const TIRModule& module, std::string_view cnf_encoding);
 
 } // namespace q3a::lowering

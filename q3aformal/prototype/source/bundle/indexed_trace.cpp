@@ -253,7 +253,15 @@ private:
 void write_indexed_trace(std::ostream& output, const lowering::TIRModule& model,
                          const std::vector<replay::Frame>& frames,
                          const std::string& property, std::uint64_t candidate) {
-    if (frames.empty() || frames.size() > kMaximumFrames || candidate >= frames.size() ||
+    write_indexed_trace(output, model, frames.size(),
+        [&](std::size_t frame, const std::string& signal) { return frames.at(frame).at(signal); },
+        property, candidate);
+}
+
+void write_indexed_trace(std::ostream& output, const lowering::TIRModule& model,
+                         std::size_t frame_count, const TraceValueReader& read,
+                         const std::string& property, std::uint64_t candidate) {
+    if (frame_count == 0 || frame_count > kMaximumFrames || candidate >= frame_count ||
         model.signals.empty() || model.signals.size() > kMaximumSignals || !valid_name(property)) {
         invalid("invalid witness dimensions");
     }
@@ -276,7 +284,7 @@ void write_indexed_trace(std::ostream& output, const lowering::TIRModule& model,
     });
     const auto& magic = wide ? kWideMagic : kMagic;
     output.write(magic.data(), magic.size());
-    write_number(output, frames.size());
+    write_number(output, frame_count);
     write_number(output, candidate);
     write_number(output, signals.size(), 4);
     write_name(output, property);
@@ -288,16 +296,16 @@ void write_indexed_trace(std::ostream& output, const lowering::TIRModule& model,
     std::vector<std::uint64_t> blocks;
     std::vector<std::uint64_t> offsets;
     offsets.reserve(signals.size() + 1);
-    for (std::size_t start = 0; start < frames.size(); start += kBlockFrames) {
+    for (std::size_t start = 0; start < frame_count; start += kBlockFrames) {
         blocks.push_back(position);
         offsets.clear();
         std::uint64_t bytes = 0;
-        const auto end = std::min<std::size_t>(frames.size(), start + kBlockFrames);
+        const auto end = std::min(frame_count, start + kBlockFrames);
         for (const auto& signal : signals) {
             offsets.push_back(bytes);
             PackedValue previous;
             for (auto frame = start; frame < end; ++frame) {
-                const auto value = frames[frame].at(signal.name);
+                const auto value = read(frame, signal.name);
                 if (!value.fits(signal.width)) invalid("witness value exceeds signal width");
                 if (frame == start || value != previous) {
                     write_number(output, frame - start, 4);

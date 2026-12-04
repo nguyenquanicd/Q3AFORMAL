@@ -87,6 +87,15 @@ void TransitionCnfEncoder::release_frame_storage() noexcept {
     std::vector<FrameSignals>().swap(frames_);
     std::vector<std::unique_ptr<TirBitBlaster>>().swap(bitblasters_);
     decltype(signal_indices_)().swap(signal_indices_);
+    frame_local_predicate_ = nullptr;
+    std::vector<Literal>().swap(frame_local_literals_);
+}
+
+Literal TransitionCnfEncoder::encode_query_predicate(
+    std::size_t frame, const lowering::TypedExpression& predicate) {
+    if (&predicate == frame_local_predicate_ && !frame_local_literals_.empty())
+        return frame_local_literals_.at(frame);
+    return bitblasters_[frame]->encode_predicate(predicate);
 }
 
 TransitionCnfEncoder::FrameSignals::FrameSignals(
@@ -368,7 +377,7 @@ TransitionCnfEncoder::sequence_matches(
                     --predicate_budget;
                     const auto sample = term_start + static_cast<std::size_t>(repeat - 1);
                     term_match = make_and(term_match,
-                        bitblasters_[sample]->encode_predicate(transition.predicate));
+                        encode_query_predicate(sample, transition.predicate));
                     if (repeat < transition.repeat_min) continue;
                     const auto match_literal = make_and(previous.match_literal, term_match);
                     // All continuations from this automaton state and end frame
@@ -411,7 +420,8 @@ void TransitionCnfEncoder::constrain_assumptions(
 
 void TransitionCnfEncoder::constrain_assumptions(
     std::size_t last_relevant_frame,
-    bool truncate_open_temporal_tail) {
+    bool truncate_open_temporal_tail,
+    std::size_t first_start) {
     if (frames_.empty()) {
         throw std::logic_error("encode transition frames before compiling properties");
     }
@@ -438,7 +448,7 @@ void TransitionCnfEncoder::constrain_assumptions(
                 ? last_frame - static_cast<std::size_t>(*assumption_horizon)
                 : last_frame;
             auto predicate_budget = kMaximumSequencePredicateEvaluations;
-            for (std::size_t start = 0; start <= last_assumption_start; ++start) {
+            for (std::size_t start = first_start; start <= last_assumption_start; ++start) {
                 if (*assumption_horizon > last_frame - start) {
                     assumptions_boundary_incomplete_ = true;
                     continue;
@@ -477,11 +487,11 @@ void TransitionCnfEncoder::constrain_assumptions(
             for (const auto& transition : property.consequent->automaton.transitions) {
                 validate_property_expression(transition.predicate);
             }
-            for (std::size_t frame = 0; frame <= last_frame; ++frame) {
+            for (std::size_t frame = first_start; frame <= last_frame; ++frame) {
                 antecedent_values.clear();
                 for (const auto& transition : property.antecedent.automaton.transitions) {
                     antecedent_values.push_back(
-                        bitblasters_[frame]->encode_predicate(transition.predicate));
+                        encode_query_predicate(frame, transition.predicate));
                 }
                 for (const auto& transition : property.consequent->automaton.transitions) {
                     std::vector<Literal> clause;
@@ -503,8 +513,7 @@ void TransitionCnfEncoder::constrain_assumptions(
                     for (const auto antecedent_value : antecedent_values) {
                         clause.push_back(static_cast<Literal>(-antecedent_value));
                     }
-                    clause.push_back(bitblasters_[frame]->encode_predicate(
-                        transition.predicate));
+                    clause.push_back(encode_query_predicate(frame, transition.predicate));
                     solver_.add_clause(std::move(clause));
                 }
             }
@@ -604,7 +613,8 @@ const lowering::TIRProperty* TransitionCnfEncoder::bounded_property(
 
 template<class Visitor>
 void TransitionCnfEncoder::visit_implication_matches(
-    const lowering::TIRProperty& property, bool cover, bool& boundary, Visitor visit) {
+    const lowering::TIRProperty& property, bool cover,
+    bool skip_closed_attempts, bool& boundary, Visitor visit) {
     // Preserve assertion and cover validation order for unsupported sequences.
     const auto first_offset = sequence_max_offset(cover ? property.antecedent : *property.consequent);
     const auto second_offset = sequence_max_offset(cover ? *property.consequent : property.antecedent);
@@ -613,7 +623,14 @@ void TransitionCnfEncoder::visit_implication_matches(
     const auto delta = property.implication == "nonoverlapped" ? 1U : 0U;
     const auto last_frame = frames_.size() - 1;
     auto predicate_budget = kMaximumSequencePredicateEvaluations;
-    for (std::size_t start = 0; start < frames_.size(); ++start) {
+    const auto window = static_cast<std::uint64_t>(last_frame);
+    const auto total_offset = std::min(antecedent_offset, window) + delta +
+        std::min(consequent_offset, window);
+    // A closed attempt's goal was unreachable in the previous prefix.
+    // Appending a transition only strengthens that prefix's constraints.
+    const auto first_start = skip_closed_attempts && last_frame > total_offset
+        ? last_frame - static_cast<std::size_t>(total_offset) : 0;
+    for (std::size_t start = first_start; start < frames_.size(); ++start) {
         boundary |= antecedent_offset > last_frame - start;
         for (const auto& antecedent : sequence_matches(property.antecedent, start, predicate_budget)) {
             if (delta > last_frame || antecedent.end_frame > last_frame - delta) {
@@ -645,7 +662,7 @@ Literal TransitionCnfEncoder::apply_implication_guards(const lowering::TIRProper
 }
 
 TransitionCnfEncoder::AssertionQuery TransitionCnfEncoder::add_assertion_violation(
-    const std::string& property_name) {
+    const std::string& property_name, bool skip_closed_attempts) {
     const auto* property = bounded_property(property_name, "assert");
     AssertionQuery query;
     if (property->implication.empty() || property->implication == "sequence") {
@@ -667,7 +684,9 @@ TransitionCnfEncoder::AssertionQuery TransitionCnfEncoder::add_assertion_violati
         auto predicate_budget = kMaximumSequencePredicateEvaluations;
         const auto last_frame = frames_.size() - 1;
         query.always_active = antecedent_guard.empty() && *sequence_horizon <= last_frame;
-        for (std::size_t start = 0; start < frames_.size(); ++start) {
+        const auto first_start = skip_closed_attempts && last_frame > *sequence_horizon
+            ? last_frame - static_cast<std::size_t>(*sequence_horizon) : 0;
+        for (std::size_t start = first_start; start < frames_.size(); ++start) {
             if (*sequence_horizon > last_frame - start) {
                 query.boundary_incomplete = true;
                 continue;
@@ -703,7 +722,7 @@ TransitionCnfEncoder::AssertionQuery TransitionCnfEncoder::add_assertion_violati
         throw std::invalid_argument(source_prefix(property->location) +
             "unsupported assertion implication form");
     }
-    visit_implication_matches(*property, false, query.boundary_incomplete,
+    visit_implication_matches(*property, false, skip_closed_attempts, query.boundary_incomplete,
         [&](std::size_t start, const SequenceMatch& antecedent, std::size_t consequent_start,
             const std::vector<SequenceMatch>& consequent_matches) {
             Literal consequent_match = 0;
@@ -868,7 +887,7 @@ Literal TransitionCnfEncoder::encode_induction_assertion_at_frame(
 }
 
 TransitionCnfEncoder::CoverQuery TransitionCnfEncoder::add_cover_hit(
-    const std::string& property_name) {
+    const std::string& property_name, bool skip_closed_attempts) {
     const auto* property = bounded_property(property_name, "cover");
     const bool implication_cover = property->implication == "overlapped" ||
         property->implication == "nonoverlapped";
@@ -883,7 +902,7 @@ TransitionCnfEncoder::CoverQuery TransitionCnfEncoder::add_cover_hit(
     const auto last_frame = frames_.size() - 1;
     auto predicate_budget = kMaximumSequencePredicateEvaluations;
     if (implication_cover) {
-        visit_implication_matches(*property, true, query.boundary_limited,
+        visit_implication_matches(*property, true, skip_closed_attempts, query.boundary_limited,
             [&](std::size_t start, const SequenceMatch& antecedent, std::size_t consequent_start,
                 const std::vector<SequenceMatch>& consequent_matches) {
                 for (const auto& consequent : consequent_matches) {
@@ -904,8 +923,9 @@ TransitionCnfEncoder::CoverQuery TransitionCnfEncoder::add_cover_hit(
             validate_property_expression(transition.predicate);
             const auto& antecedent_guard =
                 lowering::antecedent_history_guard(*property);
-            for (std::size_t frame = 0; frame < frames_.size(); ++frame) {
-                auto hit = bitblasters_[frame]->encode_predicate(transition.predicate);
+            const auto first_frame = skip_closed_attempts ? last_frame : 0;
+            for (std::size_t frame = first_frame; frame < frames_.size(); ++frame) {
+                auto hit = encode_query_predicate(frame, transition.predicate);
                 if (!antecedent_guard.empty()) {
                     hit = make_and(hit, frames_[frame].at(
                         antecedent_guard).front());
@@ -918,7 +938,9 @@ TransitionCnfEncoder::CoverQuery TransitionCnfEncoder::add_cover_hit(
     }
 
     const auto maximum_offset = sequence_max_offset(property->antecedent);
-    for (std::size_t start = 0; start < frames_.size(); ++start) {
+    const auto first_start = skip_closed_attempts && last_frame > maximum_offset
+        ? last_frame - static_cast<std::size_t>(maximum_offset) : 0;
+    for (std::size_t start = first_start; start < frames_.size(); ++start) {
         if (maximum_offset > last_frame - start) query.boundary_limited = true;
         const auto matches = sequence_matches(
             property->antecedent, start, predicate_budget);
@@ -938,13 +960,97 @@ TransitionCnfEncoder::CoverQuery TransitionCnfEncoder::add_cover_hit(
 }
 
 void TransitionCnfEncoder::encode(
-    std::uint64_t transition_count, bool initialize_history_validity, bool compact_bounded_frames) {
+    std::uint64_t transition_count, bool initialize_history_validity, bool compact_bounded_frames,
+    StartupFrameUse startup, const std::vector<std::string_view>& retained_frame_signals,
+    const AllocationMasks& allocation_masks, lowering::TIRModule* consume,
+    const InputPatterns& input_patterns, const InputSeed& input_seed,
+    std::string_view frame_local_assertion) {
+    if (incremental_) throw std::logic_error("cannot replace an incremental transition encoding");
+    if (startup != StartupFrameUse::EveryFrame && (!initialize_history_validity || !compact_bounded_frames ||
+                                  module_.semantic_profile != frontend::kEventMaskSynthesisProfile))
+        throw std::logic_error("frame-zero startup storage requires a compact event synthesis base query");
+    if (!allocation_masks.empty() && startup != StartupFrameUse::ReducedQuery)
+        throw std::logic_error("projected signal allocation requires reduced event search");
+    if (consume && (consume != &module_ || startup == StartupFrameUse::EveryFrame))
+        throw std::logic_error("only an owned frame-zero startup model can consume startup equations");
+    for (const auto& [name, pattern] : input_patterns) {
+        const auto found = signal_indices_.find(name);
+        if (!initialize_history_validity || found == signal_indices_.end() ||
+            module_.signals[found->second].role != "input" || module_.signals[found->second].width != 1 ||
+            pattern.empty() || pattern.find_first_not_of("01?") != std::string::npos) {
+            throw std::invalid_argument("invalid bounded one-bit input pattern for '" + name + "'");
+        }
+    }
+    for (const auto& [name, values] : input_seed) {
+        const auto found = signal_indices_.find(name);
+        if (startup != StartupFrameUse::FullTrace || found == signal_indices_.end() ||
+            module_.signals[found->second].role != "input" || values.size() != transition_count + 1 ||
+            std::any_of(values.begin(), values.end(), [&](const auto& value) {
+                return value.width() != module_.signals[found->second].width;
+            })) {
+            throw std::invalid_argument("invalid packed cover seed for '" + name + "'");
+        }
+    }
+    frame_local_predicate_ = nullptr;
+    frame_local_literals_.clear();
+    if (compact_bounded_frames && !frame_local_assertion.empty()) {
+        const auto assertion = std::find_if(module_.properties.begin(), module_.properties.end(),
+            [&](const auto& check) { return check.name == frame_local_assertion && check.kind == "assert"; });
+        if (assertion != module_.properties.end() &&
+            (assertion->implication.empty() || assertion->implication == "sequence") &&
+            !assertion->consequent && assertion->antecedent.automaton.transitions.size() == 1 &&
+            lowering::bounded_scalar_sequence_horizon(assertion->antecedent) == 0) {
+            frame_local_predicate_ = &assertion->antecedent.automaton.transitions.front().predicate;
+        }
+    }
+    encode_frames(transition_count, initialize_history_validity, compact_bounded_frames, false,
+        startup, retained_frame_signals, allocation_masks, consume, input_patterns, input_seed);
+}
+
+void TransitionCnfEncoder::extend_bounded(std::uint64_t transition_count) {
+    if ((!frames_.empty() && !incremental_) || transition_count != frames_.size()) {
+        throw std::logic_error("incremental BMC requires successive bounds starting at zero");
+    }
+    if (transition_count == 0) {
+        for (const auto& property : module_.properties) {
+            if (property.kind != "assume") continue;
+            const bool local = (property.implication.empty() || property.implication == "sequence")
+                ? !property.consequent &&
+                    lowering::bounded_scalar_sequence_horizon(property.antecedent) == 0
+                : property.implication == "overlapped" && property.consequent &&
+                    lowering::is_same_sample_sequence(property.antecedent) &&
+                    lowering::is_same_sample_sequence(*property.consequent);
+            if (!local) {
+                throw std::invalid_argument(source_prefix(property.location) +
+                    "incremental BMC supports only same-sample assumptions; use prove --engine bmc");
+            }
+        }
+        incremental_ = true;
+    }
+    encode_frames(transition_count, transition_count == 0, true, true);
+    constrain_assumptions(static_cast<std::size_t>(transition_count), false,
+                          static_cast<std::size_t>(transition_count));
+}
+
+void TransitionCnfEncoder::encode_frames(
+    std::uint64_t transition_count, bool initialize_history_validity,
+    bool compact_frames, bool incremental, StartupFrameUse startup,
+    const std::vector<std::string_view>& retained_frame_signals, const AllocationMasks& allocation_masks,
+    lowering::TIRModule* consume, const InputPatterns& input_patterns, const InputSeed& input_seed) {
+    const bool frame_zero_startup_only = startup != StartupFrameUse::EveryFrame;
+    const bool retire_frames = startup == StartupFrameUse::ReducedQuery;
     if (transition_count > kMaximumTransitions) {
         throw std::invalid_argument("transition count exceeds safety limit 10000");
     }
     const auto frame_count = static_cast<std::size_t>(transition_count + 1);
-    frames_.clear();
-    bitblasters_.clear();
+    if (!incremental) {
+        frames_.clear();
+        bitblasters_.clear();
+        deferred_startup_ = {};
+        completed_frames_ = 0;
+    }
+    const auto first_frame = frames_.size();
+    const auto added_frames = frame_count - first_frame;
     constexpr auto max_bytes = std::numeric_limits<std::uint64_t>::max();
     constexpr auto per_frame_metadata_bytes = sizeof(FrameSignals) +
         sizeof(std::unique_ptr<TirBitBlaster>) + sizeof(TirBitBlaster);
@@ -953,11 +1059,12 @@ void TransitionCnfEncoder::encode(
     const bool canonical_parity = cofactored_parity || module_.cnf_encoding == "compact-v2" ||
         module_.cnf_encoding == "compact-v3" || module_.cnf_encoding == "compact-v4" ||
         module_.cnf_encoding == "compact-v5" || module_.cnf_encoding == "compact-v6";
-    const bool compact_frames = compact_bounded_frames;
     constexpr std::uint8_t kCombinationalTarget = 1U << 0;
     constexpr std::uint8_t kNextStateTarget = 1U << 1;
-    std::vector<std::uint8_t> compact_target_flags;
-    if (compact_frames) {
+    constexpr std::uint8_t kInitialFrameOnly = 1U << 2;
+    std::vector<std::uint8_t> local_target_flags;
+    auto& compact_target_flags = incremental ? incremental_target_flags_ : local_target_flags;
+    if (compact_frames && first_frame == 0) {
         solver_.preflight_memory(static_cast<std::uint64_t>(module_.signals.size()));
         compact_target_flags.assign(module_.signals.size(), 0);
         for (const auto& equation : module_.combinational_equations) {
@@ -973,12 +1080,88 @@ void TransitionCnfEncoder::encode(
             }
         }
     }
+    std::unordered_set<std::string_view> query_signals;
+    if (frame_zero_startup_only) {
+        constexpr std::string_view prefix = "__q3a_startup_reset_";
+        for (std::size_t i = 0; i < module_.signals.size(); ++i) {
+            const auto& signal = module_.signals[i];
+            if (!is_state_role(signal.role) && signal.role != "output" &&
+                signal.name.size() > prefix.size() && signal.name.compare(0, prefix.size(), prefix) == 0 &&
+                signal.name.find_first_not_of("0123456789", prefix.size()) == std::string::npos)
+                compact_target_flags[i] |= kInitialFrameOnly;
+        }
+        std::vector<const lowering::TypedExpression*> drivers(module_.signals.size(), nullptr);
+        for (const auto& equation : module_.combinational_equations)
+            drivers[signal_indices_.at(equation.target)] = &equation.expression;
+        std::vector<const lowering::TypedExpression*> pending;
+        const auto keep_signal = [&](std::string_view name) {
+            const auto signal = signal_indices_.find(name);
+            if (signal == signal_indices_.end()) return;
+            auto& flags = compact_target_flags[signal->second];
+            if (!(flags & kInitialFrameOnly)) return;
+            flags &= static_cast<std::uint8_t>(~kInitialFrameOnly);
+            if (const auto* driver = drivers[signal->second]) pending.push_back(driver);
+        };
+        const auto remember = [&](std::string_view name) {
+            if (const auto signal = signal_indices_.find(name); signal != signal_indices_.end()) {
+                if (retire_frames) query_signals.insert(signal->first);
+                keep_signal(signal->first);
+            }
+        };
+        const auto visit = [&](const auto& self, const lowering::TypedExpression& expression,
+                               const auto& on_signal) -> void {
+            if (expression.kind == "signal" || expression.kind == "history_ref") on_signal(expression.value);
+            for (const auto& operand : expression.operands) self(self, operand, on_signal);
+        };
+        for (const auto root : retained_frame_signals) remember(root);
+        for (const auto& name : module_.clocks) remember(name);
+        for (const auto& guard : module_.history_guards) {
+            remember(guard.clock);
+            remember(guard.valid_signal);
+        }
+        const auto keep_sequence = [&](const lowering::TIRSequence& sequence) {
+            for (const auto& term : sequence.terms) visit(visit, term.predicate, remember);
+            for (const auto& edge : sequence.automaton.transitions) visit(visit, edge.predicate, remember);
+        };
+        for (const auto& property : module_.properties) {
+            remember(property.clock);
+            remember(property.history_guard_signal);
+            remember(lowering::antecedent_history_guard(property));
+            remember(lowering::consequent_history_guard(property));
+            if (property.disable_iff) visit(visit, *property.disable_iff, remember);
+            keep_sequence(property.antecedent);
+            if (property.consequent) keep_sequence(*property.consequent);
+        }
+        for (const auto& equation : module_.next_state_equations) visit(visit, equation.expression, keep_signal);
+        for (const auto& equation : module_.combinational_equations) {
+            if (!(compact_target_flags[signal_indices_.at(equation.target)] & kInitialFrameOnly))
+                visit(visit, equation.expression, keep_signal);
+        }
+        // Any remaining startup equation is internal to the initialization
+        // image. Later frames can extend arbitrary runtime valuations to it.
+        while (!pending.empty()) {
+            const auto* expression = pending.back();
+            pending.pop_back();
+            visit(visit, *expression, keep_signal);
+        }
+    }
+    std::unordered_set<std::string_view> initial_query_signals;
+    if (retire_frames && std::any_of(module_.properties.begin(), module_.properties.end(),
+            [](const auto& property) { return property.kind == "cover"; })) {
+        initial_query_signals = query_signals;
+        for (const auto& signal : module_.signals)
+            if (is_state_role(signal.role)) initial_query_signals.insert(signal.name);
+    }
     // Signal values live only in each bit-blaster's ordered signal cache. FrameSignals
     // is a non-owning view, so charge the cache payload and a conservative map-node,
     // string-allocation and vector-allocation overhead before any frame is built.
     constexpr std::uint64_t signal_entry_overhead_bytes = 160;
     std::uint64_t signal_cache_bytes = 0;
-    for (const auto& signal : module_.signals) {
+    std::uint64_t startup_cache_bytes = 0;
+    std::uint64_t retained_cache_bytes = 0;
+    std::uint64_t initial_extra_bytes = 0;
+    for (std::size_t i = 0; i < module_.signals.size(); ++i) {
+        const auto& signal = module_.signals[i];
         const auto name_bytes = static_cast<std::uint64_t>(signal.name.size());
         const auto literal_count = static_cast<std::uint64_t>(signal.width);
         if (name_bytes > max_bytes - signal_entry_overhead_bytes ||
@@ -992,22 +1175,45 @@ void TransitionCnfEncoder::encode(
             throw std::length_error("transition signal-cache estimate overflows byte accounting");
         }
         signal_cache_bytes += entry_bytes;
+        if (frame_zero_startup_only && (compact_target_flags[i] & kInitialFrameOnly))
+            startup_cache_bytes += entry_bytes;
+        if (query_signals.count(signal.name)) retained_cache_bytes += entry_bytes;
+        else if (initial_query_signals.count(signal.name)) initial_extra_bytes += entry_bytes;
     }
     if (signal_cache_bytes > max_bytes - per_frame_metadata_bytes) {
         throw std::length_error("transition frame storage estimate overflows byte accounting");
     }
-    const auto per_frame_bytes = signal_cache_bytes + per_frame_metadata_bytes;
-    if (frame_count > max_bytes / per_frame_bytes) {
+    const auto frame_bytes = signal_cache_bytes - startup_cache_bytes + per_frame_metadata_bytes;
+    const auto retained_frame_bytes = retained_cache_bytes + per_frame_metadata_bytes;
+    const auto live_frames = retire_frames ? std::min<std::size_t>(added_frames, 2) : added_frames;
+    const auto retired_frames = added_frames - live_frames;
+    if (live_frames > (max_bytes - startup_cache_bytes) / frame_bytes) {
         throw std::length_error("transition frame storage estimate overflows byte accounting");
     }
-    solver_.preflight_memory(static_cast<std::uint64_t>(frame_count) * per_frame_bytes);
-    bitblasters_.reserve(frame_count);
-    frames_.reserve(frame_count);
+    const auto live_bytes = static_cast<std::uint64_t>(live_frames) * frame_bytes + startup_cache_bytes;
+    if (retired_frames > (max_bytes - live_bytes) / retained_frame_bytes) {
+        throw std::length_error("retained transition frame storage estimate overflows byte accounting");
+    }
+    const bool defer_full_frame_preflight = consume && startup == StartupFrameUse::FullTrace &&
+        added_frames > 1;
+    if (defer_full_frame_preflight) {
+        // The runtime frames follow the release of the frame-zero expressions.
+        solver_.preflight_memory(frame_bytes + startup_cache_bytes);
+    } else {
+        const auto estimate = live_bytes + static_cast<std::uint64_t>(retired_frames) * retained_frame_bytes;
+        if (initial_extra_bytes > max_bytes - estimate)
+            throw std::length_error("initial transition frame storage estimate overflows byte accounting");
+        solver_.preflight_memory(estimate + initial_extra_bytes);
+    }
+    if (!incremental) {
+        bitblasters_.reserve(frame_count);
+        frames_.reserve(frame_count);
+    }
     const auto mux_shapes = cofactored_parity ? std::make_shared<TirBitBlaster::MuxShapes>() : nullptr;
     if (deep_cofactors) mux_shapes->depth = 24;
     const bool runtime_shifts = module_.semantic_profile == frontend::kEventMaskSynthesisProfile ||
         module_.semantic_profile == frontend::kExpandedTwoStateProfile;
-    for (std::size_t frame = 0; frame < frame_count; ++frame) {
+    const auto allocate_frame = [&](std::size_t frame) {
         auto bitblaster = std::make_unique<TirBitBlaster>(solver_, !module_.cnf_encoding.empty(),
             runtime_shifts, canonical_parity, mux_shapes);
         FrameSignals signals(module_.signals, signal_indices_, bitblaster->signal_variables());
@@ -1016,13 +1222,36 @@ void TransitionCnfEncoder::encode(
             std::uint8_t flags = 0;
             if (!compact_target_flags.empty()) flags = compact_target_flags[signal_index];
             if ((flags & kCombinationalTarget) != 0 ||
-                (frame != 0 && (flags & kNextStateTarget) != 0)) {
+                (frame != 0 && (flags & (kNextStateTarget | kInitialFrameOnly)) != 0)) {
                 continue;
             }
-            bitblaster->encode_signal(signal.name, signal.width, signal.is_signed, signal.location);
+            if (!input_patterns.empty()) {
+                const auto pattern = input_patterns.find(signal.name);
+                if (pattern != input_patterns.end()) {
+                    const auto bit = pattern->second[frame % pattern->second.size()];
+                    if (bit != '?') {
+                        bitblaster->bind_binary_input(signal.name, bit == '1');
+                        continue;
+                    }
+                }
+            }
+            if (!input_seed.empty()) {
+                const auto seeded = input_seed.find(signal.name);
+                if (seeded != input_seed.end()) {
+                    bitblaster->bind_packed_input(signal.name, seeded->second[frame]);
+                    continue;
+                }
+            }
+            const auto mask = allocation_masks.find(signal.name);
+            bitblaster->encode_signal(signal.name, signal.width, signal.is_signed, signal.location,
+                mask == allocation_masks.end() ? nullptr : &mask->second);
         }
         bitblasters_.push_back(std::move(bitblaster));
         frames_.push_back(std::move(signals));
+    };
+    for (std::size_t frame = first_frame;
+         frame < (frame_zero_startup_only ? std::size_t{1} : frame_count); ++frame) {
+        allocate_frame(frame);
     }
 
     // Base queries start from T-IR initial values and initialized history
@@ -1056,8 +1285,9 @@ void TransitionCnfEncoder::encode(
     }
 
     // Continuous equations hold within each sample frame.
-    std::vector<const lowering::TIREquation*> equation_order;
-    if ((canonical_parity || compact_frames) &&
+    std::vector<const lowering::TIREquation*> local_equation_order;
+    auto& equation_order = incremental ? incremental_equation_order_ : local_equation_order;
+    if (first_frame == 0 && (canonical_parity || compact_frames) &&
         !module_.combinational_equations.empty()) {
         const auto& equations = module_.combinational_equations;
         constexpr auto max_bytes = std::numeric_limits<std::uint64_t>::max();
@@ -1168,7 +1398,7 @@ void TransitionCnfEncoder::encode(
         if (equation_order.size() != equations.size()) {
             throw std::invalid_argument("combinational dependencies contain a cycle");
         }
-    } else if (!canonical_parity) {
+    } else if (first_frame == 0 && !canonical_parity) {
         equation_order.reserve(module_.combinational_equations.size());
         for (const auto& equation : module_.combinational_equations) equation_order.push_back(&equation);
     }
@@ -1195,9 +1425,33 @@ void TransitionCnfEncoder::encode(
             }
         }
     };
-    for (std::size_t frame = 0; frame < frame_count; ++frame) {
-        auto& bitblaster = *bitblasters_[frame];
+    if (first_frame != 0) {
+        encode_next_state(first_frame - 1);
+        bitblasters_[first_frame - 1]->release_gate_caches();
+    }
+    std::vector<const lowering::TIREquation*> runtime_equation_order;
+    if (frame_zero_startup_only) {
         for (const auto* equation : equation_order) {
+            if (!(compact_target_flags[signal_indices_.at(equation->target)] & kInitialFrameOnly)) {
+                runtime_equation_order.push_back(equation);
+            } else if (startup == StartupFrameUse::FullTrace) {
+                deferred_startup_.equations.push_back(equation);
+            }
+        }
+        if (startup == StartupFrameUse::FullTrace) {
+            deferred_startup_.expressions_consumed = consume != nullptr;
+            for (std::size_t i = 0; i < module_.signals.size(); ++i) {
+                const auto flags = compact_target_flags[i];
+                if ((flags & kInitialFrameOnly) && !(flags & kCombinationalTarget))
+                    deferred_startup_.free_signals.push_back(&module_.signals[i]);
+            }
+        }
+    }
+    for (std::size_t frame = first_frame; frame < frame_count; ++frame) {
+        auto& bitblaster = *bitblasters_[frame];
+        const auto& active_equations = frame_zero_startup_only && frame != 0
+            ? runtime_equation_order : equation_order;
+        for (const auto* equation : active_equations) {
             auto rhs = bitblaster.encode_bits(equation->expression);
             if (compact_frames) {
                 bind_frame_value(frame, *equation, std::move(rhs));
@@ -1205,13 +1459,30 @@ void TransitionCnfEncoder::encode(
                 equate(frames_[frame].at(equation->target), rhs, *equation);
                 if (canonical_parity) bitblaster.bind_combinational_signal(equation->target, std::move(rhs));
             }
+            if (consume && frame == 0 &&
+                (compact_target_flags[signal_indices_.at(equation->target)] & kInitialFrameOnly)) {
+                const auto index = equation - module_.combinational_equations.data();
+                consume->combinational_equations[static_cast<std::size_t>(index)].expression = {};
+            }
         }
         if (compact_frames) {
+            // Share the frame's gates with a same-sample assertion before
+            // discarding the transition-expression caches.
+            if (frame_local_predicate_)
+                frame_local_literals_.push_back(bitblaster.encode_predicate(*frame_local_predicate_));
             // Constrain frame-zero aliases after their combinational drivers bind them.
             if (frame == 0 && initialize_history_validity) constrain_initial_values(true);
-            if (frame < transition_count) encode_next_state(frame);
-            bitblaster.release_gate_caches();
+            if (frame < transition_count) {
+                if (defer_full_frame_preflight && frame == 0)
+                    solver_.preflight_memory(static_cast<std::uint64_t>(added_frames - 1) * frame_bytes);
+                if (frame_zero_startup_only) allocate_frame(frame + 1);
+                encode_next_state(frame);
+            }
+            if (!incremental || frame < transition_count) bitblaster.release_gate_caches();
+            if (retire_frames) bitblaster.retain_signal_values(frame == 0 && !initial_query_signals.empty()
+                ? initial_query_signals : query_signals);
         }
+        ++completed_frames_;
     }
 
     // Preserve the original order for persisted proof obligations.

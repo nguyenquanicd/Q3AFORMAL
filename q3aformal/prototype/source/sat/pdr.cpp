@@ -342,13 +342,34 @@ struct SearchCone {
     std::vector<bool> initially_zero;
     std::size_t signal_bits = 0;
     std::size_t full_signal_bits = 0;
+    std::unordered_map<std::string, std::vector<bool>> allocation_masks;
 };
+
+bool positionwise_binary(const TypedExpression& expression) {
+    return expression.kind == "binary" &&
+        (expression.value == "&" || expression.value == "|" || expression.value == "^") &&
+        expression.operands.size() == 2 && expression.operands[0].width == expression.width &&
+        expression.operands[1].width == expression.width;
+}
+
+std::optional<std::size_t> packed_offset(const TypedExpression& expression) {
+    if (expression.kind != "select" || expression.operands.size() != 2 ||
+        expression.operands[1].kind != "constant") return std::nullopt;
+    const auto& value = expression.operands[1].value;
+    std::size_t offset = 0;
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), offset);
+    if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
+        offset >= expression.operands[0].width ||
+        expression.width > expression.operands[0].width - offset) return std::nullopt;
+    return offset;
+}
 
 // Keep full-width equations in SAT, but identify the particular state bits
 // needed in cubes. Unrecognized operators conservatively read all operands.
 class StateBitDemand {
 public:
-    explicit StateBitDemand(const lowering::TIRModule& model) {
+    explicit StateBitDemand(const lowering::TIRModule& model, bool project_equations = false)
+        : project_equations_(project_equations) {
         for (const auto& signal : model.signals) {
             demanded_.emplace(signal.name, std::vector<bool>(signal.width));
         }
@@ -381,6 +402,10 @@ public:
         return demanded_.at(name).at(bit);
     }
 
+    bool has_signal(std::string_view name) const { return demanded_.count(name) != 0; }
+    const std::vector<bool>& mask(std::string_view name) const { return demanded_.at(name); }
+    void link_startup(std::string_view state, std::string_view image) { startup_.emplace(state, image); }
+
 private:
     void demand(std::string_view name, std::size_t bit) {
         auto& bits = demanded_.at(name);
@@ -388,6 +413,8 @@ private:
         bits[bit] = true;
         const auto driver = drivers_.find(name);
         if (driver != drivers_.end()) pending_.emplace_back(driver->second, bit);
+        const auto image = startup_.find(name);
+        if (image != startup_.end()) demand(image->second, bit);
     }
 
     void resize(const TypedExpression& expression, std::size_t bit, bool sign_extend) {
@@ -402,15 +429,9 @@ private:
             demand(expression.value, bit);
             return;
         }
-        if (kind == "select" && operands.size() == 2 && operands[1].kind == "constant") {
-            const auto& value = operands[1].value;
-            std::size_t offset = 0;
-            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), offset);
-            if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() &&
-                offset < operands[0].width && bit < operands[0].width - offset) {
-                visit(operands[0], offset + bit);
-                return;
-            }
+        if (const auto offset = packed_offset(expression)) {
+            visit(operands[0], *offset + bit);
+            return;
         }
         if (kind == "concatenation") {
             for (auto operand = operands.rbegin(); operand != operands.rend(); ++operand) {
@@ -432,6 +453,11 @@ private:
             resize(operands[2], bit, signed_branches);
             return;
         }
+        if (project_equations_ && positionwise_binary(expression)) {
+            visit(operands[0], bit);
+            visit(operands[1], bit);
+            return;
+        }
         if (!whole_expressions_.insert(&expression).second) return;
         for (const auto& operand : operands) all(operand);
     }
@@ -440,12 +466,180 @@ private:
     std::unordered_map<std::string_view, const TypedExpression*> drivers_;
     std::unordered_set<const TypedExpression*> whole_expressions_;
     std::vector<std::pair<const TypedExpression*, std::size_t>> pending_;
+    std::unordered_map<std::string_view, std::string_view> startup_;
+    bool project_equations_;
 };
 
-SearchCone build_search_cone(const Problem& problem) {
-    const auto& model = problem.model;
+bool any_demanded(const std::vector<bool>& mask) {
+    return std::find(mask.begin(), mask.end(), true) != mask.end();
+}
+
+TypedExpression zero_vector(const TypedExpression& shape) {
+    return {"constant", "0", shape.width, shape.is_signed, shape.location, {}};
+}
+
+// Keep T-IR types intact. Push masks through wiring and same-position gates so
+// the compact bit-blaster sees constants on unused paths before building gates.
+TypedExpression apply_bit_mask(TypedExpression value, const std::vector<bool>& mask) {
+    if (std::find(mask.begin(), mask.end(), false) == mask.end()) return value;
+    if (!any_demanded(mask)) return zero_vector(value);
+    if (const auto offset = packed_offset(value)) {
+        auto& source = value.operands[0];
+        std::vector<bool> inner(source.width, false);
+        std::copy(mask.begin(), mask.end(), inner.begin() + *offset);
+        source = apply_bit_mask(std::move(source), inner);
+        return value;
+    }
+    if (value.kind == "concatenation") {
+        auto right = mask.end();
+        for (auto& operand : value.operands) {
+            const auto left = right - operand.width;
+            operand = apply_bit_mask(std::move(operand), std::vector<bool>(left, right));
+            right = left;
+        }
+        return value;
+    }
+    if (value.kind == "assignment_resize" && value.operands[0].width >= value.width) {
+        auto& source = value.operands[0];
+        auto inner = mask;
+        inner.resize(source.width, false);
+        source = apply_bit_mask(std::move(source), inner);
+        return value;
+    }
+    if (value.kind == "conditional" && value.operands[1].width == value.width &&
+        value.operands[2].width == value.width) {
+        for (std::size_t branch = 1; branch != 3; ++branch)
+            value.operands[branch] = apply_bit_mask(std::move(value.operands[branch]), mask);
+        return value;
+    }
+    if (positionwise_binary(value)) {
+        for (auto& operand : value.operands) operand = apply_bit_mask(std::move(operand), mask);
+        return value;
+    }
+    lowering::PackedValue bits(value.width, 0);
+    for (std::size_t bit = 0; bit < mask.size(); ++bit) if (mask[bit]) bits.set_bit(bit);
+    TypedExpression mask_value{"literal", std::to_string(value.width) + "'h" + bits.hex(),
+        value.width, value.is_signed, value.location, {}};
+    TypedExpression result{"binary", "&", value.width, value.is_signed, value.location, {}};
+    result.operands.reserve(2);
+    result.operands.push_back(std::move(value));
+    result.operands.push_back(std::move(mask_value));
+    return result;
+}
+
+std::size_t refine_event_cone_bits(lowering::TIRModule& model, const std::vector<std::string_view>& extra_roots,
+    std::unordered_map<std::string, std::vector<bool>>& allocation_masks) {
+    StateBitDemand demand(model, true);
+    // Own these names because the startup equations are rewritten in place.
+    std::map<std::string, std::string, std::less<>> startup_predicates;
+    std::unordered_set<std::string_view> initial_predicates;
+    std::unordered_set<std::string_view> states;
+    for (const auto& signal : model.signals) {
+        if (signal.role == "state") states.insert(signal.name);
+        if (signal.role == "initial_predicate") initial_predicates.insert(signal.name);
+    }
+    for (const auto& equation : model.combinational_equations) {
+        const auto& equality = equation.expression;
+        if (!initial_predicates.count(equation.target) ||
+            equation.target.rfind("__q3a_startup_reset_", 0) != 0 ||
+            equality.kind != "binary" || equality.value != "==" || equality.operands.size() != 2) continue;
+        const auto& state = equality.operands[0];
+        const auto& image = equality.operands[1];
+        if (state.kind != "signal" || image.kind != "signal" || state.width != image.width ||
+            !states.count(state.value) || image.value.rfind("__q3a_startup_reset_", 0) != 0) continue;
+        startup_predicates.emplace(equation.target, state.value);
+        demand.link_startup(state.value, image.value);
+    }
+    const auto root = [&](std::string_view name) {
+        if (demand.has_signal(name)) demand.all(name);
+    };
+    for (const auto& value : model.initial_values) {
+        if (!startup_predicates.count(value.signal)) root(value.signal);
+    }
+    for (const auto& clock : model.clocks) root(clock);
+    for (const auto name : extra_roots) root(name);
+    for (const auto& guard : model.history_guards) {
+        root(guard.clock);
+        root(guard.valid_signal);
+    }
+    const auto visit_properties = [&](const auto& on_expression) {
+        for (auto& property : model.properties) {
+            const auto sequence = [&](auto& item) {
+                for (auto& term : item.terms) on_expression(term.predicate);
+                for (auto& edge : item.automaton.transitions) on_expression(edge.predicate);
+            };
+            sequence(property.antecedent);
+            if (property.consequent) sequence(*property.consequent);
+            if (property.disable_iff) on_expression(*property.disable_iff);
+        }
+    };
+    for (const auto& property : model.properties) {
+        root(property.clock);
+        root(property.history_guard_signal);
+        root(lowering::antecedent_history_guard(property));
+        root(lowering::consequent_history_guard(property));
+    }
+    visit_properties([&](const auto& predicate) { demand.all(predicate); });
+    demand.propagate();
+
+    const auto retained = [&](std::string_view name) {
+        const auto startup = startup_predicates.find(name);
+        return any_demanded(demand.mask(startup == startup_predicates.end() ? name : std::string_view(startup->second)));
+    };
+    const auto replace_dead = [&](const auto& self, TypedExpression& node) -> void {
+        if ((node.kind == "signal" || node.kind == "history_ref") && !retained(node.value)) {
+            node = zero_vector(node);
+            return;
+        }
+        for (auto& operand : node.operands) self(self, operand);
+    };
+    for (auto* equations : {&model.combinational_equations, &model.next_state_equations}) {
+        equations->erase(std::remove_if(equations->begin(), equations->end(),
+            [&](const auto& equation) { return !retained(equation.target); }), equations->end());
+        for (auto& equation : *equations) {
+            auto& expression = equation.expression;
+            if (const auto startup = startup_predicates.find(equation.target);
+                startup != startup_predicates.end()) {
+                for (auto& side : expression.operands)
+                    side = apply_bit_mask(std::move(side), demand.mask(startup->second));
+            } else {
+                expression = apply_bit_mask(std::move(expression), demand.mask(equation.target));
+            }
+            replace_dead(replace_dead, expression);
+        }
+    }
+    visit_properties([&](auto& predicate) { replace_dead(replace_dead, predicate); });
+    model.initial_values.erase(std::remove_if(model.initial_values.begin(), model.initial_values.end(),
+        [&](const auto& value) { return !retained(value.signal); }), model.initial_values.end());
+    std::vector<bool> preserve;
+    preserve.reserve(model.signals.size());
+    std::size_t bits = 0;
+    for (const auto& signal : model.signals) {
+        preserve.push_back(retained(signal.name));
+        if (!preserve.back()) continue;
+        bits += signal.width;
+        if (signal.role == "input" || signal.role == "state" || signal.role == "history_data") {
+            const auto& mask = demand.mask(signal.name);
+            if (std::find(mask.begin(), mask.end(), false) != mask.end())
+                allocation_masks.emplace(signal.name, mask);
+        }
+    }
+    std::size_t last = 0;
+    for (std::size_t i = 0; i < preserve.size(); ++i) {
+        if (!preserve[i]) continue;
+        if (last != i) model.signals[last] = std::move(model.signals[i]);
+        ++last;
+    }
+    model.signals.resize(last);
+    return bits;
+}
+
+SearchCone build_search_cone(const lowering::TIRModule& model, std::string_view goal,
+                             std::optional<std::size_t> state_bits,
+                             const std::vector<std::string_view>& extra_roots = {},
+                             lowering::TIRModule* consume = nullptr) {
     std::optional<StateBitDemand> bit_demand;
-    if (!model.cnf_encoding.empty()) bit_demand.emplace(model);
+    if (state_bits && !model.cnf_encoding.empty()) bit_demand.emplace(model);
     std::unordered_map<std::string_view, const TypedExpression*> drivers;
     for (const auto* equations : {&model.combinational_equations, &model.next_state_equations}) {
         for (const auto& equation : *equations) {
@@ -453,16 +647,48 @@ SearchCone build_search_cone(const Problem& problem) {
         }
     }
     std::vector<std::string_view> pending(model.clocks.begin(), model.clocks.end());
+    pending.insert(pending.end(), extra_roots.begin(), extra_roots.end());
+    std::unordered_map<std::string_view, std::string_view> startup_equalities;
+    std::unordered_set<std::string_view> directly_initialized;
+    if (!state_bits) {
+        for (const auto& initial : model.initial_values) directly_initialized.insert(initial.signal);
+    }
     for (const auto& signal : model.signals) {
         if (signal.role != "initial_predicate") continue;
+        if (!state_bits && signal.name.rfind("__q3a_startup_reset_", 0) == 0) {
+            const auto driver = drivers.find(signal.name);
+            if (driver != drivers.end()) {
+                const auto& equality = *driver->second;
+                const auto& sides = equality.operands;
+                if (equality.kind == "binary" && equality.value == "==" &&
+                    sides.size() == 2 && sides[0].kind == "signal" && sides[1].kind == "signal" &&
+                    sides[0].value.rfind("__q3a_startup_reset_", 0) != 0 &&
+                    sides[1].value.rfind("__q3a_startup_reset_", 0) == 0 &&
+                    !directly_initialized.count(sides[0].value) &&
+                    startup_equalities.emplace(sides[0].value, signal.name).second) {
+                    // The generated startup image gives this source state one
+                    // value. An unobserved state may take that value freely.
+                    // If either side constrains a needed state through other
+                    // logic, closure reaches the source state and its equality.
+                    continue;
+                }
+            }
+        }
         pending.push_back(signal.name);
         if (bit_demand) bit_demand->all(signal.name);
     }
     std::unordered_set<std::string_view> initially_zero;
     std::vector<bool> retained_history_guards(model.history_guards.size(), false);
     for (const auto& property : model.properties) {
-        if (property.name != problem.property && property.kind != "assume") continue;
+        if (property.name != goal && property.kind != "assume") continue;
+        if (property.disable_iff) {
+            append_references(*property.disable_iff, pending);
+            if (bit_demand) bit_demand->all(*property.disable_iff);
+        }
         const auto add_sequence = [&](const auto& sequence) {
+            if (consume) {
+                for (const auto& term : sequence.terms) append_references(term.predicate, pending);
+            }
             for (const auto& edge : sequence.automaton.transitions) {
                 append_references(edge.predicate, pending);
                 if (bit_demand) bit_demand->all(edge.predicate);
@@ -484,6 +710,8 @@ SearchCone build_search_cone(const Problem& problem) {
             const auto name = pending.back();
             pending.pop_back();
             if (!cone.insert(name).second) continue;
+            const auto startup = startup_equalities.find(name);
+            if (startup != startup_equalities.end()) pending.push_back(startup->second);
             const auto producer = drivers.find(name);
             if (producer != drivers.end()) append_references(*producer->second, pending);
         }
@@ -504,6 +732,55 @@ SearchCone build_search_cone(const Problem& problem) {
         if (pending.empty() && !added_history) break;
     }
     SearchCone slice;
+    if (consume) {
+        // Dependency names are borrowed from the source, so compute every
+        // selection before moving any object that could own a name.
+        const auto mark = [&](const auto& items, const auto& name) {
+            std::vector<bool> selected;
+            selected.reserve(items.size());
+            for (const auto& item : items) selected.push_back(cone.count(name(item)) != 0);
+            return selected;
+        };
+        const auto signals = mark(model.signals, [](const auto& signal) -> const auto& { return signal.name; });
+        const auto initial = mark(model.initial_values, [](const auto& value) -> const auto& { return value.signal; });
+        const auto target = [](const auto& equation) -> const auto& { return equation.target; };
+        const auto combinational = mark(model.combinational_equations, target);
+        const auto sequential = mark(model.next_state_equations, target);
+        std::vector<bool> properties;
+        properties.reserve(model.properties.size());
+        for (const auto& property : model.properties)
+            properties.push_back(property.name == goal || property.kind == "assume");
+        for (std::size_t i = 0; i < signals.size(); ++i) {
+            const auto width = static_cast<std::size_t>(model.signals[i].width);
+            slice.full_signal_bits += width;
+            if (signals[i]) slice.signal_bits += width;
+        }
+        for (const auto root : extra_roots) {
+            if (std::none_of(model.signals.begin(), model.signals.end(),
+                    [&](const auto& signal) { return signal.name == root; })) {
+                throw std::logic_error("property cone omitted a required signal '" + std::string(root) + "'");
+            }
+        }
+        const auto compact = [](auto& items, const std::vector<bool>& selected) {
+            std::size_t last = 0;
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                if (!selected[i]) continue;
+                if (last != i) items[last] = std::move(items[i]);
+                ++last;
+            }
+            items.resize(last);
+        };
+        compact(consume->signals, signals);
+        compact(consume->initial_values, initial);
+        compact(consume->combinational_equations, combinational);
+        compact(consume->next_state_equations, sequential);
+        compact(consume->history_guards, retained_history_guards);
+        compact(consume->properties, properties);
+        if (consume->semantic_profile == frontend::kEventMaskSynthesisProfile)
+            slice.signal_bits = refine_event_cone_bits(*consume, extra_roots, slice.allocation_masks);
+        slice.model = std::move(*consume);
+        return slice;
+    }
     slice.model.schema_version = model.schema_version;
     slice.model.semantic_profile = model.semantic_profile;
     slice.model.cnf_encoding = model.cnf_encoding;
@@ -521,9 +798,9 @@ SearchCone build_search_cone(const Problem& problem) {
     for (const auto& initial : model.initial_values) {
         if (cone.count(initial.signal)) slice.model.initial_values.push_back(initial);
     }
-    slice.initially_zero.resize(problem.state_bits);
+    if (state_bits) slice.initially_zero.resize(*state_bits);
     for (const auto& property : model.properties) {
-        if (property.name == problem.property || property.kind == "assume") {
+        if (property.name == goal || property.kind == "assume") {
             slice.model.properties.push_back(property);
         }
     }
@@ -542,6 +819,7 @@ SearchCone build_search_cone(const Problem& problem) {
         const auto width = static_cast<std::size_t>(equation.target_width);
         if (cone.count(equation.target)) {
             slice.model.next_state_equations.push_back(equation);
+            if (!state_bits) continue;
             // The transition encoder constrains bit zero of each validity
             // register to false at the initial sample.
             if (initially_zero.count(equation.target)) slice.initially_zero.at(index) = true;
@@ -557,69 +835,69 @@ SearchCone build_search_cone(const Problem& problem) {
     return slice;
 }
 
-void validate_property_cone(const Problem& problem, const SearchCone& cone) {
-    const auto& full = problem.model;
+SearchCone build_search_cone(const Problem& problem) {
+    return build_search_cone(problem.model, problem.property, problem.state_bits);
+}
+
+void validate_property_cone(const lowering::TIRModule& full, std::string_view goal,
+                            const SearchCone& cone) {
     const auto& projected = cone.model;
     std::unordered_set<std::string_view> retained;
+    auto original = full.signals.begin();
     for (const auto& signal : projected.signals) {
-        const auto original = std::find_if(full.signals.begin(), full.signals.end(),
+        original = std::find_if(original, full.signals.end(),
             [&](const auto& candidate) { return candidate.name == signal.name; });
-        lowering::TIRModule original_module, projected_module;
-        if (original != full.signals.end()) original_module.signals.push_back(*original);
-        projected_module.signals.push_back(signal);
-        if (original == full.signals.end() ||
-            lowering::serialize_tir(original_module) != lowering::serialize_tir(projected_module) ||
-            !retained.insert(signal.name).second) {
+        if (original == full.signals.end() || original->width != signal.width ||
+            original->is_signed != signal.is_signed || original->role != signal.role ||
+            original->location.file != signal.location.file || original->location.line != signal.location.line ||
+            original->location.column != signal.location.column || !retained.insert(signal.name).second) {
             throw std::logic_error("PDR property cone contains a missing, altered, or duplicate signal");
         }
+        ++original;
     }
 
-    const auto collect_references = [](const auto& self, const TypedExpression& expression,
-                                        std::unordered_set<std::string_view>& references) -> void {
-        if (expression.kind == "signal" || expression.kind == "history_ref") {
-            references.insert(expression.value);
+    const auto check_references = [&](const auto& self, const TypedExpression& expression) -> void {
+        if ((expression.kind == "signal" || expression.kind == "history_ref") &&
+            !retained.count(expression.value)) {
+            throw std::logic_error("PDR property cone omits referenced signal '" + expression.value + "'");
         }
-        for (const auto& operand : expression.operands) self(self, operand, references);
+        for (const auto& operand : expression.operands) self(self, operand);
     };
     const auto require_references_retained = [&](const TypedExpression& expression) {
-        std::unordered_set<std::string_view> references;
-        collect_references(collect_references, expression, references);
-        for (const auto reference : references) {
-            if (!retained.count(reference)) {
-                throw std::logic_error("PDR property cone omits referenced signal '" +
-                    std::string(reference) + "'");
-            }
-        }
+        check_references(check_references, expression);
     };
-    const auto find_equation = [](const auto& equations, std::string_view target)
-        -> const lowering::TIREquation* {
-        const auto found = std::find_if(equations.begin(), equations.end(),
-            [&](const auto& equation) { return equation.target == target; });
-        return found == equations.end() ? nullptr : &*found;
+    const auto same_expression = [](const auto& self, const TypedExpression& left,
+                                    const TypedExpression& right) -> bool {
+        return left.kind == right.kind && left.value == right.value && left.width == right.width &&
+            left.is_signed == right.is_signed &&
+            std::equal(left.operands.begin(), left.operands.end(), right.operands.begin(), right.operands.end(),
+                [&](const auto& lhs, const auto& rhs) { return self(self, lhs, rhs); });
     };
-    const auto validate_equations = [&](const auto& full_equations, const auto& cone_equations) {
-        for (const auto& equation : cone_equations) {
-            const auto* original = find_equation(full_equations, equation.target);
-            if (original == nullptr || original->target_width != equation.target_width ||
-                lowering::expression_semantic_key(original->expression) !=
-                    lowering::expression_semantic_key(equation.expression)) {
-                throw std::logic_error("PDR property cone altered equation '" + equation.target + "'");
-            }
-            require_references_retained(equation.expression);
+    const auto validate_ordered_slice = [&](const auto& source, const auto& slice, const auto& name,
+                                             const auto& check, const char* message) {
+        auto next = slice.begin();
+        for (const auto& item : source) {
+            if (!retained.count(name(item))) continue;
+            if (next == slice.end() || name(*next) != name(item) || !check(item, *next))
+                throw std::logic_error(message + std::string(name(item)));
+            ++next;
         }
-        for (const auto& signal : projected.signals) {
-            const auto* original = find_equation(full_equations, signal.name);
-            if (original != nullptr && find_equation(cone_equations, signal.name) == nullptr) {
-                throw std::logic_error("PDR property cone omits driver for retained signal '" + signal.name + "'");
-            }
-        }
+        if (next != slice.end()) throw std::logic_error(message + std::string(name(*next)));
+    };
+    const auto validate_equations = [&](const auto& source, const auto& slice) {
+        validate_ordered_slice(source, slice, [](const auto& equation) -> const auto& { return equation.target; },
+            [&](const auto& first, const auto& second) {
+                require_references_retained(second.expression);
+                return first.target_width == second.target_width &&
+                    same_expression(same_expression, first.expression, second.expression);
+            }, "PDR property cone altered, omitted, or added an equation for ");
     };
     validate_equations(full.combinational_equations, projected.combinational_equations);
     validate_equations(full.next_state_equations, projected.next_state_equations);
 
     std::size_t expected_properties = 0;
     for (const auto& property : full.properties) {
-        if (property.name != problem.property && property.kind != "assume") continue;
+        if (property.name != goal && property.kind != "assume") continue;
         ++expected_properties;
         const auto match = std::find_if(projected.properties.begin(), projected.properties.end(),
             [&](const auto& candidate) { return candidate.name == property.name; });
@@ -689,16 +967,10 @@ void validate_property_cone(const Problem& problem, const SearchCone& cone) {
             if (!retained.count(state)) throw std::logic_error("PDR property cone omits history state");
         }
     }
-    for (const auto& initial : full.initial_values) {
-        const auto present = std::find_if(projected.initial_values.begin(), projected.initial_values.end(),
-            [&](const auto& candidate) { return candidate.signal == initial.signal && candidate.value == initial.value; });
-        if (retained.count(initial.signal) && present == projected.initial_values.end()) {
-            throw std::logic_error("PDR property cone omits an initial constraint");
-        }
-        if (present != projected.initial_values.end() && !retained.count(initial.signal)) {
-            throw std::logic_error("PDR property cone retains an unrelated initial constraint");
-        }
-    }
+    validate_ordered_slice(full.initial_values, projected.initial_values,
+        [](const auto& initial) -> const auto& { return initial.signal; },
+        [](const auto& first, const auto& second) { return first.value == second.value; },
+        "PDR property cone altered, omitted, or added an initial constraint for ");
 }
 
 struct SearchLimit {
@@ -1193,6 +1465,25 @@ CertificateObligation check_certificate_obligation(WriteLockedInput& cnf, const 
 
 } // namespace
 
+BoundedCone project_bounded_model(const lowering::TIRModule& model, std::string_view property,
+                                  const std::vector<std::string_view>& extra_roots) {
+    auto cone = build_search_cone(model, property, std::nullopt, extra_roots);
+    validate_property_cone(model, property, cone);
+    for (const auto root : extra_roots) {
+        if (std::none_of(cone.model.signals.begin(), cone.model.signals.end(),
+                [&](const auto& signal) { return signal.name == root; })) {
+            throw std::logic_error("property cone omitted a required signal '" + std::string(root) + "'");
+        }
+    }
+    return {std::move(cone.model), cone.signal_bits, cone.full_signal_bits, {}};
+}
+
+BoundedCone project_bounded_model(lowering::TIRModule&& model, std::string_view property,
+                                  const std::vector<std::string_view>& extra_roots) {
+    auto cone = build_search_cone(model, property, std::nullopt, extra_roots, &model);
+    return {std::move(cone.model), cone.signal_bits, cone.full_signal_bits, std::move(cone.allocation_masks)};
+}
+
 lowering::TIRModule activation_model(const lowering::TIRModule& model, const std::string& property) {
     const auto source = std::find_if(model.properties.begin(), model.properties.end(),
         [&](const auto& candidate) { return candidate.name == property && candidate.kind == "assert"; });
@@ -1267,7 +1558,7 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
     std::optional<SearchCone> certificate_cone;
     if (use_property_cone) {
         certificate_cone.emplace(build_search_cone(problem));
-        validate_property_cone(problem, *certificate_cone);
+        validate_property_cone(problem.model, problem.property, *certificate_cone);
     }
     CertificateStaging staging(directory);
     const auto body_path = staging.path() / "proof-body.tmp";
@@ -1434,7 +1725,7 @@ std::optional<CheckedCertificate> verify(const lowering::TIRModule& model, const
     std::optional<SearchCone> certificate_cone;
     if (use_property_cone) {
         certificate_cone.emplace(build_search_cone(problem));
-        validate_property_cone(problem, *certificate_cone);
+        validate_property_cone(problem.model, problem.property, *certificate_cone);
     }
     CheckedCertificate certificate{digest, {}, {}};
     certificate.obligations.reserve(kObligations.size());

@@ -49,6 +49,7 @@ struct ProjectInput {
     std::string default_property;
     std::optional<std::uint64_t> default_depth;
     bool allow_undriven_packed = false;
+    bool slice_startup_image = false;
     std::string event_cnf_encoding;
     // Explicit frame-zero reset assumptions for the event-mask development profile.
     // The bool is true for active-high and false for active-low reset.
@@ -69,9 +70,12 @@ void restore_initial_directives(ProjectInput& project, std::string_view manifest
                                 const std::filesystem::path& manifest_path);
 // Use the same lexer, preprocessing and package context for live and archived source.
 std::vector<frontend::SyntaxUnit> parse_project_sources(const ProjectInput& project, frontend::SyntaxProfile profile);
+std::vector<frontend::SyntaxUnit> parse_project_sources(const ProjectInput& project, frontend::SyntaxProfile profile,
+                                                       const std::function<void()>& checkpoint);
 std::vector<frontend::SyntaxUnit> parse_project_sources(ProjectInput&& project, frontend::SyntaxProfile profile);
 void apply_initial_state_constraints(lowering::TIRModule& model, const ProjectInput& project,
-                                     const lowering::EventMaskModel* events = nullptr);
+                                     const lowering::EventMaskModel* events = nullptr,
+                                     bool projected_startup = false);
 
 using HeaderReader = std::function<std::optional<std::vector<std::uint8_t>>(const std::string&)>;
 // Resolve and capture active includes in first-use order. The same routine

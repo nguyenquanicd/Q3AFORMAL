@@ -17,6 +17,11 @@ void write_indexed_trace(std::ostream& output, const lowering::TIRModule& model,
                          const std::vector<replay::Frame>& frames,
                          const std::string& property, std::uint64_t candidate);
 
+using TraceValueReader = std::function<lowering::PackedValue(std::size_t, const std::string&)>;
+void write_indexed_trace(std::ostream& output, const lowering::TIRModule& model,
+                         std::size_t frame_count, const TraceValueReader& read,
+                         const std::string& property, std::uint64_t candidate);
+
 // Requires a seekable stream. Reads only the dictionary and the selected
 // block/signal records. JSON values are hexadecimal strings to retain 64 bits.
 void write_indexed_window(std::istream& input, std::ostream& output,
