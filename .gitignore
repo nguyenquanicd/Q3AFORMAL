@@ -23,5 +23,8 @@
 # Curated, reproducible example evidence lives in example/axi2tlul-three-case-demo/.
 /example/results/runs/
 
+# Rust local build products; keep target directories out of commits.
+/rust/**/target/
+
 # Local regression tests and fixtures outside the tool distribution.
 /q3aformal/prototype/tests/

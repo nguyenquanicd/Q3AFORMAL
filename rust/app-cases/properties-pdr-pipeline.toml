@@ -1,0 +1,4 @@
+bin.name = "q3aformal-sourcecheck"
+args = ["properties", "q3aformal/prototype/pdr-pipeline.q3a", "--json"]
+status.code = 0
+fs.sandbox = true

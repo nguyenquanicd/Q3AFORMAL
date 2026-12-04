@@ -1,0 +1,13 @@
+[package]
+name = "q3aformal-model"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Owned Q3AFORMAL frontend metadata and T-IR 0.5 data types"
+
+[lib]
+name = "q3aformal_model"
+path = "src/lib.rs"
+
+[dependencies]
+q3aformal-four-state = { path = "../four-state" }

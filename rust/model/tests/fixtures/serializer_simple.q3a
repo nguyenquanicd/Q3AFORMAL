@@ -1,0 +1,6 @@
+Q3AFORMAL_PROJECT 2
+top serializer_simple
+source systemverilog "serializer_simple.sv"
+option profile Q3A-P0-R0.9.1
+option engine pdr
+option depth 4

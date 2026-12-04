@@ -1,0 +1,11 @@
+[package]
+name = "q3aformal-four-state"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "q3aformal_four_state"
+path = "src/lib.rs"
+
+[dependencies]

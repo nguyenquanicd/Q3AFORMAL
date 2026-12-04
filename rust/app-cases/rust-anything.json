@@ -1,0 +1,19 @@
+{
+  "schema": "rust-anything/app-cases@1",
+  "name": "q3aformal-sourcecheck",
+  "run": [
+    "q3aformal/build/rust-port-baseline/q3aformal-sourcecheck.exe"
+  ],
+  "timeout_secs": 120,
+  "fresh": [
+    "q3aformal/prototype/pdr-pipeline.q3a",
+    "q3aformal/prototype/corpus/source-model-vectors/pdr_pipeline.sv"
+  ],
+  "recorded": [
+    "no-args",
+    "help",
+    "properties-pdr-pipeline",
+    "parse-pdr-pipeline",
+    "elaborate-pdr-pipeline"
+  ]
+}

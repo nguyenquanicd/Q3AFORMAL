@@ -1,0 +1,4 @@
+bin.name = "q3aformal-sourcecheck"
+args = []
+status.code = 2
+fs.sandbox = true

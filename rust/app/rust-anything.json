@@ -1,0 +1,8 @@
+{
+  "schema": "rust-anything/front-door@1",
+  "name": "q3aformal-sourcecheck",
+  "commands": [
+    "properties"
+  ],
+  "units": []
+}
