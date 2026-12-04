@@ -1,6 +1,6 @@
 # Q3AFORMAL
 
-<img src="q3aformal/docs/images/q3aformal-logo.png" alt="Q3AFORMAL logo" width="440">
+<img src="q3aformal/docs/images/q3aformal-logo-vlsit.png" alt="Q3AFORMAL logo" width="440">
 
 Q3AFORMAL verifies application-specific integrated circuit (ASIC) register-transfer level (RTL) designs written in SystemVerilog. It checks properties from the supported SystemVerilog Assertions (SVA) profiles, produces independently checkable proofs, and replays counterexamples and cover witnesses from source.
 
@@ -10,7 +10,7 @@ Q3AFORMAL là công cụ formal verification cho thiết kế RTL ASIC viết b�
 
 ## Native Windows GUI / Giao diện Windows
 
-![Q3AFORMAL native Windows debugger showing the purple toolbar, expanded project tree, startup-reset waveform and linked RTL source](q3aformal/docs/images/native-debug-gui-purple.png)
+![Q3AFORMAL native Windows debugger showing the purple toolbar, expanded project tree, startup-reset waveform and linked RTL source](q3aformal/docs/images/native-debug-gui-vlsit.png)
 
 *The current Windows source build displaying a startup-reset counterexample at transition 8. / Bản Windows build từ mã nguồn hiện tại đang hiển thị phản ví dụ startup reset tại transition 8.*
 

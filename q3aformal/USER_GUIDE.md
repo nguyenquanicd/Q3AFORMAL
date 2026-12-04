@@ -303,7 +303,7 @@ Select **Full screen** on the toolbar, choose **View → Full Screen**, or press
 
 Select a signal to navigate to its RTL line, or select an RTL line and click **Show signal**. Use **Prev change** and **Next change** to visit signal transitions or **Radix** to change value display. **Mark/clear** and **Next marker** manage sample markers. **Save group** and **Use group** save and apply signal groups. **Save session** and **Open session** save or reopen the JSON state for the same bundle.
 
-![Giao diện tím của Q3AFORMAL với cây project và waveform trên Windows](docs/images/native-debug-gui-purple.png)
+![Giao diện tím của Q3AFORMAL với cây project và waveform trên Windows](docs/images/native-debug-gui-vlsit.png)
 
 *Ảnh chụp bản Windows build từ mã nguồn hiện tại, hiển thị cây project và phản ví dụ startup reset tại transition 8. / Screenshot of the current Windows source build with its project tree and a startup-reset counterexample at transition 8.*
 
