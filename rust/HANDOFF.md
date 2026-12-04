@@ -9,8 +9,9 @@
 - `rust/four-state`: owned packed/four-state value foundation; 10 tests and 14 focused C++ oracle output lines pass.
 - `rust/json`: dependency-free bounded integer JSON parser; 5 tests pass.
 - `rust/model`: owned T-IR data types, canonical writer, and reader for the replay fields in T-IR 0.3, 0.4, and 0.5; 19 tests pass. Two C++ T-IR 0.5 fixtures round-trip byte-for-byte.
+- Rust implements the exact `--help` invocation from the product CLI; its output matches the C++ Windows baseline byte-for-byte, including CRLF. Other command forms still use the fallback.
 - Formatting, Clippy with warnings denied, and offline tests pass for JSON, model, four-state, and CLI crates.
-- Rust Anything CLI replay passes 5/5 bootstrap cases. All 5/5 still use the C++ fallback (100% fallback rate), so this is only a compatibility check for the Rust front door.
+- Rust Anything CLI replay passes 5/5 bootstrap cases. One case (`--help`) is native Rust; four still use C++ (80% fallback rate), so this is not broad product parity evidence.
 
 ## Limits to preserve
 

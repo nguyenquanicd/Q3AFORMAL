@@ -2,9 +2,9 @@
 
 **Goal:** Convert the complete shipped Q3AFORMAL application to Rust on the new GitHub branch.  
 **Branch:** `codex/rust-port-q3aformal`  
-**State:** Rust CLI front door builds but still falls back for every product command. Four-state values, the bounded JSON parser, and T-IR model/writer/replay-reader crates pass local migration checks.
+**State:** The Rust CLI front door implements the exact `--help` invocation natively; the other four recorded app cases still fall back to C++. Four-state values, the bounded JSON parser, and T-IR model/writer/replay-reader crates pass local migration checks.
 **Current wave:** Wave 2 — model types and four-state values.  
-**Latest completed units:** `PackedValue` and `four_state::Word` (C++ oracle vectors, source review, formatting, Clippy, and tests passed), plus `q3aformal-json` and `q3aformal-model` data types, T-IR writer, and replay reader (5 JSON tests and 19 model tests pass). Two representative T-IR outputs parse and serialize back byte-for-byte. The model reader covers replay fields only; RTL parsing, lowering algorithms, and proof behavior remain unported.
+**Latest completed units:** native product `--help` output (Windows replay matches the C++ baseline byte-for-byte), `PackedValue` and `four_state::Word` (C++ oracle vectors, source review, formatting, Clippy, and tests passed), plus `q3aformal-json` and `q3aformal-model` data types, T-IR writer, and replay reader (5 JSON tests and 19 model tests pass). Two representative T-IR outputs parse and serialize back byte-for-byte. The model reader covers replay fields only; RTL parsing, lowering algorithms, and proof behavior remain unported.
 **Latest verified reference:** clean C++ source commit `623b4769b870d5d82ab74eb618432b6236d8d107`; see `PORT_PLAN.md`.
 
 ## Progress
@@ -12,7 +12,7 @@
 | Wave | State | Notes |
 |---|---|---|
 | 0 — Baseline and contract | Complete | Fresh sourcecheck build, five deterministic CLI cases replayed 5/5, one PDR safety proof independently checked with three DRAT obligations |
-| 1 — Rust CLI front door | Complete | Rust entry point builds; the five recorded cases match 5/5. Fallback remains 100%, so no product command is ported yet. |
+| 1 — Rust CLI front door | In progress | Rust entry point builds; five recorded cases match 5/5 and exact `--help` is native Rust. Four cases still fall back (80% fallback). |
 | 2 — Model types and four-state values | In progress | `rust/four-state` ports `PackedValue` and `Word`; 10 Rust tests pass and 14 C++ oracle output lines match. `rust/json` ports the bounded integer-only JSON profile (depth 128, duplicate-key rejection, Unicode escapes); 5 tests pass. `rust/model` ports T-IR 0.3–0.5 replay fields and the writer; 19 tests pass, including two exact C++ golden round-trips. These crates are not connected to the product CLI/bundle verifier; development-profile and historical bundle corpus coverage remain open. |
 | 3 — Frontend and elaboration | Open | Preprocessing, lexical/syntax analysis, parameters, hierarchy, elaboration |
 | 4 — RTL/SVA lowering | Open | Transition semantics, reset/history, memory, event masks, model identity |
