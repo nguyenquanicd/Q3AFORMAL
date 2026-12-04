@@ -1,0 +1,10 @@
+[package]
+name = "q3aformal-sat"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Native Rust SAT and DIMACS foundations for Q3AFORMAL"
+
+[lib]
+name = "q3aformal_sat"
+path = "src/lib.rs"
