@@ -1,0 +1,25 @@
+{
+  "schema": "rust-anything-cases/1",
+  "cases": {
+    "elaborate-pdr-pipeline": {
+      "digest": "5975e3fde060cbf925d4d35082c2267b4a64830172cadf32607427ae1d790b63",
+      "wild": []
+    },
+    "help": {
+      "digest": "fe877262c352aadc5342036accc92745160c1e77e6ce9c5f6391d5dfa8c9349d",
+      "wild": []
+    },
+    "no-args": {
+      "digest": "f9db6cbbc1b4749c42dd4f439ad0c6eb5b6e3fb7412b7d624e247924bf5b97e4",
+      "wild": []
+    },
+    "parse-pdr-pipeline": {
+      "digest": "dbee8b98cee834d0fa74975027ca05bddb437a0b2100545c9ad21ed885efe639",
+      "wild": []
+    },
+    "properties-pdr-pipeline": {
+      "digest": "5cc6506f14257c4217adf5abe616db3a6ca56b4ba897822ea686811e3b9bf6dd",
+      "wild": []
+    }
+  }
+}

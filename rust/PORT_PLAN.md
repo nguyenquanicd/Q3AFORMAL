@@ -1,0 +1,59 @@
+# Q3AFORMAL Rust Migration Plan
+
+**Status:** Draft for owner review  
+**Branch:** `codex/rust-port-q3aformal`  
+**Reference baseline:** commit `623b4769b870d5d82ab74eb618432b6236d8d107`
+
+## Objective
+
+Replace the shipped Q3AFORMAL application with a Rust implementation while preserving the existing RTL/SVA profile, formal-result meaning, command-line behavior, evidence handling, supported operating systems, and Windows debugger behavior. Keep the current C++ implementation as a reference oracle until the Rust replacement passes the full acceptance gates. Do not combine migration with new RTL/SVA features or unrelated bug fixes.
+
+The port is a correctness project first. Rust's ownership model can reduce memory-safety risks; it does not itself prove formal soundness or improve solver speed. Any optimization must retain a measured before/after result and independent proof validation.
+
+## Repository evidence
+
+- Product engine: C++17, with 107 tracked C/C++ implementation/header files and 49,262 nonblank lines recorded in the existing review history.
+- Additional first-party code: 23 Python files and 74 PowerShell files in the current checkout. These include build, packaging, tests, and benchmarks.
+- Major subsystems: source manager/CLI, SystemVerilog frontend and preprocessor, elaborator, RTL/SVA lowering, four-state model, SAT/CDCL, BMC, k-induction, PDR, independent DRAT checker, replay, bundle/waveform/cache, and platform/debug UI.
+- Current build uses a Windows PowerShell/g++ path and a CMake C++17 path for Linux/macOS. Linux and macOS provide CLI and offline HTML debug; the native GUI is Windows-only.
+- The product specification requires Q3A-owned formal engines and proof checking and prohibits third-party formal engines, solvers, waveform viewers, converters, and GUI frameworks. See `q3aformal/docs/Q3AFORMAL_SPECIFICATION.md` §8.
+- Rust Anything 5.1.1 does not parse C++. Its repository analysis selected PowerShell and omitted the C++ core. Use it for CLI-level record/replay only; port the C++ modules manually against the preserved C++ baseline and the existing vectors.
+- The Rust Anything repository map currently reports no ports and inventories PowerShell/scripts/spec folders rather than the C++ implementation. Treat that map as a tool limitation, not as the product scope; `MAP.md` and the C++ source inventory are authoritative for this migration.
+
+## Frozen baseline established on this branch
+
+- The sourcecheck executable was rebuilt from the clean reference commit into ignored `q3aformal/build/rust-port-baseline/` using g++ 16.2.0, C++17, `-O2`, and static linking. Its build metadata reports `source_dirty: false` and build ID `fae6106f1878b431763b11b8078b70164e60c5ab3e2f10a3dac46fe8d87a2697`.
+- Five deterministic CLI cases are recorded in `rust/app-cases/`: no arguments, help, property listing, parse, and elaborate. Each project case includes only its manifest and required RTL fixture. Replaying against the baseline passed 5/5 with no noise.
+- These five cases are only a bootstrap sample. The current `--help` lists 20 invocation paths spanning preprocessing, property discovery, parse/elaborate, BMC sweep, prove, batch/composition/equivalence, PDR verification, bundle verification, GUI/debug, and VCD trace commands. The app-level fallback is still 100%; 5/5 means the front door preserved those five samples, not that Rust implements the tool or that full behavior is characterized.
+- A reference PDR run for `p_safe` returned `PROVEN`. The separately built proof checker accepted the initiation, consecution, and safety DRAT certificates. Raw build/evidence files remain under the ignored build directory and are not part of the release payload.
+- Rebuild the Windows C++ oracle from this source snapshot with `q3aformal/prototype/source/source_manager/build.ps1 -Output q3aformal/build/rust-port-baseline/q3aformal-sourcecheck.exe`. The Rust front door uses that relative default and accepts `Q3AFORMAL_REFERENCE_BINARY` as an override. Keep the oracle binary under ignored `q3aformal/build/`; do not add it to Git.
+- These are bootstrap checks, not full coverage. The existing regression corpus and proof/bundle compatibility still need a baseline inventory and per-wave gates.
+
+## Proposed dependency order
+
+| Wave | Scope | Required evidence before advancing |
+|---|---|---|
+| 0 | Branch, source snapshot, reproducible C++ baseline, initial CLI cases | Build metadata matches the clean source commit; baseline PDR certificates independently accepted; recorded CLI cases replay 100% |
+| 1 | Rust CLI front door, forwarding argv/stdin/stdout/stderr/exit status to the reference executable | All recorded CLI cases pass; argument, environment, Unicode path, signal/cancellation, and GUI dispatch behavior preserved |
+| 2 | Rust-owned identifiers, diagnostics, packed/four-state words, and T-IR data model | C++ vectors and new Rust unit tests agree on boundaries, signedness, X/Z propagation, widths, order, and diagnostics |
+| 3 | Preprocessor, lexer, parser, parameter resolution, hierarchy, and elaborator | Existing accepted/rejected RTL vectors match, including hierarchy and source locations; no silent construct acceptance |
+| 4 | RTL/SVA lowering, transition semantics, reset/history, memory, event masks, and source-to-model identity | Differential model/query checks and independent replay; all existing lowering comparisons retained |
+| 5 | DIMACS, bit-blaster, SAT/CDCL, BMC, induction, and PDR | SAT answer/model checks, solver limits, counterexample replay, checked proof obligations, no unsupported-status changes |
+| 6 | Independent DRAT checker, replay, bundles, VCD/trace store, cache, source manager, resource accounting, and batch workers | Old evidence remains readable; proofs are independently checked; cancellation and memory ceilings preserve semantics |
+| 7 | Native Windows GUI, offline HTML debug, build/install/package/release tooling and benchmark harness | GUI interaction compatibility; Windows, Ubuntu 24.04, macOS 15 arm64/x64 builds and install tests |
+| 8 | Cutover | Full existing regression, all Rust unit gates, bundle compatibility, independent proof checks, supported-platform qualification, and performance gates pass before Rust becomes the release path |
+
+The C++ source, existing test scripts, manifests, RTL fixtures, and documents remain available as reference material during migration. Equivalent Rust tests must be added before the corresponding C++ implementation is retired from the release path. No user RTL is modified.
+
+## Performance policy
+
+Capture comparable timing, peak memory, and package size on the same machine and workload before optimizing each hot subsystem. Preserve resource limits, scratch-disk behavior, and graceful `UNKNOWN` outcomes. Carry the current CAN FD objective—42 transitions within 95 seconds—as a named performance workload; do not claim it passes until the Rust build is measured on the same input and host. A faster result is accepted only if proof/replay outcomes and certificates remain valid.
+
+## Wave 1 checkpoint — Rust CLI front door
+
+**Unit:** Rust CLI front door.  
+**End state:** `replace` as the final product entry point; during migration it forwards to the reference C++ executable for unported commands.  
+**Dependency policy:** standard library and direct OS APIs only unless the owner approves a specific dependency.  
+**Checkpoint result:** front door passes 5/5 bootstrap cases with 100% fallback to the C++ reference. The owner’s request authorizes continuation into the core model; this is not a production cutover.
+
+The Rust CLI front door has been generated and built. It replays the five bootstrap cases at 5/5, with 100% fallback to the C++ reference. A dependency-free `rust/four-state` library ports `PackedValue` and four-state `Word`; 10 Rust tests pass, and its focused outputs match 14 lines from a C++ oracle harness. The `q3aformal-model` crate ports source metadata, T-IR 0.5 data types, and a byte-stable JSON writer; 15 offline tests pass, including two T-IR output fixtures that match the C++ reference byte-for-byte. Formatting and Clippy pass. Neither Rust crate is wired into the app. Full T-IR profile coverage, parser/lowering algorithms, SAT, proof, evidence, GUI, and delivery behavior remain unported. See `MAP.md` for measured status and `DECISIONS.md` for proposed architecture decisions.
