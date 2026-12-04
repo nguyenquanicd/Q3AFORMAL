@@ -6,6 +6,9 @@
 
 use std::fmt;
 
+mod solver;
+pub use solver::{SatStatus, SolveLimits, SolveResult, SolverError, solve_cnf};
+
 pub type Literal = i32;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -394,5 +397,15 @@ mod tests {
         assert_eq!(cnf.clause(1), Some([2, -3].as_slice()));
         assert_eq!(cnf.clause(2), Some([].as_slice()));
         assert!(cnf.contains_empty_clause());
+    }
+
+    #[test]
+    fn a_header_after_a_tautology_is_still_rejected() {
+        assert_eq!(
+            read_dimacs(b"p cnf 1 1\n1 -1 0\np cnf 1 0\n")
+                .unwrap_err()
+                .to_string(),
+            "line 3: DIMACS header must appear once before clauses"
+        );
     }
 }
