@@ -14,6 +14,8 @@
     "help",
     "properties-pdr-pipeline",
     "parse-pdr-pipeline",
-    "elaborate-pdr-pipeline"
+    "elaborate-pdr-pipeline",
+    "lex-valid",
+    "trap-001-lex"
   ]
 }

@@ -1,6 +1,10 @@
 # Frontend and RTL/SVA Semantic Port Research
 
-**Scope:** Source-grounded inventory for the Q3AFORMAL frontend, elaborator, four-state evaluator, and RTL/SVA lowering on branch `codex/rust-port-q3aformal`. This is a migration risk note; it does not claim any source code has been ported or any profile is fully conformant.
+**Scope:** Source-grounded inventory for the Q3AFORMAL frontend, elaborator, four-state evaluator, and RTL/SVA lowering on branch `codex/rust-port-q3aformal`. The byte-oriented lexer and the exact `--lex FILE` command are ported; preprocessing, parsing, elaboration, lowering, and full profile conformance remain open.
+
+## Current Rust evidence
+
+`rust/frontend/src/lib.rs` ports the C++ lexer behavior and keeps token text as bytes so string/comment contents do not require lossy UTF-8 conversion. Five lexer tests pass, including a golden CLI output captured from the C++ baseline. The product `--lex FILE` path matches the C++ baseline on 224 checked-in SystemVerilog files with no stdout, stderr, or exit-code differences. The reader still has no RTL parser, preprocessor integration, or semantic-profile selection.
 
 ## Main finding: preserve profile boundaries
 
@@ -13,7 +17,7 @@ The checked-in conformance matrix has 54 rows (46 `Supported`, 8 `Rejected`) lab
 | Area | Primary implementation | Port-sensitive responsibility |
 |---|---|---|
 | Preprocessing | `q3aformal/prototype/source/frontend/preprocessor.cpp` and `preprocessor.hpp` | Include resolution, macro substitution/conditionals, token/source mapping; preserve which source file and location produced each token. |
-| Lexing | `q3aformal/prototype/source/frontend/lexer.cpp:274-279`; token/diagnostic types in `lexer.hpp:38-77` | Longest-match operators (`##`, `|->`, `|=>`, sized literals), strings/macros, byte offsets and line/column locations; distinguish malformed syntax from recognized-but-unsupported syntax. |
+| Lexing | `q3aformal/prototype/source/frontend/lexer.cpp:1-296`; Rust port in `rust/frontend/src/lib.rs` | Longest-match operators (`##`, `|->`, `|=>`, sized literals), strings/macros, byte offsets and line/column locations. The lexer preserves bytes; parse/profile layers classify invalid versus unsupported constructs. |
 | AST/data types | `q3aformal/prototype/source/frontend/parser.hpp:113-463` | Typed declarations and source spans; packed dimensions, enum/struct fields, procedural statements, clock/reset events, properties and generate scopes. Important nodes include `StatementKind` (260), `ProceduralForSyntax` (274), `ProcessSyntax`/`AsyncResetSyntax` (338-355), property nodes (356-389), and `GenerateSyntax` (391 onward). |
 | Parsing | `q3aformal/prototype/source/frontend/parser.cpp` | Module/type/package parsing (1014, 1511; typedef/enum/aggregate around 287-603); processes (1823); procedural loops (2208-2251); event controls (2546); `disable iff` (2588); SVA sequences/delays/repetition (2760-2880); generate and instances (2963, 3340); expression precedence and operands (3672 onward). |
 | Constant evaluation and elaboration | `q3aformal/prototype/source/elaborator/elaborator.cpp` | Typed constant-expression evaluation (180 onward), generate resolution (1862-2165), hierarchy/port elaboration (`elaborate_top`, 2754 onward). Exact port-width mismatch is rejected around 2705; no implicit extension/truncation is inserted. |
@@ -49,7 +53,7 @@ The checked-in conformance matrix has 54 rows (46 `Supported`, 8 `Rejected`) lab
 
 ## Recommended Rust port order
 
-1. Source files, macro/include preprocessing, lexer tokens, diagnostics, and byte/source spans.
+1. **Lexer ported:** tokenization, source locations, and the `--lex` command. Next port macro/include preprocessing with source mapping and diagnostics.
 2. Profile identifiers/capability table and normalized syntax AST with stable IDs.
 3. Integral constants, packed types, width/signedness rules, four-state `Logic`/`Word`, and expression typing.
 4. Hierarchy, parameter override, package/type resolution, generate selection, exact-width port checks, and source-name resolution.

@@ -5,6 +5,7 @@ Rust type/module names below are candidates for the design review, not settled A
 | Term | Meaning in Q3AFORMAL | Candidate Rust representation |
 |---|---|---|
 | RTL | Register-transfer level description of hardware | `frontend` modules and an elaborated transition model |
+| Lexer | Scanner that converts source bytes into tokens while retaining source locations | `q3aformal_frontend::tokenize` and `Token` |
 | SVA | SystemVerilog Assertions used to describe temporal properties | Parsed property AST and typed temporal operators |
 | T-IR | Transition Intermediate Representation consumed by the formal engines | `TransitionModel` with signal, equation, clock, and initial-state IDs |
 | Four-state value | Packed logic carrying 0, 1, X, or Z semantics | `FourStateWord` plus explicit width and signedness |

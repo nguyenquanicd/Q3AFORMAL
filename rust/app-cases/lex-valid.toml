@@ -1,0 +1,5 @@
+bin.name = "q3aformal-sourcecheck"
+args = ["--lex", "fixtures/lexer.sv"]
+status.code = 0
+fs.sandbox = true
+fs.base = "lex-valid.in"

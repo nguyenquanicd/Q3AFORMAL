@@ -1,0 +1,1 @@
+{"name":"lex-valid","args":["--lex","fixtures/lexer.sv"],"files":{"fixtures/lexer.sv":"/* banner */\nmodule sample(input logic [7:0] req, output logic ack);\n  string label = \"ack: \\\"ready\\\"\";\n  assign ack = req[0] && 1'b1;\n  property p; @(posedge clk) req |-> ##[1:3] ack; endproperty\n  `define JOIN(a,b) `\"`a``b`\"\nendmodule"}}
