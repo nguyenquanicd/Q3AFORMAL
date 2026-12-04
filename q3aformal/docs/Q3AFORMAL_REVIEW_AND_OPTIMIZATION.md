@@ -16,6 +16,28 @@ The existing `proof_artifact_schema` field continues to identify the standalone 
 
 Windows validation on the fixed build covered 4, 5, 7, 8 and 9 transitions, with and without startup reset. The bounded and PDR counterexamples and cover witnesses replayed, and the PDR proofs of safety and unreachability revalidated. Native debugger smoke tests loaded both eight-transition reset witnesses. Strict source verification regenerated the exact saved query for a retained eight-transition R151 bundle and reopened the seven-transition startup-reset bundle. The product CLI and packed arithmetic regression suites passed.
 
+### RV32IM CSR counter proof follow-up (2026-12-05)
+
+A Windows development build ran a reconstructed suite of 17 assertions and five covers against the unchanged `RISCV_24_08_2026` `rv32im_csr_file` snapshot. The suite preserves the design's default parameters. The SystemVerilog wrapper uses a package-qualified static enum cast at the device-under-test boundary. After retries, 15 assertions were proven and all five covers were reached. The two low-word counter assertions remained open.
+
+| Counter | Original result |
+| --- | --- |
+| `mcycle[31:0]` | Property Directed Reachability (PDR) stopped first at the Windows physical-memory reserve and then at the search-query budget. Bounded Model Checking (BMC) with `--frames 8` reported an incomplete result with a pending boundary obligation. |
+| `minstret[31:0]` | PDR stopped at the Boolean satisfiability (SAT) propagation budget. BMC stopped at the Windows physical-memory reserve. |
+
+The original queries coupled clock-sampled read data and assertion history with the control and arithmetic of each update. Splitting the comparison into byte and nibble slices closed some slices and still encountered a resource limit. A separate read-mapping proof and update proof closed both assertions. The read mapping establishes that the selected Control and Status Register (CSR) read returns the low 32 bits of its counter. The update monitor captures the predicted low word at a qualifying read with write disabled. It checks the prediction at the next active clock sample and clears validity asynchronously on reset. The prediction is the prior value plus one modulo 2³² for `mcycle`. For `minstret`, it increments only when the prior sample retires an instruction. Connecting the update proof to the read mapping at both samples implies the original consecutive-read assertions.
+
+| Obligation | Q3AFORMAL result | Proof time | Certificate revalidation |
+| --- | --- | ---: | --- |
+| `cycle_step` | `PROVEN` | 1.375 s | `PROOF_REVALIDATED` |
+| `cycle_read` | `PROVEN` | 1.906 s | `PROOF_REVALIDATED` |
+| `retire_step` | `PROVEN` | 2.015 s | `PROOF_REVALIDATED` |
+| `retire_read` | `PROVEN` | 0.969 s | `PROOF_REVALIDATED` |
+
+The proof run uses the free-event-mask synthesis development profile with `compact-v6`. For each update, `dev-prove-events --invariant-signal` checks initiation, consecution and safety against the wrapper predicate. A separate `dev-verify-event-proof` invocation revalidated each certificate and its three Delete Resolution Asymmetric Tautology (DRAT) obligations. Two cover witnesses replayed successfully. One showed that `mcycle` wraps from `0xffffffff` to zero. The other showed that `minstret` holds at `0xffffffff` without retirement and wraps after retirement. SHA-256 checks confirmed the original package and CSR RTL were unchanged.
+
+For this reconstructed suite, the combined evidence closes 17 assertions and five covers. The counter results apply to the low word under the original consecutive-read guards and do not establish high-word or simultaneous software-write behavior. The timings describe these four local obligations.
+
 ## Review chronology
 
 | Milestone | Record |
