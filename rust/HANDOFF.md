@@ -1,7 +1,7 @@
 # Q3AFORMAL Rust Port Handoff
 
 **Branch:** `codex/rust-port-q3aformal`
-**Checkpoint:** standalone Rust DIMACS/CDCL core plus partial SystemVerilog preprocessor
+**Checkpoint:** standalone Rust DIMACS/CDCL core plus partial SystemVerilog frontend slices
 **Product status:** Not a Rust replacement; three of seven recorded CLI cases are native (`--help`, valid `--lex`, missing-file `--lex`), and four still fall back to C++.
 
 ## Completed at this checkpoint
@@ -9,7 +9,7 @@
 - `rust/four-state`: owned packed/four-state value foundation; 10 tests and 14 focused C++ oracle output lines pass.
 - `rust/json`: dependency-free bounded integer JSON parser; 5 tests pass.
 - `rust/model`: owned T-IR data types, canonical writer, and reader for the replay fields in T-IR 0.3, 0.4, and 0.5; 19 tests pass. Two C++ T-IR 0.5 fixtures round-trip byte-for-byte.
-- `rust/frontend`: byte-oriented SystemVerilog lexer; 5 lexer tests pass, and exact differential output matches the C++ lexer across 224 checked-in `.sv` files. A partial Rust preprocessor supports object/function macros and defaults, nested arguments, token paste/stringification, source and macro-body conditional branches, resolved includes, LF/CRLF continuation, `__FILE__`/`__LINE__`, timescale validation, and persistent `default_nettype`. A separate expression grammar ports profile-aware operators, token spans, concatenation/replication, selectors, and selected system functions. The crate has 21 passing tests and clean Clippy; these slices are not integrated into the CLI, full-preprocessor differential-tested, or Rust-Anything gated.
+- `rust/frontend`: byte-oriented SystemVerilog lexer; 5 lexer tests pass, and exact differential output matches the C++ lexer across 224 checked-in `.sv` files. A partial Rust preprocessor supports object/function macros and defaults, nested arguments, token paste/stringification, source and macro-body conditional branches, resolved includes, LF/CRLF continuation, `__FILE__`/`__LINE__`, timescale validation, and persistent `default_nettype`. The expression grammar handles profile-aware operators, token spans, concatenation/replication, selectors, and selected system functions. The module-header stage scans module boundaries and parses parameter/port headers while retaining token spans for bodies; it covers ANSI/non-ANSI names, scalar and scoped alias types, dimensions, defaults, storage markers, and implicit-net classification. The crate has 32 passing tests and clean Clippy, including the checked-in hierarchy and parameterized-hierarchy RTL fixtures. These slices are not integrated into the CLI, do not parse module bodies, and are not Rust-Anything gated.
 - Rust implements exact `--help` and `--lex FILE` command forms; help matches the C++ Windows output byte-for-byte including CRLF, and lex matches baseline stdout, stderr, and exit codes for its recorded cases.
 - Formatting, Clippy with warnings denied, and offline tests pass for JSON, model, four-state, and CLI crates.
 - Rust Anything CLI replay passes 7/7 cases. Three (`--help`, valid `--lex`, and missing-file `--lex`) are native Rust; four still use C++ (57.1% fallback), so this is not broad product parity evidence.

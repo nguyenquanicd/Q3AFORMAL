@@ -4,11 +4,16 @@ use q3aformal_model::SourceLocation;
 use std::fmt;
 
 pub mod expression;
+pub mod module_header;
 pub mod preprocessor;
 
 pub use expression::{
     DiagnosticKind as ParseDiagnosticKind, ExpressionContext, ExpressionSpan,
     ParseError as SyntaxParseError, SyntaxProfile, parse_expression,
+};
+pub use module_header::{
+    ModuleHeaderSyntax, PackedRangeSyntax, ParameterHeaderSyntax, PortDirection, PortHeaderSyntax,
+    PortStorageSyntax, ScalarType, parse_module_header, parse_module_headers,
 };
 pub use preprocessor::{
     DiagnosticKind as PreprocessDiagnosticKind, Include, MacroExpansion, MacroExpansionStep,
