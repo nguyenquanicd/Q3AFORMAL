@@ -1,10 +1,12 @@
 # T-IR Model Port Research
 
-**Purpose:** Record source-backed design choices and verification gaps for the Rust T-IR model. `rust/model` now contains owned T-IR data types and an initial byte-compatible JSON writer; frontend and lowering behavior remain unported.
+**Purpose:** Record source-backed design choices and verification gaps for Rust T-IR and bundle parsing. `rust/json` and `rust/model` now contain a bounded JSON parser, owned T-IR data types, a writer, and the C++ replay-reader field subset; they are not wired into product commands.
 
 ## Finding
 
-The first model slice is an owned Rust crate (`q3aformal-model`) for shared source metadata, packed-member metadata, and T-IR 0.5 data structures; this slice is implemented and passes 12 data-type tests. A separate writer slice preserves the current JSON field order and has byte-for-byte matches against C++ output for a combinational module and a simple implication property. It also has focused checks for mixed-edge metadata, asynchronous-reset markers, wide initial values, arrays, history guards, and JSON escaping. These are initial gates, not corpus-wide compatibility evidence. Parsing, elaboration, lowering algorithms, and CLI integration remain separate work.
+The Rust model foundation is implemented: `q3aformal-json` ports the C++ integer-only parser profile, and `q3aformal-model` ports owned source/T-IR types, JSON writing, and the replay reader for T-IR 0.3–0.5 fields. Five JSON tests and 19 model tests pass. Two representative C++ T-IR 0.5 outputs parse and serialize back byte-for-byte; focused tests cover 0.3 defaults, 0.4 split-history fields, numeric/hex initial values up to 65 bits, reset/history metadata, arrays, and escaping. The reader intentionally mirrors C++ omissions (for example, it does not restore elaboration parameters or development-only edge/reset annotations). These are initial gates, not bundle-corpus proof evidence.
+
+Known compatibility boundary: Rust accepts valid UTF-8 JSON strings; the current C++ parser copies raw string bytes without validating UTF-8. Malformed UTF-8 therefore has different rejection behavior and must be resolved or explicitly excluded before bundle-reader cutover.
 
 Keep the serialized T-IR schema separate from the in-memory proof model. Preserve the current public JSON field order and values first; only introduce interned IDs or arena storage in the runtime model after the compatibility gate passes.
 
@@ -23,25 +25,30 @@ Keep the serialized T-IR schema separate from the in-memory proof model. Preserv
 | `q3aformal/prototype/source/lowering/lowering.hpp:151-188` | `TIRProperty` and history-guard compatibility fields | Keep legacy property-wide guard fields as well as the T-IR 0.4 split antecedent/consequent fields. They are explicitly retained for bundle compatibility and diagnostics. |
 | `q3aformal/prototype/source/lowering/lowering.hpp:190-235` | history guards, initial values, and `TIRModule` | Current default schema is `Q3A-TIR-0.5`. Preserve clocks, initial values, property order, combinational/next-state equation order, reset polarity map, and edge flags. The one-bit initial-value constructor rejects values above 1. |
 | `q3aformal/prototype/source/lowering/lowering.cpp:11104-11342` | canonical T-IR serialization and streaming writer | Serializer is hand-written and emits fields in a stable order. It controls source identity, expression encoding, array constants, history state, resets, and edge metadata. Treat it as an independent compatibility unit rather than using generic struct serialization by default. |
+| `q3aformal/prototype/source/bundle/verify_bundle.cpp:53-297` | bounded JSON value/parser used by bundle validation | Preserve integer-only number parsing, signed versus unsigned 64-bit values, duplicate-key rejection, Unicode escape/surrogate validation, byte diagnostics, and nesting limit 128. C++ copies raw string bytes without UTF-8 validation; current Rust parser rejects malformed UTF-8. |
+| `q3aformal/prototype/source/bundle/verify_bundle.cpp:397-545` | T-IR replay model reader | Supports T-IR 0.3/0.4/0.5 but restores only fields used by replay. Match schema gates and defaults; do not call this a full T-IR deserializer. |
 
 ## Dependency shape
 
 ```text
-q3aformal-four-state
-        |
-        v
-q3aformal-model
+q3aformal-four-state       q3aformal-json
+        \                       /
+         \                     /
+          v                   v
+           q3aformal-model
   common: SourceLocation, packed bounds/dimensions, async-reset metadata
   aggregate: PackedMember(s), immutable array constants
   expr: TypedExpression
   tir: signal/constant/equation, sequence, property, module
+  serialize: canonical-order JSON writer
+  deserialize: replay fields for T-IR 0.3–0.5
         |
         +--> later frontend syntax types and parser
         +--> later elaborator result types and elaboration algorithm
         +--> later lowering algorithm and canonical T-IR serializer
 ```
 
-This is a dependency recommendation, not a claim that these Rust crates already exist. The four-state library currently has no path dependency from the CLI app.
+These crates exist and pass local gates, but neither is wired into the CLI app. The replay reader covers only fields restored by the C++ replay reader.
 
 ## Proposed Rust module split and order
 
@@ -52,7 +59,9 @@ rust/model/src/
   lib.rs                 # public model types and narrow re-exports
   common.rs              # SourceLocation; packed bounds/dimensions; async-reset value type
   aggregate.rs           # PackedMember(s); immutable constant-array element storage
+  deserialize.rs         # replay reader for T-IR 0.3–0.5
   expression.rs          # recursive TypedExpression
+  serialize.rs           # canonical-order T-IR JSON writer
   tir/
     mod.rs
     signal.rs            # memory shape, TIRSignal, TIRConstant
@@ -89,13 +98,13 @@ Do not add a diagnostic taxonomy to the model crate based only on these headers.
 
 ## Required gates for the model unit
 
-1. `cargo fmt --check`, Clippy with `-D warnings`, and offline Rust tests pass with no unsafe code or unreviewed dependency.
-2. Constructor tests cover zero/maximum widths, optional fields, nested expressions/structures, 1-based source coordinates, signed and ascending/descending bounds, history-guard legacy/split fields, and one-bit initial values.
-3. For a corpus of real source projects, Rust model serialization matches the C++ T-IR output exactly, including field order, escaping, omission/null policy, enum/array metadata, clock edges, and schema version.
-4. Current Rust model can reopen supported historical bundle T-IR versions without changing their proof/model identity. Re-run independent DRAT verification and witness replay; parsed JSON equivalence alone is insufficient.
-5. Verify that changing source locations, packed widths, sequence transition order, reset polarity, profile ID, or history guards changes the model identity where expected.
-6. Measure model construction/serialization time, allocation count if available, and peak memory on the same host and model corpus. Record regressions separately; do not optimize before parity.
+1. **Passed locally:** formatting, Clippy `-D warnings`, offline tests, no unsafe code or third-party dependencies in the JSON/model crates.
+2. **Passed locally:** constructors cover source coordinates, packed bounds, nested expressions, history fields, initial values, and 1/64/65/8192-bit boundaries.
+3. **Partial:** two source-grounded T-IR 0.5 models round-trip byte-for-byte; full real-design corpus, development profiles, and all omission/null cases remain open.
+4. **Partial:** the reader accepts tested T-IR 0.3 and 0.5 cases and numeric/hex initial values. Historical bundle fixtures, independent DRAT verification, and witness replay have not been run through the Rust reader.
+5. **Open:** model-identity sensitivity to source/width/order/reset/profile/history mutations has not been tested through a Rust product identity path.
+6. **Open:** no parse/serialize timing, allocation, or peak-memory comparison has been recorded.
 
-These are gates for the proposed model unit, not evidence that it has been implemented or passed. Until the Rust types exist and the gates are run, the only completed Rust model-adjacent unit remains `PackedValue`/`four_state::Word`.
+Local code gates pass, but full-corpus, identity, bundle-proof, and performance gates remain open. No Rust product command consumes these crates yet.
 
 After these gates, the next behavior-bearing units should be frontend parsing/preprocessing, elaboration, and RTL/SVA lowering. SAT and proof-engine ports must wait until Rust emits the same typed transition model and stable CNF/proof identity.

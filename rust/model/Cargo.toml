@@ -11,3 +11,4 @@ path = "src/lib.rs"
 
 [dependencies]
 q3aformal-four-state = { path = "../four-state" }
+q3aformal-json = { path = "../json" }
