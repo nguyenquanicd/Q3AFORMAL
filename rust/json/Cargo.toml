@@ -1,0 +1,12 @@
+[package]
+name = "q3aformal-json"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Bounded JSON parser for Q3AFORMAL bundle and model data"
+
+[lib]
+name = "q3aformal_json"
+path = "src/lib.rs"
+
+[dependencies]

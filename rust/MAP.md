@@ -2,9 +2,9 @@
 
 **Goal:** Convert the complete shipped Q3AFORMAL application to Rust on the new GitHub branch.  
 **Branch:** `codex/rust-port-q3aformal`  
-**State:** Rust CLI front door builds but still falls back for every product command. The four-state value library and the T-IR model/writer library pass local migration checks.  
+**State:** Rust CLI front door builds but still falls back for every product command. Four-state values, the bounded JSON parser, and T-IR model/writer/replay-reader crates pass local migration checks.
 **Current wave:** Wave 2 — model types and four-state values.  
-**Latest completed units:** `PackedValue` and `four_state::Word` (C++ oracle vectors, source review, formatting, Clippy, and tests passed), plus `q3aformal-model` data types and T-IR writer (15 offline tests, formatting, and Clippy passed). Two representative T-IR outputs match the C++ writer byte-for-byte. The model crate still has no parser, lowering algorithms, or proof behavior.  
+**Latest completed units:** `PackedValue` and `four_state::Word` (C++ oracle vectors, source review, formatting, Clippy, and tests passed), plus `q3aformal-json` and `q3aformal-model` data types, T-IR writer, and replay reader (5 JSON tests and 19 model tests pass). Two representative T-IR outputs parse and serialize back byte-for-byte. The model reader covers replay fields only; RTL parsing, lowering algorithms, and proof behavior remain unported.
 **Latest verified reference:** clean C++ source commit `623b4769b870d5d82ab74eb618432b6236d8d107`; see `PORT_PLAN.md`.
 
 ## Progress
@@ -13,7 +13,7 @@
 |---|---|---|
 | 0 — Baseline and contract | Complete | Fresh sourcecheck build, five deterministic CLI cases replayed 5/5, one PDR safety proof independently checked with three DRAT obligations |
 | 1 — Rust CLI front door | Complete | Rust entry point builds; the five recorded cases match 5/5. Fallback remains 100%, so no product command is ported yet. |
-| 2 — Model types and four-state values | In progress | `rust/four-state` ports `PackedValue` and `Word` with no external dependencies. 10 Rust tests pass and 14 C++ oracle output lines match. `rust/model` ports source metadata, T-IR 0.5 data types, and byte-stable JSON writing; 15 offline tests and two exact C++ T-IR golden matches pass. Full-profile T-IR coverage and the parser/lowering algorithms remain open. |
+| 2 — Model types and four-state values | In progress | `rust/four-state` ports `PackedValue` and `Word`; 10 Rust tests pass and 14 C++ oracle output lines match. `rust/json` ports the bounded integer-only JSON profile (depth 128, duplicate-key rejection, Unicode escapes); 5 tests pass. `rust/model` ports T-IR 0.3–0.5 replay fields and the writer; 19 tests pass, including two exact C++ golden round-trips. These crates are not connected to the product CLI/bundle verifier; development-profile and historical bundle corpus coverage remain open. |
 | 3 — Frontend and elaboration | Open | Preprocessing, lexical/syntax analysis, parameters, hierarchy, elaboration |
 | 4 — RTL/SVA lowering | Open | Transition semantics, reset/history, memory, event masks, model identity |
 | 5 — SAT and proof engines | Open | DIMACS, bit-blasting, CDCL, BMC, induction, PDR |

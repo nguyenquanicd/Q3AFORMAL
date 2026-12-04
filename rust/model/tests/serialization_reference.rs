@@ -1,9 +1,9 @@
 use q3aformal_four_state::PackedValue;
 use q3aformal_model::AsyncResetSyntax;
 use q3aformal_model::{
-    serialize_tir, SourceLocation, TIREquation, TIRHistoryGuard, TIRInitialValue, TIRModule,
-    TIRProperty, TIRSequence, TIRSequenceAutomaton, TIRSequenceTerm, TIRSequenceTransition,
-    TIRSignal, TypedExpression,
+    parse_tir_model_for_replay, serialize_tir, SourceLocation, TIREquation, TIRHistoryGuard,
+    TIRInitialValue, TIRModule, TIRProperty, TIRSequence, TIRSequenceAutomaton, TIRSequenceTerm,
+    TIRSequenceTransition, TIRSignal, TypedExpression,
 };
 use std::sync::Arc;
 
@@ -222,5 +222,62 @@ fn mixed_edge_reset_history_wide_initial_and_json_escaping_are_preserved() {
     assert!(json.contains("\"value\":\"0x1234\""));
     assert!(
         json.contains("\"value\":null,\"width\":4,\"signed\":false,\"array_elements\":[\"4'ha\"]")
+    );
+}
+
+#[test]
+fn cpp_tir_golden_models_parse_and_round_trip_byte_for_byte() {
+    for reference in [
+        include_str!("fixtures/serializer_simple.reference.json"),
+        include_str!("fixtures/serializer_property.reference.json"),
+    ] {
+        let parsed = parse_tir_model_for_replay(reference).unwrap();
+        assert_eq!(serialize_tir(&parsed), reference.trim_end());
+    }
+}
+
+#[test]
+fn legacy_tir_03_parses_without_split_history_fields() {
+    let reference = include_str!("fixtures/serializer_property.reference.json");
+    let legacy = reference
+        .replace("Q3A-TIR-0.5", "Q3A-TIR-0.3")
+        .replace(",\"initial_values\":[]", "")
+        .replace(
+            ",\"split_history_guards\":true,\"antecedent_history_guard_delay\":0,\"antecedent_history_guard_signal\":null,\"consequent_history_guard_delay\":0,\"consequent_history_guard_signal\":null",
+            "",
+        );
+    let parsed = parse_tir_model_for_replay(&legacy).unwrap();
+    assert_eq!(parsed.schema_version, "Q3A-TIR-0.3");
+    assert!(!parsed.properties[0].split_history_guards);
+    assert_eq!(parsed.properties[0].antecedent_history_guard_delay, 0);
+    assert_eq!(parsed.properties[0].consequent_history_guard_delay, 0);
+}
+
+#[test]
+fn tir_04_reader_uses_split_history_guards_without_initial_value_field() {
+    let reference = include_str!("fixtures/serializer_property.reference.json");
+    let legacy = reference
+        .replace("Q3A-TIR-0.5", "Q3A-TIR-0.4")
+        .replace(",\"initial_values\":[]", "");
+    let parsed = parse_tir_model_for_replay(&legacy).unwrap();
+    assert_eq!(parsed.schema_version, "Q3A-TIR-0.4");
+    assert!(parsed.properties[0].split_history_guards);
+    assert_eq!(parsed.properties[0].antecedent_history_guard_delay, 0);
+}
+
+#[test]
+fn replay_reader_loads_numeric_and_hex_initial_values_and_rejects_unknown_signal() {
+    let model = r#"{"schema_version":"Q3A-TIR-0.5","semantic_profile":"p","input_sha256":"h","top_module":"m","signals":[{"name":"x","width":16,"signed":false,"role":"state","source":{"file":"x.sv","line":1,"column":1}},{"name":"wide","width":65,"signed":false,"role":"state","source":{"file":"x.sv","line":1,"column":2}}],"parameters":[],"clocks":[],"history_guards":[],"initial_values":[{"signal":"x","value":255,"source":{"file":"x.sv","line":2,"column":3}},{"signal":"x","value":"0x1234","source":{"file":"x.sv","line":3,"column":3}},{"signal":"wide","value":"0x1234","source":{"file":"x.sv","line":4,"column":3}}],"properties":[],"initial_state":"partially_constrained","combinational_equations":[],"next_state_equations":[]}"#;
+    let parsed = parse_tir_model_for_replay(model).unwrap();
+    assert_eq!(parsed.initial_values.len(), 3);
+    assert_eq!(parsed.initial_values[0].value.decimal(), "255");
+    assert_eq!(parsed.initial_values[1].value.hex(), "1234");
+    assert_eq!(parsed.initial_values[2].value.width(), 65);
+    assert_eq!(parsed.initial_values[2].value.hex(), "1234");
+
+    let unknown = model.replace("\"signal\":\"x\"", "\"signal\":\"missing\"");
+    assert_eq!(
+        parse_tir_model_for_replay(&unknown).unwrap_err(),
+        "bundle initial value references an unknown signal"
     );
 }
