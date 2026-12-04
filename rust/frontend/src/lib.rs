@@ -3,8 +3,13 @@
 use q3aformal_model::SourceLocation;
 use std::fmt;
 
+pub mod expression;
 pub mod preprocessor;
 
+pub use expression::{
+    DiagnosticKind as ParseDiagnosticKind, ExpressionContext, ExpressionSpan,
+    ParseError as SyntaxParseError, SyntaxProfile, parse_expression,
+};
 pub use preprocessor::{
     DiagnosticKind as PreprocessDiagnosticKind, Include, MacroExpansion, MacroExpansionStep,
     MacroUse, PreprocessError, PreprocessedUnit, Preprocessor,
