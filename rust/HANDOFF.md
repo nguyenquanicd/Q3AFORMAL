@@ -1,7 +1,7 @@
 # Q3AFORMAL Rust Port Handoff
 
 **Branch:** `codex/rust-port-q3aformal`
-**Checkpoint:** standalone Rust DIMACS reader and initial CDCL core
+**Checkpoint:** standalone Rust DIMACS/CDCL core plus partial SystemVerilog preprocessor
 **Product status:** Not a Rust replacement; three of seven recorded CLI cases are native (`--help`, valid `--lex`, missing-file `--lex`), and four still fall back to C++.
 
 ## Completed at this checkpoint
@@ -9,7 +9,7 @@
 - `rust/four-state`: owned packed/four-state value foundation; 10 tests and 14 focused C++ oracle output lines pass.
 - `rust/json`: dependency-free bounded integer JSON parser; 5 tests pass.
 - `rust/model`: owned T-IR data types, canonical writer, and reader for the replay fields in T-IR 0.3, 0.4, and 0.5; 19 tests pass. Two C++ T-IR 0.5 fixtures round-trip byte-for-byte.
-- `rust/frontend`: byte-oriented SystemVerilog lexer; 5 lexer tests pass, and exact differential output matches the C++ lexer across 224 checked-in `.sv` files.
+- `rust/frontend`: byte-oriented SystemVerilog lexer; 5 lexer tests pass, and exact differential output matches the C++ lexer across 224 checked-in `.sv` files. A partial Rust preprocessor supports object/function macros and defaults, nested arguments, token paste/stringification, source and macro-body conditional branches, resolved includes, LF/CRLF continuation, `__FILE__`/`__LINE__`, timescale validation, and persistent `default_nettype`; all 16 crate tests and Clippy with warnings denied pass. It is not yet integrated into the CLI or Rust-Anything gated.
 - Rust implements exact `--help` and `--lex FILE` command forms; help matches the C++ Windows output byte-for-byte including CRLF, and lex matches baseline stdout, stderr, and exit codes for its recorded cases.
 - Formatting, Clippy with warnings denied, and offline tests pass for JSON, model, four-state, and CLI crates.
 - Rust Anything CLI replay passes 7/7 cases. Three (`--help`, valid `--lex`, and missing-file `--lex`) are native Rust; four still use C++ (57.1% fallback), so this is not broad product parity evidence.
@@ -19,11 +19,11 @@
 
 - The T-IR reader is intentionally the C++ replay-reader field subset, not a full T-IR schema reader or bundle verifier.
 - Rust rejects malformed raw UTF-8 JSON strings; the current C++ parser copies raw string bytes without validating UTF-8. Resolve or explicitly exclude this compatibility difference before integrating the Rust reader into product bundle verification.
-- No preprocessing, syntax parser/AST, elaboration, RTL/SVA lowering, bit-blasting, BMC, induction, PDR, independent DRAT checking, bundle verification, trace replay, GUI, packaging, or platform cutover has been ported. The current CDCL core is not an approved product proof engine until DRAT generation/checking and resource behavior are ported and gated.
+- The preprocessor is not integrated with the Rust CLI and has not yet been differentially checked against the complete C++ preprocessor suite. No syntax parser/AST, elaboration, RTL/SVA lowering, bit-blasting, BMC, induction, PDR, independent DRAT checking, bundle verification, trace replay, GUI, packaging, or platform cutover has been ported. The current CDCL core is not an approved product proof engine until DRAT generation/checking and resource behavior are ported and gated.
 - No speed, memory, or binary-size improvement has been measured.
 
 ## Next work
 
-Continue Wave 3 with preprocessing and syntax parsing, preserving semantic-profile accept/reject behavior and macro/include source provenance. Keep the C++ frontend as the oracle and expand app replay with corpus-driven cases. For SAT, port proof recording and the independent checker as separate units, then incremental learning and memory policies; do not expose the current solver as a product proof command until those gates and larger reference workloads pass.
+Continue Wave 3 by differentially checking preprocessing against the C++ implementation and integrating the Rust preprocessor into the Rust CLI before adding syntax parsing. Preserve semantic-profile accept/reject behavior and macro/include source provenance. Keep the C++ frontend as oracle and expand app replay with corpus-driven cases. For SAT, port proof recording and the independent checker as separate units, then incremental learning and memory policies; do not expose the current solver as a product proof command until those gates and larger reference workloads pass.
 
 Read [MAP.md](MAP.md), [PORT_PLAN.md](PORT_PLAN.md), [DECISIONS.md](DECISIONS.md), [GLOSSARY.md](GLOSSARY.md), and [T-IR model research](research/tir-model.md) before continuing.

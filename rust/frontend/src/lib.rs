@@ -1,7 +1,14 @@
-//! Source-grounded SystemVerilog lexer port.
+//! Source-grounded SystemVerilog frontend port.
 
 use q3aformal_model::SourceLocation;
 use std::fmt;
+
+pub mod preprocessor;
+
+pub use preprocessor::{
+    DiagnosticKind as PreprocessDiagnosticKind, Include, MacroExpansion, MacroExpansionStep,
+    MacroUse, PreprocessError, PreprocessedUnit, Preprocessor,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TokenKind {
@@ -32,6 +39,8 @@ pub struct Token {
     pub text: Vec<u8>,
     pub location: SourceLocation,
     pub leading_space: usize,
+    /// Whether implicit-net inference was disabled at this token's source point.
+    pub implicit_net_disabled: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -126,6 +135,7 @@ impl<'a> Scanner<'a> {
             text: Vec::new(),
             location: self.location(),
             leading_space: trailing_space,
+            implicit_net_disabled: false,
         });
         Ok(tokens)
     }
@@ -210,6 +220,7 @@ impl<'a> Scanner<'a> {
             text: self.source[start.byte_offset..self.offset].to_vec(),
             location: start,
             leading_space: 0,
+            implicit_net_disabled: false,
         }
     }
 

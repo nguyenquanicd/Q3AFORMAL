@@ -1,12 +1,5 @@
 # Port map: Q3AFORMAL
 
-> **Scope warning:** this generated map currently detects only six source-manager, script,
-> checker, benchmark, and specification folders; it does not inventory the C++17 frontend,
-> lowering, SAT/PDR, replay, GUI, or packaging implementation. Its “0 of 6” count is not a
-> whole-product Rust-port percentage. The manual migration plan and subsystem inventory are in
-> [MAP.md](MAP.md) and [PORT_PLAN.md](PORT_PLAN.md). Hand-written Rust crates do not appear here
-> because the detector only tracks Rust Anything bridge units.
-
 0 of 6 units have a Rust port.
 
 ## Ports
@@ -26,7 +19,7 @@ In the order `analyze` suggests.
 | `q3aformal/prototype/checker/` | ready | 26 | 0 | 92 |
 | `q3aformal/prototype/benchmark/` | blocked | 2016 | 16 | 0 |
 
-1 of these units has no port on purpose (1 blocked, 0 kept in the original), so 5 units are left to port:
+1 of these unit has no port on purpose (1 blocked, 0 kept in the original), so 5 units are left to port:
 
 - `q3aformal/prototype/benchmark/`: blocked, Uses dynamic code (eval, code built at runtime or computed imports)
 

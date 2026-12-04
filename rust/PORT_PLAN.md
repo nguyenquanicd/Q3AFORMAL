@@ -1,6 +1,6 @@
 # Q3AFORMAL Rust Migration Plan
 
-**Status:** Draft for owner review  
+**Status:** Approved for incremental execution
 **Branch:** `codex/rust-port-q3aformal`  
 **Reference baseline:** commit `623b4769b870d5d82ab74eb618432b6236d8d107`
 
@@ -23,8 +23,8 @@ The port is a correctness project first. Rust's ownership model can reduce memor
 ## Frozen baseline established on this branch
 
 - The sourcecheck executable was rebuilt from the clean reference commit into ignored `q3aformal/build/rust-port-baseline/` using g++ 16.2.0, C++17, `-O2`, and static linking. Its build metadata reports `source_dirty: false` and build ID `fae6106f1878b431763b11b8078b70164e60c5ab3e2f10a3dac46fe8d87a2697`.
-- Five deterministic CLI cases are recorded in `rust/app-cases/`: no arguments, help, property listing, parse, and elaborate. Each project case includes only its manifest and required RTL fixture. Replaying against the baseline passed 5/5 with no noise.
-- These five cases are only a bootstrap sample. The current `--help` lists 20 invocation paths spanning preprocessing, property discovery, parse/elaborate, BMC sweep, prove, batch/composition/equivalence, PDR verification, bundle verification, GUI/debug, and VCD trace commands. The app-level fallback is still 100%; 5/5 means the front door preserved those five samples, not that Rust implements the tool or that full behavior is characterized.
+- Five deterministic CLI cases were initially recorded in `rust/app-cases/`: no arguments, help, property listing, parse, and elaborate. The set has since grown to seven cases, including sourcecheck and parse pipeline cases. Each project case includes only its manifest and required RTL fixture. The original sourcecheck build passed the initial five cases 5/5 without noise.
+- The seven cases remain a bootstrap sample. The current `--help` lists 20 invocation paths spanning preprocessing, property discovery, parse/elaborate, BMC sweep, prove, batch/composition/equivalence, PDR verification, bundle verification, GUI/debug, and VCD trace commands. Current replay against the Rust front door passes 7/7, with 4/7 still falling back to C++; this does not show full behavior coverage.
 - A reference PDR run for `p_safe` returned `PROVEN`. The separately built proof checker accepted the initiation, consecution, and safety DRAT certificates. Raw build/evidence files remain under the ignored build directory and are not part of the release payload.
 - Rebuild the Windows C++ oracle from this source snapshot with `q3aformal/prototype/source/source_manager/build.ps1 -Output q3aformal/build/rust-port-baseline/q3aformal-sourcecheck.exe`. The Rust front door uses that relative default and accepts `Q3AFORMAL_REFERENCE_BINARY` as an override. Keep the oracle binary under ignored `q3aformal/build/`; do not add it to Git.
 - These are bootstrap checks, not full coverage. The existing regression corpus and proof/bundle compatibility still need a baseline inventory and per-wave gates.
