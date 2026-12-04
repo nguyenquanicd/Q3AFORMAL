@@ -1,0 +1,745 @@
+//! Structural SystemVerilog module-body parser for the Rust frontend.
+//!
+//! This stage handles parameters, packed scalar declarations, continuous
+//! assignments, and module instances. Procedural blocks, generate constructs,
+//! declarations with aggregate types, and properties remain explicit profile
+//! gaps rather than being skipped.
+
+use crate::module_header::{
+    ModuleHeaderSyntax, PackedRangeSyntax, ParameterHeaderSyntax, ScalarType, parse_module_headers,
+};
+use crate::{
+    ExpressionContext, ExpressionSpan, ParseDiagnosticKind, SyntaxParseError, SyntaxProfile, Token,
+    TokenKind, parse_expression,
+};
+use q3aformal_model::SourceLocation;
+
+const MAX_BODY_ITEMS: usize = 1_000_000;
+const MAX_DECLARATORS: usize = 65_536;
+const MAX_DIMENSIONS: usize = 32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SignalStorageSyntax {
+    Implicit,
+    Wire,
+    Reg,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignalSyntax {
+    pub name: String,
+    pub location: SourceLocation,
+    pub scalar_type: Option<ScalarType>,
+    pub type_name: Option<String>,
+    pub is_signed: bool,
+    pub packed_ranges: Vec<PackedRangeSyntax>,
+    pub unpacked_ranges: Vec<PackedRangeSyntax>,
+    pub storage: SignalStorageSyntax,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContinuousAssignmentSyntax {
+    pub lvalue: ExpressionSpan,
+    pub expression: ExpressionSpan,
+    pub location: SourceLocation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParameterOverrideSyntax {
+    pub name: Option<String>,
+    pub value: ExpressionSpan,
+    pub location: SourceLocation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PortConnectionSyntax {
+    pub formal_name: Option<String>,
+    pub actual: ExpressionSpan,
+    pub location: SourceLocation,
+    pub implicit_named: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InstanceSyntax {
+    pub module_type: String,
+    pub instance_name: String,
+    pub location: SourceLocation,
+    pub parameter_overrides: Vec<ParameterOverrideSyntax>,
+    pub port_connections: Vec<PortConnectionSyntax>,
+    pub wildcard_port_connection: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ModuleBodySyntax {
+    pub localparams: Vec<ParameterHeaderSyntax>,
+    pub signals: Vec<SignalSyntax>,
+    pub continuous_assignments: Vec<ContinuousAssignmentSyntax>,
+    pub instances: Vec<InstanceSyntax>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedModuleSyntax {
+    pub header: ModuleHeaderSyntax,
+    pub body: ModuleBodySyntax,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct BodyTypeSyntax {
+    scalar_type: Option<ScalarType>,
+    type_name: Option<String>,
+    is_signed: bool,
+    packed_ranges: Vec<PackedRangeSyntax>,
+}
+
+/// Parse module headers and the currently ported structural body items.
+pub fn parse_module_bodies(
+    tokens: &[Token],
+    profile: SyntaxProfile,
+) -> Result<Vec<ParsedModuleSyntax>, SyntaxParseError> {
+    let headers = parse_module_headers(tokens, profile)?;
+    let mut modules = Vec::with_capacity(headers.len());
+    for header in headers {
+        let body_end = header.body_end.unwrap_or(header.body_start);
+        let body = ModuleBodyParser {
+            tokens,
+            index: header.body_start,
+            end: body_end,
+            profile,
+            item_count: 0,
+        }
+        .parse()?;
+        modules.push(ParsedModuleSyntax { header, body });
+    }
+    Ok(modules)
+}
+
+struct ModuleBodyParser<'a> {
+    tokens: &'a [Token],
+    index: usize,
+    end: usize,
+    profile: SyntaxProfile,
+    item_count: usize,
+}
+
+impl ModuleBodyParser<'_> {
+    fn current(&self) -> &Token {
+        self.tokens
+            .get(self.index)
+            .or_else(|| self.tokens.get(self.end))
+            .or_else(|| self.tokens.last())
+            .expect("non-empty token buffer")
+    }
+
+    fn at(&self, expected: &[u8]) -> bool {
+        self.index < self.end && self.current().text == expected
+    }
+
+    fn advance(&mut self) -> Token {
+        let token = self.current().clone();
+        if self.index < self.end {
+            self.index += 1;
+        }
+        token
+    }
+
+    fn accept(&mut self, expected: &[u8]) -> bool {
+        if self.at(expected) {
+            self.index += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, expected: &[u8]) -> Result<(), SyntaxParseError> {
+        if self.accept(expected) {
+            Ok(())
+        } else {
+            self.fail(
+                ParseDiagnosticKind::InvalidInput,
+                format!(
+                    "expected '{}', found {}",
+                    display(expected),
+                    self.describe()
+                ),
+            )
+        }
+    }
+
+    fn expect_identifier(&mut self, label: &str) -> Result<Token, SyntaxParseError> {
+        if self.index < self.end && self.current().kind == TokenKind::Identifier {
+            Ok(self.advance())
+        } else {
+            self.fail(
+                ParseDiagnosticKind::InvalidInput,
+                format!("expected {label}, found {}", self.describe()),
+            )
+        }
+    }
+
+    fn fail<T>(
+        &self,
+        kind: ParseDiagnosticKind,
+        message: impl Into<String>,
+    ) -> Result<T, SyntaxParseError> {
+        Err(SyntaxParseError {
+            location: self.current().location.clone(),
+            message: message.into(),
+            kind,
+        })
+    }
+
+    fn describe(&self) -> String {
+        if self.index >= self.end || self.current().kind == TokenKind::End {
+            "end of module body".to_owned()
+        } else {
+            format!("'{}'", display(&self.current().text))
+        }
+    }
+
+    fn parse(mut self) -> Result<ModuleBodySyntax, SyntaxParseError> {
+        let mut body = ModuleBodySyntax::default();
+        while self.index < self.end {
+            self.item_count += 1;
+            if self.item_count > MAX_BODY_ITEMS {
+                return self.fail(
+                    ParseDiagnosticKind::Unsupported,
+                    "module body exceeds the structural parser item limit",
+                );
+            }
+            if self.at(b"assign") {
+                body.continuous_assignments
+                    .push(self.parse_continuous_assignment()?);
+            } else if self.at(b"parameter") || self.at(b"localparam") {
+                self.parse_parameter_declaration(&mut body.localparams)?;
+            } else if self.at(b"wire") || self.at(b"reg") || self.starts_builtin_scalar_signal() {
+                self.parse_signal_declaration(&mut body)?;
+            } else if self.current().kind == TokenKind::Identifier && self.looks_like_instance() {
+                body.instances.push(self.parse_instance()?);
+            } else if self.current().kind == TokenKind::Identifier && self.looks_like_user_type() {
+                self.parse_signal_declaration(&mut body)?;
+            } else if self.at(b"import") {
+                self.skip_import_declaration()?;
+            } else {
+                return self.fail(
+                    ParseDiagnosticKind::Unsupported,
+                    format!(
+                        "module item {} is not yet parsed by the Rust frontend",
+                        self.describe()
+                    ),
+                );
+            }
+        }
+        Ok(body)
+    }
+
+    fn starts_builtin_scalar_signal(&self) -> bool {
+        matches!(
+            self.current().text.as_slice(),
+            b"logic" | b"bit" | b"enum" | b"struct" | b"union" | b"int" | b"integer"
+        )
+    }
+
+    fn parse_parameter_declaration(
+        &mut self,
+        output: &mut Vec<ParameterHeaderSyntax>,
+    ) -> Result<(), SyntaxParseError> {
+        self.index += 1; // parameter or localparam
+        let ty = self.parse_type(false, false)?;
+        loop {
+            let name = self.expect_identifier("parameter name")?;
+            let unpacked_ranges = self.parse_ranges()?;
+            self.expect(b"=")?;
+            let initializer = self.parse_expression(true)?;
+            output.push(ParameterHeaderSyntax {
+                name: display(&name.text),
+                location: name.location,
+                scalar_type: ty.scalar_type,
+                type_name: ty.type_name.clone(),
+                is_signed: ty.is_signed,
+                packed_ranges: ty.packed_ranges.clone(),
+                unpacked_ranges,
+                initializer: Some(initializer),
+                is_localparam: true,
+            });
+            if output.len() > MAX_DECLARATORS {
+                return self.fail(
+                    ParseDiagnosticKind::Unsupported,
+                    "module parameter declaration exceeds the parser item limit",
+                );
+            }
+            if !self.accept(b",") {
+                break;
+            }
+        }
+        self.expect(b";")
+    }
+
+    fn parse_signal_declaration(
+        &mut self,
+        body: &mut ModuleBodySyntax,
+    ) -> Result<(), SyntaxParseError> {
+        let storage = if self.accept(b"wire") {
+            SignalStorageSyntax::Wire
+        } else if self.accept(b"reg") {
+            SignalStorageSyntax::Reg
+        } else {
+            SignalStorageSyntax::Implicit
+        };
+        let default_logic = storage != SignalStorageSyntax::Implicit;
+        let ty = self.parse_type(default_logic, true)?;
+        loop {
+            let lvalue_first = self.index;
+            let name = self.expect_identifier("signal name")?;
+            let unpacked_ranges = self.parse_ranges()?;
+            let signal = SignalSyntax {
+                name: display(&name.text),
+                location: name.location.clone(),
+                scalar_type: ty.scalar_type,
+                type_name: ty.type_name.clone(),
+                is_signed: ty.is_signed,
+                packed_ranges: ty.packed_ranges.clone(),
+                unpacked_ranges,
+                storage,
+            };
+            body.signals.push(signal);
+            if body.signals.len() > MAX_DECLARATORS {
+                return self.fail(
+                    ParseDiagnosticKind::Unsupported,
+                    "module signal declarations exceed the parser item limit",
+                );
+            }
+            if self.accept(b"=") {
+                if storage != SignalStorageSyntax::Wire {
+                    return self.fail(
+                        ParseDiagnosticKind::Unsupported,
+                        "module-scope initializers are currently supported only for wire declarations",
+                    );
+                }
+                let expression = self.parse_expression(false)?;
+                body.continuous_assignments
+                    .push(ContinuousAssignmentSyntax {
+                        lvalue: ExpressionSpan {
+                            first_token: lvalue_first,
+                            after_last_token: lvalue_first + 1,
+                        },
+                        expression,
+                        location: name.location.clone(),
+                    });
+            }
+            if !self.accept(b",") {
+                break;
+            }
+        }
+        self.expect(b";")
+    }
+
+    fn parse_type(
+        &mut self,
+        default_logic: bool,
+        signal_context: bool,
+    ) -> Result<BodyTypeSyntax, SyntaxParseError> {
+        let mut scalar_type = None;
+        let mut type_name = None;
+        let mut is_signed = false;
+        if self.accept(b"logic") {
+            scalar_type = Some(ScalarType::Logic);
+        } else if self.accept(b"bit") {
+            scalar_type = Some(ScalarType::Bit);
+        } else if self.at(b"int") || self.at(b"integer") {
+            if signal_context
+                && !matches!(
+                    self.profile,
+                    SyntaxProfile::FourStateDevelopment
+                        | SyntaxProfile::EventMaskDevelopment
+                        | SyntaxProfile::EventMaskSynthesisDevelopment
+                )
+            {
+                return self.fail(
+                    ParseDiagnosticKind::Unsupported,
+                    "integer signals require a development syntax profile",
+                );
+            }
+            self.index += 1;
+            scalar_type = Some(ScalarType::Integer);
+            is_signed = !self.accept(b"unsigned");
+            if is_signed {
+                self.accept(b"signed");
+            }
+        } else if self.at(b"enum") || self.at(b"struct") || self.at(b"union") {
+            return self.fail(
+                ParseDiagnosticKind::Unsupported,
+                format!(
+                    "{} declaration is not yet parsed by the Rust frontend",
+                    self.describe()
+                ),
+            );
+        } else if self.current().kind == TokenKind::Identifier && self.looks_like_user_type() {
+            type_name = Some(self.parse_scoped_name()?);
+        } else if default_logic {
+            scalar_type = Some(ScalarType::Logic);
+        } else {
+            return self.fail(
+                ParseDiagnosticKind::InvalidInput,
+                format!("expected a signal type, found {}", self.describe()),
+            );
+        }
+        if self.accept(b"signed") {
+            is_signed = true;
+        } else if self.accept(b"unsigned") {
+            is_signed = false;
+        }
+        let packed_ranges = self.parse_ranges()?;
+        Ok(BodyTypeSyntax {
+            scalar_type,
+            type_name,
+            is_signed,
+            packed_ranges,
+        })
+    }
+
+    fn looks_like_user_type(&self) -> bool {
+        let mut next = self.index + 1;
+        while next + 1 < self.end && self.tokens[next].text == b"::" {
+            next += 2;
+        }
+        self.tokens.get(next).is_some_and(|token| {
+            token.kind == TokenKind::Identifier
+                && !matches!(token.text.as_slice(), b"signed" | b"unsigned")
+        })
+    }
+
+    fn parse_scoped_name(&mut self) -> Result<String, SyntaxParseError> {
+        let mut name = display(&self.expect_identifier("scoped name")?.text);
+        while self.accept(b"::") {
+            name.push_str("::");
+            name.push_str(&display(
+                &self.expect_identifier("scoped name member")?.text,
+            ));
+        }
+        Ok(name)
+    }
+
+    fn parse_ranges(&mut self) -> Result<Vec<PackedRangeSyntax>, SyntaxParseError> {
+        let mut ranges = Vec::new();
+        while self.accept(b"[") {
+            let left = self.parse_expression(true)?;
+            self.expect(b":")?;
+            let right = self.parse_expression(true)?;
+            self.expect(b"]")?;
+            ranges.push(PackedRangeSyntax { left, right });
+            if ranges.len() > MAX_DIMENSIONS {
+                return self.fail(
+                    ParseDiagnosticKind::Unsupported,
+                    "more than 32 packed or unpacked dimensions are outside parser limits",
+                );
+            }
+        }
+        Ok(ranges)
+    }
+
+    fn parse_expression(&mut self, constant: bool) -> Result<ExpressionSpan, SyntaxParseError> {
+        let mut cursor = self.index;
+        let expression = parse_expression(
+            self.tokens,
+            &mut cursor,
+            self.end,
+            self.profile,
+            ExpressionContext {
+                constant_expression: constant,
+                ..ExpressionContext::default()
+            },
+        )?;
+        self.index = cursor;
+        Ok(expression)
+    }
+
+    fn parse_continuous_assignment(
+        &mut self,
+    ) -> Result<ContinuousAssignmentSyntax, SyntaxParseError> {
+        let location = self.current().location.clone();
+        self.expect(b"assign")?;
+        let lvalue = self.parse_expression(false)?;
+        self.expect(b"=")?;
+        let expression = self.parse_expression(false)?;
+        self.expect(b";")?;
+        Ok(ContinuousAssignmentSyntax {
+            lvalue,
+            expression,
+            location,
+        })
+    }
+
+    fn looks_like_instance(&self) -> bool {
+        let mut cursor = self.index + 1;
+        while cursor + 1 < self.end && self.tokens[cursor].text == b"::" {
+            cursor += 2;
+        }
+        if self
+            .tokens
+            .get(cursor)
+            .is_some_and(|token| token.text == b"#")
+        {
+            cursor += 1;
+            if !self
+                .tokens
+                .get(cursor)
+                .is_some_and(|token| token.text == b"(")
+            {
+                return false;
+            }
+            let mut depth = 0usize;
+            while cursor < self.end {
+                match self.tokens[cursor].text.as_slice() {
+                    b"(" => depth += 1,
+                    b")" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            cursor += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                cursor += 1;
+            }
+        }
+        self.tokens
+            .get(cursor)
+            .is_some_and(|token| token.kind == TokenKind::Identifier)
+            && self
+                .tokens
+                .get(cursor + 1)
+                .is_some_and(|token| token.text == b"(")
+    }
+
+    fn parse_instance(&mut self) -> Result<InstanceSyntax, SyntaxParseError> {
+        let module_type_token = self.current().clone();
+        let module_type = self.parse_scoped_name()?;
+        let mut parameter_overrides = Vec::new();
+        if self.accept(b"#") {
+            self.expect(b"(")?;
+            if !self.at(b")") {
+                loop {
+                    let location = self.current().location.clone();
+                    let (name, value) = if self.accept(b".") {
+                        let name =
+                            display(&self.expect_identifier("named parameter override")?.text);
+                        self.expect(b"(")?;
+                        let value = self.parse_expression(false)?;
+                        self.expect(b")")?;
+                        (Some(name), value)
+                    } else {
+                        (None, self.parse_expression(false)?)
+                    };
+                    parameter_overrides.push(ParameterOverrideSyntax {
+                        name,
+                        value,
+                        location,
+                    });
+                    if !self.accept(b",") {
+                        break;
+                    }
+                }
+            }
+            self.expect(b")")?;
+        }
+        let instance_name = self.expect_identifier("instance name")?;
+        self.expect(b"(")?;
+        let mut port_connections = Vec::new();
+        let mut wildcard_port_connection = false;
+        if !self.at(b")") {
+            loop {
+                if self.accept(b".") {
+                    if self.accept(b"*") {
+                        if wildcard_port_connection {
+                            return self.fail(
+                                ParseDiagnosticKind::InvalidInput,
+                                "duplicate wildcard port connection",
+                            );
+                        }
+                        wildcard_port_connection = true;
+                    } else {
+                        let name_index = self.index;
+                        let name = self.expect_identifier("named port connection")?;
+                        let location = name.location.clone();
+                        if self.at(b",") || self.at(b")") {
+                            port_connections.push(PortConnectionSyntax {
+                                formal_name: Some(display(&name.text)),
+                                actual: ExpressionSpan {
+                                    first_token: name_index,
+                                    after_last_token: name_index + 1,
+                                },
+                                location,
+                                implicit_named: true,
+                            });
+                        } else {
+                            self.expect(b"(")?;
+                            let actual = if self.at(b")") {
+                                ExpressionSpan {
+                                    first_token: self.index,
+                                    after_last_token: self.index,
+                                }
+                            } else {
+                                self.parse_expression(false)?
+                            };
+                            self.expect(b")")?;
+                            port_connections.push(PortConnectionSyntax {
+                                formal_name: Some(display(&name.text)),
+                                actual,
+                                location,
+                                implicit_named: false,
+                            });
+                        }
+                    }
+                } else {
+                    let location = self.current().location.clone();
+                    let actual = if self.at(b",") || self.at(b")") {
+                        ExpressionSpan {
+                            first_token: self.index,
+                            after_last_token: self.index,
+                        }
+                    } else {
+                        self.parse_expression(false)?
+                    };
+                    port_connections.push(PortConnectionSyntax {
+                        formal_name: None,
+                        actual,
+                        location,
+                        implicit_named: false,
+                    });
+                }
+                if !self.accept(b",") {
+                    break;
+                }
+            }
+        }
+        self.expect(b")")?;
+        self.expect(b";")?;
+        Ok(InstanceSyntax {
+            module_type,
+            instance_name: display(&instance_name.text),
+            location: module_type_token.location,
+            parameter_overrides,
+            port_connections,
+            wildcard_port_connection,
+        })
+    }
+
+    fn skip_import_declaration(&mut self) -> Result<(), SyntaxParseError> {
+        self.expect(b"import")?;
+        loop {
+            self.expect_identifier("package name")?;
+            self.expect(b"::")?;
+            if !self.accept(b"*") {
+                self.expect_identifier("imported type name")?;
+            }
+            if !self.accept(b",") {
+                break;
+            }
+        }
+        self.expect(b";")
+    }
+}
+
+fn display(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SignalStorageSyntax, parse_module_bodies};
+    use crate::module_header::ScalarType;
+    use crate::{ParseDiagnosticKind, SyntaxProfile, tokenize};
+
+    #[test]
+    fn parses_hierarchy_fixture_assignments_and_named_and_positional_instances() {
+        let source = include_str!(
+            "../../../q3aformal/prototype/corpus/source-model-vectors/hierarchy_vectors.sv"
+        );
+        let tokens = tokenize(source.as_bytes(), "hierarchy_vectors.sv").unwrap();
+        let modules = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap();
+        assert_eq!(modules.len(), 3);
+        assert_eq!(modules[0].body.continuous_assignments.len(), 1);
+        assert_eq!(modules[0].body.instances.len(), 0);
+        assert_eq!(modules[1].body.instances.len(), 1);
+        assert_eq!(modules[1].body.instances[0].module_type, "hierarchy_leaf");
+        assert_eq!(modules[1].body.instances[0].instance_name, "u_compare");
+        assert_eq!(modules[1].body.instances[0].port_connections.len(), 3);
+        assert_eq!(
+            modules[1].body.instances[0].port_connections[0]
+                .formal_name
+                .as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            modules[2].body.instances[0].port_connections[0].formal_name,
+            None
+        );
+    }
+
+    #[test]
+    fn parses_parameterized_hierarchy_with_localparam_signal_and_overrides() {
+        let source = include_str!(
+            "../../../q3aformal/prototype/corpus/source-model-vectors/parameterized_hierarchy_vectors.sv"
+        );
+        let tokens = tokenize(source.as_bytes(), "parameterized_hierarchy_vectors.sv").unwrap();
+        let modules = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap();
+        assert_eq!(modules.len(), 5);
+        let leaf = &modules[0].body;
+        assert_eq!(leaf.localparams[0].name, "DATA_WIDTH");
+        assert_eq!(leaf.signals[0].name, "data_mid");
+        assert_eq!(leaf.signals[0].scalar_type, Some(ScalarType::Logic));
+        assert_eq!(leaf.instances.len(), 1);
+        assert_eq!(leaf.instances[0].module_type, "width_passthrough");
+        assert_eq!(
+            leaf.instances[0].parameter_overrides[0].name.as_deref(),
+            Some("WIDTH")
+        );
+        assert_eq!(leaf.continuous_assignments.len(), 1);
+        assert_eq!(modules[1].body.continuous_assignments.len(), 1);
+    }
+
+    #[test]
+    fn preserves_net_storage_and_wire_initializer_semantics() {
+        let source = "module signals(input logic clk); wire logic ready = clk; reg logic state; logic [3:0] count; endmodule";
+        let tokens = tokenize(source.as_bytes(), "signals.sv").unwrap();
+        let modules = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap();
+        let body = &modules[0].body;
+        assert_eq!(body.signals.len(), 3);
+        assert_eq!(body.signals[0].storage, SignalStorageSyntax::Wire);
+        assert_eq!(body.signals[1].storage, SignalStorageSyntax::Reg);
+        assert_eq!(body.signals[2].storage, SignalStorageSyntax::Implicit);
+        assert_eq!(body.continuous_assignments.len(), 1);
+        let assignment = &body.continuous_assignments[0];
+        assert_eq!(tokens[assignment.lvalue.first_token].text, b"ready");
+        assert_eq!(tokens[assignment.expression.first_token].text, b"clk");
+    }
+
+    #[test]
+    fn parses_implicit_named_and_wildcard_port_connections() {
+        let source =
+            "module parent(input logic a, input logic b); child u_child(.a, .*); endmodule";
+        let tokens = tokenize(source.as_bytes(), "ports.sv").unwrap();
+        let modules = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap();
+        let instance = &modules[0].body.instances[0];
+        assert_eq!(instance.port_connections.len(), 1);
+        assert_eq!(
+            instance.port_connections[0].formal_name.as_deref(),
+            Some("a")
+        );
+        assert!(instance.port_connections[0].implicit_named);
+        assert!(instance.wildcard_port_connection);
+    }
+
+    #[test]
+    fn body_construct_outside_this_stage_is_reported_as_unsupported() {
+        let source = include_str!(
+            "../../../q3aformal/prototype/corpus/source-model-vectors/counter4_sequential.sv"
+        );
+        let tokens = tokenize(source.as_bytes(), "counter4_sequential.sv").unwrap();
+        let error = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap_err();
+        assert_eq!(error.kind, ParseDiagnosticKind::Unsupported);
+        assert!(error.message.contains("always_ff"));
+    }
+}
