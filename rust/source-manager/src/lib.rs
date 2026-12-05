@@ -237,9 +237,13 @@ impl ScalarExpressionParser<'_> {
         loop {
             let operator = self.tokens.get(self.index)?;
             let precedence = match operator.text.as_slice() {
-                b"|" => 1,
-                b"^" => 2,
-                b"&" => 3,
+                b"||" => 1,
+                b"&&" => 2,
+                b"|" => 3,
+                b"^" => 4,
+                b"&" => 5,
+                b"==" | b"!=" => 6,
+                b"<" | b"<=" | b">" | b">=" => 7,
                 _ => break,
             };
             if precedence < minimum_precedence {
@@ -1625,6 +1629,18 @@ mod tests {
             model,
             include_str!("../fixtures/lower-constant/reference.json")
                 .trim_end_matches(['\r', '\n'])
+        );
+    }
+
+    #[test]
+    fn lower_scalar_comparison_and_logical_precedence_matches_frozen_cpp_tir() {
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-compare/project.q3a");
+        let model = lower_scalar_assignments_json(&manifest)
+            .expect("scalar comparison and logical operators are in the Rust lowerer subset");
+        assert_eq!(
+            model,
+            include_str!("../fixtures/lower-compare/reference.json").trim_end_matches(['\r', '\n'])
         );
     }
 
