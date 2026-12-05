@@ -238,7 +238,7 @@ void show_about_dialog(HWND owner) {
         L"It is not an official product of a commercial EDA vendor.\r\n\r\n"
         L"Version\r\n"
         L"Development build (R17 Preview source line)\r\nBuild ID: " + build_id + L"\r\n\r\n"
-        L"Authors\r\nNguyen Quan and Codex";
+        L"Authors / Tác giả\r\nNguyễn Đắc Tâm và Nguyễn Quân";
 
     RECT owner_bounds{};
     if (!owner || !GetWindowRect(owner, &owner_bounds))
