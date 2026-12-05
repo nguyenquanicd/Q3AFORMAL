@@ -1,0 +1,14 @@
+[package]
+name = "q3aformal-bundle"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Bounded integrity reader for Q3AFORMAL result bundles"
+
+[lib]
+name = "q3aformal_bundle"
+path = "src/lib.rs"
+
+[dependencies]
+q3aformal-json = { path = "../json" }
+q3aformal-sat = { path = "../sat" }
