@@ -9,6 +9,9 @@ use std::fmt;
 mod solver;
 pub use solver::{SatStatus, SolveLimits, SolveResult, SolverError, solve_cnf};
 
+mod drat;
+pub use drat::{DratCheckResult, DratLimits, verify_drat};
+
 pub type Literal = i32;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -319,11 +322,10 @@ mod tests {
 
     #[test]
     fn preserves_empty_clauses_and_zero_variable_formulas() {
-        assert_eq!(
+        assert!(
             read_dimacs(b"p cnf 0 1\n0\n")
                 .unwrap()
-                .contains_empty_clause(),
-            true
+                .contains_empty_clause()
         );
         assert_eq!(read_dimacs(b"p cnf 0 1\n0\n").unwrap().clause_count(), 1);
     }

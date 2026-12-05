@@ -1,0 +1,977 @@
+//! Independent Reverse Unit Propagation (RUP) and Resolution Asymmetric
+//! Tautology (RAT) checker for textual DRAT proofs.
+//!
+//! This checker does not call the Rust CDCL solver. It keeps the active CNF
+//! clause database and builds fresh two-watched-literal propagation lists for
+//! each RUP query, matching the product checker's proof semantics.
+
+use crate::Literal;
+use std::collections::VecDeque;
+use std::mem::size_of;
+
+const NO_WATCH: u32 = u32::MAX;
+const DEFAULT_MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DratLimits {
+    pub maximum_variables: u32,
+    pub maximum_cnf_clauses: u64,
+    pub maximum_proof_records: u64,
+    pub maximum_cnf_literals: u64,
+    pub maximum_proof_literals: u64,
+    pub maximum_line_bytes: usize,
+    /// Cap on checker-owned working storage; zero means no fixed cap.
+    /// Caller-owned input slices are not included in this estimate.
+    pub maximum_memory_bytes: u64,
+}
+
+impl Default for DratLimits {
+    fn default() -> Self {
+        Self {
+            maximum_variables: 1_000_000,
+            maximum_cnf_clauses: 1_000_000,
+            maximum_proof_records: 1_000_000,
+            maximum_cnf_literals: 10_000_000,
+            maximum_proof_literals: 10_000_000,
+            maximum_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            maximum_memory_bytes: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DratCheckResult {
+    pub accepted: bool,
+    pub proof_records: u64,
+    pub message: String,
+    pub resource_limited: bool,
+}
+
+#[derive(Debug)]
+struct CheckError {
+    message: String,
+    resource_limited: bool,
+}
+
+impl CheckError {
+    fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            resource_limited: false,
+        }
+    }
+
+    fn limit(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            resource_limited: true,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Formula {
+    variables: u32,
+    clauses: Vec<Vec<Literal>>,
+}
+
+#[derive(Clone, Copy)]
+struct AsciiTokens<'a> {
+    line: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> AsciiTokens<'a> {
+    fn new(line: &'a [u8]) -> Self {
+        Self { line, offset: 0 }
+    }
+}
+
+impl<'a> Iterator for AsciiTokens<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.offset < self.line.len() && is_ascii_space(self.line[self.offset]) {
+            self.offset += 1;
+        }
+        if self.offset == self.line.len() {
+            return None;
+        }
+        let start = self.offset;
+        while self.offset < self.line.len() && !is_ascii_space(self.line[self.offset]) {
+            self.offset += 1;
+        }
+        Some(&self.line[start..self.offset])
+    }
+}
+
+const fn is_ascii_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | 0x0b | 0x0c)
+}
+
+fn token_text(token: &[u8]) -> String {
+    String::from_utf8_lossy(token).into_owned()
+}
+
+fn parse_integer(token: &[u8], context: &str) -> Result<i64, CheckError> {
+    let malformed = || {
+        CheckError::invalid(format!(
+            "{context}: malformed integer '{}'",
+            token_text(token)
+        ))
+    };
+    if token.is_empty() {
+        return Err(malformed());
+    }
+    let (negative, digits) = if token[0] == b'-' {
+        (true, &token[1..])
+    } else {
+        (false, token)
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return Err(malformed());
+    }
+    let magnitude = digits.iter().try_fold(0_u64, |value, byte| {
+        value
+            .checked_mul(10)
+            .and_then(|value| value.checked_add(u64::from(byte - b'0')))
+            .ok_or_else(malformed)
+    })?;
+    if negative {
+        if magnitude > (i64::MAX as u64) + 1 {
+            return Err(malformed());
+        }
+        if magnitude == (i64::MAX as u64) + 1 {
+            Ok(i64::MIN)
+        } else {
+            Ok(-(magnitude as i64))
+        }
+    } else if magnitude > i64::MAX as u64 {
+        Err(malformed())
+    } else {
+        Ok(magnitude as i64)
+    }
+}
+
+fn normalized_line(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+fn checked_memory(limits: DratLimits, required: u64) -> Result<(), CheckError> {
+    if limits.maximum_memory_bytes != 0 && required > limits.maximum_memory_bytes {
+        return Err(CheckError::limit(format!(
+            "DRAT checker memory limit exceeded (requires about {required} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+fn clauses_storage_bytes(
+    clauses: &[Vec<Literal>],
+    outer_capacity: usize,
+) -> Result<u64, CheckError> {
+    let clause_headers = (outer_capacity as u64)
+        .checked_mul(size_of::<Vec<Literal>>() as u64)
+        .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
+    clauses.iter().try_fold(clause_headers, |total, clause| {
+        total
+            .checked_add(
+                (clause.capacity() as u64)
+                    .checked_mul(size_of::<Literal>() as u64)
+                    .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?,
+            )
+            .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))
+    })
+}
+
+fn formula_storage_bytes(formula: &Formula) -> Result<u64, CheckError> {
+    clauses_storage_bytes(&formula.clauses, formula.clauses.capacity())
+}
+
+fn capacity_bytes(capacity: usize, element_size: usize) -> Option<u64> {
+    (capacity as u64).checked_mul(element_size as u64)
+}
+
+fn literal_capacity_bytes(capacity: usize) -> Result<u64, CheckError> {
+    capacity_bytes(capacity, size_of::<Literal>())
+        .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))
+}
+
+fn checked_sum(left: u64, right: u64) -> Result<u64, CheckError> {
+    left.checked_add(right)
+        .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))
+}
+
+fn parsed_storage_bytes(
+    clauses: &[Vec<Literal>],
+    outer_capacity: usize,
+    pending_capacity: usize,
+) -> Result<u64, CheckError> {
+    checked_sum(
+        clauses_storage_bytes(clauses, outer_capacity)?,
+        literal_capacity_bytes(pending_capacity)?,
+    )
+}
+
+fn try_reserve<T>(values: &mut Vec<T>, additional: usize) -> Result<(), CheckError> {
+    values
+        .try_reserve_exact(additional)
+        .map_err(|_| CheckError::limit("DRAT checker memory allocation failed"))
+}
+
+fn try_filled_vec<T: Clone>(length: usize, value: T) -> Result<Vec<T>, CheckError> {
+    let mut values = Vec::new();
+    try_reserve(&mut values, length)?;
+    values.resize(length, value);
+    Ok(values)
+}
+
+fn try_reserve_queue<T>(values: &mut VecDeque<T>, additional: usize) -> Result<(), CheckError> {
+    values
+        .try_reserve(additional)
+        .map_err(|_| CheckError::limit("DRAT checker memory allocation failed"))
+}
+
+fn parse_dimacs(input: &[u8], limits: DratLimits) -> Result<Formula, CheckError> {
+    let mut variables = 0_u32;
+    let mut clauses = Vec::new();
+    let mut pending = Vec::new();
+    let mut header_seen = false;
+    let mut declared_clauses = 0_u64;
+    let mut total_literals = 0_u64;
+
+    for (line_index, raw_line) in input.split(|byte| *byte == b'\n').enumerate() {
+        let line_number = line_index + 1;
+        if raw_line.len() > limits.maximum_line_bytes {
+            return Err(CheckError::limit(
+                "DRAT checker line byte limit exceeded in checker DIMACS input",
+            ));
+        }
+        let line = normalized_line(raw_line);
+        let mut tokens = AsciiTokens::new(line);
+        let Some(first) = tokens.next() else {
+            continue;
+        };
+        if first == b"c" {
+            continue;
+        }
+        if first == b"p" {
+            if header_seen || !clauses.is_empty() || !pending.is_empty() {
+                return Err(CheckError::invalid(format!(
+                    "DIMACS line {line_number}: duplicate or misplaced problem header"
+                )));
+            }
+            let (Some(format), Some(variable_token), Some(clause_token)) =
+                (tokens.next(), tokens.next(), tokens.next())
+            else {
+                return Err(CheckError::invalid(format!(
+                    "DIMACS line {line_number}: expected 'p cnf <variables> <clauses>'"
+                )));
+            };
+            if tokens.next().is_some() || format != b"cnf" {
+                return Err(CheckError::invalid(format!(
+                    "DIMACS line {line_number}: expected 'p cnf <variables> <clauses>'"
+                )));
+            }
+            let variable_count = parse_integer(variable_token, "DIMACS header")?;
+            let clause_count = parse_integer(clause_token, "DIMACS header")?;
+            if variable_count < 0 || variable_count > i64::from(i32::MAX) || clause_count < 0 {
+                return Err(CheckError::invalid(
+                    "DIMACS header count is outside the supported range",
+                ));
+            }
+            if variable_count as u64 > u64::from(limits.maximum_variables) {
+                return Err(CheckError::limit("DRAT checker variable limit exceeded"));
+            }
+            if clause_count as u64 > limits.maximum_cnf_clauses {
+                return Err(CheckError::limit("DRAT checker CNF clause limit exceeded"));
+            }
+            variables = variable_count as u32;
+            declared_clauses = clause_count as u64;
+            header_seen = true;
+            continue;
+        }
+        if !header_seen {
+            return Err(CheckError::invalid(
+                "DIMACS data appears before the problem header",
+            ));
+        }
+
+        for token in std::iter::once(first).chain(tokens) {
+            if clauses.len() as u64 == declared_clauses {
+                return Err(CheckError::invalid(
+                    "DIMACS clause count disagrees with the problem header",
+                ));
+            }
+            let value = parse_integer(token, &format!("DIMACS line {line_number}"))?;
+            if value == 0 {
+                normalize_clause(&mut pending);
+                let mut clause = Vec::new();
+                std::mem::swap(&mut clause, &mut pending);
+                try_reserve(&mut clauses, 1)?;
+                clauses.push(clause);
+                checked_memory(
+                    limits,
+                    parsed_storage_bytes(&clauses, clauses.capacity(), pending.capacity())?,
+                )?;
+                continue;
+            }
+            if value < i64::from(i32::MIN) || value > i64::from(i32::MAX) {
+                return Err(CheckError::invalid(
+                    "DIMACS literal is outside the supported range",
+                ));
+            }
+            if value.unsigned_abs() > u64::from(variables) {
+                return Err(CheckError::invalid(
+                    "DIMACS literal references an undeclared variable",
+                ));
+            }
+            if total_literals >= limits.maximum_cnf_literals {
+                return Err(CheckError::limit("DRAT checker CNF literal limit exceeded"));
+            }
+            total_literals += 1;
+            try_reserve(&mut pending, 1)?;
+            pending.push(value as Literal);
+            checked_memory(
+                limits,
+                parsed_storage_bytes(&clauses, clauses.capacity(), pending.capacity())?,
+            )?;
+        }
+    }
+    if !header_seen {
+        return Err(CheckError::invalid("DIMACS input has no problem header"));
+    }
+    if !pending.is_empty() {
+        return Err(CheckError::invalid(
+            "DIMACS input ends before a clause terminator 0",
+        ));
+    }
+    if clauses.len() as u64 != declared_clauses {
+        return Err(CheckError::invalid(
+            "DIMACS clause count disagrees with the problem header",
+        ));
+    }
+    let formula = Formula { variables, clauses };
+    checked_memory(limits, formula_storage_bytes(&formula)?)?;
+    Ok(formula)
+}
+
+fn literal_order(left: Literal, right: Literal) -> std::cmp::Ordering {
+    left.unsigned_abs()
+        .cmp(&right.unsigned_abs())
+        .then_with(|| left.cmp(&right))
+}
+
+fn normalize_clause(clause: &mut Vec<Literal>) {
+    clause.sort_unstable_by(|left, right| literal_order(*left, *right));
+    clause.dedup();
+}
+
+fn is_tautological(clause: &[Literal]) -> bool {
+    clause.windows(2).any(|pair| pair[0] == -pair[1])
+}
+
+fn literal_index(literal: Literal) -> usize {
+    (literal.unsigned_abs() as usize) * 2 + usize::from(literal < 0)
+}
+
+fn literal_true(assignment: &[i8], literal: Literal) -> bool {
+    let value = assignment[literal.unsigned_abs() as usize];
+    value >= 0 && ((literal > 0) == (value != 0))
+}
+
+fn literal_false(assignment: &[i8], literal: Literal) -> bool {
+    let value = assignment[literal.unsigned_abs() as usize];
+    value >= 0 && ((literal > 0) != (value != 0))
+}
+
+fn enqueue(assignment: &mut [i8], queue: &mut VecDeque<Literal>, literal: Literal) -> bool {
+    let value = &mut assignment[literal.unsigned_abs() as usize];
+    let wanted = i8::from(literal > 0);
+    if *value < 0 {
+        *value = wanted;
+        queue.push_back(literal);
+        true
+    } else {
+        *value == wanted
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Watch {
+    next: u32,
+    position: u32,
+}
+
+fn rup(
+    formula: &Formula,
+    candidate: &[Literal],
+    active_candidate_bytes: u64,
+    limits: DratLimits,
+) -> Result<bool, CheckError> {
+    if formula.clauses.len() > (NO_WATCH as usize) / 2 {
+        return Err(CheckError::limit("DRAT checker watch index limit exceeded"));
+    }
+    let slots = u64::from(formula.variables) + 1;
+    let watch_count = (formula.clauses.len() as u64)
+        .checked_mul(2)
+        .ok_or_else(|| CheckError::limit("DRAT checker watch index limit exceeded"))?;
+    let watch_bytes = watch_count
+        .checked_mul(size_of::<Watch>() as u64)
+        .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
+    let workspace = slots
+        .checked_mul((size_of::<i8>() + 2 * size_of::<u32>() + size_of::<Literal>()) as u64)
+        .and_then(|value| value.checked_add(watch_bytes))
+        .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
+    let variable_slots = usize::try_from(slots)
+        .map_err(|_| CheckError::limit("DRAT checker watch table size overflow"))?;
+    let head_count = variable_slots
+        .checked_mul(2)
+        .ok_or_else(|| CheckError::limit("DRAT checker watch table size overflow"))?;
+    let watch_slots = usize::try_from(watch_count)
+        .map_err(|_| CheckError::limit("DRAT checker watch index limit exceeded"))?;
+    let required = formula_storage_bytes(formula)?
+        .checked_add(workspace)
+        .and_then(|value| value.checked_add(active_candidate_bytes))
+        .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
+    checked_memory(limits, required)?;
+
+    let mut assignment = try_filled_vec(variable_slots, -1_i8)?;
+    let mut queue = VecDeque::new();
+    try_reserve_queue(&mut queue, variable_slots)?;
+    for literal in candidate {
+        if !enqueue(&mut assignment, &mut queue, -*literal) {
+            return Ok(true);
+        }
+    }
+
+    let mut heads = try_filled_vec(head_count, NO_WATCH)?;
+    let mut watches = try_filled_vec(watch_slots, Watch::default())?;
+    let actual_workspace = (assignment.capacity() as u64)
+        .checked_mul(size_of::<i8>() as u64)
+        .and_then(|value| {
+            value.checked_add(capacity_bytes(queue.capacity(), size_of::<Literal>())?)
+        })
+        .and_then(|value| value.checked_add(capacity_bytes(heads.capacity(), size_of::<u32>())?))
+        .and_then(|value| {
+            value.checked_add(capacity_bytes(watches.capacity(), size_of::<Watch>())?)
+        })
+        .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
+    let actual_required = formula_storage_bytes(formula)?
+        .checked_add(active_candidate_bytes)
+        .and_then(|value| value.checked_add(actual_workspace))
+        .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
+    checked_memory(limits, actual_required)?;
+    for (clause_index, clause) in formula.clauses.iter().enumerate() {
+        if clause.is_empty() {
+            return Ok(true);
+        }
+        if clause.len() == 1 {
+            if !enqueue(&mut assignment, &mut queue, clause[0]) {
+                return Ok(true);
+            }
+            continue;
+        }
+        for (position, literal) in clause.iter().take(2).enumerate() {
+            let id = (2 * clause_index + position) as u32;
+            let bucket = literal_index(*literal);
+            watches[id as usize] = Watch {
+                next: heads[bucket],
+                position: position as u32,
+            };
+            heads[bucket] = id;
+        }
+    }
+
+    while let Some(assigned_literal) = queue.pop_front() {
+        let falsified_literal = -assigned_literal;
+        let bucket = literal_index(falsified_literal);
+        let mut previous = None;
+        let mut watch_id = heads[bucket];
+        while watch_id != NO_WATCH {
+            let index = watch_id as usize;
+            let next = watches[index].next;
+            let clause_index = index / 2;
+            let clause = &formula.clauses[clause_index];
+            let position = watches[index].position as usize;
+            let other_position = watches[index ^ 1].position as usize;
+            if clause[position] != falsified_literal {
+                return Err(CheckError::invalid(
+                    "internal DRAT checker watch-list invariant failed",
+                ));
+            }
+            let other_literal = clause[other_position];
+            if literal_true(&assignment, other_literal) {
+                previous = Some(watch_id);
+                watch_id = next;
+                continue;
+            }
+            let replacement = (0..clause.len()).find(|candidate| {
+                *candidate != other_position
+                    && *candidate != position
+                    && !literal_false(&assignment, clause[*candidate])
+            });
+            if let Some(replacement) = replacement {
+                if let Some(previous_id) = previous {
+                    watches[previous_id as usize].next = next;
+                } else {
+                    heads[bucket] = next;
+                }
+                let destination = literal_index(clause[replacement]);
+                watches[index] = Watch {
+                    next: heads[destination],
+                    position: replacement as u32,
+                };
+                heads[destination] = watch_id;
+                watch_id = next;
+                continue;
+            }
+            if literal_false(&assignment, other_literal)
+                || !enqueue(&mut assignment, &mut queue, other_literal)
+            {
+                return Ok(true);
+            }
+            previous = Some(watch_id);
+            watch_id = next;
+        }
+    }
+    Ok(false)
+}
+
+fn rat(
+    formula: &Formula,
+    candidate: &[Literal],
+    candidate_storage_bytes: u64,
+    limits: DratLimits,
+) -> Result<bool, CheckError> {
+    if candidate.is_empty() {
+        return Ok(false);
+    }
+    for pivot in candidate {
+        let mut pivot_valid = true;
+        for existing in &formula.clauses {
+            if existing
+                .binary_search_by(|literal| literal_order(*literal, -*pivot))
+                .is_err()
+            {
+                continue;
+            }
+            let resolvent_capacity = candidate
+                .len()
+                .checked_add(existing.len())
+                .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
+            let resolvent_bytes = literal_capacity_bytes(resolvent_capacity)?;
+            let required = formula_storage_bytes(formula)?
+                .checked_add(candidate_storage_bytes)
+                .and_then(|value| value.checked_add(resolvent_bytes))
+                .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
+            checked_memory(limits, required)?;
+            let mut resolvent = Vec::new();
+            try_reserve(&mut resolvent, resolvent_capacity)?;
+            resolvent.extend(candidate.iter().copied().filter(|literal| literal != pivot));
+            resolvent.extend(
+                existing
+                    .iter()
+                    .copied()
+                    .filter(|literal| literal != &(-pivot)),
+            );
+            normalize_clause(&mut resolvent);
+            let active_bytes = candidate_storage_bytes
+                .checked_add(literal_capacity_bytes(resolvent.capacity())?)
+                .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
+            if !is_tautological(&resolvent) && !rup(formula, &resolvent, active_bytes, limits)? {
+                pivot_valid = false;
+                break;
+            }
+        }
+        if pivot_valid {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn parse_proof_record(
+    line: &[u8],
+    line_number: usize,
+    variables: u32,
+    total_literals: &mut u64,
+    base_storage_bytes: u64,
+    limits: DratLimits,
+) -> Result<(bool, Vec<Literal>), CheckError> {
+    let mut tokens = AsciiTokens::new(line);
+    let Some(mut token) = tokens.next() else {
+        return Err(CheckError::invalid("empty DRAT record"));
+    };
+    let deletion = token == b"d";
+    if deletion {
+        token = tokens.next().ok_or_else(|| {
+            CheckError::invalid(format!(
+                "DRAT line {line_number}: deletion record has no clause"
+            ))
+        })?;
+    }
+    let mut clause = Vec::new();
+    let mut terminated = false;
+    loop {
+        let value = parse_integer(token, &format!("DRAT line {line_number}"))?;
+        if value == 0 {
+            terminated = true;
+            if tokens.next().is_some() {
+                return Err(CheckError::invalid(format!(
+                    "DRAT line {line_number}: tokens appear after clause terminator 0"
+                )));
+            }
+            break;
+        }
+        if value < i64::from(i32::MIN) || value > i64::from(i32::MAX) {
+            return Err(CheckError::invalid(
+                "DRAT literal is outside the supported range",
+            ));
+        }
+        if value.unsigned_abs() > u64::from(variables) {
+            return Err(CheckError::invalid(
+                "DRAT literal references an undeclared variable",
+            ));
+        }
+        if *total_literals >= limits.maximum_proof_literals {
+            return Err(CheckError::limit(
+                "DRAT checker proof literal limit exceeded",
+            ));
+        }
+        *total_literals += 1;
+        try_reserve(&mut clause, 1)?;
+        clause.push(value as Literal);
+        checked_memory(
+            limits,
+            checked_sum(
+                base_storage_bytes,
+                literal_capacity_bytes(clause.capacity())?,
+            )?,
+        )?;
+        let Some(next) = tokens.next() else {
+            break;
+        };
+        token = next;
+    }
+    if !terminated {
+        return Err(CheckError::invalid(format!(
+            "DRAT line {line_number}: clause has no terminating 0"
+        )));
+    }
+    normalize_clause(&mut clause);
+    Ok((deletion, clause))
+}
+
+fn verify(input: &[u8], proof: &[u8], limits: DratLimits) -> Result<u64, CheckError> {
+    let mut formula = parse_dimacs(input, limits)?;
+    checked_memory(limits, formula_storage_bytes(&formula)?)?;
+    let mut checked_records = 0_u64;
+    let mut proof_literals = 0_u64;
+    let mut derived_empty = false;
+
+    for (line_index, raw_line) in proof.split(|byte| *byte == b'\n').enumerate() {
+        let line_number = line_index + 1;
+        if raw_line.len() > limits.maximum_line_bytes {
+            return Err(CheckError::limit(
+                "DRAT checker line byte limit exceeded in DRAT proof",
+            ));
+        }
+        let line = normalized_line(raw_line);
+        let mut first = AsciiTokens::new(line);
+        let Some(token) = first.next() else {
+            continue;
+        };
+        if token == b"c" {
+            continue;
+        }
+        if checked_records >= limits.maximum_proof_records {
+            return Err(CheckError::limit(
+                "DRAT checker proof record limit exceeded",
+            ));
+        }
+        if derived_empty {
+            return Err(CheckError::invalid(
+                "proof contains a record after the empty clause",
+            ));
+        }
+        let (deletion, clause) = parse_proof_record(
+            line,
+            line_number,
+            formula.variables,
+            &mut proof_literals,
+            formula_storage_bytes(&formula)?,
+            limits,
+        )?;
+        checked_records += 1;
+        if deletion {
+            let Some(index) = formula
+                .clauses
+                .iter()
+                .position(|existing| existing == &clause)
+            else {
+                return Err(CheckError::invalid(
+                    "deletion record names a clause not in the database",
+                ));
+            };
+            formula.clauses.remove(index);
+            continue;
+        }
+        let clause_storage_bytes = literal_capacity_bytes(clause.capacity())?;
+        if !rup(&formula, &clause, clause_storage_bytes, limits)?
+            && !rat(&formula, &clause, clause_storage_bytes, limits)?
+        {
+            return Err(CheckError::invalid("added clause is neither RUP nor RAT"));
+        }
+        derived_empty = clause.is_empty();
+        try_reserve(&mut formula.clauses, 1)?;
+        formula.clauses.push(clause);
+        checked_memory(limits, formula_storage_bytes(&formula)?)?;
+    }
+    if !derived_empty {
+        return Err(CheckError::invalid(
+            "incomplete DRAT proof: empty clause was not derived",
+        ));
+    }
+    checked_memory(limits, formula_storage_bytes(&formula)?)?;
+    Ok(checked_records)
+}
+
+/// Verify a DIMACS CNF and its textual DRAT proof without invoking the solver.
+pub fn verify_drat(cnf: &[u8], proof: &[u8], limits: DratLimits) -> DratCheckResult {
+    match verify(cnf, proof, limits) {
+        Ok(proof_records) => DratCheckResult {
+            accepted: true,
+            proof_records,
+            message: "DRAT proof accepted".to_owned(),
+            resource_limited: false,
+        },
+        Err(error) => DratCheckResult {
+            accepted: false,
+            proof_records: 0,
+            message: error.message,
+            resource_limited: error.resource_limited,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DratLimits, Formula, rat, rup, verify_drat};
+
+    fn check(cnf: &[u8], proof: &[u8]) -> super::DratCheckResult {
+        verify_drat(cnf, proof, DratLimits::default())
+    }
+
+    fn naive_rup(formula: &[Vec<i32>], variables: usize, candidate: &[i32]) -> bool {
+        fn enqueue(values: &mut [i8], literal: i32) -> i8 {
+            let index = literal.unsigned_abs() as usize;
+            let value = i8::from(literal > 0);
+            if values[index] < 0 {
+                values[index] = value;
+                1
+            } else if values[index] == value {
+                0
+            } else {
+                -1
+            }
+        }
+
+        let mut values = vec![-1_i8; variables + 1];
+        for literal in candidate {
+            if enqueue(&mut values, -literal) < 0 {
+                return true;
+            }
+        }
+        loop {
+            let mut changed = false;
+            for clause in formula {
+                let mut satisfied = false;
+                let mut unassigned = 0;
+                let mut unit = 0;
+                for literal in clause {
+                    let value = values[literal.unsigned_abs() as usize];
+                    if value < 0 {
+                        unassigned += 1;
+                        unit = *literal;
+                    } else if (*literal > 0) == (value != 0) {
+                        satisfied = true;
+                        break;
+                    }
+                }
+                if satisfied {
+                    continue;
+                }
+                if unassigned == 0 {
+                    return true;
+                }
+                if unassigned == 1 {
+                    match enqueue(&mut values, unit) {
+                        -1 => return true,
+                        1 => changed = true,
+                        _ => {}
+                    }
+                }
+            }
+            if !changed {
+                return false;
+            }
+        }
+    }
+
+    fn naive_rat(formula: &[Vec<i32>], variables: usize, candidate: &[i32]) -> bool {
+        if candidate.is_empty() {
+            return false;
+        }
+        for pivot in candidate {
+            let mut valid = true;
+            for clause in formula {
+                if !clause.contains(&(-pivot)) {
+                    continue;
+                }
+                let mut resolvent: Vec<_> = candidate
+                    .iter()
+                    .copied()
+                    .filter(|literal| literal != pivot)
+                    .chain(
+                        clause
+                            .iter()
+                            .copied()
+                            .filter(|literal| literal != &(-pivot)),
+                    )
+                    .collect();
+                resolvent.sort_unstable_by(|left, right| {
+                    left.unsigned_abs()
+                        .cmp(&right.unsigned_abs())
+                        .then_with(|| left.cmp(right))
+                });
+                resolvent.dedup();
+                let tautological = resolvent.windows(2).any(|pair| pair[0] == -pair[1]);
+                if !tautological && !naive_rup(formula, variables, &resolvent) {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn all_two_variable_clauses() -> Vec<Vec<i32>> {
+        let mut clauses = Vec::new();
+        for encoded in 0..9 {
+            let mut remaining = encoded;
+            let mut clause = Vec::new();
+            for variable in 1..=2 {
+                match remaining % 3 {
+                    1 => clause.push(variable),
+                    2 => clause.push(-variable),
+                    _ => {}
+                }
+                remaining /= 3;
+            }
+            clauses.push(clause);
+        }
+        clauses
+    }
+
+    #[test]
+    fn matches_independent_full_scan_rup_and_rat_oracles_for_every_two_variable_formula() {
+        let candidates = all_two_variable_clauses();
+        let mut checked = 0;
+        for mask in 0_u16..(1 << candidates.len()) {
+            let clauses: Vec<_> = candidates
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .map(|(_, clause)| clause.clone())
+                .collect();
+            let formula = Formula {
+                variables: 2,
+                clauses: clauses.clone(),
+            };
+            for candidate in &candidates {
+                assert_eq!(
+                    rup(&formula, candidate, 0, DratLimits::default()).unwrap(),
+                    naive_rup(&clauses, 2, candidate),
+                    "RUP mismatch: formula={clauses:?}, candidate={candidate:?}"
+                );
+                assert_eq!(
+                    rat(&formula, candidate, 0, DratLimits::default()).unwrap(),
+                    naive_rat(&clauses, 2, candidate),
+                    "RAT mismatch: formula={clauses:?}, candidate={candidate:?}"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 512 * 9);
+    }
+
+    #[test]
+    fn accepts_rup_refutation_and_normalized_deletion() {
+        let cnf = b"p cnf 1 3\n1 0\n-1 0\n1 1 0\n";
+        let result = check(cnf, b"d 1 1 0\n0\n");
+        assert!(result.accepted, "{}", result.message);
+        assert_eq!(result.proof_records, 2);
+    }
+
+    #[test]
+    fn accepts_a_rat_only_addition_then_rup_refutation() {
+        let cnf = b"p cnf 3 4\n1 2 0\n1 -2 0\n-1 2 0\n-1 -2 0\n";
+        let formula = super::parse_dimacs(cnf, DratLimits::default()).unwrap();
+        assert!(!rup(&formula, &[3], 0, DratLimits::default()).unwrap());
+        assert!(rat(&formula, &[3], 0, DratLimits::default()).unwrap());
+        let result = check(cnf, b"3 0\n1 0\n-1 0\n0\n");
+        assert!(result.accepted, "{}", result.message);
+        assert_eq!(result.proof_records, 4);
+    }
+
+    #[test]
+    fn rejects_false_empty_clause_missing_deletion_and_records_after_empty() {
+        let satisfiable = b"p cnf 1 1\n1 0\n";
+        assert_eq!(
+            check(satisfiable, b"0\n").message,
+            "added clause is neither RUP nor RAT"
+        );
+        assert_eq!(
+            check(b"p cnf 1 0\n", b"d 1 0\n0\n").message,
+            "deletion record names a clause not in the database"
+        );
+        assert_eq!(
+            check(b"p cnf 1 2\n1 0\n-1 0\n", b"0\n1 0\n").message,
+            "proof contains a record after the empty clause"
+        );
+    }
+
+    #[test]
+    fn rejects_bad_framing_and_classifies_resource_limits() {
+        assert_eq!(
+            check(b"p cnf 1 1\n1 0\n", b"d\n").message,
+            "DRAT line 1: deletion record has no clause"
+        );
+        let memory_limited = DratLimits {
+            maximum_memory_bytes: 1,
+            ..DratLimits::default()
+        };
+        let stopped = verify_drat(b"p cnf 1 2\n1 0\n-1 0\n", b"0\n", memory_limited);
+        assert!(stopped.resource_limited);
+        assert!(!stopped.accepted);
+
+        let line_limited = DratLimits {
+            maximum_line_bytes: 4,
+            ..DratLimits::default()
+        };
+        let stopped = verify_drat(b"p cnf 1 0\n", b"0\n", line_limited);
+        assert!(stopped.resource_limited);
+        assert!(!stopped.accepted);
+    }
+
+    #[test]
+    fn watches_relocate_across_a_multi_step_proof_and_deletion() {
+        let cnf = b"p cnf 5 5\n1 2 3 0\n-1 4 0\n4 -2 0\n2 -3 0\n5 -4 0\n";
+        let result = check(cnf, b"5 0\n4 0\nd 5 0\n0\n");
+        assert_eq!(result.message, "added clause is neither RUP nor RAT");
+    }
+}
