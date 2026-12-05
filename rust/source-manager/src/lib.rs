@@ -9,9 +9,9 @@
 mod filelist;
 
 use q3aformal_frontend::{
-    ExpressionSpan, Include, ParsedModuleSyntax, PortDirection, Preprocessor, PropertyKindSyntax,
-    ScalarType, SignalStorageSyntax, SyntaxProfile, Token, TokenKind, parse_module_bodies,
-    tokenize,
+    ExpressionSpan, Include, ParsedModuleSyntax, PortDirection, Preprocessor, ProcessKindSyntax,
+    PropertyKindSyntax, ScalarType, SignalStorageSyntax, StatementSyntax, SyntaxProfile, Token,
+    TokenKind, parse_module_bodies, tokenize,
 };
 use q3aformal_model::{TIREquation, TIRModule, TIRSignal, TypedExpression, serialize_tir};
 use q3aformal_sat::sha256_hex;
@@ -125,7 +125,7 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
         || !syntax.header.parameters.is_empty()
         || !syntax.body.localparams.is_empty()
         || !syntax.body.instances.is_empty()
-        || !syntax.body.processes.is_empty()
+        || syntax.body.processes.len() > 1
         || !syntax.body.typedefs.is_empty()
         || !syntax.body.properties.is_empty()
     {
@@ -177,7 +177,6 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
             || declaration.is_signed
             || !declaration.packed_ranges.is_empty()
             || !declaration.unpacked_ranges.is_empty()
-            || declaration.storage == SignalStorageSyntax::Reg
         {
             return None;
         }
@@ -192,6 +191,87 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
     }
 
     let mut driven_signals = HashSet::new();
+    if let Some(process) = syntax.body.processes.first() {
+        if process.kind != ProcessKindSyntax::AlwaysFf
+            || process.falling_edge
+            || process.async_reset.is_some()
+            || process.wildcard_sensitivity
+            || !process.sensitivity.is_empty()
+        {
+            return None;
+        }
+        let clock = process.clock.as_ref()?;
+        let clock_signal = model.signals.iter().find(|signal| signal.name == *clock)?;
+        if clock_signal.role != "input" || clock_signal.width != 1 {
+            return None;
+        }
+        let assignments: Vec<&StatementSyntax> = match &process.body {
+            StatementSyntax::Assignment { .. } => vec![&process.body],
+            StatementSyntax::Block {
+                label,
+                local_declarations,
+                statements,
+                ..
+            } if label.is_none() && local_declarations.is_empty() => statements.iter().collect(),
+            _ => return None,
+        };
+        if assignments.is_empty() {
+            return None;
+        }
+        let mut state_updates = Vec::with_capacity(assignments.len());
+        for statement in assignments {
+            let StatementSyntax::Assignment {
+                lvalue,
+                operator,
+                expression,
+                ..
+            } = statement
+            else {
+                return None;
+            };
+            if operator != "<=" {
+                return None;
+            }
+            let target_name = single_identifier(*lvalue, &source.tokens)?;
+            let target_index = model
+                .signals
+                .iter()
+                .position(|signal| signal.name == target_name)?;
+            if model.signals[target_index].role == "input"
+                || model.signals[target_index].width != 1
+                || !driven_signals.insert(target_name.to_owned())
+            {
+                return None;
+            }
+            if let Some(declaration) = syntax
+                .body
+                .signals
+                .iter()
+                .find(|declaration| declaration.name == target_name)
+            {
+                if declaration.storage == SignalStorageSyntax::Wire {
+                    return None;
+                }
+            } else if model.signals[target_index].role == "internal" {
+                return None;
+            }
+            model.signals[target_index].role = "state".to_owned();
+            state_updates.push((target_name.to_owned(), *expression));
+        }
+        model.clocks.push(clock.clone());
+        for (target_name, source_expression) in state_updates {
+            let expression =
+                lower_scalar_expression(source_expression, &source.tokens, &model.signals)?;
+            model.next_state_equations.push(TIREquation {
+                target: target_name,
+                target_width: 1,
+                expression,
+                location: process.location.clone(),
+                falling_edge: false,
+                four_state_async_reset: None,
+            });
+        }
+    }
     for assignment in &syntax.body.continuous_assignments {
         let target_name = single_identifier(assignment.lvalue, &source.tokens)?;
         let target = model
@@ -199,6 +279,13 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
             .iter()
             .find(|signal| signal.name == target_name)?;
         if target.role == "input" || !driven_signals.insert(target_name.to_owned()) {
+            return None;
+        }
+        if target.role == "internal"
+            && syntax.body.signals.iter().any(|declaration| {
+                declaration.name == target_name && declaration.storage == SignalStorageSyntax::Reg
+            })
+        {
             return None;
         }
         let expression =
@@ -245,7 +332,7 @@ fn combinational_equations_are_acyclic(signals: &[TIRSignal], equations: &[TIREq
             let Some(role) = roles.get(dependency) else {
                 return false;
             };
-            if *role == "input" {
+            if matches!(*role, "input" | "state") {
                 continue;
             }
             if !driven.contains(dependency) {
@@ -453,7 +540,7 @@ fn scalar_signal_expression(
             .find(|signal| signal.name == name)?
             .role
             .as_str(),
-        "input" | "internal" | "output"
+        "input" | "internal" | "output" | "state"
     ) {
         return None;
     }
@@ -1840,6 +1927,52 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join("lower_internal.sv"), source).unwrap();
+
+        let result = lower_scalar_assignments_json(&root.join("project.q3a"));
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn lower_single_clocked_block_matches_frozen_cpp_tir() {
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-state/project.q3a");
+        let model = lower_scalar_assignments_json(&manifest)
+            .expect("single-clock scalar nonblocking assignments are in the Rust subset");
+        assert_eq!(
+            model,
+            include_str!("../fixtures/lower-state/reference.json").trim_end_matches(['\r', '\n'])
+        );
+    }
+
+    #[test]
+    fn lower_async_reset_process_stays_on_reference_path() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-state/lower_state.sv");
+        let source = std::fs::read_to_string(fixture)
+            .unwrap()
+            .replace(
+                "input logic e, output logic y",
+                "input logic e, input logic rst_n, output logic y",
+            )
+            .replace("@(posedge clk)", "@(posedge clk or negedge rst_n)");
+        let root = std::env::temp_dir().join(format!(
+            "q3a-lower-scalar-async-reset-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join("project.q3a"),
+            "Q3AFORMAL_PROJECT 2\ntop lower_state\nsource lower_state.sv\noption profile Q3A-P0-R0.9.1\noption engine pdr\noption depth 4\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("lower_state.sv"), source).unwrap();
 
         let result = lower_scalar_assignments_json(&root.join("project.q3a"));
         std::fs::remove_dir_all(root).unwrap();
