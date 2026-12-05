@@ -177,28 +177,12 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
         if target.role != "output" || !driven_outputs.insert(target_name.to_owned()) {
             return None;
         }
-        let expression_name = single_identifier(assignment.expression, &source.tokens)?;
-        let expression_signal = model
-            .signals
-            .iter()
-            .find(|signal| signal.name == expression_name)?;
-        if expression_signal.role != "input" {
-            return None;
-        }
-        let token = source.tokens.get(assignment.expression.first_token)?;
+        let expression =
+            lower_scalar_expression(assignment.expression, &source.tokens, &model.signals)?;
         model.combinational_equations.push(TIREquation {
             target: target_name.to_owned(),
             target_width: 1,
-            expression: TypedExpression {
-                kind: "signal".to_owned(),
-                value: expression_name.to_owned(),
-                width: 1,
-                is_signed: false,
-                location: token.location.clone(),
-                operands: Vec::new(),
-                enum_type: None,
-                module_capture: false,
-            },
+            expression,
             location: assignment.location.clone(),
             falling_edge: false,
             four_state_async_reset: None,
@@ -223,6 +207,62 @@ fn single_identifier(span: ExpressionSpan, tokens: &[Token]) -> Option<&str> {
         return None;
     }
     std::str::from_utf8(&token.text).ok()
+}
+
+fn lower_scalar_expression(
+    span: ExpressionSpan,
+    tokens: &[Token],
+    signals: &[TIRSignal],
+) -> Option<TypedExpression> {
+    let length = span.after_last_token.checked_sub(span.first_token)?;
+    if length == 1 {
+        return scalar_input_expression(span.first_token, tokens, signals);
+    }
+    if length != 3 {
+        return None;
+    }
+    let operator = tokens.get(span.first_token + 1)?;
+    if operator.text.as_slice() != b"&" {
+        return None;
+    }
+    Some(TypedExpression {
+        kind: "binary".to_owned(),
+        value: std::str::from_utf8(&operator.text).ok()?.to_owned(),
+        width: 1,
+        is_signed: false,
+        location: operator.location.clone(),
+        operands: vec![
+            scalar_input_expression(span.first_token, tokens, signals)?,
+            scalar_input_expression(span.first_token + 2, tokens, signals)?,
+        ],
+        enum_type: None,
+        module_capture: false,
+    })
+}
+
+fn scalar_input_expression(
+    token_index: usize,
+    tokens: &[Token],
+    signals: &[TIRSignal],
+) -> Option<TypedExpression> {
+    let token = tokens.get(token_index)?;
+    if token.kind != TokenKind::Identifier {
+        return None;
+    }
+    let name = std::str::from_utf8(&token.text).ok()?;
+    if signals.iter().find(|signal| signal.name == name)?.role != "input" {
+        return None;
+    }
+    Some(TypedExpression {
+        kind: "signal".to_owned(),
+        value: name.to_owned(),
+        width: 1,
+        is_signed: false,
+        location: token.location.clone(),
+        operands: Vec::new(),
+        enum_type: None,
+        module_capture: false,
+    })
 }
 
 /// Load the currently supported project subset and retain exact source bytes
@@ -1475,6 +1515,18 @@ mod tests {
             model,
             include_str!("../../model/tests/fixtures/serializer_simple.reference.json")
                 .trim_end_matches(['\r', '\n'])
+        );
+    }
+
+    #[test]
+    fn lower_scalar_binary_assignment_matches_frozen_cpp_tir() {
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-binary/project.q3a");
+        let model = lower_scalar_assignments_json(&manifest)
+            .expect("single binary scalar assignments are in the Rust lowerer subset");
+        assert_eq!(
+            model,
+            include_str!("../fixtures/lower-binary/reference.json").trim_end_matches(['\r', '\n'])
         );
     }
 
