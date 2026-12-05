@@ -264,6 +264,21 @@ impl ScalarExpressionParser<'_> {
 
     fn parse_primary(&mut self) -> Option<TypedExpression> {
         let token = self.tokens.get(self.index)?;
+        if matches!(token.text.as_slice(), b"!" | b"~") {
+            let operator = token.clone();
+            self.index += 1;
+            let operand = self.parse_primary()?;
+            return Some(TypedExpression {
+                kind: "unary".to_owned(),
+                value: std::str::from_utf8(&operator.text).ok()?.to_owned(),
+                width: 1,
+                is_signed: false,
+                location: operator.location,
+                operands: vec![operand],
+                enum_type: None,
+                module_capture: false,
+            });
+        }
         if token.text == b"(" {
             self.index += 1;
             let expression = self.parse_binary(0)?;
@@ -1614,6 +1629,18 @@ mod tests {
     }
 
     #[test]
+    fn lower_scalar_unary_assignments_match_frozen_cpp_tir() {
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-unary/project.q3a");
+        let model = lower_scalar_assignments_json(&manifest)
+            .expect("scalar ! and ~ expressions are in the Rust lowerer subset");
+        assert_eq!(
+            model,
+            include_str!("../fixtures/lower-unary/reference.json").trim_end_matches(['\r', '\n'])
+        );
+    }
+
+    #[test]
     fn unsupported_scalar_unary_expression_stays_on_reference_path() {
         use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1621,7 +1648,7 @@ mod tests {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-binary/lower_binary.sv");
         let source = std::fs::read_to_string(fixture)
             .unwrap()
-            .replace("assign y = a & b;", "assign y = ~a;");
+            .replace("assign y = a & b;", "assign y = ^a;");
         let root = std::env::temp_dir().join(format!(
             "q3a-lower-scalar-fallback-{}-{}",
             std::process::id(),
