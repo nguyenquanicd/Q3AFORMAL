@@ -263,6 +263,31 @@ impl ScalarExpressionParser<'_> {
                 module_capture: false,
             };
         }
+        if minimum_precedence == 0
+            && self
+                .tokens
+                .get(self.index)
+                .is_some_and(|token| token.text == b"?")
+        {
+            self.index += 1;
+            let when_true = self.parse_binary(0)?;
+            if self.tokens.get(self.index)?.text != b":" {
+                return None;
+            }
+            self.index += 1;
+            let when_false = self.parse_binary(0)?;
+            let location = left.location.clone();
+            left = TypedExpression {
+                kind: "conditional".to_owned(),
+                value: "?:".to_owned(),
+                width: 1,
+                is_signed: false,
+                location,
+                operands: vec![left, when_true, when_false],
+                enum_type: None,
+                module_capture: false,
+            };
+        }
         Some(left)
     }
 
@@ -1628,6 +1653,19 @@ mod tests {
         assert_eq!(
             model,
             include_str!("../fixtures/lower-constant/reference.json")
+                .trim_end_matches(['\r', '\n'])
+        );
+    }
+
+    #[test]
+    fn lower_scalar_conditional_assignments_match_frozen_cpp_tir() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-conditional/project.q3a");
+        let model = lower_scalar_assignments_json(&manifest)
+            .expect("scalar conditional expressions are in the Rust lowerer subset");
+        assert_eq!(
+            model,
+            include_str!("../fixtures/lower-conditional/reference.json")
                 .trim_end_matches(['\r', '\n'])
         );
     }
