@@ -51,4 +51,4 @@ Existing user changes remain outside this port commit: modified C++ elaborator/f
 
 Next, broaden hierarchy beyond the bounded scalar subset and add differential rejection-diagnostic checks. Keep unsupported designs on fallback while connecting RTL/SVA lowering to the standalone SAT and independent DRAT checker, then migrate the product proof pipeline.
 
-Read [MAP.md](MAP.md), [PORT_PLAN.md](PORT_PLAN.md), [DECISIONS.md](DECISIONS.md), [GLOSSARY.md](GLOSSARY.md), and [T-IR model research](research/tir-model.md) before continuing.
+Read [RULES.md](RULES.md), [MAP.md](MAP.md), [PORT_PLAN.md](PORT_PLAN.md), [DECISIONS.md](DECISIONS.md), [GLOSSARY.md](GLOSSARY.md), and [T-IR model research](research/tir-model.md) before continuing.
