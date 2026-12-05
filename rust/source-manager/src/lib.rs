@@ -164,6 +164,14 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
         return None;
     }
     let parsed = parse_project_sources(&mut project)?;
+    if parsed
+        .iter()
+        .flat_map(|source| &source.modules)
+        .any(|module| !module.body.instances.is_empty())
+    {
+        let model = lower_hierarchical_scalar_assignments(&project, &parsed)?;
+        return Some(serialize_tir(&model));
+    }
     let mut modules = parsed
         .iter()
         .flat_map(|source| source.modules.iter().map(move |module| (source, module)));
@@ -370,6 +378,357 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
         return None;
     }
     Some(serialize_tir(&model))
+}
+
+type ParsedModuleRef<'a> = (&'a ParsedSource, &'a ParsedModuleSyntax);
+
+struct HierarchicalLowering<'a> {
+    modules: HashMap<String, ParsedModuleRef<'a>>,
+    active_modules: Vec<String>,
+    model: TIRModule,
+    driven_signals: HashSet<String>,
+}
+
+fn lower_hierarchical_scalar_assignments(
+    project: &Project,
+    parsed: &[ParsedSource],
+) -> Option<TIRModule> {
+    let mut modules = HashMap::<String, ParsedModuleRef<'_>>::new();
+    for source in parsed {
+        for syntax in &source.modules {
+            if modules
+                .insert(syntax.header.name.clone(), (source, syntax))
+                .is_some()
+            {
+                return None;
+            }
+        }
+    }
+    let (top_source, top_syntax) = *modules.get(&project.top)?;
+    let top_signals = scalar_module_signals(top_syntax, &top_source.tokens)?;
+    let mut lowering = HierarchicalLowering {
+        modules,
+        active_modules: Vec::new(),
+        model: TIRModule {
+            semantic_profile: project.profile.clone(),
+            input_hash: canonical_source_digest(project)?,
+            name: project.top.clone(),
+            ..TIRModule::default()
+        },
+        driven_signals: HashSet::new(),
+    };
+    let mut aliases = HashMap::new();
+    for signal in &top_signals {
+        let expression = scalar_signal_reference(&signal.name, signal, signal.location.clone());
+        aliases.insert(signal.name.clone(), expression);
+        lowering.model.signals.push(signal.clone());
+    }
+
+    lower_hierarchical_module(
+        &mut lowering,
+        (top_source, top_syntax),
+        "",
+        &top_signals,
+        &aliases,
+    )?;
+
+    if lowering
+        .model
+        .signals
+        .iter()
+        .any(|signal| signal.role != "input" && !lowering.driven_signals.contains(&signal.name))
+        || !combinational_equations_are_acyclic(
+            &lowering.model.signals,
+            &lowering.model.combinational_equations,
+        )
+    {
+        return None;
+    }
+    Some(lowering.model)
+}
+
+fn scalar_module_signals(syntax: &ParsedModuleSyntax, tokens: &[Token]) -> Option<Vec<TIRSignal>> {
+    if syntax.header.parameter_port_list_present
+        || !syntax.header.parameters.is_empty()
+        || !syntax.body.localparams.is_empty()
+        || !syntax.body.processes.is_empty()
+        || !syntax.body.typedefs.is_empty()
+        || !syntax.body.properties.is_empty()
+    {
+        return None;
+    }
+    let mut signals = Vec::new();
+    let mut names = HashSet::new();
+    for port in &syntax.header.ports {
+        if !names.insert(port.name.clone())
+            || port.direction.is_none()
+            || port.type_name.is_some()
+            || port.is_signed
+            || port.default_value.is_some()
+            || !matches!(port.scalar_type, Some(ScalarType::Logic | ScalarType::Bit))
+        {
+            return None;
+        }
+        let (width, left, right) =
+            simple_packed_shape(&port.packed_ranges, &port.unpacked_ranges, tokens)?;
+        if width != 1 {
+            return None;
+        }
+        let role = match port.direction? {
+            PortDirection::Input => "input",
+            PortDirection::Output => "output",
+            PortDirection::Inout => return None,
+        };
+        signals.push(TIRSignal {
+            name: port.name.clone(),
+            width,
+            is_signed: false,
+            role: role.to_owned(),
+            location: port.location.clone(),
+            packed_left_index: left,
+            packed_right_index: right,
+            ..TIRSignal::default()
+        });
+    }
+    for declaration in &syntax.body.signals {
+        if !names.insert(declaration.name.clone())
+            || declaration.type_name.is_some()
+            || declaration.is_signed
+            || !matches!(
+                declaration.scalar_type,
+                Some(ScalarType::Logic | ScalarType::Bit)
+            )
+        {
+            return None;
+        }
+        let (width, left, right) = simple_packed_shape(
+            &declaration.packed_ranges,
+            &declaration.unpacked_ranges,
+            tokens,
+        )?;
+        if width != 1 {
+            return None;
+        }
+        signals.push(TIRSignal {
+            name: declaration.name.clone(),
+            width,
+            is_signed: false,
+            role: "internal".to_owned(),
+            location: declaration.location.clone(),
+            packed_left_index: left,
+            packed_right_index: right,
+            ..TIRSignal::default()
+        });
+    }
+    Some(signals)
+}
+
+fn lower_hierarchical_module<'a>(
+    lowering: &mut HierarchicalLowering<'a>,
+    module: ParsedModuleRef<'a>,
+    instance_path: &str,
+    local_signals: &[TIRSignal],
+    aliases: &HashMap<String, TypedExpression>,
+) -> Option<()> {
+    let (source, syntax) = module;
+    let module_name = &syntax.header.name;
+    if lowering.active_modules.len() >= 128 || lowering.active_modules.contains(module_name) {
+        return None;
+    }
+    lowering.active_modules.push(module_name.clone());
+
+    for assignment in &syntax.body.continuous_assignments {
+        let target_name = single_identifier(assignment.lvalue, &source.tokens)?;
+        let local_target = local_signals
+            .iter()
+            .find(|signal| signal.name == target_name)?;
+        if local_target.role == "input" {
+            return None;
+        }
+        if local_target.role == "internal"
+            && syntax.body.signals.iter().any(|declaration| {
+                declaration.name == target_name && declaration.storage == SignalStorageSyntax::Reg
+            })
+        {
+            return None;
+        }
+        let target = aliases.get(target_name)?;
+        if target.kind != "signal"
+            || target.width != local_target.width
+            || !lowering.driven_signals.insert(target.value.clone())
+        {
+            return None;
+        }
+        let expression =
+            lower_scalar_expression(assignment.expression, &source.tokens, local_signals)?;
+        let expression = if instance_path.is_empty() {
+            expression
+        } else {
+            substitute_scalar_aliases(expression, aliases)?
+        };
+        if expression.width != local_target.width {
+            return None;
+        }
+        lowering.model.combinational_equations.push(TIREquation {
+            target: target.value.clone(),
+            target_width: target.width,
+            expression,
+            location: assignment.location.clone(),
+            falling_edge: false,
+            four_state_async_reset: None,
+        });
+    }
+
+    let mut instance_names = HashSet::new();
+    for instance in &syntax.body.instances {
+        if !instance_names.insert(instance.instance_name.clone())
+            || !instance.parameter_overrides.is_empty()
+            || instance.wildcard_port_connection
+        {
+            return None;
+        }
+        let (child_source, child_syntax) = *lowering.modules.get(&instance.module_type)?;
+        let child_signals = scalar_module_signals(child_syntax, &child_source.tokens)?;
+        let connections_are_named = instance
+            .port_connections
+            .first()
+            .is_some_and(|connection| connection.formal_name.is_some());
+        if instance
+            .port_connections
+            .iter()
+            .any(|connection| connection.formal_name.is_some() != connections_are_named)
+            || instance.port_connections.len() != child_syntax.header.ports.len()
+        {
+            return None;
+        }
+        let child_path = if instance_path.is_empty() {
+            instance.instance_name.clone()
+        } else {
+            format!("{instance_path}.{}", instance.instance_name)
+        };
+        let mut child_aliases = HashMap::new();
+        let mut connected_ports = HashSet::new();
+        for (position, port) in child_syntax.header.ports.iter().enumerate() {
+            let connection = if connections_are_named {
+                let formal = port.name.as_str();
+                instance
+                    .port_connections
+                    .iter()
+                    .find(|connection| connection.formal_name.as_deref() == Some(formal))?
+            } else {
+                instance.port_connections.get(position)?
+            };
+            if !connected_ports.insert(port.name.clone()) {
+                return None;
+            }
+            let formal_signal = child_signals
+                .iter()
+                .find(|signal| signal.name == port.name)?;
+            let actual = match port.direction? {
+                PortDirection::Input => {
+                    let expression =
+                        lower_scalar_expression(connection.actual, &source.tokens, local_signals)?;
+                    if instance_path.is_empty() {
+                        expression
+                    } else {
+                        substitute_scalar_aliases(expression, aliases)?
+                    }
+                }
+                PortDirection::Output => {
+                    let parent_signal = single_identifier(connection.actual, &source.tokens)?;
+                    let parent_local = local_signals
+                        .iter()
+                        .find(|signal| signal.name == parent_signal)?;
+                    if parent_local.role == "input" {
+                        return None;
+                    }
+                    let expression =
+                        lower_scalar_expression(connection.actual, &source.tokens, local_signals)?;
+                    if instance_path.is_empty() {
+                        expression
+                    } else {
+                        substitute_scalar_aliases(expression, aliases)?
+                    }
+                }
+                PortDirection::Inout => return None,
+            };
+            if actual.width != formal_signal.width
+                || (port.direction == Some(PortDirection::Output) && actual.kind != "signal")
+            {
+                return None;
+            }
+            child_aliases.insert(port.name.clone(), actual);
+        }
+
+        let port_names: HashSet<&str> = child_syntax
+            .header
+            .ports
+            .iter()
+            .map(|port| port.name.as_str())
+            .collect();
+        for signal in &child_signals {
+            if port_names.contains(signal.name.as_str()) {
+                continue;
+            }
+            let flat_name = format!("{child_path}.{}", signal.name);
+            if lowering
+                .model
+                .signals
+                .iter()
+                .any(|existing| existing.name == flat_name)
+            {
+                return None;
+            }
+            let mut flat_signal = signal.clone();
+            flat_signal.name.clone_from(&flat_name);
+            lowering.model.signals.push(flat_signal.clone());
+            child_aliases.insert(
+                signal.name.clone(),
+                scalar_signal_reference(&flat_name, &flat_signal, signal.location.clone()),
+            );
+        }
+        lower_hierarchical_module(
+            lowering,
+            (child_source, child_syntax),
+            &child_path,
+            &child_signals,
+            &child_aliases,
+        )?;
+    }
+    lowering.active_modules.pop();
+    Some(())
+}
+
+fn scalar_signal_reference(
+    name: &str,
+    signal: &TIRSignal,
+    location: SourceLocation,
+) -> TypedExpression {
+    TypedExpression {
+        kind: "signal".to_owned(),
+        value: name.to_owned(),
+        width: signal.width,
+        is_signed: signal.is_signed,
+        location,
+        operands: Vec::new(),
+        enum_type: None,
+        module_capture: false,
+    }
+}
+
+fn substitute_scalar_aliases(
+    mut expression: TypedExpression,
+    aliases: &HashMap<String, TypedExpression>,
+) -> Option<TypedExpression> {
+    if expression.kind == "signal" {
+        return aliases.get(&expression.value).cloned();
+    }
+    expression.operands = expression
+        .operands
+        .into_iter()
+        .map(|operand| substitute_scalar_aliases(operand, aliases))
+        .collect::<Option<Vec<_>>>()?;
+    Some(expression)
 }
 
 fn combinational_equations_are_acyclic(signals: &[TIRSignal], equations: &[TIREquation]) -> bool {
@@ -2212,6 +2571,55 @@ mod tests {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../q3aformal/prototype/pdr-pipeline.q3a");
         assert!(inspect_elaborated_project_json(&manifest).is_none());
+    }
+
+    #[test]
+    fn lower_nested_and_parallel_scalar_hierarchy_matches_frozen_cpp_tir() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-hierarchy-scalar/project.q3a");
+        let model = lower_scalar_assignments_json(&manifest)
+            .expect("nested and parallel scalar child instances fit the hierarchy subset");
+        assert_eq!(
+            model,
+            include_str!("../fixtures/lower-hierarchy-scalar/reference.json")
+                .trim_end_matches(['\r', '\n'])
+        );
+        assert_eq!(
+            inspect_elaborated_project_json(&manifest).as_deref(),
+            Some(
+                "{\"schema_version\":1,\"exit_code\":0,\"status\":\"ELABORATED\",\"profile\":\"Q3A-P0-R0.9.1\",\"top\":\"lower_hierarchy_top\",\"source_set_sha256\":\"369b3fe79f86096f0fd2565a898dd164843fd628383253a4e28d9f397225f360\",\"source_count\":1}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn lower_positional_hierarchy_matches_frozen_cpp_tir() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-hierarchy-scalar/positional.q3a");
+        let model = lower_scalar_assignments_json(&manifest)
+            .expect("positional child port connections follow the declared port order");
+        assert_eq!(
+            model,
+            include_str!("../fixtures/lower-hierarchy-scalar/positional-reference.json")
+                .trim_end_matches(['\r', '\n'])
+        );
+        assert_eq!(
+            inspect_elaborated_project_json(&manifest).as_deref(),
+            Some(
+                "{\"schema_version\":1,\"exit_code\":0,\"status\":\"ELABORATED\",\"profile\":\"Q3A-P0-R0.9.1\",\"top\":\"lower_hierarchy_positional_top\",\"source_set_sha256\":\"d4cf00dd3bd9a04034220f120c66114ec7cea796091ea4a8b4cc73c4e22845cd\",\"source_count\":1}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn recursive_hierarchy_and_wide_hierarchy_stay_on_reference_path() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let recursive = root.join("../../q3aformal/prototype/recursive-instance.q3a");
+        let wide = root.join("../../q3aformal/prototype/hierarchy-named.q3a");
+        assert!(lower_scalar_assignments_json(&recursive).is_none());
+        assert!(inspect_elaborated_project_json(&recursive).is_none());
+        assert!(lower_scalar_assignments_json(&wide).is_none());
+        assert!(inspect_elaborated_project_json(&wide).is_none());
     }
 
     #[test]
