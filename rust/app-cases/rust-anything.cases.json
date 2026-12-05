@@ -68,6 +68,10 @@
     "trap-001-lex": {
       "digest": "889f7327bf47cc4340050a2c6fe0a48fa60917f96ba3445b3ea8e4f8ee448a84",
       "wild": []
+    },
+    "parse-filelist-project": {
+      "wild": [],
+      "digest": "75e2564f0e8ba559d5d254f5cd495fa69ac46e9ad69bcac48c15a26eae919d68"
     }
   }
 }

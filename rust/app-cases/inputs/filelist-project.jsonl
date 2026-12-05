@@ -1,0 +1,1 @@
+{"name":"parse-filelist-project","args":["--parse-project","rust/source-manager/fixtures/filelist-project.q3a","--json"]}

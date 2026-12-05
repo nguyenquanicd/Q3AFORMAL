@@ -1,0 +1,5 @@
+Q3AFORMAL_PROJECT 2
+top source_root_top
+source_root "../shared-root"
+source systemverilog "../shared-root/leaf.sv"
+source systemverilog "rtl/top.sv"

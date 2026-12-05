@@ -6,14 +6,19 @@
 //! front door can then delegate them to the frozen C++ reference without pretending
 //! that the Rust parser accepted them.
 
+mod filelist;
+
 use q3aformal_frontend::{
-    ParsedModuleSyntax, Preprocessor, PropertyKindSyntax, SyntaxProfile, Token, TokenKind,
+    Include, ParsedModuleSyntax, Preprocessor, PropertyKindSyntax, SyntaxProfile, Token, TokenKind,
     parse_module_bodies, tokenize,
 };
 use q3aformal_sat::sha256_hex;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
 
 const DEFAULT_PROFILE: &str = "Q3A-P0-R0.9.1";
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
@@ -22,7 +27,7 @@ const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Clone, Debug)]
 struct SourceFile {
     path: String,
-    contents: Vec<u8>,
+    contents: Arc<[u8]>,
     digest: String,
 }
 
@@ -33,6 +38,8 @@ struct ParsedSource {
 
 #[derive(Default)]
 struct Project {
+    root: PathBuf,
+    source_roots: Vec<SourceRoot>,
     version: u8,
     profile: String,
     top: String,
@@ -41,14 +48,22 @@ struct Project {
     initial_resets: BTreeMap<String, bool>,
     initial_values: BTreeMap<String, String>,
     input_domains: BTreeMap<String, String>,
+    include_dirs: Vec<String>,
     sources: Vec<SourceFile>,
+    headers: Vec<SourceFile>,
+}
+
+#[derive(Clone, Debug)]
+struct SourceRoot {
+    physical: PathBuf,
+    virtual_prefix: Option<String>,
 }
 
 /// Returns the exact successful JSON response for a project the Rust stage can
 /// parse. `None` means the caller must use the reference implementation.
 pub fn inspect_project_json(manifest_path: &Path) -> Option<String> {
-    let project = load_simple_project(manifest_path)?;
-    parse_sources(&project)?;
+    let mut project = load_simple_project(manifest_path)?;
+    parse_sources(&mut project)?;
     let digest = canonical_source_digest(&project)?;
     Some(format!(
         "{{\"schema_version\":1,\"exit_code\":0,\"status\":\"PARSED\",\"profile\":{},\"top\":{},\"source_set_sha256\":{},\"source_count\":{}}}\n",
@@ -62,7 +77,7 @@ pub fn inspect_project_json(manifest_path: &Path) -> Option<String> {
 /// Returns the exact product JSON for a single-module, one-bit property subset.
 /// Unsupported sequence constructs or types fall back to the reference.
 pub fn inspect_properties_json(manifest_path: &Path) -> Option<String> {
-    let project = load_simple_project(manifest_path)?;
+    let mut project = load_simple_project(manifest_path)?;
     if project.profile != DEFAULT_PROFILE
         || !project.parameters.is_empty()
         || !project.input_domains.is_empty()
@@ -71,7 +86,7 @@ pub fn inspect_properties_json(manifest_path: &Path) -> Option<String> {
     {
         return None;
     }
-    let parsed = parse_project_sources(&project)?;
+    let parsed = parse_project_sources(&mut project)?;
     let module_count: usize = parsed.iter().map(|source| source.modules.len()).sum();
     if module_count != 1 {
         return None;
@@ -362,6 +377,7 @@ fn load_simple_project(manifest_path: &Path) -> Option<Project> {
     let bytes = fs::read(&manifest).ok()?;
     let text = std::str::from_utf8(&bytes).ok()?;
     let mut project = Project {
+        root: root.clone(),
         profile: DEFAULT_PROFILE.to_owned(),
         ..Project::default()
     };
@@ -380,9 +396,11 @@ fn load_simple_project(manifest_path: &Path) -> Option<Project> {
         if fields.is_empty() {
             continue;
         }
-        if fields[0] != "source" && trimmed.contains('"') {
-            // The C++ manifest grammar only uses quoted extraction for source
-            // paths; don't silently normalize quoted directive operands.
+        if !matches!(
+            fields[0].as_str(),
+            "source" | "source_root" | "filelist" | "include_dir" | "define"
+        ) && trimmed.contains('"')
+        {
             return None;
         }
         if !header_seen {
@@ -423,13 +441,118 @@ fn load_simple_project(manifest_path: &Path) -> Option<Project> {
                     }
                     &fields[2]
                 };
-                let source = read_project_source(&root, source_path)?;
+                let source = read_project_source(&project, source_path)?;
                 if !sources_seen.insert(source.path.clone())
-                    || !physical_sources_seen.insert(source_identity(&root, source_path)?)
+                    || !physical_sources_seen.insert(source_identity(&project, source_path)?)
                 {
                     return None;
                 }
                 project.sources.push(source);
+            }
+            "source_root" => {
+                if project.version != 2
+                    || !project.sources.is_empty()
+                    || fields.len() != 2
+                    || !v2_quoted_operand_is(trimmed, "source_root")
+                {
+                    return None;
+                }
+                let requested = Path::new(&fields[1]);
+                if fields[1].is_empty()
+                    || fields[1].contains(':')
+                    || fields[1].contains('\0')
+                    || requested.is_absolute()
+                    || requested.components().any(|component| {
+                        matches!(component, Component::Prefix(_) | Component::RootDir)
+                    })
+                {
+                    return None;
+                }
+                let physical = fs::canonicalize(root.join(requested)).ok()?;
+                if !physical.is_dir()
+                    || project
+                        .source_roots
+                        .iter()
+                        .any(|source_root| source_root.physical == physical)
+                {
+                    return None;
+                }
+                let virtual_prefix = if physical.starts_with(&root) {
+                    None
+                } else {
+                    let index = project
+                        .source_roots
+                        .iter()
+                        .filter(|source_root| source_root.virtual_prefix.is_some())
+                        .count();
+                    let prefix = format!("q3a_external/{index}");
+                    match fs::symlink_metadata(root.join(&prefix)) {
+                        Ok(_) => return None,
+                        Err(error)
+                            if !matches!(
+                                error.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                            ) =>
+                        {
+                            return None;
+                        }
+                        Err(_) => {}
+                    }
+                    Some(prefix)
+                };
+                project.source_roots.push(SourceRoot {
+                    physical,
+                    virtual_prefix,
+                });
+            }
+            "filelist" => {
+                if project.version != 2
+                    || fields.len() != 2
+                    || !v2_quoted_operand_is(trimmed, "filelist")
+                {
+                    return None;
+                }
+                for directive in filelist::expand(&root, &fields[1])? {
+                    match directive {
+                        filelist::Directive::Source(path) => {
+                            let source = read_project_source(&project, &path)?;
+                            if !sources_seen.insert(source.path.clone())
+                                || !physical_sources_seen.insert(source_identity(&project, &path)?)
+                            {
+                                return None;
+                            }
+                            project.sources.push(source);
+                        }
+                        filelist::Directive::IncludeDir(path) => {
+                            if project.include_dirs.contains(&path) {
+                                return None;
+                            }
+                            project.include_dirs.push(path);
+                        }
+                        filelist::Directive::Define { name, value } => {
+                            match project.macros.get(&name) {
+                                Some(existing) if existing != &value => return None,
+                                Some(_) => {}
+                                None => {
+                                    project.macros.insert(name, value);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "include_dir" => {
+                if project.version != 2
+                    || fields.len() != 2
+                    || !v2_quoted_operand_is(trimmed, "include_dir")
+                {
+                    return None;
+                }
+                let path = normalize_include_dir(&fields[1])?;
+                if project.include_dirs.contains(&path) {
+                    return None;
+                }
+                project.include_dirs.push(path);
             }
             "parameter" => {
                 if fields.len() != 3 || !identifier(&fields[1]) {
@@ -444,21 +567,16 @@ fn load_simple_project(manifest_path: &Path) -> Option<Project> {
                 }
             }
             "define" => {
-                if project.version != 2
-                    || trimmed.contains('"')
-                    || fields.len() < 2
-                    || fields.len() > 3
-                    || !identifier(&fields[1])
-                {
+                if project.version != 2 {
                     return None;
                 }
-                let value = fields.get(2).map(String::as_str).unwrap_or("1");
-                if project
-                    .macros
-                    .insert(fields[1].clone(), value.to_owned())
-                    .is_some()
-                {
-                    return None;
+                let (name, value) = parse_define_line(trimmed)?;
+                match project.macros.get(&name) {
+                    Some(existing) if existing != &value => return None,
+                    Some(_) => {}
+                    None => {
+                        project.macros.insert(name, value);
+                    }
                 }
             }
             "initial" if project.version == 2 => {
@@ -521,9 +639,9 @@ fn load_simple_project(manifest_path: &Path) -> Option<Project> {
                     _ => return None,
                 }
             }
-            // The current slice deliberately falls back for filelists, include
-            // directories, external roots, startup-reset directives and all
-            // profile names whose syntax/semantics are not yet ported.
+            // External roots, library search and unrelated development-profile
+            // directives stay on the reference path until their loading rules
+            // are ported as a complete unit.
             _ => return None,
         }
     }
@@ -534,15 +652,14 @@ fn load_simple_project(manifest_path: &Path) -> Option<Project> {
     Some(project)
 }
 
-fn read_project_source(root: &Path, listed: &str) -> Option<SourceFile> {
-    let physical = source_identity(root, listed)?;
+fn read_project_source(project: &Project, listed: &str) -> Option<SourceFile> {
+    let physical = source_identity(project, listed)?;
     let size = fs::metadata(&physical).ok()?.len();
     if size > MAX_SOURCE_BYTES {
         return None;
     }
-    let contents = fs::read(&physical).ok()?;
-    let relative = physical.strip_prefix(root).ok()?.to_str()?;
-    let path = relative.replace('\\', "/");
+    let contents: Arc<[u8]> = fs::read(&physical).ok()?.into();
+    let path = virtual_source_path(project, &physical)?;
     let digest = sha256_hex(&contents).ok()?;
     Some(SourceFile {
         path,
@@ -551,7 +668,7 @@ fn read_project_source(root: &Path, listed: &str) -> Option<SourceFile> {
     })
 }
 
-fn source_identity(root: &Path, listed: &str) -> Option<PathBuf> {
+fn source_identity(project: &Project, listed: &str) -> Option<PathBuf> {
     let requested = Path::new(listed);
     if requested.is_absolute()
         || requested
@@ -560,11 +677,46 @@ fn source_identity(root: &Path, listed: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let physical = fs::canonicalize(root.join(requested)).ok()?;
-    physical.starts_with(root).then_some(physical)
+    let physical = fs::canonicalize(project.root.join(requested)).ok()?;
+    (physical.starts_with(&project.root)
+        || project
+            .source_roots
+            .iter()
+            .any(|source_root| physical.starts_with(&source_root.physical)))
+    .then_some(physical)
 }
 
-fn parse_sources(project: &Project) -> Option<()> {
+fn virtual_source_path(project: &Project, physical: &Path) -> Option<String> {
+    if physical.starts_with(&project.root) {
+        return Some(
+            physical
+                .strip_prefix(&project.root)
+                .ok()?
+                .to_str()?
+                .replace('\\', "/"),
+        );
+    }
+    project.source_roots.iter().find_map(|source_root| {
+        let prefix = source_root.virtual_prefix.as_ref()?;
+        let relative = physical
+            .strip_prefix(&source_root.physical)
+            .ok()?
+            .to_str()?;
+        Some(format!("{prefix}/{}", relative.replace('\\', "/")))
+    })
+}
+
+fn parse_sources(project: &mut Project) -> Option<()> {
+    parse_project_sources(project).map(|_| ())
+}
+
+#[derive(Default)]
+struct IncludeCache {
+    indexes: HashMap<String, usize>,
+    files: Vec<SourceFile>,
+}
+
+fn parse_project_sources(project: &mut Project) -> Option<Vec<ParsedSource>> {
     if project.profile != DEFAULT_PROFILE || !project.input_domains.is_empty() {
         return None;
     }
@@ -573,38 +725,34 @@ fn parse_sources(project: &Project) -> Option<()> {
     } else {
         None
     };
-    for source in &project.sources {
-        let tokens = match preprocessor.as_mut() {
-            Some(processor) => processor
-                .tokenize_unit(&source.contents, &source.path)
-                .ok()?,
-            None => tokenize(&source.contents, &source.path).ok()?,
-        };
-        if tokens.iter().any(|token| {
-            matches!(
-                token.text.as_slice(),
-                b"package" | b"interface" | b"program" | b"checker" | b"bind"
-            )
-        }) {
-            return None;
-        }
-        let modules = parse_module_bodies(&tokens, SyntaxProfile::Released).ok()?;
-        if modules.is_empty() {
-            return None;
-        }
+    let include_cache = Rc::new(RefCell::new(IncludeCache::default()));
+    if let Some(processor) = preprocessor.as_mut() {
+        let root = project.root.clone();
+        let source_roots = project.source_roots.clone();
+        let include_dirs = project.include_dirs.clone();
+        let sources = project
+            .sources
+            .iter()
+            .map(|source| (source.path.clone(), Arc::clone(&source.contents)))
+            .collect::<HashMap<_, _>>();
+        let resolver_cache = Rc::clone(&include_cache);
+        processor.set_include_resolver(move |location, requested| {
+            let file = resolve_project_include(
+                &root,
+                &source_roots,
+                &include_dirs,
+                &sources,
+                &resolver_cache,
+                &location.file,
+                requested,
+            )?;
+            Some(Include {
+                path: file.path,
+                contents: file.contents.to_vec(),
+            })
+        });
     }
-    Some(())
-}
 
-fn parse_project_sources(project: &Project) -> Option<Vec<ParsedSource>> {
-    if project.profile != DEFAULT_PROFILE || !project.input_domains.is_empty() {
-        return None;
-    }
-    let mut preprocessor = if project.version == 2 {
-        Some(Preprocessor::new(&project.macros).ok()?)
-    } else {
-        None
-    };
     let mut parsed_sources = Vec::with_capacity(project.sources.len());
     for source in &project.sources {
         let tokens = match preprocessor.as_mut() {
@@ -627,7 +775,128 @@ fn parse_project_sources(project: &Project) -> Option<Vec<ParsedSource>> {
         }
         parsed_sources.push(ParsedSource { tokens, modules });
     }
+    drop(preprocessor);
+    project.headers = include_cache.borrow().files.clone();
     Some(parsed_sources)
+}
+
+fn resolve_project_include(
+    root: &Path,
+    source_roots: &[SourceRoot],
+    include_dirs: &[String],
+    sources: &HashMap<String, Arc<[u8]>>,
+    cache: &Rc<RefCell<IncludeCache>>,
+    including_file: &str,
+    requested: &str,
+) -> Option<SourceFile> {
+    let requested = include_request_path(requested)?;
+    let including_external = source_roots.iter().find_map(|source_root| {
+        let prefix = source_root.virtual_prefix.as_ref()?;
+        let remainder = including_file.strip_prefix(prefix)?.strip_prefix('/')?;
+        Some((source_root, Path::new(remainder)))
+    });
+    let including_parent = including_external
+        .map(|(_, relative)| relative.parent().unwrap_or_else(|| Path::new("")))
+        .or_else(|| Path::new(including_file).parent())
+        .unwrap_or_else(|| Path::new(""));
+    let mut search_roots = vec![match including_external {
+        Some((source_root, _)) => (
+            source_root.physical.as_path(),
+            including_parent,
+            source_root.virtual_prefix.as_deref(),
+        ),
+        None => (root, including_parent, None),
+    }];
+    search_roots.extend(
+        include_dirs
+            .iter()
+            .map(|directory| (root, Path::new(directory), None)),
+    );
+
+    for (physical_root, base, virtual_prefix) in search_roots {
+        let Some(relative) = normalize_include_candidate(base, &requested) else {
+            continue;
+        };
+        let relative_text = relative.to_str()?.replace('\\', "/");
+        let key = match virtual_prefix {
+            Some(prefix) => format!("{prefix}/{relative_text}"),
+            None => relative_text,
+        };
+        if let Some(index) = cache.borrow().indexes.get(&key).copied() {
+            return cache.borrow().files.get(index).cloned();
+        }
+        if let Some(contents) = sources.get(&key) {
+            let file = SourceFile {
+                path: key.clone(),
+                contents: Arc::clone(contents),
+                digest: sha256_hex(contents).ok()?,
+            };
+            let mut cache = cache.borrow_mut();
+            let index = cache.files.len();
+            cache.indexes.insert(key, index);
+            cache.files.push(file.clone());
+            return Some(file);
+        }
+        let candidate = physical_root.join(&relative);
+        let physical = match fs::canonicalize(&candidate) {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        if !physical.starts_with(physical_root) {
+            return None;
+        }
+        let metadata = fs::metadata(&physical).ok()?;
+        if !metadata.is_file() || metadata.len() > MAX_SOURCE_BYTES {
+            return None;
+        }
+        let contents: Arc<[u8]> = fs::read(&physical).ok()?.into();
+        let digest = sha256_hex(&contents).ok()?;
+        let file = SourceFile {
+            path: key.clone(),
+            contents,
+            digest,
+        };
+        let mut cache = cache.borrow_mut();
+        let index = cache.files.len();
+        cache.indexes.insert(key, index);
+        cache.files.push(file.clone());
+        return Some(file);
+    }
+    None
+}
+
+fn include_request_path(value: &str) -> Option<PathBuf> {
+    let path = Path::new(value);
+    if value.is_empty()
+        || value.contains(':')
+        || value.contains('\0')
+        || path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
+    {
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
+fn normalize_include_candidate(base: &Path, requested: &Path) -> Option<PathBuf> {
+    let joined = base.join(requested);
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+            Component::Prefix(_) | Component::RootDir => return None,
+        }
+    }
+    Some(normalized)
 }
 
 fn v2_source_path_is_quoted(line: &str) -> bool {
@@ -640,7 +909,7 @@ fn v2_source_path_is_quoted(line: &str) -> bool {
     let Some((language, path)) = rest.trim_start().split_once(char::is_whitespace) else {
         return false;
     };
-    language == "systemverilog" && path.trim_start().starts_with('"')
+    language == "systemverilog" && is_single_quoted_token(path.trim())
 }
 
 fn canonical_source_digest(project: &Project) -> Option<String> {
@@ -671,12 +940,86 @@ fn canonical_source_digest(project: &Project) -> Option<String> {
     for (name, value) in &project.macros {
         append_binding(&mut input, 'D', name, value);
     }
+    for path in &project.include_dirs {
+        append_field(&mut input, 'I', path);
+    }
     for source in &project.sources {
         input.push_str("S\n");
         append_field(&mut input, 'F', &source.path);
         append_field(&mut input, 'H', &source.digest);
     }
+    for header in &project.headers {
+        input.push_str("H\n");
+        append_field(&mut input, 'F', &header.path);
+        append_field(&mut input, 'H', &header.digest);
+    }
     sha256_hex(input.as_bytes()).ok()
+}
+
+fn v2_quoted_operand_is(line: &str, directive: &str) -> bool {
+    let Some((actual, operand)) = line.trim_start().split_once(char::is_whitespace) else {
+        return false;
+    };
+    actual == directive && is_single_quoted_token(operand.trim())
+}
+
+fn is_single_quoted_token(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix('"') else {
+        return false;
+    };
+    let mut escaped = false;
+    for (index, character) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == '"' {
+            return rest[index + character.len_utf8()..].trim().is_empty();
+        }
+    }
+    false
+}
+
+fn normalize_include_dir(value: &str) -> Option<String> {
+    let path = Path::new(value);
+    if value.is_empty()
+        || value.contains(':')
+        || value.contains('\0')
+        || path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::Prefix(_) | Component::RootDir
+            )
+        })
+    {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        if let Component::Normal(part) = component {
+            normalized.push(part);
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized.push(".");
+    }
+    Some(normalized.to_str()?.replace('\\', "/"))
+}
+
+fn parse_define_line(line: &str) -> Option<(String, String)> {
+    let rest = line.strip_prefix("define")?;
+    if !rest.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let split = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let name = &rest[..split];
+    if !identifier(name) {
+        return None;
+    }
+    let value = rest[split..].trim().to_owned();
+    Some((name.to_owned(), value))
 }
 
 fn append_field(input: &mut String, tag: char, value: &str) {
@@ -758,7 +1101,7 @@ fn json_string(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{inspect_project_json, inspect_properties_json, split_manifest_line};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn project_json_matches_the_frozen_cpp_parse_fixture() {
@@ -768,6 +1111,35 @@ mod tests {
         assert_eq!(
             report,
             "{\"schema_version\":1,\"exit_code\":0,\"status\":\"PARSED\",\"profile\":\"Q3A-P0-R0.9.1\",\"top\":\"pdr_example\",\"source_set_sha256\":\"19c48dfd4ca83d006317d0b72e90971921ae345bf7c9f13344710a66a7059142\",\"source_count\":1}\n"
+        );
+    }
+
+    #[test]
+    fn nested_filelist_and_include_project_matches_frozen_cpp_output() {
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/filelist-project.q3a");
+        let report = inspect_project_json(&manifest)
+            .expect("project-local nested filelists and includes are in the Rust subset");
+        assert_eq!(report, include_str!("../fixtures/filelist-project.stdout"));
+    }
+
+    #[test]
+    fn declared_external_source_root_matches_frozen_cpp_output() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/source-root-project/project.q3a");
+        let report = inspect_project_json(&manifest)
+            .expect("explicit project sources under a declared root are in the Rust subset");
+        assert_eq!(
+            report,
+            include_str!("../fixtures/source-root-project.stdout")
+        );
+    }
+
+    #[test]
+    fn external_source_root_include_path_cannot_escape_its_root() {
+        assert!(
+            super::normalize_include_candidate(Path::new("rtl"), Path::new("../../outside.svh"))
+                .is_none()
         );
     }
 

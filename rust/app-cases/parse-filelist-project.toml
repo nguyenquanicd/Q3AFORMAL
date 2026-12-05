@@ -1,0 +1,4 @@
+bin.name = "q3aformal-sourcecheck"
+args = ["--parse-project", "rust/source-manager/fixtures/filelist-project.q3a", "--json"]
+status.code = 0
+fs.sandbox = true

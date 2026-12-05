@@ -7,7 +7,9 @@
   "timeout_secs": 120,
   "fresh": [
     "q3aformal/prototype/pdr-pipeline.q3a",
-    "q3aformal/prototype/corpus/source-model-vectors/pdr_pipeline.sv"
+    "q3aformal/prototype/corpus/source-model-vectors/pdr_pipeline.sv",
+    "rust/source-manager/fixtures/filelist-project.q3a",
+    "rust/source-manager/fixtures/filelist-project"
   ],
   "recorded": [
     "no-args",
@@ -26,6 +28,7 @@
     "sat-dimacs-propagation-unknown",
     "sat-dimacs-malformed-cnf",
     "sat-dimacs-missing-file",
-    "sat-dimacs-unknown-option"
+    "sat-dimacs-unknown-option",
+    "parse-filelist-project"
   ]
 }
