@@ -13,7 +13,9 @@ use q3aformal_frontend::{
     PropertyKindSyntax, ScalarType, SignalStorageSyntax, StatementSyntax, SyntaxProfile, Token,
     TokenKind, parse_module_bodies, tokenize,
 };
-use q3aformal_model::{TIREquation, TIRModule, TIRSignal, TypedExpression, serialize_tir};
+use q3aformal_model::{
+    SourceLocation, TIREquation, TIRModule, TIRSignal, TypedExpression, serialize_tir,
+};
 use q3aformal_sat::sha256_hex;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -206,7 +208,9 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
             return None;
         }
         let assignments: Vec<&StatementSyntax> = match &process.body {
-            StatementSyntax::Assignment { .. } => vec![&process.body],
+            StatementSyntax::Assignment { .. } | StatementSyntax::If { .. } => {
+                vec![&process.body]
+            }
             StatementSyntax::Block {
                 label,
                 local_declarations,
@@ -220,19 +224,38 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
         }
         let mut state_updates = Vec::with_capacity(assignments.len());
         for statement in assignments {
-            let StatementSyntax::Assignment {
-                lvalue,
-                operator,
-                expression,
-                ..
-            } = statement
-            else {
-                return None;
+            let (target_name, update) = match statement {
+                StatementSyntax::Assignment { .. } => {
+                    let (target, expression) =
+                        scalar_nonblocking_assignment(statement, &source.tokens)?;
+                    (target, ClockedScalarUpdate::Direct(expression))
+                }
+                StatementSyntax::If {
+                    location,
+                    qualifier,
+                    condition,
+                    then_statement,
+                    else_statement: Some(else_statement),
+                } if qualifier.is_none() => {
+                    let (then_target, when_true) =
+                        scalar_nonblocking_assignment(then_statement, &source.tokens)?;
+                    let (else_target, when_false) =
+                        scalar_nonblocking_assignment(else_statement, &source.tokens)?;
+                    if then_target != else_target {
+                        return None;
+                    }
+                    (
+                        then_target,
+                        ClockedScalarUpdate::IfElse {
+                            condition: *condition,
+                            when_true,
+                            when_false,
+                            location: location.clone(),
+                        },
+                    )
+                }
+                _ => return None,
             };
-            if operator != "<=" {
-                return None;
-            }
-            let target_name = single_identifier(*lvalue, &source.tokens)?;
             let target_index = model
                 .signals
                 .iter()
@@ -256,12 +279,41 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
                 return None;
             }
             model.signals[target_index].role = "state".to_owned();
-            state_updates.push((target_name.to_owned(), *expression));
+            state_updates.push((target_name.to_owned(), update));
         }
         model.clocks.push(clock.clone());
-        for (target_name, source_expression) in state_updates {
-            let expression =
-                lower_scalar_expression(source_expression, &source.tokens, &model.signals)?;
+        for (target_name, update) in state_updates {
+            let expression = match update {
+                ClockedScalarUpdate::Direct(source_expression) => {
+                    lower_scalar_expression(source_expression, &source.tokens, &model.signals)?
+                }
+                ClockedScalarUpdate::IfElse {
+                    condition,
+                    when_true,
+                    when_false,
+                    location,
+                } => {
+                    let condition =
+                        lower_scalar_expression(condition, &source.tokens, &model.signals)?;
+                    let when_true =
+                        lower_scalar_expression(when_true, &source.tokens, &model.signals)?;
+                    let when_false =
+                        lower_scalar_expression(when_false, &source.tokens, &model.signals)?;
+                    if condition.width != 1 || when_true.width != 1 || when_false.width != 1 {
+                        return None;
+                    }
+                    TypedExpression {
+                        kind: "conditional".to_owned(),
+                        value: "if".to_owned(),
+                        width: 1,
+                        is_signed: false,
+                        location,
+                        operands: vec![condition, when_true, when_false],
+                        enum_type: None,
+                        module_capture: false,
+                    }
+                }
+            };
             model.next_state_equations.push(TIREquation {
                 target: target_name,
                 target_width: 1,
@@ -390,6 +442,35 @@ fn single_identifier(span: ExpressionSpan, tokens: &[Token]) -> Option<&str> {
         return None;
     }
     std::str::from_utf8(&token.text).ok()
+}
+
+fn scalar_nonblocking_assignment<'a>(
+    statement: &StatementSyntax,
+    tokens: &'a [Token],
+) -> Option<(&'a str, ExpressionSpan)> {
+    let StatementSyntax::Assignment {
+        lvalue,
+        operator,
+        expression,
+        ..
+    } = statement
+    else {
+        return None;
+    };
+    if operator != "<=" {
+        return None;
+    }
+    Some((single_identifier(*lvalue, tokens)?, *expression))
+}
+
+enum ClockedScalarUpdate {
+    Direct(ExpressionSpan),
+    IfElse {
+        condition: ExpressionSpan,
+        when_true: ExpressionSpan,
+        when_false: ExpressionSpan,
+        location: SourceLocation,
+    },
 }
 
 fn lower_scalar_expression(
@@ -1943,6 +2024,50 @@ mod tests {
             model,
             include_str!("../fixtures/lower-state/reference.json").trim_end_matches(['\r', '\n'])
         );
+    }
+
+    #[test]
+    fn lower_synchronous_reset_if_else_matches_frozen_cpp_tir() {
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-sync-reset/project.q3a");
+        let model = lower_scalar_assignments_json(&manifest)
+            .expect("single-target scalar if/else state update is in the Rust subset");
+        assert_eq!(
+            model,
+            include_str!("../fixtures/lower-sync-reset/reference.json")
+                .trim_end_matches(['\r', '\n'])
+        );
+    }
+
+    #[test]
+    fn lower_clocked_if_without_else_stays_on_reference_path() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-sync-reset/lower_sync_reset.sv");
+        let source = std::fs::read_to_string(fixture)
+            .unwrap()
+            .replace("    else q <= d;\n", "");
+        assert!(!source.contains("else q <= d;"));
+        let root = std::env::temp_dir().join(format!(
+            "q3a-lower-scalar-no-else-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join("project.q3a"),
+            "Q3AFORMAL_PROJECT 2\ntop lower_sync_reset\nsource lower_sync_reset.sv\noption profile Q3A-P0-R0.9.1\noption engine pdr\noption depth 4\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("lower_sync_reset.sv"), source).unwrap();
+
+        let result = lower_scalar_assignments_json(&root.join("project.q3a"));
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(result.is_none());
     }
 
     #[test]

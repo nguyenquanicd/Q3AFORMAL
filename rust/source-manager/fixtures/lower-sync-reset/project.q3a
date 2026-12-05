@@ -1,0 +1,6 @@
+Q3AFORMAL_PROJECT 2
+top lower_sync_reset
+source systemverilog "lower_sync_reset.sv"
+option profile Q3A-P0-R0.9.1
+option engine pdr
+option depth 4
