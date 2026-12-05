@@ -9,9 +9,9 @@
 mod filelist;
 
 use q3aformal_frontend::{
-    CaseKindSyntax, ExpressionSpan, Include, ParsedModuleSyntax, PortDirection, Preprocessor,
-    ProcessKindSyntax, PropertyKindSyntax, ScalarType, SignalStorageSyntax, StatementSyntax,
-    SyntaxProfile, Token, TokenKind, parse_module_bodies, tokenize,
+    CaseKindSyntax, ExpressionSpan, Include, PackedRangeSyntax, ParsedModuleSyntax, PortDirection,
+    Preprocessor, ProcessKindSyntax, PropertyKindSyntax, ScalarType, SignalStorageSyntax,
+    StatementSyntax, SyntaxProfile, Token, TokenKind, parse_module_bodies, tokenize,
 };
 use q3aformal_model::{
     SourceLocation, TIREquation, TIRModule, TIRSignal, TypedExpression, serialize_tir,
@@ -106,7 +106,45 @@ pub fn inspect_project_json(manifest_path: &Path) -> Option<String> {
     ))
 }
 
-/// Lower a restricted single-module scalar combinational design to byte-compatible T-IR.
+fn simple_packed_shape(
+    packed_ranges: &[PackedRangeSyntax],
+    unpacked_ranges: &[PackedRangeSyntax],
+    tokens: &[Token],
+) -> Option<(u64, Option<i64>, Option<i64>)> {
+    if !unpacked_ranges.is_empty() {
+        return None;
+    }
+    let Some(range) = packed_ranges.first() else {
+        return packed_ranges.is_empty().then_some((1, None, None));
+    };
+    if packed_ranges.len() != 1 {
+        return None;
+    }
+    let left = simple_decimal_index(range.left, tokens)?;
+    let right = simple_decimal_index(range.right, tokens)?;
+    let width = (i128::from(left) - i128::from(right)).unsigned_abs() + 1;
+    if width > 64 {
+        return None;
+    }
+    Some((u64::try_from(width).ok()?, Some(left), Some(right)))
+}
+
+fn simple_decimal_index(span: ExpressionSpan, tokens: &[Token]) -> Option<i64> {
+    if span.after_last_token != span.first_token + 1 {
+        return None;
+    }
+    let token = tokens.get(span.first_token)?;
+    if token.kind != TokenKind::Number {
+        return None;
+    }
+    let text = std::str::from_utf8(&token.text).ok()?.replace('_', "");
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Lower the restricted single-module state/combinational subset to byte-compatible T-IR.
 /// Unsupported constructs return `None` for C++ fallback.
 pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
     let mut project = load_simple_project(manifest_path)?;
@@ -145,12 +183,13 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
         if !names.insert(port.name.clone())
             || port.direction.is_none()
             || port.type_name.is_some()
+            || port.is_signed
             || !matches!(port.scalar_type, Some(ScalarType::Logic | ScalarType::Bit))
-            || !port.packed_ranges.is_empty()
-            || !port.unpacked_ranges.is_empty()
         {
             return None;
         }
+        let (width, left, right) =
+            simple_packed_shape(&port.packed_ranges, &port.unpacked_ranges, &source.tokens)?;
         let role = match port.direction? {
             PortDirection::Input => "input",
             PortDirection::Output => "output",
@@ -158,10 +197,12 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
         };
         model.signals.push(TIRSignal {
             name: port.name.clone(),
-            width: 1,
+            width,
             is_signed: false,
             role: role.to_owned(),
             location: port.location.clone(),
+            packed_left_index: left,
+            packed_right_index: right,
             ..TIRSignal::default()
         });
     }
@@ -177,17 +218,22 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
                 Some(ScalarType::Logic | ScalarType::Bit)
             )
             || declaration.is_signed
-            || !declaration.packed_ranges.is_empty()
-            || !declaration.unpacked_ranges.is_empty()
         {
             return None;
         }
+        let (width, left, right) = simple_packed_shape(
+            &declaration.packed_ranges,
+            &declaration.unpacked_ranges,
+            &source.tokens,
+        )?;
         model.signals.push(TIRSignal {
             name: declaration.name.clone(),
-            width: 1,
+            width,
             is_signed: false,
             role: "internal".to_owned(),
             location: declaration.location.clone(),
+            packed_left_index: left,
+            packed_right_index: right,
             ..TIRSignal::default()
         });
     }
@@ -232,7 +278,6 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
                 .iter()
                 .position(|signal| signal.name == target_name)?;
             if model.signals[target_index].role == "input"
-                || model.signals[target_index].width != 1
                 || !driven_signals.insert(target_name.to_owned())
             {
                 return None;
@@ -250,20 +295,26 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
                 return None;
             }
             model.signals[target_index].role = "state".to_owned();
-            state_updates.push((target_name.to_owned(), update));
+            state_updates.push((
+                target_name.to_owned(),
+                model.signals[target_index].width,
+                update,
+            ));
         }
+        state_updates.sort_by(|left, right| left.0.cmp(&right.0));
         model.clocks.push(clock.clone());
-        for (target_name, update) in state_updates {
+        for (target_name, target_width, update) in state_updates {
             let expression = lower_clocked_scalar_update(
                 update,
                 &target_name,
+                target_width,
                 &process.location,
                 &source.tokens,
                 &model.signals,
             )?;
             model.next_state_equations.push(TIREquation {
                 target: target_name,
-                target_width: 1,
+                target_width,
                 expression,
                 location: process.location.clone(),
                 falling_edge: false,
@@ -277,7 +328,10 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
             .signals
             .iter()
             .find(|signal| signal.name == target_name)?;
-        if target.role == "input" || !driven_signals.insert(target_name.to_owned()) {
+        if target.role == "input"
+            || target.width != 1
+            || !driven_signals.insert(target_name.to_owned())
+        {
             return None;
         }
         if target.role == "internal"
@@ -513,18 +567,24 @@ fn clocked_scalar_update<'a>(
 fn lower_clocked_scalar_update(
     update: ClockedScalarUpdate,
     target: &str,
+    target_width: u64,
     process_location: &SourceLocation,
     tokens: &[Token],
     signals: &[TIRSignal],
 ) -> Option<TypedExpression> {
     match update {
-        ClockedScalarUpdate::Direct(span) => lower_scalar_expression(span, tokens, signals),
+        ClockedScalarUpdate::Direct(span) => {
+            lower_state_assignment_expression(span, target_width, tokens, signals)
+        }
         ClockedScalarUpdate::Hold => {
             let state = signals.iter().find(|signal| signal.name == target)?;
+            if state.width != target_width {
+                return None;
+            }
             Some(TypedExpression {
                 kind: "signal".to_owned(),
                 value: target.to_owned(),
-                width: state.width,
+                width: target_width,
                 is_signed: state.is_signed,
                 location: process_location.clone(),
                 operands: Vec::new(),
@@ -539,22 +599,32 @@ fn lower_clocked_scalar_update(
             location,
         } => {
             let condition = lower_scalar_expression(condition, tokens, signals)?;
-            let when_true =
-                lower_clocked_scalar_update(*when_true, target, process_location, tokens, signals)?;
-            let when_false = lower_clocked_scalar_update(
-                *when_false,
+            let when_true = lower_clocked_scalar_update(
+                *when_true,
                 target,
+                target_width,
                 process_location,
                 tokens,
                 signals,
             )?;
-            if condition.width != 1 || when_true.width != 1 || when_false.width != 1 {
+            let when_false = lower_clocked_scalar_update(
+                *when_false,
+                target,
+                target_width,
+                process_location,
+                tokens,
+                signals,
+            )?;
+            if condition.width != 1
+                || when_true.width != target_width
+                || when_false.width != target_width
+            {
                 return None;
             }
             Some(TypedExpression {
                 kind: "conditional".to_owned(),
                 value: "if".to_owned(),
-                width: 1,
+                width: target_width,
                 is_signed: false,
                 location,
                 operands: vec![condition, when_true, when_false],
@@ -573,12 +643,24 @@ fn lower_clocked_scalar_update(
             if selector.width != 1 {
                 return None;
             }
-            let mut fallback =
-                lower_clocked_scalar_update(*default, target, process_location, tokens, signals)?;
+            let mut fallback = lower_clocked_scalar_update(
+                *default,
+                target,
+                target_width,
+                process_location,
+                tokens,
+                signals,
+            )?;
             for (label, branch, item_location) in arms.into_iter().rev() {
-                let branch =
-                    lower_clocked_scalar_update(branch, target, process_location, tokens, signals)?;
-                if branch.width != 1 {
+                let branch = lower_clocked_scalar_update(
+                    branch,
+                    target,
+                    target_width,
+                    process_location,
+                    tokens,
+                    signals,
+                )?;
+                if branch.width != target_width {
                     return None;
                 }
                 let condition = if casez {
@@ -602,7 +684,7 @@ fn lower_clocked_scalar_update(
                 fallback = TypedExpression {
                     kind: "conditional".to_owned(),
                     value: "case".to_owned(),
-                    width: 1,
+                    width: target_width,
                     is_signed: false,
                     location: location.clone(),
                     operands: vec![condition, branch, fallback],
@@ -613,6 +695,44 @@ fn lower_clocked_scalar_update(
             Some(fallback)
         }
     }
+}
+
+fn lower_state_assignment_expression(
+    span: ExpressionSpan,
+    target_width: u64,
+    tokens: &[Token],
+    signals: &[TIRSignal],
+) -> Option<TypedExpression> {
+    if target_width == 1 {
+        return lower_scalar_expression(span, tokens, signals);
+    }
+    if span.after_last_token != span.first_token + 1 {
+        return None;
+    }
+    let token = tokens.get(span.first_token)?;
+    if token.kind != TokenKind::Identifier {
+        return None;
+    }
+    let name = std::str::from_utf8(&token.text).ok()?;
+    let signal = signals.iter().find(|signal| signal.name == name)?;
+    if signal.width != target_width
+        || !matches!(
+            signal.role.as_str(),
+            "input" | "internal" | "output" | "state"
+        )
+    {
+        return None;
+    }
+    Some(TypedExpression {
+        kind: "signal".to_owned(),
+        value: name.to_owned(),
+        width: target_width,
+        is_signed: signal.is_signed,
+        location: token.location.clone(),
+        operands: Vec::new(),
+        enum_type: None,
+        module_capture: false,
+    })
 }
 
 fn lower_one_bit_casez_match(
@@ -810,7 +930,8 @@ fn scalar_signal_expression(
             .role
             .as_str(),
         "input" | "internal" | "output" | "state"
-    ) {
+    ) || signals.iter().find(|signal| signal.name == name)?.width != 1
+    {
         return None;
     }
     Some(TypedExpression {
@@ -2274,6 +2395,69 @@ mod tests {
             model,
             include_str!("../fixtures/lower-casez/reference.json").trim_end_matches(['\r', '\n'])
         );
+    }
+
+    #[test]
+    fn lower_vector_case_with_guard_and_hold_matches_frozen_cpp_tir() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-vector-state/project.q3a");
+        let model = lower_scalar_assignments_json(&manifest)
+            .expect("a one-bit guarded case can select exact-width vector state values");
+        assert_eq!(
+            model,
+            include_str!("../fixtures/lower-vector-state/reference.json")
+                .trim_end_matches(['\r', '\n'])
+        );
+    }
+
+    #[test]
+    fn lower_vector_direct_state_copy_matches_frozen_cpp_tir() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-vector-copy/project.q3a");
+        let model = lower_scalar_assignments_json(&manifest)
+            .expect("an exact-width whole-vector state copy fits the subset");
+        assert_eq!(
+            model,
+            include_str!("../fixtures/lower-vector-copy/reference.json")
+                .trim_end_matches(['\r', '\n'])
+        );
+    }
+
+    #[test]
+    fn lower_vector_width_mismatch_and_vector_operator_stay_on_reference_path() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-vector-state/lower_vector_state.sv");
+        let source = std::fs::read_to_string(fixture).unwrap();
+        let signed_vector = source.replace("input logic [7:0] a", "input logic signed [7:0] a");
+        let variants = [
+            source.replace("input logic [7:0] a", "input logic [6:0] a"),
+            source.replace("q <= a;", "q <= a ^ b;"),
+            signed_vector,
+        ];
+        for (index, source) in variants.into_iter().enumerate() {
+            let root = std::env::temp_dir().join(format!(
+                "q3a-lower-vector-fallback-{}-{}-{}",
+                std::process::id(),
+                index,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(
+                root.join("project.q3a"),
+                "Q3AFORMAL_PROJECT 2\ntop lower_vector_state\nsource lower_vector_state.sv\noption profile Q3A-P0-R0.9.1\noption engine pdr\noption depth 4\n",
+            )
+            .unwrap();
+            std::fs::write(root.join("lower_vector_state.sv"), source).unwrap();
+
+            let result = lower_scalar_assignments_json(&root.join("project.q3a"));
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(result.is_none());
+        }
     }
 
     #[test]
