@@ -1,0 +1,6 @@
+Q3AFORMAL_PROJECT 2
+top lower_constant
+source systemverilog "lower_constant.sv"
+option profile Q3A-P0-R0.9.1
+option engine pdr
+option depth 4

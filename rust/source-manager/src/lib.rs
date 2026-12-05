@@ -273,6 +273,24 @@ impl ScalarExpressionParser<'_> {
             self.index += 1;
             return Some(expression);
         }
+        if token.kind == TokenKind::Number {
+            if !matches!(token.text.as_slice(), b"1'b0" | b"1'b1") {
+                return None;
+            }
+            let literal = std::str::from_utf8(&token.text).ok()?.to_owned();
+            let location = token.location.clone();
+            self.index += 1;
+            return Some(TypedExpression {
+                kind: "literal".to_owned(),
+                value: literal,
+                width: 1,
+                is_signed: false,
+                location,
+                operands: Vec::new(),
+                enum_type: None,
+                module_capture: false,
+            });
+        }
         let expression = scalar_input_expression(self.index, self.tokens, self.signals)?;
         self.index += 1;
         Some(expression)
@@ -1578,6 +1596,19 @@ mod tests {
         assert_eq!(
             model,
             include_str!("../fixtures/lower-precedence/reference.json")
+                .trim_end_matches(['\r', '\n'])
+        );
+    }
+
+    #[test]
+    fn lower_scalar_bit_literals_match_frozen_cpp_tir() {
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-constant/project.q3a");
+        let model = lower_scalar_assignments_json(&manifest)
+            .expect("one-bit binary literals are in the Rust lowerer subset");
+        assert_eq!(
+            model,
+            include_str!("../fixtures/lower-constant/reference.json")
                 .trim_end_matches(['\r', '\n'])
         );
     }
