@@ -807,11 +807,25 @@ fn resolve_project_include(
         ),
         None => (root, including_parent, None),
     }];
-    search_roots.extend(
-        include_dirs
-            .iter()
-            .map(|directory| (root, Path::new(directory), None)),
-    );
+    for directory in include_dirs {
+        let external = source_roots.iter().find_map(|source_root| {
+            let prefix = source_root.virtual_prefix.as_ref()?;
+            let relative = if directory == prefix {
+                ""
+            } else {
+                directory.strip_prefix(prefix)?.strip_prefix('/')?
+            };
+            Some((source_root, Path::new(relative)))
+        });
+        search_roots.push(match external {
+            Some((source_root, relative)) => (
+                source_root.physical.as_path(),
+                relative,
+                source_root.virtual_prefix.as_deref(),
+            ),
+            None => (root, Path::new(directory), None),
+        });
+    }
 
     for (physical_root, base, virtual_prefix) in search_roots {
         let Some(relative) = normalize_include_candidate(base, &requested) else {
