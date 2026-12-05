@@ -18,6 +18,11 @@ pub use artifact::{
     verify_drat_artifact, write_drat_artifact,
 };
 
+mod sha256;
+pub use sha256::{
+    HashError, Sha256, sha256_digest, sha256_hex, sha256_reader, sha256_reader_exact,
+};
+
 pub type Literal = i32;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
