@@ -224,57 +224,7 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
         }
         let mut state_updates = Vec::with_capacity(assignments.len());
         for statement in assignments {
-            let (target_name, update) = match statement {
-                StatementSyntax::Assignment { .. } => {
-                    let (target, expression) =
-                        scalar_nonblocking_assignment(statement, &source.tokens)?;
-                    (target, ClockedScalarUpdate::Direct(expression))
-                }
-                StatementSyntax::If {
-                    location,
-                    qualifier,
-                    condition,
-                    then_statement,
-                    else_statement: Some(else_statement),
-                } if qualifier.is_none() => {
-                    let (then_target, when_true) =
-                        scalar_nonblocking_assignment(then_statement, &source.tokens)?;
-                    let (else_target, when_false) =
-                        scalar_nonblocking_assignment(else_statement, &source.tokens)?;
-                    if then_target != else_target {
-                        return None;
-                    }
-                    (
-                        then_target,
-                        ClockedScalarUpdate::IfElse {
-                            condition: *condition,
-                            when_true,
-                            when_false: Some(when_false),
-                            location: location.clone(),
-                        },
-                    )
-                }
-                StatementSyntax::If {
-                    location,
-                    qualifier,
-                    condition,
-                    then_statement,
-                    else_statement: None,
-                } if qualifier.is_none() => {
-                    let (target, when_true) =
-                        scalar_nonblocking_assignment(then_statement, &source.tokens)?;
-                    (
-                        target,
-                        ClockedScalarUpdate::IfElse {
-                            condition: *condition,
-                            when_true,
-                            when_false: None,
-                            location: location.clone(),
-                        },
-                    )
-                }
-                _ => return None,
-            };
+            let (target_name, update) = clocked_scalar_update(statement, &source.tokens)?;
             let target_index = model
                 .signals
                 .iter()
@@ -302,53 +252,13 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
         }
         model.clocks.push(clock.clone());
         for (target_name, update) in state_updates {
-            let expression = match update {
-                ClockedScalarUpdate::Direct(source_expression) => {
-                    lower_scalar_expression(source_expression, &source.tokens, &model.signals)?
-                }
-                ClockedScalarUpdate::IfElse {
-                    condition,
-                    when_true,
-                    when_false,
-                    location,
-                } => {
-                    let condition =
-                        lower_scalar_expression(condition, &source.tokens, &model.signals)?;
-                    let when_true =
-                        lower_scalar_expression(when_true, &source.tokens, &model.signals)?;
-                    let when_false = match when_false {
-                        Some(span) => {
-                            lower_scalar_expression(span, &source.tokens, &model.signals)?
-                        }
-                        None => {
-                            let state = model.signals.iter().find(|s| s.name == target_name)?;
-                            TypedExpression {
-                                kind: "signal".to_owned(),
-                                value: target_name.clone(),
-                                width: state.width,
-                                is_signed: state.is_signed,
-                                location: process.location.clone(),
-                                operands: Vec::new(),
-                                enum_type: None,
-                                module_capture: false,
-                            }
-                        }
-                    };
-                    if condition.width != 1 || when_true.width != 1 || when_false.width != 1 {
-                        return None;
-                    }
-                    TypedExpression {
-                        kind: "conditional".to_owned(),
-                        value: "if".to_owned(),
-                        width: 1,
-                        is_signed: false,
-                        location,
-                        operands: vec![condition, when_true, when_false],
-                        enum_type: None,
-                        module_capture: false,
-                    }
-                }
-            };
+            let expression = lower_clocked_scalar_update(
+                update,
+                &target_name,
+                &process.location,
+                &source.tokens,
+                &model.signals,
+            )?;
             model.next_state_equations.push(TIREquation {
                 target: target_name,
                 target_width: 1,
@@ -500,12 +410,108 @@ fn scalar_nonblocking_assignment<'a>(
 
 enum ClockedScalarUpdate {
     Direct(ExpressionSpan),
-    IfElse {
+    Hold,
+    If {
         condition: ExpressionSpan,
-        when_true: ExpressionSpan,
-        when_false: Option<ExpressionSpan>,
+        when_true: Box<ClockedScalarUpdate>,
+        when_false: Box<ClockedScalarUpdate>,
         location: SourceLocation,
     },
+}
+
+fn clocked_scalar_update<'a>(
+    statement: &StatementSyntax,
+    tokens: &'a [Token],
+) -> Option<(&'a str, ClockedScalarUpdate)> {
+    match statement {
+        StatementSyntax::Assignment { .. } => {
+            let (target, expression) = scalar_nonblocking_assignment(statement, tokens)?;
+            Some((target, ClockedScalarUpdate::Direct(expression)))
+        }
+        StatementSyntax::If {
+            location,
+            qualifier,
+            condition,
+            then_statement,
+            else_statement,
+        } if qualifier.is_none() => {
+            let (target, when_true) = clocked_scalar_update(then_statement, tokens)?;
+            let when_false = if let Some(else_statement) = else_statement {
+                let (else_target, update) = clocked_scalar_update(else_statement, tokens)?;
+                if target != else_target {
+                    return None;
+                }
+                update
+            } else {
+                ClockedScalarUpdate::Hold
+            };
+            Some((
+                target,
+                ClockedScalarUpdate::If {
+                    condition: *condition,
+                    when_true: Box::new(when_true),
+                    when_false: Box::new(when_false),
+                    location: location.clone(),
+                },
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn lower_clocked_scalar_update(
+    update: ClockedScalarUpdate,
+    target: &str,
+    process_location: &SourceLocation,
+    tokens: &[Token],
+    signals: &[TIRSignal],
+) -> Option<TypedExpression> {
+    match update {
+        ClockedScalarUpdate::Direct(span) => lower_scalar_expression(span, tokens, signals),
+        ClockedScalarUpdate::Hold => {
+            let state = signals.iter().find(|signal| signal.name == target)?;
+            Some(TypedExpression {
+                kind: "signal".to_owned(),
+                value: target.to_owned(),
+                width: state.width,
+                is_signed: state.is_signed,
+                location: process_location.clone(),
+                operands: Vec::new(),
+                enum_type: None,
+                module_capture: false,
+            })
+        }
+        ClockedScalarUpdate::If {
+            condition,
+            when_true,
+            when_false,
+            location,
+        } => {
+            let condition = lower_scalar_expression(condition, tokens, signals)?;
+            let when_true =
+                lower_clocked_scalar_update(*when_true, target, process_location, tokens, signals)?;
+            let when_false = lower_clocked_scalar_update(
+                *when_false,
+                target,
+                process_location,
+                tokens,
+                signals,
+            )?;
+            if condition.width != 1 || when_true.width != 1 || when_false.width != 1 {
+                return None;
+            }
+            Some(TypedExpression {
+                kind: "conditional".to_owned(),
+                value: "if".to_owned(),
+                width: 1,
+                is_signed: false,
+                location,
+                operands: vec![condition, when_true, when_false],
+                enum_type: None,
+                module_capture: false,
+            })
+        }
+    }
 }
 
 fn lower_scalar_expression(
@@ -2084,6 +2090,18 @@ mod tests {
             model,
             include_str!("../fixtures/lower-enable-hold/reference.json")
                 .trim_end_matches(['\r', '\n'])
+        );
+    }
+
+    #[test]
+    fn lower_scalar_else_if_chain_matches_frozen_cpp_tir() {
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-else-if/project.q3a");
+        let model = lower_scalar_assignments_json(&manifest)
+            .expect("same-target scalar else-if chain is in the Rust subset");
+        assert_eq!(
+            model,
+            include_str!("../fixtures/lower-else-if/reference.json").trim_end_matches(['\r', '\n'])
         );
     }
 
