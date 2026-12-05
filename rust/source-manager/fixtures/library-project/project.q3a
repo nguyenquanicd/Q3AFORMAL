@@ -1,0 +1,4 @@
+Q3AFORMAL_PROJECT 2
+top library_top
+filelist "lists/sources.f"
+source systemverilog "rtl/top.sv"

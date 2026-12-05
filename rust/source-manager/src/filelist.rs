@@ -1,7 +1,9 @@
 use super::SourceRoot;
+use q3aformal_sat::sha256_hex;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 const FILELIST_BYTE_LIMIT: u64 = 4 * 1024 * 1024;
 const FILELIST_TOKEN_LIMIT: usize = 65_536;
@@ -13,6 +15,20 @@ pub(crate) enum Directive {
     Source { physical: PathBuf, path: String },
     IncludeDir(String),
     Define { name: String, value: String },
+    LibraryDir(PathBuf),
+    LibraryExtension(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FilelistSnapshot {
+    pub path: String,
+    pub contents: Arc<[u8]>,
+    pub digest: String,
+}
+
+pub(crate) struct ExpansionResult {
+    pub directives: Vec<Directive>,
+    pub filelists: Vec<FilelistSnapshot>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -25,8 +41,10 @@ struct Expansion {
     root: PathBuf,
     source_roots: Vec<SourceRoot>,
     active_lists: HashSet<PathBuf>,
-    loaded_lists: HashMap<PathBuf, Vec<u8>>,
+    loaded_lists: HashMap<PathBuf, Arc<[u8]>>,
+    recorded_lists: HashMap<String, String>,
     directives: Vec<Directive>,
+    filelists: Vec<FilelistSnapshot>,
     total_bytes: u64,
     total_tokens: usize,
     total_rows: usize,
@@ -36,7 +54,7 @@ pub(crate) fn expand(
     root: &Path,
     source_roots: &[SourceRoot],
     listed: &str,
-) -> Option<Vec<Directive>> {
+) -> Option<ExpansionResult> {
     let root = fs::canonicalize(root).ok()?;
     let listed = path_operand(listed)?;
     let mut expansion = Expansion {
@@ -44,22 +62,25 @@ pub(crate) fn expand(
         source_roots: source_roots.to_vec(),
         active_lists: HashSet::new(),
         loaded_lists: HashMap::new(),
+        recorded_lists: HashMap::new(),
         directives: Vec::new(),
+        filelists: Vec::new(),
         total_bytes: 0,
         total_tokens: 0,
         total_rows: 0,
     };
     expansion.expand_list(&root.join(listed), true)?;
-    Some(expansion.directives)
+    Some(ExpansionResult {
+        directives: expansion.directives,
+        filelists: expansion.filelists,
+    })
 }
 
 impl Expansion {
     fn expand_list(&mut self, requested: &Path, entries_relative_to_list: bool) -> Option<()> {
         let file = fs::canonicalize(requested).ok()?;
-        if self.virtual_path(&file).is_none()
-            || !file.is_file()
-            || self.active_lists.contains(&file)
-        {
+        let archived = self.virtual_path(&file)?;
+        if !file.is_file() || self.active_lists.contains(&file) {
             return None;
         }
         if self.active_lists.len() >= FILELIST_NESTING_LIMIT {
@@ -70,23 +91,37 @@ impl Expansion {
         if size > FILELIST_BYTE_LIMIT.saturating_sub(self.total_bytes) {
             return None;
         }
-        let contents = fs::read(&file).ok()?;
+        let contents: Arc<[u8]> = fs::read(&file).ok()?.into();
         if contents.len() as u64 > FILELIST_BYTE_LIMIT.saturating_sub(self.total_bytes) {
             return None;
         }
         self.total_bytes += contents.len() as u64;
         if let Some(previous) = self.loaded_lists.get(&file) {
-            if previous != &contents {
+            if previous.as_ref() != contents.as_ref() {
                 return None;
             }
         } else {
-            self.loaded_lists.insert(file.clone(), contents.clone());
+            self.loaded_lists
+                .insert(file.clone(), Arc::clone(&contents));
         }
         let tokens = tokenize(
             &contents,
             FILELIST_TOKEN_LIMIT.saturating_sub(self.total_tokens),
         )?;
         self.total_tokens += tokens.len();
+        let digest = sha256_hex(&contents).ok()?;
+        match self.recorded_lists.get(&archived) {
+            Some(previous) if previous != &digest => return None,
+            Some(_) => {}
+            None => {
+                self.recorded_lists.insert(archived.clone(), digest.clone());
+                self.filelists.push(FilelistSnapshot {
+                    path: archived,
+                    contents: Arc::clone(&contents),
+                    digest,
+                });
+            }
+        }
         self.active_lists.insert(file.clone());
         let base = if entries_relative_to_list {
             file.parent()?.to_path_buf()
@@ -105,7 +140,22 @@ impl Expansion {
                     let relative = path_operand(operand)?;
                     self.expand_list(&base.join(relative), value == "-F")?;
                 }
-                "-y" => return None,
+                "-y" => {
+                    index += 1;
+                    let operand = std::str::from_utf8(&tokens.get(index)?.value).ok()?;
+                    let relative = path_operand(operand)?;
+                    let (path, _) = self.resolve_allowed(&base.join(relative), false)?;
+                    if !path.is_dir() {
+                        return None;
+                    }
+                    if !self
+                        .directives
+                        .iter()
+                        .any(|directive| matches!(directive, Directive::LibraryDir(existing) if existing == &path))
+                    {
+                        self.push(Directive::LibraryDir(path))?;
+                    }
+                }
                 _ if value.starts_with("+incdir+") => {
                     for part in option_parts(token, 8)? {
                         let operand = std::str::from_utf8(part).ok()?;
@@ -134,7 +184,24 @@ impl Expansion {
                         })?;
                     }
                 }
-                _ if value.starts_with("+libext+") => return None,
+                _ if value.starts_with("+libext+") => {
+                    for part in option_parts(token, 8)? {
+                        let extension = std::str::from_utf8(part).ok()?;
+                        if extension.len() < 2
+                            || !extension.starts_with('.')
+                            || !extension[1..]
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                        {
+                            return None;
+                        }
+                        if !self.directives.iter().any(
+                            |directive| matches!(directive, Directive::LibraryExtension(existing) if existing == extension),
+                        ) {
+                            self.push(Directive::LibraryExtension(extension.to_owned()))?;
+                        }
+                    }
+                }
                 _ if value.starts_with('-') || value.starts_with('+') => return None,
                 _ => {
                     let relative = path_operand(value)?;
@@ -180,10 +247,15 @@ impl Expansion {
     }
 
     fn push(&mut self, directive: Directive) -> Option<()> {
-        if self.total_rows == FILELIST_ROW_LIMIT {
-            return None;
+        if !matches!(
+            directive,
+            Directive::LibraryDir(_) | Directive::LibraryExtension(_)
+        ) {
+            if self.total_rows == FILELIST_ROW_LIMIT {
+                return None;
+            }
+            self.total_rows += 1;
         }
-        self.total_rows += 1;
         self.directives.push(directive);
         Some(())
     }
@@ -362,9 +434,9 @@ mod tests {
         let root =
             std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures"))
                 .unwrap();
-        let directives = expand(&root, &[], "filelist-project/lists/top.f").unwrap();
+        let expansion = expand(&root, &[], "filelist-project/lists/top.f").unwrap();
         assert_eq!(
-            directives,
+            expansion.directives,
             vec![
                 Directive::IncludeDir("filelist-project/include".to_owned()),
                 Directive::Define {
@@ -385,5 +457,25 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(
+            expansion
+                .filelists
+                .iter()
+                .map(|filelist| filelist.path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "filelist-project/lists/top.f",
+                "filelist-project/lists/nested/list-relative.f",
+                "filelist-project/lists/list-root.f",
+            ]
+        );
+        for filelist in &expansion.filelists {
+            let physical = root.join(&filelist.path);
+            assert_eq!(filelist.contents.as_ref(), std::fs::read(physical).unwrap());
+            assert_eq!(
+                filelist.digest,
+                q3aformal_sat::sha256_hex(&filelist.contents).unwrap()
+            );
+        }
     }
 }

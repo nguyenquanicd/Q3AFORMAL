@@ -51,6 +51,9 @@ struct Project {
     include_dirs: Vec<String>,
     sources: Vec<SourceFile>,
     headers: Vec<SourceFile>,
+    filelists: Vec<filelist::FilelistSnapshot>,
+    library_dirs: Vec<PathBuf>,
+    library_extensions: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -512,7 +515,9 @@ fn load_simple_project(manifest_path: &Path) -> Option<Project> {
                 {
                     return None;
                 }
-                for directive in filelist::expand(&root, &project.source_roots, &fields[1])? {
+                let expansion = filelist::expand(&root, &project.source_roots, &fields[1])?;
+                project.filelists.extend(expansion.filelists);
+                for directive in expansion.directives {
                     match directive {
                         filelist::Directive::Source { physical, path } => {
                             let source = read_project_source_resolved(&project, &physical, &path)?;
@@ -536,6 +541,16 @@ fn load_simple_project(manifest_path: &Path) -> Option<Project> {
                                 None => {
                                     project.macros.insert(name, value);
                                 }
+                            }
+                        }
+                        filelist::Directive::LibraryDir(path) => {
+                            if !project.library_dirs.contains(&path) {
+                                project.library_dirs.push(path);
+                            }
+                        }
+                        filelist::Directive::LibraryExtension(extension) => {
+                            if !project.library_extensions.contains(&extension) {
+                                project.library_extensions.push(extension);
                             }
                         }
                     }
@@ -639,9 +654,9 @@ fn load_simple_project(manifest_path: &Path) -> Option<Project> {
                     _ => return None,
                 }
             }
-            // External roots, library search and unrelated development-profile
-            // directives stay on the reference path until their loading rules
-            // are ported as a complete unit.
+            // Unported manifest directives and development-profile options stay
+            // on the reference path; filelist source roots and library options
+            // are handled by the bounded loader above.
             _ => return None,
         }
     }
@@ -677,6 +692,51 @@ fn read_project_source_resolved(
         contents,
         digest,
     })
+}
+
+fn read_library_source(project: &Project, module: &str) -> Result<Option<SourceFile>, ()> {
+    if !identifier(module) || project.library_dirs.is_empty() {
+        return Ok(None);
+    }
+    let default_extensions = [".v", ".sv"];
+    let extensions: &[String] = if project.library_extensions.is_empty() {
+        // The C++ source manager searches Verilog before SystemVerilog by default.
+        return read_library_source_with_extensions(project, module, &default_extensions);
+    } else {
+        &project.library_extensions
+    };
+    read_library_source_with_extensions(project, module, extensions)
+}
+
+fn read_library_source_with_extensions(
+    project: &Project,
+    module: &str,
+    extensions: &[impl AsRef<str>],
+) -> Result<Option<SourceFile>, ()> {
+    for directory in &project.library_dirs {
+        for extension in extensions {
+            let candidate = directory.join(format!("{module}{}", extension.as_ref()));
+            let physical = match fs::canonicalize(&candidate) {
+                Ok(path) => path,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return Err(()),
+            };
+            if !fs::metadata(&physical).map_err(|_| ())?.is_file() {
+                return Err(());
+            }
+            let path = virtual_source_path(project, &physical).ok_or(())?;
+            let source = read_project_source_resolved(project, &physical, &path).ok_or(())?;
+            return Ok(Some(source));
+        }
+    }
+    Ok(None)
 }
 
 fn source_identity(project: &Project, listed: &str) -> Option<PathBuf> {
@@ -785,6 +845,75 @@ fn parse_project_sources(project: &mut Project) -> Option<Vec<ParsedSource>> {
             return None;
         }
         parsed_sources.push(ParsedSource { tokens, modules });
+    }
+    if !project.library_dirs.is_empty() {
+        let mut defined_modules = HashSet::new();
+        let mut requested_modules = HashSet::new();
+        let mut references = Vec::new();
+        if requested_modules.insert(project.top.clone()) {
+            references.push(project.top.clone());
+        }
+        for parsed in &parsed_sources {
+            for module in &parsed.modules {
+                defined_modules.insert(module.header.name.clone());
+                for instance in &module.body.instances {
+                    if requested_modules.insert(instance.module_type.clone()) {
+                        references.push(instance.module_type.clone());
+                    }
+                }
+            }
+        }
+
+        let mut next_reference = 0;
+        while let Some(module_name) = references.get(next_reference).cloned() {
+            next_reference += 1;
+            if defined_modules.contains(&module_name) {
+                continue;
+            }
+            let Some(source) = read_library_source(project, &module_name).ok()? else {
+                continue;
+            };
+            if project
+                .sources
+                .iter()
+                .any(|existing| existing.path == source.path)
+            {
+                return None;
+            }
+            project.sources.push(source);
+            let source = project.sources.last()?;
+            let tokens = match preprocessor.as_mut() {
+                Some(processor) => processor
+                    .tokenize_unit(&source.contents, &source.path)
+                    .ok()?,
+                None => tokenize(&source.contents, &source.path).ok()?,
+            };
+            if tokens.iter().any(|token| {
+                matches!(
+                    token.text.as_slice(),
+                    b"package" | b"interface" | b"program" | b"checker" | b"bind"
+                )
+            }) {
+                return None;
+            }
+            let modules = parse_module_bodies(&tokens, SyntaxProfile::Released).ok()?;
+            if modules.is_empty()
+                || !modules
+                    .iter()
+                    .any(|module| module.header.name == module_name)
+            {
+                return None;
+            }
+            for module in &modules {
+                defined_modules.insert(module.header.name.clone());
+                for instance in &module.body.instances {
+                    if requested_modules.insert(instance.module_type.clone()) {
+                        references.push(instance.module_type.clone());
+                    }
+                }
+            }
+            parsed_sources.push(ParsedSource { tokens, modules });
+        }
     }
     drop(preprocessor);
     project.headers = include_cache.borrow().files.clone();
@@ -1125,7 +1254,9 @@ fn json_string(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{inspect_project_json, inspect_properties_json, split_manifest_line};
+    use super::{
+        inspect_project_json, inspect_properties_json, load_simple_project, split_manifest_line,
+    };
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -1149,6 +1280,41 @@ mod tests {
     }
 
     #[test]
+    fn library_sources_follow_directory_and_extension_order() {
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/library-project/project.q3a");
+        let report = inspect_project_json(&manifest)
+            .expect("bounded filelist library lookup is within the Rust source-manager subset");
+        assert_eq!(report, include_str!("../fixtures/library-project.stdout"));
+
+        let mut project = load_simple_project(&manifest).unwrap();
+        let parsed = super::parse_project_sources(&mut project).unwrap();
+        assert_eq!(
+            project
+                .sources
+                .iter()
+                .map(|source| source.path.as_str())
+                .collect::<Vec<_>>(),
+            ["rtl/top.sv", "lib/library_leaf.sv"]
+        );
+        assert_eq!(
+            parsed
+                .iter()
+                .flat_map(|source| source.modules.iter())
+                .map(|module| module.header.name.as_str())
+                .collect::<Vec<_>>(),
+            ["library_top", "library_leaf"]
+        );
+
+        let mut default_order = load_simple_project(&manifest).unwrap();
+        default_order.library_extensions.clear();
+        let library = super::read_library_source(&default_order, "library_leaf")
+            .unwrap()
+            .unwrap();
+        assert_eq!(library.path, "lib/library_leaf.v");
+    }
+
+    #[test]
     fn declared_external_source_root_matches_frozen_cpp_output() {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("fixtures/source-root-project/project.q3a");
@@ -1157,6 +1323,64 @@ mod tests {
         assert_eq!(
             report,
             include_str!("../fixtures/source-root-project.stdout")
+        );
+    }
+
+    #[test]
+    fn project_keeps_external_filelist_snapshots_in_cpp_order() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/source-root-project/project.q3a");
+        let project = load_simple_project(&manifest).unwrap();
+        assert_eq!(
+            project
+                .filelists
+                .iter()
+                .map(|filelist| filelist.path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "q3a_external/0/lists/top.f",
+                "q3a_external/0/lists/nested/source_files.f",
+            ]
+        );
+        for filelist in &project.filelists {
+            let relative = filelist
+                .path
+                .strip_prefix("q3a_external/0/")
+                .expect("external filelists use the declared virtual path prefix");
+            let physical = project.source_roots[0].physical.join(relative);
+            assert_eq!(filelist.contents.as_ref(), std::fs::read(physical).unwrap());
+            assert_eq!(
+                filelist.digest,
+                q3aformal_sat::sha256_hex(&filelist.contents).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn external_library_source_uses_the_declared_virtual_root() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/source-root-project/project.q3a");
+        let mut project = load_simple_project(&manifest).unwrap();
+        let parsed = super::parse_project_sources(&mut project).unwrap();
+        assert_eq!(
+            project
+                .sources
+                .iter()
+                .map(|source| source.path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "q3a_external/0/rtl/leaf.sv",
+                "rtl/top.sv",
+                "q3a_external/0/lib/library_leaf.sv",
+            ]
+        );
+        assert_eq!(
+            parsed
+                .iter()
+                .flat_map(|source| source.modules.iter())
+                .map(|module| module.header.name.as_str())
+                .collect::<Vec<_>>(),
+            ["shared_leaf", "source_root_top", "library_leaf"]
         );
     }
 
