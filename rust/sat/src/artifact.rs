@@ -1,8 +1,8 @@
 //! Schema-2 identity and framing for independently checked DRAT artifacts.
 
 use crate::drat::verify_drat_with_lines;
-use crate::{DratCheckResult, DratLimits};
-use std::io::{self, Write};
+use crate::{DratCheckResult, DratLimits, HashError, sha256_reader};
+use std::io::{self, Cursor, Read, Write};
 
 pub const CHECKER_ID: &str = "q3a-drat-checker-0.2";
 pub const ARTIFACT_SCHEMA: u32 = 2;
@@ -92,6 +92,21 @@ fn validate_metadata(metadata: &ArtifactMetadata) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Build schema-2 metadata from the exact serialized T-IR and query CNF byte
+/// streams. The caller must supply the same bytes that define the proof query.
+pub fn artifact_metadata_for_inputs<M: Read, Q: Read>(
+    query_kind: impl Into<String>,
+    serialized_tir: M,
+    query_cnf: Q,
+) -> Result<ArtifactMetadata, HashError> {
+    Ok(ArtifactMetadata {
+        query_kind: query_kind.into(),
+        checker_id: CHECKER_ID.to_owned(),
+        model_sha256: sha256_reader(serialized_tir)?,
+        query_sha256: sha256_reader(query_cnf)?,
+    })
+}
+
 /// Apply the product's larger ceilings for sampled four-state proof queries.
 pub fn artifact_checker_limits(query_kind: &str) -> DratLimits {
     let mut limits = DratLimits::default();
@@ -112,6 +127,18 @@ pub fn write_drat_artifact<W: Write>(
     records: &[u8],
     record_count: u64,
     metadata: &ArtifactMetadata,
+    output: W,
+) -> ArtifactResult {
+    write_drat_artifact_stream(Cursor::new(records), record_count, metadata, output)
+}
+
+/// Stream a previously staged DRAT body into a schema-2 artifact without
+/// buffering another copy. Callers must discard the output unless this
+/// returns `accepted: true`.
+pub fn write_drat_artifact_stream<R: Read, W: Write>(
+    mut records: R,
+    record_count: u64,
+    metadata: &ArtifactMetadata,
     mut output: W,
 ) -> ArtifactResult {
     if let Err(message) = validate_metadata(metadata) {
@@ -128,7 +155,7 @@ pub fn write_drat_artifact<W: Write>(
         writeln!(output, "query_sha256 {}", metadata.query_sha256)?;
         writeln!(output, "proof_records {record_count}")?;
         writeln!(output, "proof_begin")?;
-        output.write_all(records)?;
+        io::copy(&mut records, &mut output)?;
         writeln!(output, "proof_end")?;
         output.flush()
     })();
@@ -373,6 +400,20 @@ pub fn verify_drat_artifact(
             resource_limited: result.resource_limited,
         }
     }
+}
+
+/// Compute model/query identities from the supplied inputs and validate an
+/// artifact against those exact bytes before checking its DRAT body.
+pub fn verify_drat_artifact_for_inputs<M: Read>(
+    query_kind: impl Into<String>,
+    serialized_tir: M,
+    query_cnf: &[u8],
+    artifact: &[u8],
+    limits: DratLimits,
+) -> Result<ArtifactResult, HashError> {
+    let metadata =
+        artifact_metadata_for_inputs(query_kind, serialized_tir, Cursor::new(query_cnf))?;
+    Ok(verify_drat_artifact(query_cnf, artifact, &metadata, limits))
 }
 
 #[cfg(test)]

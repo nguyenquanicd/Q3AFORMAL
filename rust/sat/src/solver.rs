@@ -812,10 +812,10 @@ impl Engine<'_> {
 mod tests {
     use super::{SatStatus, SolveLimits, SolverError, solve_cnf, solve_cnf_with_drat};
     use crate::{
-        ArtifactMetadata, CHECKER_ID, DratLimits, read_dimacs, verify_drat, verify_drat_artifact,
-        write_drat_artifact,
+        DratLimits, artifact_metadata_for_inputs, read_dimacs, verify_drat,
+        verify_drat_artifact_for_inputs, write_drat_artifact_stream,
     };
-    use std::io::{self, Write};
+    use std::io::{self, Cursor, Write};
 
     fn status(cnf: &[u8], assumptions: &[i32], limits: SolveLimits) -> SatStatus {
         let parsed = read_dimacs(cnf).unwrap();
@@ -1070,20 +1070,63 @@ mod tests {
         assert!(checked.accepted, "{}", checked.message);
         assert_eq!(checked.proof_records, result.proof_record_count);
 
-        let metadata = ArtifactMetadata {
-            query_kind: "bounded-query".to_owned(),
-            checker_id: CHECKER_ID.to_owned(),
-            model_sha256: "a".repeat(64),
-            query_sha256: "b".repeat(64),
-        };
+        let model_tir = b"{\"schema_version\":\"0.5\",\"top_module\":\"tiny\"}\n";
+        let metadata = artifact_metadata_for_inputs(
+            "bounded-query",
+            Cursor::new(model_tir),
+            Cursor::new(source),
+        )
+        .unwrap();
         let mut artifact = Vec::new();
-        let written =
-            write_drat_artifact(&proof, result.proof_record_count, &metadata, &mut artifact);
+        let written = write_drat_artifact_stream(
+            Cursor::new(&proof),
+            result.proof_record_count,
+            &metadata,
+            &mut artifact,
+        );
         assert!(written.accepted, "{}", written.message);
-        let artifact_check =
-            verify_drat_artifact(source, &artifact, &metadata, DratLimits::default());
+        let artifact_check = verify_drat_artifact_for_inputs(
+            "bounded-query",
+            Cursor::new(model_tir),
+            source,
+            &artifact,
+            DratLimits::default(),
+        )
+        .unwrap();
         assert!(artifact_check.accepted, "{}", artifact_check.message);
         assert_eq!(artifact_check.proof_records, result.proof_record_count);
+
+        let changed_model = b"{\"schema_version\":\"0.5\",\"top_module\":\"other\"}\n";
+        let wrong_model = verify_drat_artifact_for_inputs(
+            "bounded-query",
+            Cursor::new(changed_model),
+            source,
+            &artifact,
+            DratLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            wrong_model.message,
+            "proof model hash does not match the expected model"
+        );
+
+        let changed_query = [
+            b"c identity changes with the exact query bytes\n".as_slice(),
+            source,
+        ]
+        .concat();
+        let wrong_query = verify_drat_artifact_for_inputs(
+            "bounded-query",
+            Cursor::new(model_tir),
+            &changed_query,
+            &artifact,
+            DratLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            wrong_query.message,
+            "proof query hash does not match the exact CNF query"
+        );
     }
 
     #[test]
