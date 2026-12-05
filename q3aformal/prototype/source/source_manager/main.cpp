@@ -4861,7 +4861,7 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
         enter_stage("source_model");
         const auto project = load_proof_project(std::filesystem::u8path(argv[2]), control);
         const bool consume_model = reduce_model && project.slice_startup_image;
-        const std::function<void()> source_checkpoint = [&control] { control.check_control(); };
+        const std::function<void()> source_checkpoint = [&memory] { memory.check(); };
         auto model = lower_event_project(project, !consume_model, source_checkpoint);
         // A top-level RTL name in the startup namespace requires the original
         // numbering and collision checks before any source signals are erased.

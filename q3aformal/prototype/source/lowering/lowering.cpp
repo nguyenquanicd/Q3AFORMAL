@@ -4758,7 +4758,7 @@ State lower_case_branches(const frontend::StatementSyntax& statement, Combinatio
             if (item.deferred_unknown_literal) {
                 if (four_state || !exhaustive_two_state_case(statement, conditions, tokens, signals, constants)) {
                     throw LoweringError(*item.deferred_unknown_literal,
-                        "X/Z in a reachable casez default requires four-state semantics",
+                        "X/Z in a reachable case default requires four-state semantics",
                         frontend::InputDiagnosticKind::Unsupported);
                 }
                 continue;
@@ -7077,7 +7077,7 @@ static void lower_top_checks(
     const std::vector<frontend::SyntaxUnit>& source_units,
     const HierarchyReferences* references, bool dynamic_packed_reads = false,
     PackedReadEncoding packed_reads = PackedReadEncoding::Legacy,
-    const SubprogramScope* generated_scope = nullptr, std::string_view standalone_clock = {}) {
+    const SubprogramScope* generated_scope = nullptr, std::string_view standalone_clock = {}, std::optional<bool> standalone_falling = std::nullopt) {
     HistoryStateLowerer history_state_lowerer(result);
     for (auto& property : result.properties) {
         for (auto& term : property.antecedent.terms) {
@@ -7227,9 +7227,11 @@ static void lower_top_checks(
             if (standalone) {
                 clock = resolve_standalone_clock(clock, selected.name, check.location, *references);
                 if (!standalone_clock.empty() && clock != standalone_clock) continue;
+                if (standalone_falling && falling != *standalone_falling) continue;
             }
             const auto clock_signal = signals.find(clock);
-            if (clock_signal == signals.end() || clock_signal->second.role != "input" ||
+            const bool event_sampling = result.semantic_profile == frontend::kEventMaskSynthesisProfile;
+            if (clock_signal == signals.end() || (!event_sampling && clock_signal->second.role != "input") ||
                 clock_signal->second.width != 1) {
                 throw LoweringError(check.location,
                     "SVA clock must resolve to a declared one-bit input port");
@@ -7292,7 +7294,7 @@ static void lower_top_checks(
             property.name = property_name;
             property.kind = property_kind;
             property.clock = clock;
-            property.falling_edge = four_state && falling;
+            property.falling_edge = (four_state || event_sampling) && falling;
             property.implication = lowered.implication;
             if (disable_span) {
                 if (!dynamic_packed_reads && !four_state) {
@@ -7870,7 +7872,7 @@ static TIRModule lower_module(
             const std::map<std::string, TIRConstant>& visible_constants,
             const SubprogramScope& functions) {
         const auto unsupported = [&](const frontend::SourceLocation& location) {
-            throw LoweringError(location, "always_latch requires one if guard and one blocking write to a fixed destination",
+            throw LoweringError(location, "always_latch requires one if guard and one write to a fixed destination",
                 frontend::InputDiagnosticKind::Unsupported);
         };
         const auto unwrap = [](const frontend::StatementSyntax& outer) {
@@ -7887,7 +7889,7 @@ static TIRModule lower_module(
             !guard->else_body.empty() || guard->body.size() != 1) unsupported(guard->location);
         const auto* write = unwrap(guard->body.front());
         if (write->kind != frontend::StatementKind::Assignment || !write->lvalue || !write->assignment ||
-            write->nonblocking || write->compound_operator || !write->assignment_pattern.empty() ||
+            write->compound_operator || !write->assignment_pattern.empty() ||
             !write->concatenated_targets.empty()) unsupported(write->location);
         const auto& tokens = selected_unit->tokens;
         const auto symbol = visible_signals.find(tokens.at(write->lvalue->first_token).text);
@@ -9775,12 +9777,28 @@ static TIRModule lower_module(
                     throw LoweringError(loc, output_actual + " '" + actual_name + (nested
                         ? "' is not declared in the parent module" : "' is not a declared top-level signal"));
                 }
-                if (nested && actual->second.unpacked_memory) {
-                    throw LoweringError(loc, "child output cannot drive an unpacked memory",
+                const auto selection = [&] {
+                    if (!actual->second.unpacked_memory) {
+                        return resolve_output_actual_selection(connection_tokens, span, actual->second,
+                            formal->width, instance_input_signals, instance_constants, loc, output_actual);
+                    }
+                    const auto& memory = *actual->second.unpacked_memory;
+                    if (dynamic_packed_reads && formal->width == memory.element_width &&
+                        span.after_last_token > span.first_token + 1) {
+                        const auto element = ExpressionParser(connection_tokens, span, instance_input_signals,
+                            instance_constants, 0).parse();
+                        if (element.width == memory.element_width) {
+                            if (element.kind == "select" && element.operands.front().kind == "signal" &&
+                                element.operands.front().value == actual_name) {
+                                return ParentOutputSelection{false, std::stoull(element.operands[1].value), element.width};
+                            }
+                            if (element.kind == "signal" && element.value == actual_name && memory.first == memory.last)
+                                return ParentOutputSelection{false, 0, element.width};
+                        }
+                    }
+                    throw LoweringError(loc, "child output requires a constant in-range unpacked memory element of exact width",
                         frontend::InputDiagnosticKind::Unsupported);
-                }
-                const auto selection = resolve_output_actual_selection(connection_tokens, span, actual->second,
-                    formal->width, instance_input_signals, instance_constants, loc, output_actual);
+                }();
                 const auto output_duplicate = nested ? "duplicate nested hierarchy output port" : duplicate_port;
                 if (selection.whole_signal) {
                     if (actual->second.width != formal->width) {
@@ -10025,10 +10043,24 @@ static TIRModule lower_module(
                 }
                 throw LoweringError(location, std::string(description) + " must map directly to a one-bit signal");
             };
+            std::map<std::string, std::string> nested_reset_expressions;
             const auto map_reset = [&](const std::string& formal, const frontend::SourceLocation& location) {
                 const auto actual = nested_inputs.find(formal);
                 if (actual != nested_inputs.end() &&
                     (actual->second.kind != "signal" || actual->second.width != 1)) {
+                    if (event_bindings && dynamic_packed_reads && actual->second.width == 1) {
+                        const auto [entry, inserted] = nested_reset_expressions.try_emplace(formal,
+                            instance.instance_name + ".__reset_expression." + formal);
+                        if (inserted) {
+                            TIRSignal signal{entry->second, 1, false, "internal", location};
+                            if (!signals.emplace(signal.name, signal).second)
+                                throw LoweringError(location, "generated reset expression name conflicts with RTL");
+                            result.signals.push_back(signal);
+                            result.combinational_equations.push_back({signal.name, 1, actual->second, location});
+                            driven_targets.insert(signal.name);
+                        }
+                        return entry->second;
+                    }
                     throw LoweringError(location, "nested asynchronous reset must map directly to a one-bit signal");
                 }
                 const auto output = nested_outputs.find(formal);
@@ -10106,6 +10138,7 @@ static TIRModule lower_module(
             }
             const auto map_nested_clock = [&](const std::string& clock_name,
                     const frontend::SourceLocation& location) {
+                if (event_bindings) return map_event_input(clock_name, location, "nested child property clock");
                 const auto actual = nested_inputs.find(clock_name);
                 if (actual == nested_inputs.end() ||
                     actual->second.kind != "signal" ||
@@ -10457,6 +10490,7 @@ static TIRModule lower_module(
             std::string local_property_name = "property_check_" +
                 std::to_string(property_index + 1);
             std::string child_clock;
+            bool child_falling = check.falling_edge;
             frontend::ExpressionSpan sequence_span;
             if (check.sequence) {
                 sequence_span = *check.sequence;
@@ -10476,11 +10510,16 @@ static TIRModule lower_module(
                 }
                 sequence_span = declaration->second->sequence;
                 child_clock = declaration->second->clock;
+                child_falling = declaration->second->falling_edge;
             } else {
                 throw LoweringError(check.location,
                     "child property check has neither an inline sequence nor a property reference");
             }
             if (check.label) local_property_name = *check.label;
+            if (child_falling) {
+                throw LoweringError(check.location, "falling-edge child property requires event hierarchy lowering",
+                    frontend::InputDiagnosticKind::Unsupported);
+            }
 
             const auto clock_alias = child_expression_aliases.find(child_clock);
             if (clock_alias == child_expression_aliases.end() ||
@@ -10657,6 +10696,7 @@ static TIRModule lower_module(
         auto check = *syntax->second;
         auto [visible, local_constants] = generated_symbols(scope.path, scope.genvar_values,
             scope.scoped_constants, scope.location, elaborated.top.generate_scopes, signals, constants);
+        const bool falling = check.falling_edge;
         const auto local_clock = visible.find(*check.clock);
         if (local_clock == visible.end() || local_clock->second.role != "input" || local_clock->second.width != 1)
             throw LoweringError(check.location, "generated property clock must resolve to a one-bit input");
@@ -10676,8 +10716,11 @@ static TIRModule lower_module(
         lower_top_checks(result, group, *selected_unit, visible, local_constants, {}, nullptr,
             dynamic_packed_reads, packed_reads, &functions);
         if (event_bindings) {
-            for (auto index = start; index < result.next_state_equations.size(); ++index)
-                event_bindings->state_domains.emplace(result.next_state_equations[index].target, clock);
+            for (auto index = start; index < result.next_state_equations.size(); ++index) {
+                const auto& target = result.next_state_equations[index].target;
+                event_bindings->state_domains.emplace(target, clock);
+                if (falling) event_bindings->falling_edge_states.insert(target);
+            }
         }
     }
     if (!four_state) result.clocks = std::move(domains);
@@ -10689,7 +10732,7 @@ static TIRModule lower_module(
         standalone_only.property_declarations.clear();
         standalone_only.property_checks.clear();
         auto event_domains = result.clocks;
-        std::vector<std::string> clocks;
+        std::vector<std::pair<std::string, bool>> clocks;
         for (const auto& unit : source_units) {
             std::map<std::string, const frontend::PropertyDeclarationSyntax*> declarations;
             for (const auto& declaration : unit.standalone_declarations) {
@@ -10698,28 +10741,34 @@ static TIRModule lower_module(
             }
             for (const auto& check : unit.standalone_checks) {
                 auto name = check.clock.value_or("");
+                auto falling = check.falling_edge;
                 if (check.property_reference) {
                     const auto declaration = declarations.find(*check.property_reference);
                     if (declaration == declarations.end())
                         throw LoweringError(check.location, "unresolved property reference '" + *check.property_reference + "'");
                     name = declaration->second->clock;
+                    falling = declaration->second->falling_edge;
                 }
                 const auto clock = resolve_standalone_clock(name, selected->name, check.location, *references);
                 const auto input = signals.find(clock);
                 if (input == signals.end() || input->second.role != "input" || input->second.width != 1)
                     throw LoweringError(check.location, "SVA clock must resolve to a declared one-bit input port");
-                if (std::find(clocks.begin(), clocks.end(), clock) == clocks.end()) clocks.push_back(clock);
+                const auto edge = std::make_pair(clock, falling);
+                if (std::find(clocks.begin(), clocks.end(), edge) == clocks.end()) clocks.push_back(edge);
                 if (std::find(event_domains.begin(), event_domains.end(), clock) == event_domains.end())
                     event_domains.push_back(clock);
             }
         }
-        for (const auto& clock : clocks) {
+        for (const auto& [clock, falling] : clocks) {
             result.clocks.assign(1, clock);
             const auto first_state = result.next_state_equations.size();
             lower_top_checks(result, standalone_only, *selected_unit, signals, constants,
-                source_units, references, dynamic_packed_reads, packed_reads, nullptr, clock);
-            for (auto equation = first_state; equation < result.next_state_equations.size(); ++equation)
-                event_bindings->state_domains.emplace(result.next_state_equations[equation].target, clock);
+                source_units, references, dynamic_packed_reads, packed_reads, nullptr, clock, falling);
+            for (auto equation = first_state; equation < result.next_state_equations.size(); ++equation) {
+                const auto& target = result.next_state_equations[equation].target;
+                event_bindings->state_domains.emplace(target, clock);
+                if (falling) event_bindings->falling_edge_states.insert(target);
+            }
         }
         result.clocks = std::move(event_domains);
     }
@@ -10991,9 +11040,10 @@ static TIRModule lower_event_domain_equations_impl(const std::vector<frontend::S
         &hierarchy_references, has_standalone,
         &collected, packed_reads, checkpoint);
     if (!selected->property_checks.empty()) {
-        std::map<std::string, std::string> declaration_clocks;
+        using SampleEdge = std::pair<std::string, bool>;
+        std::map<std::string, SampleEdge> declaration_clocks;
         for (const auto& declaration : selected->property_declarations) {
-            if (!declaration_clocks.emplace(declaration.name, declaration.clock).second) {
+            if (!declaration_clocks.emplace(declaration.name, SampleEdge{declaration.clock, declaration.falling_edge}).second) {
                 throw LoweringError(declaration.location, "duplicate event-domain property declaration");
             }
         }
@@ -11001,33 +11051,34 @@ static TIRModule lower_event_domain_equations_impl(const std::vector<frontend::S
         std::map<std::string, TIRSignal> signals;
         for (const auto& signal : model.signals) signals.emplace(signal.name, signal);
         const bool synthesis = model.semantic_profile == frontend::kEventMaskSynthesisProfile;
-        std::map<std::string, frontend::ParsedModule> groups;
+        std::map<SampleEdge, frontend::ParsedModule> groups;
         for (std::size_t i = 0; i < selected->property_checks.size(); ++i) {
             auto check = selected->property_checks[i];
-            auto clock = check.clock.value_or("");
+            SampleEdge edge{check.clock.value_or(""), check.falling_edge};
+            const auto& clock = edge.first;
             if (check.property_reference) {
                 const auto found = declaration_clocks.find(*check.property_reference);
                 if (found == declaration_clocks.end()) {
                     throw LoweringError(check.location, "unresolved event-domain property reference");
                 }
-                clock = found->second;
+                edge = found->second;
             } else if (!check.label) {
                 check.label = "property_check_" + std::to_string(i + 1);
             }
             if (std::find(domains.begin(), domains.end(), clock) == domains.end()) {
                 const auto input = signals.find(clock);
-                if (!synthesis || input == signals.end() || input->second.role != "input" ||
-                    input->second.width != 1) {
+                if (!synthesis || input == signals.end() || input->second.width != 1) {
                     throw LoweringError(check.location, "property clock is not a declared RTL event domain",
                         frontend::InputDiagnosticKind::Unsupported);
                 }
                 domains.push_back(clock);
             }
-            groups[clock].property_checks.push_back(std::move(check));
+            groups[edge].property_checks.push_back(std::move(check));
         }
         std::map<std::string, TIRConstant> constants;
         for (const auto& constant : model.parameters) constants.emplace(constant.name, constant);
-        for (auto& [clock, group] : groups) {
+        for (auto& [edge, group] : groups) {
+            const auto& [clock, falling] = edge;
             group.name = selected->name;
             group.property_declarations = selected->property_declarations;
             group.functions = selected->functions;
@@ -11036,7 +11087,9 @@ static TIRModule lower_event_domain_equations_impl(const std::vector<frontend::S
             lower_top_checks(model, group, *source_unit, signals, constants, {}, &hierarchy_references,
                 model.semantic_profile == frontend::kEventMaskSynthesisProfile, packed_reads);
             for (auto i = first_generated_state; i < model.next_state_equations.size(); ++i) {
-                collected.state_domains.emplace(model.next_state_equations[i].target, clock);
+                const auto& target = model.next_state_equations[i].target;
+                collected.state_domains.emplace(target, clock);
+                if (falling) collected.falling_edge_states.insert(target);
             }
         }
         model.clocks = domains;
