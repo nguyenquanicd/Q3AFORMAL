@@ -8,10 +8,12 @@
 
 use q3aformal_json::{JsonValue, parse};
 use q3aformal_sat::{sha256_hex, sha256_reader_exact};
+use q3aformal_source_manager::{ProjectSourceSnapshot, SnapshotFile};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const MANIFEST_LIMIT: u64 = 64 * 1024 * 1024;
 const SIDECAR_LIMIT: u64 = 1024;
@@ -22,6 +24,14 @@ const BUNDLE_SCHEMA: &str = "Q3A-RUN-BUNDLE-1";
 pub struct ArtifactRecord {
     pub role: String,
     pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactPayload {
+    pub path: String,
+    pub role: String,
+    pub contents: Arc<[u8]>,
     pub sha256: String,
 }
 
@@ -143,6 +153,82 @@ pub fn verify_integrity(bundle_directory: &Path) -> Result<VerifiedBundle, Strin
     })
 }
 
+/// Map exact source-manager snapshots into the archive paths used by the C++
+/// result-bundle writer. Payload buffers remain shared until the writer emits
+/// them, avoiding another in-memory copy of large RTL and header files.
+pub fn source_snapshot_artifacts(
+    snapshot: &ProjectSourceSnapshot,
+) -> Result<Vec<ArtifactPayload>, String> {
+    let mut artifacts = Vec::new();
+    let mut paths = BTreeMap::<String, ()>::new();
+    let mut source_paths = BTreeMap::<String, ()>::new();
+
+    append_snapshot(
+        &mut artifacts,
+        &mut paths,
+        "source-snapshot/project.q3a".to_owned(),
+        "project_manifest",
+        &snapshot.manifest,
+    )?;
+    for source in snapshot.sources.iter().chain(&snapshot.headers) {
+        let relative = normalized_relative_path(&source.relative_path)?;
+        if source_paths.insert(relative.clone(), ()).is_none() {
+            append_snapshot(
+                &mut artifacts,
+                &mut paths,
+                format!("source-snapshot/rtl/{relative}"),
+                "rtl_source",
+                source,
+            )?;
+        } else {
+            validate_snapshot_hash(source)?;
+        }
+    }
+    for filelist in &snapshot.filelists {
+        let relative = normalized_relative_path(&filelist.relative_path)?;
+        append_snapshot(
+            &mut artifacts,
+            &mut paths,
+            format!("source-snapshot/filelists/{relative}"),
+            "rtl_filelist",
+            filelist,
+        )?;
+    }
+    Ok(artifacts)
+}
+
+fn validate_snapshot_hash(file: &SnapshotFile) -> Result<(), String> {
+    let actual = sha256_hex(&file.contents).map_err(|error| error.to_string())?;
+    if actual != file.sha256 {
+        return Err(format!(
+            "project snapshot hash changed before bundle capture: {}",
+            file.relative_path
+        ));
+    }
+    Ok(())
+}
+
+fn append_snapshot(
+    artifacts: &mut Vec<ArtifactPayload>,
+    paths: &mut BTreeMap<String, ()>,
+    path: String,
+    role: &str,
+    file: &SnapshotFile,
+) -> Result<(), String> {
+    let path = normalized_relative_path(&path)?;
+    validate_snapshot_hash(file)?;
+    if paths.insert(path.clone(), ()).is_some() {
+        return Err(format!("duplicate bundle artifact path: {path}"));
+    }
+    artifacts.push(ArtifactPayload {
+        path,
+        role: role.to_owned(),
+        contents: Arc::clone(&file.contents),
+        sha256: file.sha256.clone(),
+    });
+    Ok(())
+}
+
 fn normalized_relative_path(path: &str) -> Result<String, String> {
     if path.is_empty()
         || path.contains(['\\', '\0'])
@@ -154,8 +240,9 @@ fn normalized_relative_path(path: &str) -> Result<String, String> {
     let mut components = path.split('/');
     let first = components.next().unwrap_or_default();
     if first.is_empty()
-        || first.contains(':')
-        || components.any(|component| component.is_empty() || component == "." || component == "..")
+        || path.split('/').any(|component| {
+            component.is_empty() || component == "." || component == ".." || component.contains(':')
+        })
     {
         return Err(
             "bundle manifest artifact path escapes the bundle root or is not normalized".to_owned(),
@@ -392,5 +479,39 @@ mod tests {
             normalized_relative_path("source-snapshot/rtl/top.sv").unwrap(),
             "source-snapshot/rtl/top.sv"
         );
+    }
+
+    #[test]
+    fn maps_retained_project_inputs_to_cpp_snapshot_paths_without_copying() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../source-manager/fixtures/library-project/project.q3a");
+        let snapshot = q3aformal_source_manager::capture_project_source_snapshot(&manifest)
+            .expect("source manager captures the supported fixture");
+        let artifacts =
+            source_snapshot_artifacts(&snapshot).expect("valid snapshot maps to bundle paths");
+        let paths: Vec<_> = artifacts
+            .iter()
+            .map(|artifact| artifact.path.as_str())
+            .collect();
+
+        assert_eq!(paths.first(), Some(&"source-snapshot/project.q3a"));
+        assert!(paths.iter().any(|path| path.ends_with("rtl/top.sv")));
+        assert!(paths.iter().any(|path| path.ends_with("library_leaf.sv")));
+        assert!(paths.iter().any(|path| path.ends_with("library_defs.svh")));
+        assert!(paths.iter().any(|path| path.ends_with("lists/sources.f")));
+        for artifact in &artifacts {
+            assert_eq!(sha256_hex(&artifact.contents).unwrap(), artifact.sha256);
+        }
+
+        let top = snapshot
+            .sources
+            .iter()
+            .find(|file| file.relative_path.ends_with("rtl/top.sv"))
+            .expect("top RTL snapshot exists");
+        let top_artifact = artifacts
+            .iter()
+            .find(|artifact| artifact.path.ends_with("rtl/top.sv"))
+            .expect("top RTL bundle artifact exists");
+        assert!(Arc::ptr_eq(&top.contents, &top_artifact.contents));
     }
 }

@@ -12,3 +12,4 @@ path = "src/lib.rs"
 [dependencies]
 q3aformal-json = { path = "../json" }
 q3aformal-sat = { path = "../sat" }
+q3aformal-source-manager = { path = "../source-manager" }

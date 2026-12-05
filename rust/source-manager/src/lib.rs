@@ -31,6 +31,21 @@ struct SourceFile {
     digest: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotFile {
+    pub relative_path: String,
+    pub contents: Arc<[u8]>,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectSourceSnapshot {
+    pub manifest: SnapshotFile,
+    pub sources: Vec<SnapshotFile>,
+    pub headers: Vec<SnapshotFile>,
+    pub filelists: Vec<SnapshotFile>,
+}
+
 struct ParsedSource {
     tokens: Vec<Token>,
     modules: Vec<ParsedModuleSyntax>,
@@ -39,6 +54,8 @@ struct ParsedSource {
 #[derive(Default)]
 struct Project {
     root: PathBuf,
+    manifest_contents: Arc<[u8]>,
+    manifest_sha256: String,
     source_roots: Vec<SourceRoot>,
     version: u8,
     profile: String,
@@ -75,6 +92,40 @@ pub fn inspect_project_json(manifest_path: &Path) -> Option<String> {
         json_string(&digest),
         project.sources.len(),
     ))
+}
+
+/// Load the currently supported project subset and retain exact source bytes
+/// for a future result-bundle writer. Unsupported syntax returns `None` so the
+/// product front door can keep using the reference implementation.
+pub fn capture_project_source_snapshot(manifest_path: &Path) -> Option<ProjectSourceSnapshot> {
+    let mut project = load_simple_project(manifest_path)?;
+    parse_sources(&mut project)?;
+    if sha256_hex(&project.manifest_contents).ok()? != project.manifest_sha256 {
+        return None;
+    }
+    let snapshot = |file: &SourceFile| SnapshotFile {
+        relative_path: file.path.clone(),
+        contents: Arc::clone(&file.contents),
+        sha256: file.digest.clone(),
+    };
+    Some(ProjectSourceSnapshot {
+        manifest: SnapshotFile {
+            relative_path: "project.q3a".to_owned(),
+            contents: Arc::clone(&project.manifest_contents),
+            sha256: project.manifest_sha256,
+        },
+        sources: project.sources.iter().map(snapshot).collect(),
+        headers: project.headers.iter().map(snapshot).collect(),
+        filelists: project
+            .filelists
+            .iter()
+            .map(|file| SnapshotFile {
+                relative_path: file.path.clone(),
+                contents: Arc::clone(&file.contents),
+                sha256: file.digest.clone(),
+            })
+            .collect(),
+    })
 }
 
 /// Returns the exact product JSON for a single-module, one-bit property subset.
@@ -377,10 +428,12 @@ fn load_simple_project(manifest_path: &Path) -> Option<Project> {
     if metadata.len() > MAX_MANIFEST_BYTES {
         return None;
     }
-    let bytes = fs::read(&manifest).ok()?;
+    let bytes: Arc<[u8]> = fs::read(&manifest).ok()?.into();
     let text = std::str::from_utf8(&bytes).ok()?;
     let mut project = Project {
         root: root.clone(),
+        manifest_contents: Arc::clone(&bytes),
+        manifest_sha256: sha256_hex(&bytes).ok()?,
         profile: DEFAULT_PROFILE.to_owned(),
         ..Project::default()
     };
@@ -1255,7 +1308,8 @@ fn json_string(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        inspect_project_json, inspect_properties_json, load_simple_project, split_manifest_line,
+        capture_project_source_snapshot, inspect_project_json, inspect_properties_json,
+        load_simple_project, sha256_hex, split_manifest_line,
     };
     use std::path::{Path, PathBuf};
 
@@ -1489,5 +1543,55 @@ mod tests {
 
         assert!(inspect_properties_json(&root.join("project.q3a")).is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_snapshot_retains_exact_manifest_source_header_and_filelist_bytes() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let manifest = root.join("fixtures/library-project/project.q3a");
+        let snapshot = capture_project_source_snapshot(&manifest)
+            .expect("supported library project creates a complete source snapshot");
+
+        assert_eq!(snapshot.manifest.relative_path, "project.q3a");
+        assert_eq!(
+            snapshot.manifest.contents.as_ref(),
+            std::fs::read(&manifest).unwrap()
+        );
+        assert_eq!(
+            snapshot.manifest.sha256,
+            sha256_hex(&snapshot.manifest.contents).unwrap()
+        );
+        assert!(
+            snapshot
+                .sources
+                .iter()
+                .any(|file| file.relative_path.ends_with("rtl/top.sv"))
+        );
+        assert!(
+            snapshot
+                .sources
+                .iter()
+                .any(|file| file.relative_path.ends_with("library_leaf.sv"))
+        );
+        assert!(
+            snapshot
+                .headers
+                .iter()
+                .any(|file| file.relative_path.ends_with("library_defs.svh"))
+        );
+        assert!(
+            snapshot
+                .filelists
+                .iter()
+                .any(|file| file.relative_path.ends_with("lists/sources.f"))
+        );
+        for file in snapshot
+            .sources
+            .iter()
+            .chain(&snapshot.headers)
+            .chain(&snapshot.filelists)
+        {
+            assert_eq!(file.sha256, sha256_hex(&file.contents).unwrap());
+        }
     }
 }
