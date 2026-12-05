@@ -41,6 +41,14 @@ pub struct SnapshotFile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectSourceSnapshot {
     pub manifest: SnapshotFile,
+    pub profile_id: String,
+    pub source_set_sha256: String,
+    pub top_module: String,
+    pub manifest_version: u8,
+    pub parameters: BTreeMap<String, String>,
+    pub macros: BTreeMap<String, String>,
+    pub include_dirs: Vec<String>,
+    pub external_source_root_count: usize,
     pub sources: Vec<SnapshotFile>,
     pub headers: Vec<SnapshotFile>,
     pub filelists: Vec<SnapshotFile>,
@@ -100,6 +108,7 @@ pub fn inspect_project_json(manifest_path: &Path) -> Option<String> {
 pub fn capture_project_source_snapshot(manifest_path: &Path) -> Option<ProjectSourceSnapshot> {
     let mut project = load_simple_project(manifest_path)?;
     parse_sources(&mut project)?;
+    let source_set_sha256 = canonical_source_digest(&project)?;
     if sha256_hex(&project.manifest_contents).ok()? != project.manifest_sha256 {
         return None;
     }
@@ -114,6 +123,14 @@ pub fn capture_project_source_snapshot(manifest_path: &Path) -> Option<ProjectSo
             contents: Arc::clone(&project.manifest_contents),
             sha256: project.manifest_sha256,
         },
+        profile_id: project.profile.clone(),
+        source_set_sha256,
+        top_module: project.top.clone(),
+        manifest_version: project.version,
+        parameters: project.parameters.clone(),
+        macros: project.macros.clone(),
+        include_dirs: project.include_dirs.clone(),
+        external_source_root_count: project.source_roots.len(),
         sources: project.sources.iter().map(snapshot).collect(),
         headers: project.headers.iter().map(snapshot).collect(),
         filelists: project
@@ -1308,8 +1325,8 @@ fn json_string(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        capture_project_source_snapshot, inspect_project_json, inspect_properties_json,
-        load_simple_project, sha256_hex, split_manifest_line,
+        DEFAULT_PROFILE, capture_project_source_snapshot, inspect_project_json,
+        inspect_properties_json, load_simple_project, sha256_hex, split_manifest_line,
     };
     use std::path::{Path, PathBuf};
 
@@ -1553,6 +1570,11 @@ mod tests {
             .expect("supported library project creates a complete source snapshot");
 
         assert_eq!(snapshot.manifest.relative_path, "project.q3a");
+        assert_eq!(snapshot.profile_id, DEFAULT_PROFILE);
+        assert_eq!(snapshot.top_module, "library_top");
+        assert_eq!(snapshot.manifest_version, 2);
+        assert_eq!(snapshot.external_source_root_count, 0);
+        assert_eq!(snapshot.include_dirs, ["include"]);
         assert_eq!(
             snapshot.manifest.contents.as_ref(),
             std::fs::read(&manifest).unwrap()

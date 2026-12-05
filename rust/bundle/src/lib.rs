@@ -20,6 +20,9 @@ const SIDECAR_LIMIT: u64 = 1024;
 const ARTIFACT_LIMIT: u64 = 1024 * 1024 * 1024;
 const BUNDLE_SCHEMA: &str = "Q3A-RUN-BUNDLE-1";
 
+mod writer;
+pub use writer::{BundleWriteRequest, write_result_bundle};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArtifactRecord {
     pub role: String,
@@ -195,6 +198,424 @@ pub fn source_snapshot_artifacts(
         )?;
     }
     Ok(artifacts)
+}
+
+/// Serialize the portable summary artifact using the byte layout emitted by
+/// the frozen C++ writer. Input is the already validated summary record so the
+/// reader and writer share the same bounded JSON representation.
+pub fn serialize_run_summary(summary: &JsonValue) -> Result<String, String> {
+    let schema = json_string_field(summary, "schema_version")?;
+    if schema != "Q3A-RUN-SUMMARY-1" {
+        return Err("unsupported run summary schema".to_owned());
+    }
+    let run_id = json_string_field(summary, "run_id")?;
+    let status = json_string_field(summary, "status")?;
+    let property = json_string_field(summary, "property")?;
+    let algorithm = json_string_field(summary, "algorithm")?;
+    let detail = json_string_field(summary, "detail")?;
+    let vacuity = json_string_field(summary, "vacuity")?;
+    let boundary = json_string_field(summary, "boundary_obligations")?;
+    let model_sha256 = json_string_field(summary, "model_sha256")?;
+    let queries = summary.at("queries")?.array()?;
+
+    let mut output = String::with_capacity(256 + queries.len() * 160);
+    output.push_str("{\"schema_version\":");
+    output.push_str(&quote_plain_json_string(schema));
+    output.push_str(",\"run_id\":");
+    output.push_str(&quote_plain_json_string(run_id));
+    output.push_str(",\"status\":");
+    output.push_str(&quote_plain_json_string(status));
+    output.push_str(",\"property\":");
+    output.push_str(&quote_plain_json_string(property));
+    output.push_str(",\"algorithm\":");
+    output.push_str(&quote_plain_json_string(algorithm));
+    output.push_str(",\"detail\":");
+    output.push_str(&quote_plain_json_string(detail));
+    output.push_str(",\"vacuity\":");
+    output.push_str(&quote_plain_json_string(vacuity));
+    output.push_str(",\"boundary_obligations\":");
+    output.push_str(&quote_plain_json_string(boundary));
+    output.push_str(",\"model_sha256\":");
+    output.push_str(&quote_plain_json_string(model_sha256));
+    output.push_str(",\"queries\":[");
+    for (index, query) in queries.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        output.push_str("{\"id\":");
+        output.push_str(&quote_plain_json_string(json_string_field(query, "id")?));
+        output.push_str(",\"kind\":");
+        output.push_str(&quote_plain_json_string(json_string_field(query, "kind")?));
+        output.push_str(",\"status\":");
+        output.push_str(&quote_plain_json_string(json_string_field(
+            query, "status",
+        )?));
+        output.push_str(",\"cnf_sha256\":");
+        output.push_str(&quote_plain_json_string(json_string_field(
+            query,
+            "cnf_sha256",
+        )?));
+        output.push('}');
+    }
+    output.push_str("]}\n");
+    Ok(output)
+}
+
+/// Serialize a property result using the stable field layout of the C++
+/// bundle writer. Signal lists and query order are preserved as supplied.
+pub fn serialize_property_result(result: &JsonValue) -> Result<String, String> {
+    let schema = json_string_field(result, "schema_version")?;
+    if schema != "Q3A-PROPERTY-RESULT-2" {
+        return Err("unsupported property result schema".to_owned());
+    }
+    let signals = result.at("signals")?;
+    let rtl_signals = signals.at("rtl")?.array()?;
+    let model_signals = signals.at("model")?.array()?;
+    let assumptions = result.at("assumptions")?.array()?;
+    let queries = result.at("queries")?.array()?;
+
+    let mut output = String::with_capacity(256 + (assumptions.len() + queries.len()) * 128);
+    output.push_str("{\"schema_version\":");
+    output.push_str(&quote_plain_json_string(schema));
+    output.push_str(",\"property\":");
+    output.push_str(&quote_plain_json_string(json_string_field(
+        result, "property",
+    )?));
+    output.push_str(",\"algorithm\":");
+    output.push_str(&quote_plain_json_string(json_string_field(
+        result,
+        "algorithm",
+    )?));
+    output.push_str(",\"status\":");
+    output.push_str(&quote_plain_json_string(json_string_field(
+        result, "status",
+    )?));
+    output.push_str(",\"assumptions\":[");
+    append_json_string_array(&mut output, assumptions)?;
+    output.push_str("],\"signals\":{\"rtl\":[");
+    append_json_string_array(&mut output, rtl_signals)?;
+    output.push_str("],\"model\":[");
+    append_json_string_array(&mut output, model_signals)?;
+    output.push_str("]},\"queries\":[");
+    for (index, query) in queries.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        output.push_str("{\"id\":");
+        output.push_str(&quote_plain_json_string(json_string_field(query, "id")?));
+        output.push_str(",\"kind\":");
+        output.push_str(&quote_plain_json_string(json_string_field(query, "kind")?));
+        output.push_str(",\"status\":");
+        output.push_str(&quote_plain_json_string(json_string_field(
+            query, "status",
+        )?));
+        output.push_str(",\"cnf_path\":");
+        output.push_str(&quote_plain_json_string(json_string_field(
+            query, "cnf_path",
+        )?));
+        output.push_str(",\"cnf_sha256\":");
+        output.push_str(&quote_plain_json_string(json_string_field(
+            query,
+            "cnf_sha256",
+        )?));
+        output.push('}');
+    }
+    output.push_str("]}\n");
+    Ok(output)
+}
+
+/// Serialize the complete run-bundle manifest in the C++ writer's canonical
+/// field order and layout. This serializes a fully assembled manifest record;
+/// artifact construction and staged publication remain separate units.
+pub fn serialize_manifest(manifest: &JsonValue) -> Result<String, String> {
+    if json_string_field(manifest, "schema_version")? != BUNDLE_SCHEMA {
+        return Err("unsupported result bundle schema".to_owned());
+    }
+    let profile = manifest.at("profile")?;
+    let project = manifest.at("project")?;
+    let model = manifest.at("model")?;
+    let result = manifest.at("result")?;
+    let sampling = manifest.at("sampling_context")?;
+    let schemas = manifest.at("schemas")?;
+    let build = manifest.at("build")?;
+    let checker = manifest.at("checker")?;
+    let limits = manifest.at("resource_limits")?;
+    let parameters = project.at("parameters")?.object()?;
+    let macros = project
+        .object()?
+        .get("macros")
+        .map(JsonValue::object)
+        .transpose()?;
+    let include_dirs = project
+        .object()?
+        .get("include_dirs")
+        .map(JsonValue::array)
+        .transpose()?;
+
+    let mut output = String::with_capacity(2048);
+    output.push_str("{\n  \"schema_version\": ");
+    output.push_str(&quote_plain_json_string(BUNDLE_SCHEMA));
+    output.push_str(",\n  \"run_id\": ");
+    append_quoted_field(&mut output, manifest, "run_id")?;
+    output.push_str(",\n  \"command\": ");
+    append_quoted_field(&mut output, manifest, "command")?;
+    output.push_str(",\n  \"profile\": {\"id\": ");
+    append_quoted_field(&mut output, profile, "id")?;
+    output.push_str(", \"source_set_sha256\": ");
+    append_quoted_field(&mut output, profile, "source_set_sha256")?;
+    output.push_str("},\n  \"project\": {\"top_module\": ");
+    append_quoted_field(&mut output, project, "top_module")?;
+    output.push_str(", \"manifest_schema\": ");
+    append_quoted_field(&mut output, project, "manifest_schema")?;
+    output.push_str(", \"manifest_path\": ");
+    append_quoted_field(&mut output, project, "manifest_path")?;
+    output.push_str(", \"manifest_sha256\": ");
+    append_quoted_field(&mut output, project, "manifest_sha256")?;
+    output.push_str(", \"parameters\": {");
+    append_string_map(&mut output, parameters)?;
+    output.push('}');
+    if let Some(macros) = macros.filter(|values| !values.is_empty()) {
+        output.push_str(", \"macros\": {");
+        append_string_map(&mut output, macros)?;
+        output.push('}');
+    }
+    if let Some(include_dirs) = include_dirs.filter(|values| !values.is_empty()) {
+        output.push_str(", \"include_dirs\": [");
+        append_json_string_array(&mut output, include_dirs)?;
+        output.push(']');
+    }
+    if json_string_field(project, "manifest_schema")?.ends_with("_2") {
+        output.push_str(", \"external_source_root_count\": ");
+        append_number_field(&mut output, project, "external_source_root_count")?;
+    }
+    append_roster(&mut output, "sources", project.at("sources")?.array()?)?;
+    if let Some(headers) = project.object()?.get("headers")
+        && !headers.array()?.is_empty()
+    {
+        append_roster(&mut output, "headers", headers.array()?)?;
+    }
+    output.push('}');
+
+    output.push_str(",\n  \"model\": {\"path\": ");
+    append_quoted_field(&mut output, model, "path")?;
+    output.push_str(", \"schema_version\": ");
+    append_quoted_field(&mut output, model, "schema_version")?;
+    output.push_str(", \"size_bytes\":");
+    append_number_field(&mut output, model, "size_bytes")?;
+    output.push_str(", \"sha256\":");
+    append_quoted_field(&mut output, model, "sha256")?;
+    output.push_str("},\n  \"result\": {\"status\": ");
+    append_quoted_field(&mut output, result, "status")?;
+    output.push_str(", \"property\": ");
+    append_quoted_field(&mut output, result, "property")?;
+    output.push_str(", \"algorithm\": ");
+    append_quoted_field(&mut output, result, "algorithm")?;
+    output.push_str(", \"detail\": ");
+    append_quoted_field(&mut output, result, "detail")?;
+    output.push_str(", \"bound\":");
+    append_number_field(&mut output, result, "bound")?;
+    output.push_str(", \"vacuity\":");
+    append_quoted_field(&mut output, result, "vacuity")?;
+    output.push_str(", \"boundary_obligations\":");
+    append_quoted_field(&mut output, result, "boundary_obligations")?;
+    output.push_str(", \"duration_ms\":");
+    append_number_field(&mut output, result, "duration_ms")?;
+    output.push_str("},\n  \"assumptions\": [");
+    append_json_string_array(&mut output, manifest.at("assumptions")?.array()?)?;
+    output.push_str("],\n  \"sampling_context\": {\"clock\": ");
+    append_quoted_field(&mut output, sampling, "clock")?;
+    output.push_str(", \"edge\": ");
+    append_quoted_field(&mut output, sampling, "edge")?;
+    output.push_str("},\n  \"reset_initial_policy\": ");
+    append_quoted_field(&mut output, manifest, "reset_initial_policy")?;
+    output.push_str(",\n  \"schemas\": {\"bundle\":");
+    append_quoted_field(&mut output, schemas, "bundle")?;
+    output.push_str(",\"model\":");
+    append_quoted_field(&mut output, schemas, "model")?;
+    output.push_str(",\"query\":");
+    append_quoted_field(&mut output, schemas, "query")?;
+    output.push_str(",\"trace\":");
+    append_quoted_field(&mut output, schemas, "trace")?;
+    output.push_str("},\n  \"build\": {\"id\":");
+    append_quoted_field(&mut output, build, "id")?;
+    output.push_str(",\"compiler\":");
+    append_quoted_field(&mut output, build, "compiler")?;
+    output.push_str(",\"executable_sha256\":");
+    append_quoted_field(&mut output, build, "executable_sha256")?;
+    output.push_str("},\n  \"components\": [");
+    append_components(&mut output, manifest.at("components")?.array()?)?;
+    output.push_str("],\n  \"checker\": {\"id\":");
+    append_quoted_field(&mut output, checker, "id")?;
+    output.push_str(",\"fingerprint_sha256\":");
+    append_quoted_field(&mut output, checker, "fingerprint_sha256")?;
+    output.push_str(",\"proof_artifact_schema\":");
+    append_quoted_field(&mut output, checker, "proof_artifact_schema")?;
+    output.push_str("},\n  \"resource_limits\": {\"decisions\":");
+    append_number_field(&mut output, limits, "decisions")?;
+    output.push_str(",\"propagations\":");
+    append_number_field(&mut output, limits, "propagations")?;
+    output.push_str(",\"zero_means_unlimited\":");
+    output.push_str(if limits.at("zero_means_unlimited")?.boolean()? {
+        "true"
+    } else {
+        "false"
+    });
+    output.push_str("},\n  \"queries\": [");
+    append_manifest_queries(&mut output, manifest.at("queries")?.array()?)?;
+    output.push_str("],\n  \"artifacts\": [");
+    append_artifact_records(&mut output, manifest.at("artifacts")?.array()?)?;
+    output.push_str("]\n}\n");
+    Ok(output)
+}
+
+fn append_quoted_field(output: &mut String, value: &JsonValue, key: &str) -> Result<(), String> {
+    output.push_str(&quote_plain_json_string(json_string_field(value, key)?));
+    Ok(())
+}
+
+fn append_number_field(output: &mut String, value: &JsonValue, key: &str) -> Result<(), String> {
+    output.push_str(&value.at(key)?.number()?.to_string());
+    Ok(())
+}
+
+fn append_string_map(
+    output: &mut String,
+    values: &BTreeMap<String, JsonValue>,
+) -> Result<(), String> {
+    for (index, (key, value)) in values.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        output.push_str(&quote_plain_json_string(key));
+        output.push(':');
+        output.push_str(&quote_plain_json_string(value.string()?));
+    }
+    Ok(())
+}
+
+fn append_roster(output: &mut String, field: &str, files: &[JsonValue]) -> Result<(), String> {
+    output.push_str(", \"");
+    output.push_str(field);
+    output.push_str("\": [");
+    for (index, file) in files.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        output.push_str("{\"path\":");
+        append_quoted_field(output, file, "path")?;
+        output.push_str(",\"snapshot_path\":");
+        append_quoted_field(output, file, "snapshot_path")?;
+        output.push_str(",\"size_bytes\":");
+        append_number_field(output, file, "size_bytes")?;
+        output.push_str(",\"sha256\":");
+        append_quoted_field(output, file, "sha256")?;
+        output.push('}');
+    }
+    output.push(']');
+    Ok(())
+}
+
+fn append_components(output: &mut String, components: &[JsonValue]) -> Result<(), String> {
+    for (index, component) in components.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        output.push_str("{\"id\":");
+        append_quoted_field(output, component, "id")?;
+        output.push_str(",\"source_sha256\":");
+        append_quoted_field(output, component, "source_sha256")?;
+        output.push('}');
+    }
+    Ok(())
+}
+
+fn append_manifest_queries(output: &mut String, queries: &[JsonValue]) -> Result<(), String> {
+    for (index, query) in queries.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        output.push_str("{\"id\":");
+        append_quoted_field(output, query, "id")?;
+        output.push_str(",\"kind\":");
+        append_quoted_field(output, query, "kind")?;
+        output.push_str(",\"algorithm\":");
+        append_quoted_field(output, query, "algorithm")?;
+        output.push_str(",\"property\":");
+        append_quoted_field(output, query, "property")?;
+        output.push_str(",\"bound\":");
+        append_number_field(output, query, "bound")?;
+        output.push_str(",\"status\":");
+        append_quoted_field(output, query, "status")?;
+        output.push_str(",\"cnf_path\":");
+        append_quoted_field(output, query, "cnf_path")?;
+        output.push_str(",\"cnf_sha256\":");
+        append_quoted_field(output, query, "cnf_sha256")?;
+        output.push('}');
+    }
+    Ok(())
+}
+
+fn append_artifact_records(output: &mut String, files: &[JsonValue]) -> Result<(), String> {
+    for (index, file) in files.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        output.push_str("{\"path\":");
+        append_quoted_field(output, file, "path")?;
+        output.push_str(",\"role\":");
+        append_quoted_field(output, file, "role")?;
+        output.push_str(",\"size_bytes\":");
+        append_number_field(output, file, "size_bytes")?;
+        output.push_str(",\"sha256\":");
+        append_quoted_field(output, file, "sha256")?;
+        output.push('}');
+    }
+    Ok(())
+}
+
+fn append_json_string_array(output: &mut String, values: &[JsonValue]) -> Result<(), String> {
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        output.push_str(&quote_plain_json_string(value.string()?));
+    }
+    Ok(())
+}
+
+fn json_string_field<'a>(value: &'a JsonValue, key: &str) -> Result<&'a str, String> {
+    value.at(key)?.string()
+}
+
+/// Match the C++ `JsonStringFormat::Plain` byte escaping, including lowercase
+/// hex escapes for control characters and unescaped non-ASCII UTF-8 bytes.
+fn quote_plain_json_string(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = Vec::with_capacity(value.len() + 2);
+    output.push(b'\"');
+    for byte in value.bytes() {
+        match byte {
+            b'\"' | b'\\' => {
+                output.push(b'\\');
+                output.push(byte);
+            }
+            0..=31 => match byte {
+                b'\x08' => output.extend_from_slice(b"\\b"),
+                b'\x0c' => output.extend_from_slice(b"\\f"),
+                b'\n' => output.extend_from_slice(b"\\n"),
+                b'\r' => output.extend_from_slice(b"\\r"),
+                b'\t' => output.extend_from_slice(b"\\t"),
+                control => {
+                    output.extend_from_slice(b"\\u00");
+                    output.push(HEX[(control >> 4) as usize]);
+                    output.push(HEX[(control & 0x0f) as usize]);
+                }
+            },
+            _ => output.push(byte),
+        }
+    }
+    output.push(b'\"');
+    String::from_utf8(output).expect("input UTF-8 remains valid after JSON escaping")
 }
 
 fn validate_snapshot_hash(file: &SnapshotFile) -> Result<(), String> {
@@ -513,5 +934,41 @@ mod tests {
             .find(|artifact| artifact.path.ends_with("rtl/top.sv"))
             .expect("top RTL bundle artifact exists");
         assert!(Arc::ptr_eq(&top.contents, &top_artifact.contents));
+    }
+
+    #[test]
+    fn serializes_summary_with_cpp_field_order_and_string_escaping() {
+        let summary = parse(
+            r#"{"schema_version":"Q3A-RUN-SUMMARY-1","run_id":"r\"1","status":"PASS","property":"μ\u0001p","algorithm":"bmc","detail":"line\nnext","vacuity":"NONVACUOUS","boundary_obligations":"COMPLETE","model_sha256":"abc","queries":[{"id":"q1","kind":"assertion","status":"UNSAT","cnf_sha256":"def"}]}"#,
+        )
+        .expect("summary JSON parses");
+        assert_eq!(
+            serialize_run_summary(&summary).expect("summary serializes"),
+            "{\"schema_version\":\"Q3A-RUN-SUMMARY-1\",\"run_id\":\"r\\\"1\",\"status\":\"PASS\",\"property\":\"μ\\u0001p\",\"algorithm\":\"bmc\",\"detail\":\"line\\nnext\",\"vacuity\":\"NONVACUOUS\",\"boundary_obligations\":\"COMPLETE\",\"model_sha256\":\"abc\",\"queries\":[{\"id\":\"q1\",\"kind\":\"assertion\",\"status\":\"UNSAT\",\"cnf_sha256\":\"def\"}]}\n"
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_summary_schema() {
+        let summary = parse(
+            r#"{"schema_version":"future","run_id":"r","status":"PASS","property":"p","algorithm":"bmc","detail":"","vacuity":"NONE","boundary_obligations":"COMPLETE","model_sha256":"abc","queries":[]}"#,
+        )
+        .expect("summary JSON parses");
+        assert_eq!(
+            serialize_run_summary(&summary).expect_err("unknown schema rejected"),
+            "unsupported run summary schema"
+        );
+    }
+
+    #[test]
+    fn serializes_property_result_and_preserves_signal_and_query_order() {
+        let result = parse(
+            r#"{"schema_version":"Q3A-PROPERTY-RESULT-2","property":"p","algorithm":"bmc","status":"FAIL","assumptions":["a","b"],"signals":{"rtl":["z","a"],"model":["m"]},"queries":[{"id":"q","kind":"assertion","status":"SAT","cnf_path":"queries/p.cnf","cnf_sha256":"abc"}]}"#,
+        )
+        .expect("property result JSON parses");
+        assert_eq!(
+            serialize_property_result(&result).expect("property result serializes"),
+            "{\"schema_version\":\"Q3A-PROPERTY-RESULT-2\",\"property\":\"p\",\"algorithm\":\"bmc\",\"status\":\"FAIL\",\"assumptions\":[\"a\",\"b\"],\"signals\":{\"rtl\":[\"z\",\"a\"],\"model\":[\"m\"]},\"queries\":[{\"id\":\"q\",\"kind\":\"assertion\",\"status\":\"SAT\",\"cnf_path\":\"queries/p.cnf\",\"cnf_sha256\":\"abc\"}]}\n"
+        );
     }
 }

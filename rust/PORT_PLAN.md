@@ -191,3 +191,17 @@ Evidence: source-manager tests pass 17/17; bundle tests pass 6/6; bundle Clippy 
 Generated a one-transition `BOUNDED_PASS` bundle with the frozen C++ executable from a temporary supported project using a nested filelist and `-y` library source. An ignored Rust integration test opens that bundle with the Rust integrity reader, then captures the same project through `rust/source-manager` and compares every source-snapshot payload's archive path, role, byte count and SHA-256 with the C++ manifest. The generated bundle and project are retained only in ignored build output.
 
 Evidence: the integration test passes 1/1 against the C++ bundle; the default Rust bundle suite remains 6/6 unit tests (the integration test is ignored unless a reference bundle and project are supplied). This demonstrates integrity and source-snapshot record parity for the fixture. It does not compare the full manifest bytes, write a Rust bundle, or validate semantic proof/query/trace evidence. The Rust application remains 18/18 in saved replay with one C++ fallback.
+
+## Wave 6 follow-up — Summary and property-result serialization (2026-12-05)
+
+Added Rust serializers for the existing `summary.json` and per-property result artifact formats. They preserve C++ field order, query/signal order, compact layout, newline termination, and byte-compatible JSON string escaping. The frozen C++ bundle integration check now serializes its parsed summary and property result through Rust and requires exact byte equality, in addition to comparing source snapshot metadata and artifact records.
+
+Evidence: `cargo test --manifest-path rust/bundle/Cargo.toml` passes 9/9 unit tests; the ignored C++ bundle integration test passes 1/1 when supplied the retained fixture; Clippy with warnings denied and formatting checks pass for bundle and source-manager. The full manifest serializer, artifact writing/staging, atomic publication, end-to-end Rust bundle creation, semantic evidence checks, and product CLI wiring remain open. No proof correctness, performance, memory or complete-migration claim is made.
+
+## Wave 6 follow-up — Full bundle writer and frozen round-trip (2026-12-05)
+
+Added the full C++-compatible manifest serializer and a Rust bundle writer. The writer computes artifact sizes and SHA-256 values from the bytes it will write, rejects duplicate or unsafe paths, validates project-manifest/model/query links against the summary and property result, writes into a unique staging directory next to the destination, and publishes only after all files and the manifest sidecar are complete. The existing `artifacts` inventory is regenerated from the staged payloads; property and summary artifacts are serialized by the Rust serializers. It does not claim proof or trace semantic validation.
+
+The frozen C++ integration test now reads the reference BMC bundle, rebuilds it through the Rust writer in a temporary directory, reopens it with the Rust integrity reader, and compares the manifest and every listed artifact byte-for-byte. This verifies the current one-query BMC fixture end-to-end, including filelists and library-source snapshots.
+
+Evidence: bundle tests pass 9/9; the explicit C++ fixture round-trip passes 1/1; source-manager tests pass 17/17; Clippy with warnings denied and Rust formatting checks pass. Product CLI wiring, broader manifest/result-state coverage, independent proof/trace checking, and full Q3AFORMAL migration remain open. No speed, memory or proof-strength improvement is claimed.
