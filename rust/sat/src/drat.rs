@@ -188,6 +188,26 @@ fn formula_storage_bytes(formula: &Formula) -> Result<u64, CheckError> {
     clauses_storage_bytes(&formula.clauses, formula.clauses.capacity())
 }
 
+fn limits_with_line_buffer(
+    limits: DratLimits,
+    line_capacity: usize,
+) -> Result<DratLimits, CheckError> {
+    if limits.maximum_memory_bytes == 0 {
+        return Ok(limits);
+    }
+    let line_bytes = u64::try_from(line_capacity)
+        .map_err(|_| CheckError::limit("DRAT checker memory size overflow"))?;
+    let remaining = limits
+        .maximum_memory_bytes
+        .checked_sub(line_bytes)
+        .filter(|remaining| *remaining > 0)
+        .ok_or_else(|| CheckError::limit("DRAT checker memory limit exceeded"))?;
+    Ok(DratLimits {
+        maximum_memory_bytes: remaining,
+        ..limits
+    })
+}
+
 fn capacity_bytes(capacity: usize, element_size: usize) -> Option<u64> {
     (capacity as u64).checked_mul(element_size as u64)
 }
@@ -663,14 +683,14 @@ fn parse_proof_record(
     Ok((deletion, clause))
 }
 
-fn verify<'a, F>(
+fn verify<F>(
     input: &[u8],
     limits: DratLimits,
     declared_records: Option<u64>,
     mut next_line: F,
 ) -> Result<u64, CheckError>
 where
-    F: FnMut() -> Result<Option<&'a [u8]>, CheckError>,
+    F: FnMut(&mut Vec<u8>) -> Result<bool, CheckError>,
 {
     if declared_records == Some(0) {
         return Err(CheckError::invalid(
@@ -684,13 +704,26 @@ where
     let mut derived_empty = false;
 
     let mut line_number = 0;
-    while let Some(raw_line) = next_line()? {
+    let mut line_buffer = Vec::new();
+    loop {
+        line_buffer.clear();
+        if !next_line(&mut line_buffer)? {
+            break;
+        }
+        let raw_line = line_buffer.as_slice();
         line_number += 1;
         if raw_line.len() > limits.maximum_line_bytes {
             return Err(CheckError::limit(
                 "DRAT checker line byte limit exceeded in DRAT proof",
             ));
         }
+        let line_bytes = u64::try_from(line_buffer.capacity())
+            .map_err(|_| CheckError::limit("DRAT checker memory size overflow"))?;
+        checked_memory(
+            limits,
+            checked_sum(formula_storage_bytes(&formula)?, line_bytes)?,
+        )?;
+        let proof_limits = limits_with_line_buffer(limits, line_buffer.capacity())?;
         let line = normalized_line(raw_line);
         let mut first = AsciiTokens::new(line);
         let Some(token) = first.next() else {
@@ -720,7 +753,7 @@ where
             formula.variables,
             &mut proof_literals,
             formula_storage_bytes(&formula)?,
-            limits,
+            proof_limits,
         )?;
         checked_records += 1;
         if deletion {
@@ -737,15 +770,22 @@ where
             continue;
         }
         let clause_storage_bytes = literal_capacity_bytes(clause.capacity())?;
-        if !rup(&formula, &clause, clause_storage_bytes, limits)?
-            && !rat(&formula, &clause, clause_storage_bytes, limits)?
+        if !rup(&formula, &clause, clause_storage_bytes, proof_limits)?
+            && !rat(&formula, &clause, clause_storage_bytes, proof_limits)?
         {
             return Err(CheckError::invalid("added clause is neither RUP nor RAT"));
         }
         derived_empty = clause.is_empty();
         try_reserve(&mut formula.clauses, 1)?;
         formula.clauses.push(clause);
-        checked_memory(limits, formula_storage_bytes(&formula)?)?;
+        checked_memory(
+            limits,
+            checked_sum(
+                formula_storage_bytes(&formula)?,
+                u64::try_from(line_buffer.capacity())
+                    .map_err(|_| CheckError::limit("DRAT checker memory size overflow"))?,
+            )?,
+        )?;
     }
     if declared_records.is_some_and(|expected| checked_records != expected) {
         return Err(CheckError::invalid(
@@ -757,7 +797,14 @@ where
             "incomplete DRAT proof: empty clause was not derived",
         ));
     }
-    checked_memory(limits, formula_storage_bytes(&formula)?)?;
+    checked_memory(
+        limits,
+        checked_sum(
+            formula_storage_bytes(&formula)?,
+            u64::try_from(line_buffer.capacity())
+                .map_err(|_| CheckError::limit("DRAT checker memory size overflow"))?,
+        )?,
+    )?;
     Ok(checked_records)
 }
 
@@ -776,8 +823,26 @@ pub(crate) fn verify_drat_with_lines<'a, F>(
 where
     F: FnMut() -> Result<Option<&'a [u8]>, (String, bool)>,
 {
-    let mut read = || {
-        next_line().map_err(|(message, resource_limited)| CheckError {
+    verify_drat_with_line_buffer(cnf, limits, declared_records, |buffer| {
+        let Some(line) = next_line()? else {
+            return Ok(false);
+        };
+        buffer.extend_from_slice(line);
+        Ok(true)
+    })
+}
+
+pub(crate) fn verify_drat_with_line_buffer<F>(
+    cnf: &[u8],
+    limits: DratLimits,
+    declared_records: Option<u64>,
+    mut next_line: F,
+) -> DratCheckResult
+where
+    F: FnMut(&mut Vec<u8>) -> Result<bool, (String, bool)>,
+{
+    let mut read = |buffer: &mut Vec<u8>| {
+        next_line(buffer).map_err(|(message, resource_limited)| CheckError {
             message,
             resource_limited,
         })

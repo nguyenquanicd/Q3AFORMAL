@@ -98,6 +98,12 @@ Evidence: all 22 `q3aformal-sat` tests pass, including 4,608 two-variable formul
 
 Evidence: all 27 `q3aformal-sat` tests pass; five added artifact tests cover writing/verification, schema and identity mismatch, short/excess record counts, zero records, malformed sentinels, trailer data, CRLF/comments, line limits, and query-kind ceilings. Clippy with warnings denied and formatting pass. The direct DRAT tests still include 4,608 two-variable RUP/RAT pairs against independent full-scan oracles. Existing C++ checker regression remains green. This is not yet a differential run of Rust over the complete saved C++ artifact corpus and does not complete proof-artifact parity.
 
+## Wave 6 checkpoint — Bounded streaming artifact verification (2026-12-05)
+
+`verify_drat_artifact_from_reader` now consumes artifact data through `Read` using a bounded line reader and one reusable line buffer. It checks metadata, exact model/query identities, declared proof-record counts, DRAT proof lines, end sentinel, and trailers without first materializing the full artifact. The byte-slice verifier remains available and delegates to the streaming path. `verify_drat_artifact_stream_for_inputs` hashes the serialized T-IR stream and validates a streamed artifact against the exact query-CNF bytes; the CNF itself is still supplied as an in-memory slice to the checker. The existing writer already streams staged DRAT records through `Read` to `Write`.
+
+Evidence: all 40 `q3aformal-sat` tests pass, including a custom reader that returns short chunks, injected I/O failure reporting, line-limit enforcement, and a hash-bound streamed-input integration case. Clippy with warnings denied and formatting pass for the crate. Full C++ artifact-corpus differential, product command integration, and end-to-end bundle flows remain open.
+
 ## Wave 6 checkpoint — Portable SHA-256 primitive (2026-12-05)
 
 `rust/sat` now includes a pure Rust, dependency-free SHA-256 implementation with incremental updates, 32-byte digest, lowercase hexadecimal output, generic `Read` hashing, and exact-declared-size stream hashing. Exact-size mode rejects both early EOF and trailing bytes, matching the source-manager utility's data-integrity contract without relying on Windows CNG, macOS CommonCrypto, or Linux AF_ALG.

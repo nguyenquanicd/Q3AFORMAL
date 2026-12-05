@@ -18,7 +18,8 @@ mod artifact;
 pub use artifact::{
     ARTIFACT_SCHEMA, ArtifactMetadata, ArtifactResult, CHECKER_ID, artifact_checker_limits,
     artifact_metadata_for_inputs, verify_drat_artifact, verify_drat_artifact_for_inputs,
-    write_drat_artifact, write_drat_artifact_stream,
+    verify_drat_artifact_from_reader, verify_drat_artifact_stream_for_inputs, write_drat_artifact,
+    write_drat_artifact_stream,
 };
 
 mod sha256;
