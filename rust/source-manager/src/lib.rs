@@ -214,30 +214,69 @@ fn lower_scalar_expression(
     tokens: &[Token],
     signals: &[TIRSignal],
 ) -> Option<TypedExpression> {
-    let length = span.after_last_token.checked_sub(span.first_token)?;
-    if length == 1 {
-        return scalar_input_expression(span.first_token, tokens, signals);
+    let mut parser = ScalarExpressionParser {
+        tokens,
+        signals,
+        index: span.first_token,
+        end: span.after_last_token,
+    };
+    let expression = parser.parse_binary(0)?;
+    (parser.index == parser.end).then_some(expression)
+}
+
+struct ScalarExpressionParser<'a> {
+    tokens: &'a [Token],
+    signals: &'a [TIRSignal],
+    index: usize,
+    end: usize,
+}
+
+impl ScalarExpressionParser<'_> {
+    fn parse_binary(&mut self, minimum_precedence: u8) -> Option<TypedExpression> {
+        let mut left = self.parse_primary()?;
+        loop {
+            let operator = self.tokens.get(self.index)?;
+            let precedence = match operator.text.as_slice() {
+                b"|" => 1,
+                b"^" => 2,
+                b"&" => 3,
+                _ => break,
+            };
+            if precedence < minimum_precedence {
+                break;
+            }
+            let operator = operator.clone();
+            self.index += 1;
+            let right = self.parse_binary(precedence + 1)?;
+            left = TypedExpression {
+                kind: "binary".to_owned(),
+                value: std::str::from_utf8(&operator.text).ok()?.to_owned(),
+                width: 1,
+                is_signed: false,
+                location: operator.location,
+                operands: vec![left, right],
+                enum_type: None,
+                module_capture: false,
+            };
+        }
+        Some(left)
     }
-    if length != 3 {
-        return None;
+
+    fn parse_primary(&mut self) -> Option<TypedExpression> {
+        let token = self.tokens.get(self.index)?;
+        if token.text == b"(" {
+            self.index += 1;
+            let expression = self.parse_binary(0)?;
+            if self.tokens.get(self.index)?.text != b")" || self.index >= self.end {
+                return None;
+            }
+            self.index += 1;
+            return Some(expression);
+        }
+        let expression = scalar_input_expression(self.index, self.tokens, self.signals)?;
+        self.index += 1;
+        Some(expression)
     }
-    let operator = tokens.get(span.first_token + 1)?;
-    if operator.text.as_slice() != b"&" {
-        return None;
-    }
-    Some(TypedExpression {
-        kind: "binary".to_owned(),
-        value: std::str::from_utf8(&operator.text).ok()?.to_owned(),
-        width: 1,
-        is_signed: false,
-        location: operator.location.clone(),
-        operands: vec![
-            scalar_input_expression(span.first_token, tokens, signals)?,
-            scalar_input_expression(span.first_token + 2, tokens, signals)?,
-        ],
-        enum_type: None,
-        module_capture: false,
-    })
 }
 
 fn scalar_input_expression(
@@ -1528,6 +1567,49 @@ mod tests {
             model,
             include_str!("../fixtures/lower-binary/reference.json").trim_end_matches(['\r', '\n'])
         );
+    }
+
+    #[test]
+    fn lower_scalar_precedence_tree_matches_frozen_cpp_tir() {
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-precedence/project.q3a");
+        let model = lower_scalar_assignments_json(&manifest)
+            .expect("precedence-aware scalar bitwise expression is in the Rust subset");
+        assert_eq!(
+            model,
+            include_str!("../fixtures/lower-precedence/reference.json")
+                .trim_end_matches(['\r', '\n'])
+        );
+    }
+
+    #[test]
+    fn unsupported_scalar_unary_expression_stays_on_reference_path() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-binary/lower_binary.sv");
+        let source = std::fs::read_to_string(fixture)
+            .unwrap()
+            .replace("assign y = a & b;", "assign y = ~a;");
+        let root = std::env::temp_dir().join(format!(
+            "q3a-lower-scalar-fallback-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join("project.q3a"),
+            "Q3AFORMAL_PROJECT 1\ntop lower_binary\nsource lower_binary.sv\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("lower_binary.sv"), source).unwrap();
+
+        let result = lower_scalar_assignments_json(&root.join("project.q3a"));
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(result.is_none());
     }
 
     #[test]
