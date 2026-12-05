@@ -1,0 +1,2 @@
+Q3A_SAT_STATUS UNKNOWN
+Q3A_SAT_STATS variables=4 clauses=2 assumptions=0 decisions=1 propagations=1 conflicts=0 learned=0 backjumps=0 nonchrono_backjumps=0

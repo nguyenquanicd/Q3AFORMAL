@@ -1,0 +1,5 @@
+bin.name = "q3aformal-sourcecheck"
+args = ["--sat-dimacs", "fixtures/input.cnf", "--propagation-limit", "1"]
+status.code = 3
+fs.sandbox = true
+fs.base = "sat-dimacs-propagation-unknown.in"

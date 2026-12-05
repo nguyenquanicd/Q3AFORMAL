@@ -2,6 +2,7 @@ mod cli;
 mod help;
 mod lexer;
 mod original;
+mod sat_dimacs;
 mod units;
 
 use std::ffi::OsString;
@@ -17,6 +18,13 @@ fn main() -> ExitCode {
     }
     if rust_enabled && argv.len() == 3 && argv[1] == "--lex" {
         return lexer::run(&argv[2]);
+    }
+    if rust_enabled
+        && argv
+            .get(1)
+            .is_some_and(|argument| argument == "--sat-dimacs")
+    {
+        return sat_dimacs::run(&argv[2..]);
     }
     if rust_enabled && let Ok(matches) = cli::command().try_get_matches_from(&argv) {
         let (command, sub) = matches.subcommand().unwrap_or((cli::ROOT, &matches));

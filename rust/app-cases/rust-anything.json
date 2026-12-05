@@ -16,6 +16,16 @@
     "parse-pdr-pipeline",
     "elaborate-pdr-pipeline",
     "lex-valid",
-    "trap-001-lex"
+    "trap-001-lex",
+    "sat-dimacs-sat",
+    "sat-dimacs-unsat",
+    "sat-dimacs-assumption",
+    "sat-dimacs-unknown",
+    "sat-dimacs-invalid-assumption",
+    "sat-dimacs-assumption-out-of-range",
+    "sat-dimacs-propagation-unknown",
+    "sat-dimacs-malformed-cnf",
+    "sat-dimacs-missing-file",
+    "sat-dimacs-unknown-option"
   ]
 }

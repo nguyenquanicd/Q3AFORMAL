@@ -5,6 +5,7 @@
 //! unit so its result and proof semantics can be gated independently.
 
 use std::fmt;
+use std::io::BufRead;
 
 mod solver;
 pub use solver::{
@@ -198,36 +199,43 @@ fn parse_integer(token: &[u8], line: usize) -> Result<i64, DimacsError> {
     }
 }
 
-/// Parse the product's supported DIMACS `p cnf` format.
-///
-/// Input is byte-oriented to match the C++ stream parser. Non-ASCII token text
-/// is retained in diagnostics using lossy UTF-8 rendering, while valid CNF
-/// tokens remain strict ASCII integers and keywords.
-pub fn read_dimacs(input: &[u8]) -> Result<Cnf, DimacsError> {
-    let mut header_seen = false;
-    let mut declared_variables = 0_u64;
-    let mut declared_clauses = 0_u64;
-    let mut completed_clauses = 0_u64;
-    let mut cnf = Cnf {
-        variable_count: 0,
-        clause_offsets: Vec::new(),
-        literals: Vec::new(),
-        contains_empty_clause: false,
-    };
-    let mut pending_clause = Vec::new();
+struct DimacsParser {
+    header_seen: bool,
+    declared_variables: u64,
+    declared_clauses: u64,
+    completed_clauses: u64,
+    cnf: Cnf,
+    pending_clause: Vec<Literal>,
+}
 
-    for (line_index, row) in input.split(|byte| *byte == b'\n').enumerate() {
-        let line = line_index + 1;
+impl DimacsParser {
+    fn new() -> Self {
+        Self {
+            header_seen: false,
+            declared_variables: 0,
+            declared_clauses: 0,
+            completed_clauses: 0,
+            cnf: Cnf {
+                variable_count: 0,
+                clause_offsets: Vec::new(),
+                literals: Vec::new(),
+                contains_empty_clause: false,
+            },
+            pending_clause: Vec::new(),
+        }
+    }
+
+    fn parse_line(&mut self, row: &[u8], line: usize) -> Result<(), DimacsError> {
         let mut tokens = row_tokens(row);
         let Some(first) = tokens.next() else {
-            continue;
+            return Ok(());
         };
         if first == b"c" {
-            continue;
+            return Ok(());
         }
 
         if first == b"p" {
-            if header_seen || completed_clauses != 0 || !pending_clause.is_empty() {
+            if self.header_seen || self.completed_clauses != 0 || !self.pending_clause.is_empty() {
                 return Err(DimacsError(format!(
                     "line {line}: DIMACS header must appear once before clauses"
                 )));
@@ -249,19 +257,19 @@ pub fn read_dimacs(input: &[u8]) -> Result<Cnf, DimacsError> {
                     "line {line}: only DIMACS 'cnf' format is supported"
                 )));
             }
-            declared_variables = parse_unsigned(variables_text, "variable count", line)?;
-            declared_clauses = parse_unsigned(clauses_text, "clause count", line)?;
-            if declared_variables > i32::MAX as u64 {
+            self.declared_variables = parse_unsigned(variables_text, "variable count", line)?;
+            self.declared_clauses = parse_unsigned(clauses_text, "clause count", line)?;
+            if self.declared_variables > i32::MAX as u64 {
                 return Err(DimacsError(format!(
                     "line {line}: variable count exceeds the supported literal range"
                 )));
             }
-            cnf.variable_count = declared_variables as u32;
-            header_seen = true;
-            continue;
+            self.cnf.variable_count = self.declared_variables as u32;
+            self.header_seen = true;
+            return Ok(());
         }
 
-        if !header_seen {
+        if !self.header_seen {
             return Err(DimacsError(format!(
                 "line {line}: clause data appears before the DIMACS header"
             )));
@@ -270,10 +278,10 @@ pub fn read_dimacs(input: &[u8]) -> Result<Cnf, DimacsError> {
         for token in std::iter::once(first).chain(tokens) {
             let value = parse_integer(token, line)?;
             if value == 0 {
-                cnf.add_clause(&mut pending_clause);
-                pending_clause.clear();
-                completed_clauses += 1;
-                if completed_clauses > declared_clauses {
+                self.cnf.add_clause(&mut self.pending_clause);
+                self.pending_clause.clear();
+                self.completed_clauses += 1;
+                if self.completed_clauses > self.declared_clauses {
                     return Err(DimacsError(format!(
                         "line {line}: more clauses than declared in the header"
                     )));
@@ -286,7 +294,7 @@ pub fn read_dimacs(input: &[u8]) -> Result<Cnf, DimacsError> {
             } else {
                 value as u64
             };
-            if variable > declared_variables {
+            if variable > self.declared_variables {
                 return Err(DimacsError(format!(
                     "line {line}: clause literal exceeds the declared variable count"
                 )));
@@ -296,30 +304,99 @@ pub fn read_dimacs(input: &[u8]) -> Result<Cnf, DimacsError> {
                     "line {line}: clause literal exceeds the supported range"
                 )));
             }
-            pending_clause.push(value as Literal);
+            self.pending_clause.push(value as Literal);
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Cnf, DimacsError> {
+        if !self.header_seen {
+            return Err(DimacsError("missing DIMACS problem header".to_owned()));
+        }
+        if !self.pending_clause.is_empty() {
+            return Err(DimacsError(
+                "end of file reached before a clause terminator 0".to_owned(),
+            ));
+        }
+        if self.completed_clauses != self.declared_clauses {
+            return Err(DimacsError(
+                "DIMACS clause count does not match the problem header".to_owned(),
+            ));
+        }
+        Ok(self.cnf)
+    }
+}
+
+/// Parse the product's supported DIMACS `p cnf` format from a byte slice.
+/// This convenience API shares validation behavior with [`read_dimacs_reader`].
+pub fn read_dimacs(input: &[u8]) -> Result<Cnf, DimacsError> {
+    let mut parser = DimacsParser::new();
+    for (line_index, row) in input.split(|byte| *byte == b'\n').enumerate() {
+        parser.parse_line(row, line_index + 1)?;
+    }
+    parser.finish()
+}
+
+/// Parse DIMACS incrementally from a buffered reader, retaining only the
+/// current input line plus the normalized CNF storage.
+pub fn read_dimacs_reader<R: BufRead>(mut input: R) -> Result<Cnf, DimacsError> {
+    let mut parser = DimacsParser::new();
+    let mut row = Vec::new();
+    let mut line_index = 0_usize;
+    loop {
+        row.clear();
+        if !read_dimacs_line(&mut input, &mut row)? {
+            break;
+        }
+        line_index = line_index.checked_add(1).ok_or_else(|| {
+            DimacsError("DIMACS input line count exceeds the supported range".to_owned())
+        })?;
+        parser.parse_line(&row, line_index)?;
+    }
+    parser.finish()
+}
+
+fn read_dimacs_line<R: BufRead>(input: &mut R, row: &mut Vec<u8>) -> Result<bool, DimacsError> {
+    loop {
+        let available = input
+            .fill_buf()
+            .map_err(|error| DimacsError(format!("failed to read DIMACS input: {error}")))?;
+        if available.is_empty() {
+            return Ok(!row.is_empty());
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let bytes_to_consume = newline.map_or(available.len(), |index| index + 1);
+        row.try_reserve_exact(bytes_to_consume)
+            .map_err(|_| DimacsError("DIMACS input line allocation failed".to_owned()))?;
+        row.extend_from_slice(&available[..bytes_to_consume]);
+        input.consume(bytes_to_consume);
+        if newline.is_some() {
+            row.pop();
+            return Ok(true);
         }
     }
-
-    if !header_seen {
-        return Err(DimacsError("missing DIMACS problem header".to_owned()));
-    }
-    if !pending_clause.is_empty() {
-        return Err(DimacsError(
-            "end of file reached before a clause terminator 0".to_owned(),
-        ));
-    }
-    if completed_clauses != declared_clauses {
-        return Err(DimacsError(
-            "DIMACS clause count does not match the problem header".to_owned(),
-        ));
-    }
-
-    Ok(cnf)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::read_dimacs;
+    use super::{read_dimacs, read_dimacs_reader};
+    use std::io::{BufReader, Cursor};
+
+    #[test]
+    fn buffered_reader_matches_slice_parser_across_chunk_boundaries() {
+        let samples: [&[u8]; 5] = [
+            b"c sample\np cnf 3 2\n1 -2\n3 0\n-1 0\n",
+            b"p cnf 2 2\r\n1 2 0\r\n-1 -2 0\r\n",
+            b"p cnf 1 1\n0",
+            b"p cnf 1 1\n+1 0\n",
+            b"p cnf 1 2\n1 0\n",
+        ];
+        for sample in samples {
+            let expected = read_dimacs(sample);
+            let actual = read_dimacs_reader(BufReader::with_capacity(2, Cursor::new(sample)));
+            assert_eq!(actual, expected, "sample: {:?}", sample);
+        }
+    }
 
     #[test]
     fn parses_comments_and_clauses_split_across_lines() {

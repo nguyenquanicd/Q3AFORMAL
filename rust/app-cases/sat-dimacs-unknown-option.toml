@@ -1,0 +1,5 @@
+bin.name = "q3aformal-sourcecheck"
+args = ["--sat-dimacs", "fixtures/input.cnf", "--future-option", "1"]
+status.code = 2
+fs.sandbox = true
+fs.base = "sat-dimacs-unknown-option.in"

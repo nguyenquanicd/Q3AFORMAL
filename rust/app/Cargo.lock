@@ -121,11 +121,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "q3aformal-sat"
+version = "0.1.0"
+
+[[package]]
 name = "q3aformal-sourcecheck"
 version = "0.1.0"
 dependencies = [
  "clap",
  "q3aformal-frontend",
+ "q3aformal-sat",
 ]
 
 [[package]]

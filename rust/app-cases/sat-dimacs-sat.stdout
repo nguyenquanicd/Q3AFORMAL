@@ -1,0 +1,3 @@
+Q3A_SAT_STATUS SAT
+Q3A_SAT_STATS variables=2 clauses=2 assumptions=0 decisions=1 propagations=2 conflicts=0 learned=0 backjumps=0 nonchrono_backjumps=0
+Q3A_SAT_MODEL v 1 2 0

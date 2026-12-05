@@ -25,6 +25,46 @@
       "digest": "5cc6506f14257c4217adf5abe616db3a6ca56b4ba897822ea686811e3b9bf6dd",
       "wild": []
     },
+    "sat-dimacs-assumption": {
+      "digest": "cc39c44e8c426b881a616a16adcce627f16bbce420b6838cb449ecf178329d77",
+      "wild": []
+    },
+    "sat-dimacs-assumption-out-of-range": {
+      "digest": "e361dd83123559bd8f9db62d7805ce86ce7bfd9dcc1a9b0a217144c8776010ec",
+      "wild": []
+    },
+    "sat-dimacs-invalid-assumption": {
+      "digest": "1a2e2b1b12b431148aedae3f9ff14f31c1ebe144405cba3790d7687fcee9f990",
+      "wild": []
+    },
+    "sat-dimacs-malformed-cnf": {
+      "digest": "8c78ae42736d1b836abf696a12dfb0d8dcf984f9d8a066d0bee370a4e4af22e1",
+      "wild": []
+    },
+    "sat-dimacs-missing-file": {
+      "digest": "c6ce4193d30d9740026265e11e454452a64f8d47b106d0941e30ac9e89769587",
+      "wild": []
+    },
+    "sat-dimacs-propagation-unknown": {
+      "digest": "0a26301ffb25661df2437f4fb265a1bcd192e22c18c43831b45c596fcf2a2af1",
+      "wild": []
+    },
+    "sat-dimacs-sat": {
+      "digest": "d5ce05fa3821f9343dc35cbeadff16ac9dd086d5da6af7a2f10dc089fbed9149",
+      "wild": []
+    },
+    "sat-dimacs-unknown": {
+      "digest": "8c33dac6431cf4287138a3048f10b53553f133b83095aada4a44388e694f21ac",
+      "wild": []
+    },
+    "sat-dimacs-unknown-option": {
+      "digest": "c19ef515a7b124a24da3c9ce6e184abbb95f30af52431f4b6bf8e6f2995ed0ca",
+      "wild": []
+    },
+    "sat-dimacs-unsat": {
+      "digest": "0b1ef93de9a91c22b30b4cbf21704304a4e73026cb4e5572b1720b4c43ddb6f1",
+      "wild": []
+    },
     "trap-001-lex": {
       "digest": "889f7327bf47cc4340050a2c6fe0a48fa60917f96ba3445b3ea8e4f8ee448a84",
       "wild": []

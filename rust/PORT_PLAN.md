@@ -108,6 +108,12 @@ Evidence: all 40 `q3aformal-sat` tests pass, including a custom reader that retu
 
 `rust/sat` now includes a pure Rust, dependency-free SHA-256 implementation with incremental updates, 32-byte digest, lowercase hexadecimal output, generic `Read` hashing, and exact-declared-size stream hashing. Exact-size mode rejects both early EOF and trailing bytes, matching the source-manager utility's data-integrity contract without relying on Windows CNG, macOS CommonCrypto, or Linux AF_ALG.
 
+## Wave 5 checkpoint — Native Rust `--sat-dimacs` command (2026-12-05)
+
+`rust/app` now dispatches `--sat-dimacs` to `q3aformal-sat`; the native command parses the product's options, reads DIMACS from a buffered file reader, calls the Rust CDCL solver, and emits the existing SAT/UNSAT/UNKNOWN status, statistics, model, diagnostics, and exit codes. The DIMACS parser was refactored around one validation state machine shared by slice and reader APIs; streamed parsing retains only the normalized CNF and the current line. The C++ executable remains the reference fallback for unported commands.
+
+Evidence: 17 recorded app cases replay 17/17 against the Rust front door, including SAT, UNSAT, assumptions, decision and propagation limits, malformed CNF, missing files, and option errors. Four of 17 still use the C++ reference (`properties`, parse-project, elaborate-project, and no arguments). Additional direct comparisons exposed and corrected an invalid-assumption diagnostic mismatch before the final replay. No RTL/SVA formal proof is yet produced by Rust, and no runtime or memory improvement is claimed.
+
 Evidence at this checkpoint: the crate had 31 passing tests, including standard SHA-256 vectors for empty input, `abc`, the multi-block FIPS example, and one million `a` bytes; split updates at non-block boundaries; buffered and exact-size streams; interrupted reads; and size mismatch errors. Formatting and Clippy with warnings denied passed. At this checkpoint the primitive was not connected to artifact metadata, cache, bundles, or the product CLI; the later hash-bound artifact checkpoint records the follow-up integration. No cross-platform build matrix has run for the Rust crate.
 
 ## Wave 5 checkpoint — Streamed DRAT generation (2026-12-05)

@@ -12,5 +12,6 @@ path = "src/main.rs"
 [dependencies]
 clap = "4"
 q3aformal-frontend = { path = "../frontend" }
+q3aformal-sat = { path = "../sat" }
 
 [workspace]

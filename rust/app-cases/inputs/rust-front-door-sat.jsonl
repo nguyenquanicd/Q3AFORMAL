@@ -1,0 +1,17 @@
+{"name":"no-args","args":[]}
+{"name":"help","args":["--help"]}
+{"name":"properties-pdr-pipeline","args":["properties","q3aformal/prototype/pdr-pipeline.q3a","--json"]}
+{"name":"parse-pdr-pipeline","args":["--parse-project","q3aformal/prototype/pdr-pipeline.q3a","--json"]}
+{"name":"elaborate-pdr-pipeline","args":["--elaborate-project","q3aformal/prototype/pdr-pipeline.q3a","--json"]}
+{"name":"lex-valid","args":["--lex","fixtures/lexer.sv"],"files":{"fixtures/lexer.sv":"/* banner */\nmodule sample(input logic [7:0] req, output logic ack);\n  string label = \"ack: \\\"ready\\\"\";\n  assign ack = req[0] && 1'b1;\n  property p; @(posedge clk) req |-> ##[1:3] ack; endproperty\n  `define JOIN(a,b) `\"`a``b`\"\nendmodule"}}
+{"name":"trap-001-lex","args":["--lex","missing-input.txt"],"files":{"fixtures/lexer.sv":"/* banner */\nmodule sample(input logic [7:0] req, output logic ack);\n  string label = \"ack: \\\"ready\\\"\";\n  assign ack = req[0] && 1'b1;\n  property p; @(posedge clk) req |-> ##[1:3] ack; endproperty\n  `define JOIN(a,b) `\"`a``b`\"\nendmodule"}}
+{"name":"sat-dimacs-sat","args":["--sat-dimacs","fixtures/input.cnf"],"files":{"fixtures/input.cnf":"p cnf 2 2\n1 2 0\n-1 2 0\n"}}
+{"name":"sat-dimacs-unsat","args":["--sat-dimacs","fixtures/input.cnf"],"files":{"fixtures/input.cnf":"p cnf 1 2\n1 0\n-1 0\n"}}
+{"name":"sat-dimacs-assumption","args":["--sat-dimacs","fixtures/input.cnf","--assume","-1"],"files":{"fixtures/input.cnf":"p cnf 1 0\n"}}
+{"name":"sat-dimacs-unknown","args":["--sat-dimacs","fixtures/input.cnf","--decision-limit","1"],"files":{"fixtures/input.cnf":"p cnf 4 2\n1 2 0\n3 4 0\n"}}
+{"name":"sat-dimacs-invalid-assumption","args":["--sat-dimacs","fixtures/input.cnf","--assume","0"],"files":{"fixtures/input.cnf":"p cnf 1 0\n"}}
+{"name":"sat-dimacs-assumption-out-of-range","args":["--sat-dimacs","fixtures/input.cnf","--assume","3"],"files":{"fixtures/input.cnf":"p cnf 1 0\n"}}
+{"name":"sat-dimacs-propagation-unknown","args":["--sat-dimacs","fixtures/input.cnf","--propagation-limit","1"],"files":{"fixtures/input.cnf":"p cnf 2 2\n1 0\n2 0\n"}}
+{"name":"sat-dimacs-malformed-cnf","args":["--sat-dimacs","fixtures/input.cnf"],"files":{"fixtures/input.cnf":"p cnf 1 1\n2 0\n"}}
+{"name":"sat-dimacs-missing-file","args":["--sat-dimacs","fixtures/missing.cnf"]}
+{"name":"sat-dimacs-unknown-option","args":["--sat-dimacs","fixtures/input.cnf","--future-option","1"],"files":{"fixtures/input.cnf":"p cnf 1 0\n"}}

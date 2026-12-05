@@ -1,0 +1,5 @@
+bin.name = "q3aformal-sourcecheck"
+args = ["--sat-dimacs", "fixtures/input.cnf", "--assume", "-1"]
+status.code = 0
+fs.sandbox = true
+fs.base = "sat-dimacs-assumption.in"

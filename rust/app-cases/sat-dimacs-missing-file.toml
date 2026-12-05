@@ -1,0 +1,4 @@
+bin.name = "q3aformal-sourcecheck"
+args = ["--sat-dimacs", "fixtures/missing.cnf"]
+status.code = 1
+fs.sandbox = true
