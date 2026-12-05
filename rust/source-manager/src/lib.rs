@@ -424,6 +424,7 @@ enum ClockedScalarUpdate {
         arms: Vec<(ExpressionSpan, ClockedScalarUpdate, SourceLocation)>,
         default: Box<ClockedScalarUpdate>,
         location: SourceLocation,
+        casez: bool,
     },
 }
 
@@ -465,11 +466,13 @@ fn clocked_scalar_update<'a>(
         }
         StatementSyntax::Case {
             location,
-            kind: CaseKindSyntax::Case,
+            kind,
             qualifier,
             selector,
             items,
-        } if qualifier.is_none() => {
+        } if qualifier.is_none()
+            && matches!(kind, CaseKindSyntax::Case | CaseKindSyntax::CaseZ) =>
+        {
             let mut target_name = None;
             let mut default = None;
             let mut arms = Vec::with_capacity(items.len().saturating_sub(1));
@@ -499,6 +502,7 @@ fn clocked_scalar_update<'a>(
                     arms,
                     default: default?,
                     location: location.clone(),
+                    casez: matches!(kind, CaseKindSyntax::CaseZ),
                 },
             ))
         }
@@ -563,6 +567,7 @@ fn lower_clocked_scalar_update(
             arms,
             default,
             location,
+            casez,
         } => {
             let selector = lower_scalar_expression(selector, tokens, signals)?;
             if selector.width != 1 {
@@ -571,21 +576,28 @@ fn lower_clocked_scalar_update(
             let mut fallback =
                 lower_clocked_scalar_update(*default, target, process_location, tokens, signals)?;
             for (label, branch, item_location) in arms.into_iter().rev() {
-                let label = lower_scalar_expression(label, tokens, signals)?;
                 let branch =
                     lower_clocked_scalar_update(branch, target, process_location, tokens, signals)?;
-                if label.width != 1 || branch.width != 1 {
+                if branch.width != 1 {
                     return None;
                 }
-                let condition = TypedExpression {
-                    kind: "binary".to_owned(),
-                    value: "==".to_owned(),
-                    width: 1,
-                    is_signed: false,
-                    location: item_location,
-                    operands: vec![selector.clone(), label],
-                    enum_type: None,
-                    module_capture: false,
+                let condition = if casez {
+                    lower_one_bit_casez_match(&selector, label, &item_location, tokens)?
+                } else {
+                    let label = lower_scalar_expression(label, tokens, signals)?;
+                    if label.width != 1 {
+                        return None;
+                    }
+                    TypedExpression {
+                        kind: "binary".to_owned(),
+                        value: "==".to_owned(),
+                        width: 1,
+                        is_signed: false,
+                        location: item_location,
+                        operands: vec![selector.clone(), label],
+                        enum_type: None,
+                        module_capture: false,
+                    }
                 };
                 fallback = TypedExpression {
                     kind: "conditional".to_owned(),
@@ -601,6 +613,52 @@ fn lower_clocked_scalar_update(
             Some(fallback)
         }
     }
+}
+
+fn lower_one_bit_casez_match(
+    selector: &TypedExpression,
+    label: ExpressionSpan,
+    location: &SourceLocation,
+    tokens: &[Token],
+) -> Option<TypedExpression> {
+    if label.after_last_token != label.first_token + 1 {
+        return None;
+    }
+    let token = tokens.get(label.first_token)?;
+    if token.kind != TokenKind::Number {
+        return None;
+    }
+    let pattern = token.text.to_ascii_lowercase();
+    let (pattern_value, mask_value) = match pattern.as_slice() {
+        b"1'b0" => ("0", "1"),
+        b"1'b1" => ("1", "1"),
+        b"1'b?" | b"1'bz" => ("0", "0"),
+        _ => return None,
+    };
+    let literal = |value: &str| TypedExpression {
+        kind: "literal".to_owned(),
+        value: value.to_owned(),
+        width: 1,
+        is_signed: false,
+        location: token.location.clone(),
+        operands: Vec::new(),
+        enum_type: None,
+        module_capture: false,
+    };
+    Some(TypedExpression {
+        kind: "casez_match".to_owned(),
+        value: "masked-equality".to_owned(),
+        width: 1,
+        is_signed: false,
+        location: location.clone(),
+        operands: vec![
+            selector.clone(),
+            literal(pattern_value),
+            literal(mask_value),
+        ],
+        enum_type: None,
+        module_capture: false,
+    })
 }
 
 fn lower_scalar_expression(
@@ -2207,15 +2265,30 @@ mod tests {
     }
 
     #[test]
-    fn lower_case_without_default_and_casez_stay_on_reference_path() {
+    fn lower_one_bit_casez_wildcards_match_frozen_cpp_tir() {
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-casez/project.q3a");
+        let model = lower_scalar_assignments_json(&manifest)
+            .expect("one-bit casez labels 0, 1, ?, and Z fit the restricted lowerer");
+        assert_eq!(
+            model,
+            include_str!("../fixtures/lower-casez/reference.json").trim_end_matches(['\r', '\n'])
+        );
+    }
+
+    #[test]
+    fn lower_case_without_default_and_unsupported_casez_pattern_stay_on_reference_path() {
         use std::time::{SystemTime, UNIX_EPOCH};
 
-        let fixture =
+        let case_fixture =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-case/lower_case.sv");
-        let source = std::fs::read_to_string(fixture).unwrap();
+        let case_source = std::fs::read_to_string(case_fixture).unwrap();
+        let casez_fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-casez/lower_casez.sv");
+        let casez_source = std::fs::read_to_string(casez_fixture).unwrap();
         let variants = [
-            source.replace("default: q <= c;\n", ""),
-            source.replace("case (sel)", "casez (sel)"),
+            case_source.replace("default: q <= c;\n", ""),
+            casez_source.replace("1'bz", "1'bx"),
         ];
         for (index, source) in variants.into_iter().enumerate() {
             let root = std::env::temp_dir().join(format!(
