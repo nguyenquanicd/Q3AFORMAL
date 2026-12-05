@@ -141,6 +141,8 @@ public:
         const std::string& property_name, bool skip_closed_attempts = false);
     // The assignment must be a SAT witness for the encoded model and assumptions.
     // A witness satisfying any activation literal makes another solve unnecessary.
+    // Encode an alternative scalar query using the retained full-frame bindings.
+    Literal encode_query_predicate(std::size_t frame, const lowering::TypedExpression& predicate);
     Status assertion_activity(const AssertionQuery& query,
                               const std::vector<std::int8_t>& feasible_assignment);
     // Encodes scalar and linear sequence assertions plus linear implications
@@ -201,7 +203,6 @@ private:
                 const std::vector<Literal>& right,
                 const lowering::TIREquation& equation);
 
-    Literal encode_query_predicate(std::size_t frame, const lowering::TypedExpression& predicate);
     const lowering::TypedExpression* frame_local_predicate_ = nullptr;
     std::vector<Literal> frame_local_literals_;
 

@@ -53,6 +53,8 @@ public:
     Literal encode_predicate(const lowering::TypedExpression& expression);
     void require_true(const lowering::TypedExpression& expression);
     void require_false(const lowering::TypedExpression& expression);
+    void constrain_unsigned_sum(const lowering::TypedExpression& expression,
+                                const std::vector<Literal>& bits);
     void bind_combinational_signal(const std::string& name, std::vector<Literal> bits);
     void bind_binary_input(const std::string& name, bool value);
     void bind_packed_input(const std::string& name, const lowering::PackedValue& value);

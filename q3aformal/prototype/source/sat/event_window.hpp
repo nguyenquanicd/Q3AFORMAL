@@ -25,6 +25,7 @@ struct EventWindowResult {
 EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
     const std::string& property, TransitionCnfEncoder& encoder, Solver& solver,
     const Limits& limits = {}, bool witness_first = false,
-    const std::function<void(EventQuery)>& before_query = {});
+    const std::function<void(EventQuery)>& before_query = {},
+    bool full_frames = false);
 
 } // namespace q3a::sat

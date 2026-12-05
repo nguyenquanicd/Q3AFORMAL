@@ -1453,6 +1453,9 @@ void TransitionCnfEncoder::encode_frames(
             ? runtime_equation_order : equation_order;
         for (const auto* equation : active_equations) {
             auto rhs = bitblaster.encode_bits(equation->expression);
+            if (module_.cnf_encoding == "compact-range-v1") {
+                bitblaster.constrain_unsigned_sum(equation->expression, rhs);
+            }
             if (compact_frames) {
                 bind_frame_value(frame, *equation, std::move(rhs));
             } else {

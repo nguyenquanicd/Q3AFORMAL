@@ -5404,7 +5404,7 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                             break;
                         case EventQuery::Boundary: enter_stage("bounded_boundary_search"); break;
                         }
-                    });
+                    }, startup == StartupFrameUse::EveryFrame);
                 watch_scratch_bytes = std::max(watch_scratch_bytes, solver.watch_scratch_bytes());
                 return outcome;
             } catch (...) {

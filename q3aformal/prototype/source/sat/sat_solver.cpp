@@ -1,4 +1,6 @@
 #include "sat_solver.hpp"
+#include "witness_reduction.hpp"
+#include "../source_manager/platform_support.hpp"
 
 #include <algorithm>
 #include <array>
@@ -158,49 +160,40 @@ private:
 
 class DecisionActivity {
 public:
-    DecisionActivity(std::size_t variables, bool sparse)
-        : sparse_(sparse), dense_(sparse ? 0 : variables + 1, 0) {}
+    DecisionActivity(std::size_t variables, bool sparse, bool prioritize_recent)
+        : sparse_(sparse), prioritize_recent_(prioritize_recent),
+          dense_(sparse ? 0 : variables + 1, 0) {}
 
     void bump(std::uint32_t variable) {
-        constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
-        if (!sparse_) {
-            if (dense_[variable] == maximum)
-                for (auto& score : dense_) score /= 2;
-            ++dense_[variable];
-            return;
-        }
-        auto& score = scores_[variable];
-        if (score == maximum) {
-            for (auto& entry : scores_) entry.second /= 2;
-            std::set<Rank> refreshed;
-            for (const auto& [previous, tie] : ranked_) {
-                if (previous > 1) refreshed.emplace(previous / 2, tie);
-            }
-            ranked_.swap(refreshed);
-        }
-        // Conflict analysis bumps only assigned variables, which are outside
-        // the unassigned-variable ranking until they are backtracked.
-        ++score;
+        auto& score = sparse_ ? scores_[variable] : dense_[variable];
+        if (score > std::numeric_limits<std::uint64_t>::max() - increment_) rescale();
+        // Conflict analysis only bumps assigned variables, which are not ranked.
+        score += increment_;
+    }
+
+    void next_conflict() {
+        if (!prioritize_recent_) return;
+        if (increment_ > std::numeric_limits<std::uint64_t>::max() / 2) rescale();
+        // Increasing the bump is equivalent to decaying previous activity.
+        increment_ += std::max<std::uint64_t>(increment_ / 16, 1);
     }
 
     void assign(std::uint32_t variable) {
-        if (sparse_) {
-            const auto item = scores_.find(variable);
-            if (item != scores_.end() && item->second != 0)
-                ranked_.erase({item->second, tie_break(variable)});
+        if (uses_ranking()) {
+            const auto score = activity(variable);
+            if (score) ranked_.erase({score, tie_break(variable)});
         }
     }
 
     void unassign(std::uint32_t variable) {
-        if (sparse_) {
-            const auto item = scores_.find(variable);
-            if (item != scores_.end() && item->second != 0)
-                ranked_.emplace(item->second, tie_break(variable));
+        if (uses_ranking()) {
+            const auto score = activity(variable);
+            if (score) ranked_.emplace(score, tie_break(variable));
         }
     }
 
     std::uint32_t strongest(const std::vector<std::int8_t>& assignment) const {
-        if (sparse_) return ranked_.empty() ? 0 : tie_break(ranked_.rbegin()->second);
+        if (uses_ranking()) return ranked_.empty() ? 0 : tie_break(ranked_.rbegin()->second);
         std::uint32_t selected = 0;
         for (std::uint32_t variable = 1; variable < assignment.size(); ++variable) {
             if (assignment[variable] < 0 && (selected == 0 || dense_[variable] > dense_[selected]))
@@ -215,7 +208,28 @@ private:
         return std::numeric_limits<std::uint32_t>::max() - variable;
     }
 
+    bool uses_ranking() const noexcept { return sparse_ || prioritize_recent_; }
+
+    std::uint64_t activity(std::uint32_t variable) const {
+        if (!sparse_) return dense_[variable];
+        const auto item = scores_.find(variable);
+        return item == scores_.end() ? 0 : item->second;
+    }
+
+    void rescale() {
+        for (auto& score : dense_) score /= 2;
+        for (auto& entry : scores_) entry.second /= 2;
+        std::set<Rank> refreshed;
+        for (const auto& [previous, tie] : ranked_) {
+            if (previous > 1) refreshed.emplace(previous / 2, tie);
+        }
+        ranked_.swap(refreshed);
+        increment_ = std::max<std::uint64_t>(1, increment_ / 2);
+    }
+
     bool sparse_;
+    bool prioritize_recent_;
+    std::uint64_t increment_ = 1;
     std::vector<std::uint64_t> dense_;
     std::unordered_map<std::uint32_t, std::uint64_t> scores_;
     std::set<Rank> ranked_;
@@ -829,8 +843,58 @@ Result Solver::solve_with_temporary_clause(const std::vector<Literal>& literals,
         auto* base_learning = reuse_base_learning && !limits.record_drat_proof
             ? &retained_clauses_ : nullptr;
         auto* preferred_phase = base_learning ? &incremental_phase_ : nullptr;
-        auto result = solve_internal(limits, {}, base_learning, false, preferred_phase,
-            prioritize_goal ? &literals : nullptr);
+        const auto try_reduce = [&]() -> std::optional<Result> {
+            const auto clauses = permanent_clause_count();
+            if (!limits.restart_search || limits.record_drat_proof || reuse_base_learning ||
+                !compact_storage_ || clause_scratch_ || contains_empty_clause_ || literals.size() < 5 ||
+                clauses < 4096 || clauses > 200000 || variable_count_ > 65536) return std::nullopt;
+            try {
+                // Reserve the bounded transient clause/occurrence arena. A
+                // tight memory budget can still use the original CNF.
+                preflight_memory(clauses * 160 + std::uint64_t{variable_count_} * 64);
+            } catch (const MemoryBudgetExceeded&) {
+                return std::nullopt;
+            }
+
+            detail::WitnessReduction reduction(variable_count_, clauses);
+            const auto checkpoint = [&] { poll_memory(); };
+            for (std::size_t index = 0; index < clauses; ++index) {
+                checkpoint();
+                const auto source = permanent_clause(index);
+                std::vector<Literal> terms;
+                terms.reserve(source.size());
+                for (const auto lit : source) terms.push_back(lit);
+                reduction.add(std::move(terms));
+            }
+            if (!reduction.reduce(checkpoint)) {
+                Result inconsistent;
+                inconsistent.status = Status::Unsatisfiable;
+                return inconsistent;
+            }
+
+            Solver reduced(memory_check_);
+            auto answer = reduction.solve(reduced, limits, checkpoint);
+            if (answer.status == Status::Satisfiable) {
+                for (std::size_t index = 0; index < clauses; ++index) {
+                    checkpoint();
+                    bool satisfied = false;
+                    for (const auto lit : permanent_clause(index)) {
+                        const auto var = static_cast<std::uint32_t>(lit < 0 ? -lit : lit);
+                        if ((answer.assignment[var] == 1) == (lit > 0)) {
+                            satisfied = true;
+                            break;
+                        }
+                    }
+                    if (!satisfied) throw std::logic_error("SAT reduction produced an invalid witness");
+                }
+            }
+            return answer;
+        };
+
+        auto reduced = try_reduce();
+        auto result = reduced ? std::move(*reduced) :
+            solve_internal(limits, {}, base_learning, false, preferred_phase,
+                prioritize_goal ? &literals : nullptr);
         restore();
         return result;
     } catch (...) {
@@ -881,6 +945,11 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
     const auto base_link_bytes = std::uint64_t{base_links} * sizeof(std::uint32_t);
     const bool use_watch_scratch = limits.watch_scratch_minimum_bytes != 0 &&
         base_link_bytes >= limits.watch_scratch_minimum_bytes;
+    const bool rank_recent_conflicts = !use_watch_scratch &&
+        !limits.record_drat_proof && limits.restart_search && variable_slots <= 65536;
+    // Resident clause pages stay immutable during a solve. A view into a
+    // scratch page cannot be cached because its backing slot may be evicted.
+    const bool cache_resident_clauses = compact_storage_ && !clause_scratch_ && permanent <= 131072;
     watch_scratch_bytes_ = use_watch_scratch ? base_link_bytes : 0;
     // Small scratch solves need a cache smaller than the links they replace.
     const auto proportional_blocks = std::max<std::size_t>(1, base_links / (4 * WatchLinkScratch::block_links));
@@ -893,7 +962,12 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
             (2 * watch_head_size + reason_index_size + sizeof(std::uint32_t) +
              (use_watch_scratch ? 0 : sizeof(std::uint64_t)) + sizeof(Literal) + sizeof(std::int8_t) * (limits.restart_search ? 2 : 1));
         const auto clause_storage = compact ? sizeof(ClauseWatchPositions::Small) : sizeof(WatchPositions);
-        const auto other_storage = variable_storage + base_clauses * clause_storage;
+        // Reserve space for the activity tree and a second tree during rescaling.
+        constexpr auto rank_node_estimate = 64U;
+        const auto rank_storage = rank_recent_conflicts ? variable_slots * 2 * rank_node_estimate : 0;
+        const auto clause_views = cache_resident_clauses ? permanent * sizeof(ClauseView) : 0;
+        const auto other_storage = variable_storage + base_clauses * clause_storage +
+            rank_storage + clause_views;
         auto link_storage = base_link_bytes;
         if (use_watch_scratch) {
             constexpr auto expanded = WatchLinkScratch::expanded_cache_blocks;
@@ -965,10 +1039,18 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
 
     // Permanent clauses already have offsets in the immutable literal arena.
     // Keep only the watch positions per clause and construct the view on demand.
+    std::vector<ClauseView> resident_clauses;
+    if (cache_resident_clauses) {
+        resident_clauses.reserve(permanent);
+        for (std::size_t index = 0; index < permanent; ++index) {
+            poll_memory();
+            resident_clauses.push_back(permanent_clause(index));
+        }
+    }
     std::deque<std::vector<Literal>> learned_literals;
     const auto literals_at = [&](std::size_t index) -> ClauseView {
         if (index < permanent) {
-            return permanent_clause(index);
+            return cache_resident_clauses ? resident_clauses[index] : permanent_clause(index);
         }
         const auto extra = index - permanent;
         const auto& literals = extra < reused ? (*retained)[extra] : learned_literals[extra - reused];
@@ -1013,7 +1095,7 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
             compact_reason[variable] = static_cast<std::uint32_t>(clause);
         }
     };
-    DecisionActivity activity(variable_count_, use_watch_scratch);
+    DecisionActivity activity(variable_count_, use_watch_scratch, rank_recent_conflicts);
     std::vector<std::int8_t> saved_phase(limits.restart_search ? result.assignment.size() : 0, 1);
     if (!saved_phase.empty() && preferred_phase) {
         std::copy_n(preferred_phase->begin(), std::min(preferred_phase->size(), saved_phase.size()),
@@ -1045,9 +1127,16 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
         trail.push_back(literal);
         return true;
     };
+    // Propagation allocates no new clauses. Poll its resource checkpoint in
+    // batches on the tuned path, while retaining allocation preflights.
+    const bool tune_propagation = rank_recent_conflicts && !retained && assumptions.empty();
+    std::uint32_t propagation_poll = 0;
     const auto propagate = [&]() {
+        const auto budget = [&] {
+            if (!tune_propagation || ++propagation_poll % 16 == 0) poll_memory();
+        };
         while (propagation_head < trail.size()) {
-            poll_memory();
+            budget();
             if (limits.propagations != 0 &&
                 result.propagations >= limits.propagations) {
                 result.limit_reason = "sat_propagations";
@@ -1058,7 +1147,7 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
             const auto falsified = static_cast<Literal>(-assigned);
             auto watch = watchers.begin(falsified);
             while (watchers.valid(watch)) {
-                poll_memory();
+                budget();
                 const auto clause_index = watchers.clause(watch);
                 const auto literals = literals_at(clause_index);
                 const auto clause = literals.size() == 2 ? WatchPositions{0, 1}
@@ -1175,6 +1264,40 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
     // Resolve the conflict graph backward through the trail until one current
     // decision-level literal remains (the 1-UIP asserting literal).
     std::vector<std::uint8_t> seen;
+    // Reason minimization and clause collection serve bounded searches
+    // without retained clauses or proof logging. The ordinary proof path
+    // keeps its original clause sequence and watch storage.
+    const bool tune_cdcl = rank_recent_conflicts && !compact && !retained && assumptions.empty();
+    std::vector<std::uint8_t> learned_members(tune_cdcl ? variable_slots : 0, 0);
+    std::vector<std::uint32_t> glue_levels;
+    const auto variable_of = [](Literal lit) { return static_cast<std::uint32_t>(lit < 0 ? -lit : lit); };
+    const auto minimize_clause = [&](std::vector<Literal>& learned) {
+        if (!tune_cdcl || learned.size() < 3) return;
+        // A literal can be dropped only if its reason chain terminates in
+        // level-zero facts or variables in the rest of the learned clause.
+        for (const auto lit : learned) learned_members[variable_of(lit)] = 1;
+        const auto implied = [&](const auto& self, std::uint32_t var, unsigned depth, unsigned& nodes) -> bool {
+            const auto reason = reason_at(var);
+            if (reason == kNoClause || depth == 24 || nodes == 0) return false;
+            --nodes;
+            for (const auto lit : literals_at(reason)) {
+                const auto dependency = variable_of(lit);
+                if (dependency == var || decision_level[dependency] == 0 || learned_members[dependency]) continue;
+                if (!self(self, dependency, depth + 1, nodes)) return false;
+            }
+            return true;
+        };
+        std::size_t kept = 1;
+        for (std::size_t i = 1; i < learned.size(); ++i) {
+            const auto lit = learned[i];
+            const auto var = variable_of(lit);
+            unsigned nodes = 128;
+            if (!implied(implied, var, 0, nodes)) learned[kept++] = lit;
+            else learned_members[var] = 0;
+        }
+        learned.resize(kept);
+        for (const auto lit : learned) learned_members[variable_of(lit)] = 0;
+    };
     const auto analyze_conflict = [&](std::size_t conflict_clause) {
         const auto current_level = trail_limits.size();
         if (seen.empty()) {
@@ -1242,6 +1365,9 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
                     literal < 0 ? -static_cast<std::int64_t>(literal) : literal);
                 seen[variable] = 0;
             }
+        }
+        minimize_clause(learned);
+        if (learned.size() > 1) {
             std::size_t highest = 1;
             for (std::size_t index = 1; index < learned.size(); ++index) {
                 const auto variable = static_cast<std::size_t>(
@@ -1259,6 +1385,61 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
             std::move(learned), backtrack_level};
     };
 
+    std::deque<std::uint32_t> learned_glue;
+    std::uint64_t next_reduction = 6000;
+    const auto collect_learned = [&] {
+        // At level zero only current root reasons must survive. Keep stable
+        // base-clause indices and remap root reasons when compacting the rest.
+        std::vector<bool> keep(learned_literals.size(), false);
+        for (const auto lit : trail) {
+            const auto reason = reason_at(variable_of(lit));
+            if (reason != kNoClause && reason >= base_clauses) keep[reason - base_clauses] = true;
+        }
+        std::vector<std::size_t> candidates;
+        for (std::size_t i = 0; i < keep.size(); ++i) {
+            if (!keep[i] && learned_literals[i].size() > 2 && learned_glue[i] > 2) candidates.push_back(i);
+        }
+        if (candidates.size() < 500) return;
+        const auto middle = candidates.begin() + candidates.size() / 2;
+        std::nth_element(candidates.begin(), middle, candidates.end(), [&](auto left, auto right) {
+            if (learned_glue[left] != learned_glue[right]) return learned_glue[left] < learned_glue[right];
+            return left > right;
+        });
+        for (auto i = candidates.begin(); i != middle; ++i) keep[*i] = true;
+        for (std::size_t i = 0; i < keep.size(); ++i) {
+            if (learned_literals[i].size() <= 2 || learned_glue[i] <= 2) keep[i] = true;
+        }
+        preflight_memory(variable_slots * 2 * sizeof(std::vector<std::size_t>) +
+            (base_clauses + keep.size()) * (sizeof(WatchPositions) + 2 * sizeof(std::size_t)));
+        std::vector<std::size_t> remap(keep.size(), kNoClause);
+        std::deque<std::vector<Literal>> surviving;
+        std::deque<std::uint32_t> glue;
+        for (std::size_t i = 0; i < keep.size(); ++i) {
+            if (!keep[i]) continue;
+            remap[i] = surviving.size() + base_clauses;
+            surviving.push_back(std::move(learned_literals[i]));
+            glue.push_back(learned_glue[i]);
+        }
+        for (const auto lit : trail) {
+            const auto var = variable_of(lit);
+            const auto reason = reason_at(var);
+            if (reason == kNoClause || reason < base_clauses) continue;
+            const auto replacement = remap[reason - base_clauses];
+            if (replacement == kNoClause) throw std::logic_error("SAT collection dropped a root reason");
+            set_reason(var, replacement);
+        }
+        learned_literals.swap(surviving);
+        learned_glue.swap(glue);
+        watch_positions = ClauseWatchPositions(base_clauses, compact);
+        watchers = WatchLists(static_cast<std::size_t>(variable_count_) * 2, base_clauses, compact, 0);
+        for (std::size_t i = 0; i < base_clauses + learned_literals.size(); ++i) {
+            poll_memory();
+            auto clause = literals_at(i);
+            if (clause.size() == 1) watch_positions.add(0);
+            else attach_clause(i, clause);
+        }
+        propagation_head = 0;
+    };
     std::uint64_t restart_interval = 64;
     std::uint64_t next_restart = restart_interval;
     Literal active_goal = 0;
@@ -1277,6 +1458,7 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
                 return result;
             }
             auto learned = analyze_conflict(propagation.conflict_clause);
+            activity.next_conflict();
             const auto current_level = trail_limits.size();
             const auto target_level = learned.second;
             if (target_level < current_level) {
@@ -1284,6 +1466,13 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
                 if (current_level - target_level > 1) {
                     ++result.nonchronological_backjumps;
                 }
+            }
+            if (tune_cdcl) {
+                glue_levels.clear();
+                for (const auto lit : learned.first) glue_levels.push_back(decision_level[variable_of(lit)]);
+                std::sort(glue_levels.begin(), glue_levels.end());
+                const auto last = std::unique(glue_levels.begin(), glue_levels.end());
+                learned_glue.push_back(static_cast<std::uint32_t>(last - glue_levels.begin()));
             }
             backtrack(learned.second);
             learned_literals.push_back(std::move(learned.first));
@@ -1306,6 +1495,10 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
                 }
                 restart_interval = std::min<std::uint64_t>(restart_interval + restart_interval / 2, 1024);
                 next_restart = result.conflicts + restart_interval;
+                if (tune_cdcl && result.conflicts >= next_reduction) {
+                    collect_learned();
+                    next_reduction = result.conflicts + 2500;
+                }
             }
             continue;
         }

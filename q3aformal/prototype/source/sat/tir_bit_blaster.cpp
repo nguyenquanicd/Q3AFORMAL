@@ -668,6 +668,39 @@ std::vector<Literal> TirBitBlaster::encode_bit_vector_function(const lowering::T
     return {expression.value == "$onehot" ? make_and(seen, at_most_one) : at_most_one};
 }
 
+void TirBitBlaster::constrain_unsigned_sum(const lowering::TypedExpression& expression,
+                                          const std::vector<Literal>& bits) {
+    if (expression.kind != "binary" || expression.value != "+" ||
+        expression.width < 2 || expression.width > 32 || expression.width != bits.size()) return;
+    const auto max_for = [](std::uint64_t width) { return (std::uint64_t{1} << width) - 1; };
+    unsigned remaining_nodes = 1024;
+    const auto upper_bound = [&](const auto& self, const lowering::TypedExpression& node,
+                                 unsigned depth) -> std::uint64_t {
+        const auto ceiling = max_for(node.width);
+        if (node.is_signed || depth == 64 || remaining_nodes == 0) return ceiling;
+        --remaining_nodes;
+        if (node.kind == "literal" || node.kind == "constant")
+            return try_constant_value(node).value_or(ceiling);
+        const bool add = node.kind == "binary" && node.value == "+" && node.operands.size() == 2;
+        const bool choose = node.kind == "conditional" && node.operands.size() == 3;
+        if (!add && !choose) return ceiling;
+        const auto& left = node.operands[choose ? 1 : 0];
+        const auto& right = node.operands[choose ? 2 : 1];
+        if (left.width == 0 || right.width == 0 || left.width > node.width || right.width > node.width ||
+            left.is_signed || right.is_signed) return ceiling;
+        const auto lhs = self(self, left, depth + 1);
+        const auto rhs = self(self, right, depth + 1);
+        // If an addition may wrap, the declared word bound is still valid.
+        return choose ? std::max(lhs, rhs) : std::min(ceiling, lhs + rhs);
+    };
+    const auto upper = upper_bound(upper_bound, expression, 0);
+    if (upper >= max_for(expression.width)) return;
+    std::vector<Literal> limit;
+    limit.reserve(bits.size());
+    for (std::size_t bit = 0; bit < bits.size(); ++bit) limit.push_back(constant((upper >> bit) & 1U));
+    solver_.add_clause({-compare_less(limit, bits, false)});
+}
+
 std::vector<Literal> TirBitBlaster::encode_binary(
     const lowering::TypedExpression& expression) {
     if (expression.operands.size() != 2) fail(expression, "binary node must have two operands");

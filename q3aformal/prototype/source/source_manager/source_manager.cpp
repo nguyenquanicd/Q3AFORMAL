@@ -1280,7 +1280,8 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
                 project.slice_startup_image = true;
             } else if (key == "event_cnf" && (value == "compact-v1" || value == "compact-v2" ||
                        value == "compact-v3" || value == "compact-v4" || value == "compact-v5" ||
-                       value == "compact-v6" || value == "compact-v7" || value == "compact-v8")) {
+                       value == "compact-v6" || value == "compact-v7" || value == "compact-v8" ||
+                       value == "compact-range-v1")) {
                 project.event_cnf_encoding = value;
             } else if (key == "engine" && (value == "bmc" || value == "induction" || value == "pdr" || value == "auto")) {
                 project.default_engine = value;

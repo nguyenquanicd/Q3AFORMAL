@@ -1,4 +1,5 @@
 #include "event_window.hpp"
+#include "assertion_parts.hpp"
 
 #include <algorithm>
 
@@ -16,7 +17,7 @@ bool holds(Literal literal, const std::vector<std::int8_t>& assignment) {
 EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
     const std::string& property, TransitionCnfEncoder& encoder, Solver& solver,
     const Limits& limits, bool witness_first,
-    const std::function<void(EventQuery)>& before_query) {
+    const std::function<void(EventQuery)>& before_query, bool full_frames) {
     const auto& properties = model.transition.properties;
     const auto target = std::find_if(properties.begin(), properties.end(),
         [&](const auto& check) { return check.name == property; });
@@ -35,11 +36,13 @@ EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
     if (!witness_first && !check_feasibility()) return result;
     std::vector<Literal> candidates;
     std::vector<std::size_t> candidate_frames;
+    const auto parts = full_frames ? parity_assertion_parts(*target)
+                                   : std::vector<lowering::TypedExpression>{};
     if (target->kind == "cover") {
         auto query = encoder.add_cover_hit(property);
         candidates = std::move(query.hit_literals);
         candidate_frames = std::move(query.hit_frames);
-    } else {
+    } else if (parts.empty()) {
         auto query = encoder.add_assertion_violation(property);
         candidates = std::move(query.violation_literals);
         candidate_frames = std::move(query.violation_frames);
@@ -53,10 +56,11 @@ EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
             pending_assumptions.push_back(last.at(pending->second).at(0));
         }
     }
-    if (!candidates.empty()) {
+    const auto solve_candidates = [&]() {
+        if (candidates.empty()) return true;
         if (before_query) before_query(EventQuery::Property);
         auto answer = solver.solve_with_temporary_clause(candidates, limits, false, witness_first);
-        if (answer.status == Status::Unknown) return result;
+        if (answer.status == Status::Unknown) return false;
         if (answer.status == Status::Satisfiable) {
             const auto first = std::find_if(candidates.begin(), candidates.end(),
                 [&](const auto candidate) { return holds(candidate, answer.assignment); });
@@ -66,7 +70,21 @@ EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
             result.witness_has_open_assumption = std::any_of(pending_assumptions.begin(), pending_assumptions.end(),
                 [&](const auto pending) { return holds(pending, answer.assignment); });
             result.assignment = std::move(answer.assignment);
-            return result;
+            return false;
+        }
+        return true;
+    };
+    if (parts.empty()) {
+        if (!solve_candidates()) return result;
+    } else {
+        candidate_frames.resize(encoder.frames().size());
+        for (std::size_t frame = 0; frame < candidate_frames.size(); ++frame) candidate_frames[frame] = frame;
+        candidates.resize(candidate_frames.size());
+        for (const auto& part : parts) {
+            for (const auto frame : candidate_frames) {
+                candidates[frame] = -encoder.encode_query_predicate(frame, part);
+            }
+            if (!solve_candidates()) return result;
         }
     }
     // A witness already demonstrates feasibility. A miss still has to

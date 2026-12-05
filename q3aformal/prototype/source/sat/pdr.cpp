@@ -1,4 +1,6 @@
 #include "pdr.hpp"
+#include "assertion_parts.hpp"
+#include "../lowering/event_mask_source.hpp"
 #include "../lowering/sequence_monitor.hpp"
 
 #include "proof_artifact.hpp"
@@ -368,8 +370,9 @@ std::optional<std::size_t> packed_offset(const TypedExpression& expression) {
 // needed in cubes. Unrecognized operators conservatively read all operands.
 class StateBitDemand {
 public:
-    explicit StateBitDemand(const lowering::TIRModule& model, bool project_equations = false)
-        : project_equations_(project_equations) {
+    explicit StateBitDemand(const lowering::TIRModule& model, bool project_equations = false,
+                            bool project_shifts = false)
+        : project_equations_(project_equations), project_shifts_(project_shifts) {
         for (const auto& signal : model.signals) {
             demanded_.emplace(signal.name, std::vector<bool>(signal.width));
         }
@@ -458,6 +461,20 @@ private:
             visit(operands[1], bit);
             return;
         }
+        if (project_shifts_ && kind == "binary" && expression.value == ">>" &&
+            operands.size() == 2 && operands[0].width == expression.width &&
+            (operands[1].kind == "constant" || operands[1].kind == "literal")) {
+            const auto& amount = operands[1];
+            const auto& value = amount.value;
+            std::size_t offset = 0;
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), offset);
+            const auto usable_width = amount.width - (amount.is_signed && amount.width != 0 ? 1 : 0);
+            if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() &&
+                (usable_width >= sizeof(offset) * 8 || (offset >> usable_width) == 0)) {
+                if (offset < expression.width - bit) visit(operands[0], bit + offset);
+                return;
+            }
+        }
         if (!whole_expressions_.insert(&expression).second) return;
         for (const auto& operand : operands) all(operand);
     }
@@ -468,6 +485,7 @@ private:
     std::vector<std::pair<const TypedExpression*, std::size_t>> pending_;
     std::unordered_map<std::string_view, std::string_view> startup_;
     bool project_equations_;
+    bool project_shifts_;
 };
 
 bool any_demanded(const std::vector<bool>& mask) {
@@ -637,9 +655,10 @@ std::size_t refine_event_cone_bits(lowering::TIRModule& model, const std::vector
 SearchCone build_search_cone(const lowering::TIRModule& model, std::string_view goal,
                              std::optional<std::size_t> state_bits,
                              const std::vector<std::string_view>& extra_roots = {},
-                             lowering::TIRModule* consume = nullptr) {
+                             lowering::TIRModule* consume = nullptr, bool project_bits = false) {
     std::optional<StateBitDemand> bit_demand;
-    if (state_bits && !model.cnf_encoding.empty()) bit_demand.emplace(model);
+    if (state_bits && (project_bits || !model.cnf_encoding.empty()))
+        bit_demand.emplace(model, project_bits, project_bits);
     std::unordered_map<std::string_view, const TypedExpression*> drivers;
     for (const auto* equations : {&model.combinational_equations, &model.next_state_equations}) {
         for (const auto& equation : *equations) {
@@ -993,8 +1012,10 @@ sat::Limits proof_limits(const lowering::TIRModule& model) {
 
 class Frames {
 public:
-    Frames(const Problem& problem, std::size_t depth, std::size_t maximum_search_queries)
-        : problem_(problem), frames_(depth + 2), cone_(build_search_cone(problem)),
+    Frames(const Problem& problem, std::size_t depth, std::size_t maximum_search_queries,
+           bool project_bits)
+        : problem_(problem), frames_(depth + 2),
+          cone_(build_search_cone(problem.model, problem.property, problem.state_bits, {}, nullptr, project_bits)),
           maximum_search_queries_(maximum_search_queries) {}
 
     Result run(std::size_t maximum_depth, std::size_t minimum_feasibility_bound) {
@@ -1261,6 +1282,19 @@ void build_obligation(Query& query, const Problem& problem,
     }
 }
 
+Clause add_parity_safety_goals(Query& query, const Problem& problem) {
+    if (!lowering::is_event_mask_profile(problem.model.semantic_profile)) return {};
+    const auto target = std::find_if(problem.model.properties.begin(), problem.model.properties.end(),
+        [&](const auto& item) { return item.name == problem.property; });
+    if (target == problem.model.properties.end()) return {};
+    const auto parts = sat::parity_assertion_parts(*target);
+    Clause failures;
+    failures.reserve(parts.size());
+    for (const auto& part : parts) failures.push_back(-query.encoder.encode_query_predicate(0, part));
+    if (!failures.empty()) query.solver.add_clause(failures);
+    return failures;
+}
+
 std::string model_hash(const Problem& problem) {
     return sha256_hex(lowering::serialize_tir(problem.model));
 }
@@ -1515,24 +1549,73 @@ Result search(const lowering::TIRModule& model, const std::string& property,
     if (minimum_feasibility_bound > kMaximumDepth) {
         throw std::invalid_argument("PDR feasibility bound must be in 0..128");
     }
-    const Problem problem(model, property, memory);
-    Frames frames(problem, maximum_depth, maximum_search_queries);
-    try {
-        auto result = frames.run(maximum_depth, minimum_feasibility_bound);
-        result.search_queries = frames.queries();
-        result.search_cnf_builds = frames.cnf_builds();
-        result.search_state_bits = frames.projected_bits();
-        result.full_state_bits = problem.state_bits;
-        result.search_signal_bits = frames.signal_bits();
-        result.full_signal_bits = frames.full_signal_bits();
-        result.initial_zero_rejections = frames.initial_zero_rejections();
-        result.feasible_prefix_bound = frames.feasible_prefix_bound();
-        return result;
-    } catch (const SearchLimit& limit) {
-        return {Status::ResourceLimited, frames.depth(), {}, frames.queries(), frames.cnf_builds(),
-            frames.projected_bits(), problem.state_bits, frames.signal_bits(), frames.full_signal_bits(),
-            frames.initial_zero_rejections(), frames.feasible_prefix_bound(), limit.reason};
+    const auto search_model = [&](const lowering::TIRModule& input, std::size_t query_budget,
+                                  bool project_bits) -> Result {
+        const Problem problem(input, property, memory);
+        Frames frames(problem, maximum_depth, query_budget, project_bits);
+        try {
+            auto result = frames.run(maximum_depth, minimum_feasibility_bound);
+            result.search_queries = frames.queries();
+            result.search_cnf_builds = frames.cnf_builds();
+            result.search_state_bits = frames.projected_bits();
+            result.full_state_bits = problem.state_bits;
+            result.search_signal_bits = frames.signal_bits();
+            result.full_signal_bits = frames.full_signal_bits();
+            result.initial_zero_rejections = frames.initial_zero_rejections();
+            result.feasible_prefix_bound = frames.feasible_prefix_bound();
+            return result;
+        } catch (const SearchLimit& limit) {
+            return {Status::ResourceLimited, frames.depth(), {}, frames.queries(), frames.cnf_builds(),
+                frames.projected_bits(), problem.state_bits, frames.signal_bits(), frames.full_signal_bits(),
+                frames.initial_zero_rejections(), frames.feasible_prefix_bound(), limit.reason};
+        }
+    };
+    const auto goal = std::find_if(model.properties.begin(), model.properties.end(),
+        [&](const auto& item) { return item.name == property; });
+    if (goal == model.properties.end() || !lowering::is_event_mask_profile(model.semantic_profile)) {
+        return search_model(model, maximum_search_queries, false);
     }
+    const auto parts = sat::parity_assertion_parts(*goal);
+    if (parts.empty()) return search_model(model, maximum_search_queries, false);
+
+    memory.check();
+    auto projected = model;
+    auto& sequence = projected.properties[static_cast<std::size_t>(goal - model.properties.begin())].antecedent;
+    Result combined{Status::InvariantFound, 0, {}};
+    for (const auto& part : parts) {
+        sequence.terms.front().predicate = part;
+        sequence.automaton.transitions.front().predicate = part;
+        auto lane = search_model(projected, maximum_search_queries - combined.search_queries, true);
+        combined.search_queries += lane.search_queries;
+        combined.search_cnf_builds += lane.search_cnf_builds;
+        combined.initial_zero_rejections += lane.initial_zero_rejections;
+        if (lane.status != Status::InvariantFound) {
+            if (lane.status != Status::Inconsistent && combined.search_queries < maximum_search_queries) {
+                auto fallback = search_model(model, maximum_search_queries - combined.search_queries, false);
+                fallback.search_queries += combined.search_queries;
+                fallback.search_cnf_builds += combined.search_cnf_builds;
+                return fallback;
+            }
+            lane.search_queries = combined.search_queries;
+            lane.search_cnf_builds = combined.search_cnf_builds;
+            return lane;
+        }
+        combined.depth = std::max(combined.depth, lane.depth);
+        combined.search_state_bits = std::max(combined.search_state_bits, lane.search_state_bits);
+        combined.search_signal_bits = std::max(combined.search_signal_bits, lane.search_signal_bits);
+        combined.full_state_bits = lane.full_state_bits;
+        combined.full_signal_bits = lane.full_signal_bits;
+        combined.feasible_prefix_bound = lane.feasible_prefix_bound;
+        combined.invariant.merge(lane.invariant);
+        if (&part != &parts.back() && combined.search_queries == maximum_search_queries) {
+            combined.status = Status::ResourceLimited;
+            combined.invariant.clear();
+            combined.limit_reason = "search_queries";
+            return combined;
+        }
+    }
+    // The caller independently certifies these clauses against the original goal.
+    return combined;
 }
 
 std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, const std::string& property,
@@ -1571,6 +1654,8 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
                 id == 2);
             obligation = kObligations[id];
             build_obligation(query, problem, invariant, id, invariant_signal);
+            const auto lane_failures = id == 2 && invariant_signal.empty()
+                ? add_parity_safety_goals(query, problem) : Clause{};
             const auto prefix = staging.path() / kObligations[id];
             auto cnf_path = prefix;
             cnf_path += ".cnf";
@@ -1594,14 +1679,36 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
                 limits.proof_records = 500000;
             }
             limits.record_drat_proof = true;
+            std::uint64_t records = 0;
+            Literal active_failure = 0;
             limits.proof_sink = [&](const auto& clause) {
+                // Lift each RUP record from F & failure to F. The empty
+                // clause of a lane becomes the unit !failure in the proof.
+                if (active_failure && std::find(clause.begin(), clause.end(), active_failure) != clause.end())
+                    return;
+                if (limits.proof_records && records == limits.proof_records) throw SearchLimit{"proof_records"};
                 memory.check(clause.size() * sizeof(Literal));
                 for (const auto lit : clause) body << lit << ' ';
+                if (active_failure &&
+                    std::find(clause.begin(), clause.end(), -active_failure) == clause.end()) {
+                    body << -active_failure << ' ';
+                }
+                ++records;
                 body << "0\n";
                 const auto bytes = body.tellp();
                 if (!body || bytes == std::streampos(-1)) throw std::runtime_error("cannot record PDR proof");
                 if (bytes > std::streampos(kMaxProofBodyBytes)) throw SearchLimit{"proof_bytes"};
             };
+            for (const auto failure : lane_failures) {
+                active_failure = failure;
+                const auto lane = query.solver.solve_with_temporary_clause({failure}, limits);
+                if (lane.status == sat::Status::Unknown)
+                    throw SearchLimit{lane.limit_reason ? lane.limit_reason : "sat_unknown"};
+                if (lane.status != sat::Status::Unsatisfiable || lane.proof_record_count == 0)
+                    throw std::runtime_error("PDR invariant failed a bitwise safety obligation");
+                query.solver.add_clause({-failure});
+            }
+            active_failure = 0;
             const auto proof = query.solver.solve(limits);
             if (proof.status == sat::Status::Unknown) {
                 throw SearchLimit{proof.limit_reason ? proof.limit_reason : "sat_unknown"};
@@ -1616,7 +1723,7 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
             body.seekg(0);
             if (!body) throw std::runtime_error("cannot rewind staged PDR proof");
             std::ofstream artifact_out(artifact_path, std::ios::binary);
-            check_result(checker::write_drat_artifact(body, proof.proof_record_count, identity, artifact_out));
+            check_result(checker::write_drat_artifact(body, records, identity, artifact_out));
             require_output(artifact_out);
             body.clear();
             body.close();
@@ -1738,15 +1845,22 @@ std::optional<CheckedCertificate> verify(const lowering::TIRModule& model, const
                 certificate_cone ? &certificate_cone->encoded_positions : nullptr,
                 id == 2);
             build_obligation(query, problem, invariant, id, invariant_signal);
-            const auto expected = sha256_generated([&](std::ostream& out) { query.solver.write_dimacs(out); });
+            const auto query_digest = [&] {
+                return sha256_generated([&](std::ostream& out) { query.solver.write_dimacs(out); });
+            };
+            auto expected = query_digest();
             auto cnf_path = root / kObligations[id];
             auto proof_path = cnf_path;
             cnf_path += ".cnf";
             proof_path += ".q3adrat";
             WriteLockedInput cnf(cnf_path);
-            if (sha256_stream(cnf.stream()) != expected) {
-                throw std::runtime_error("saved PDR query differs from the regenerated obligation");
+            const auto supplied = sha256_stream(cnf.stream());
+            if (supplied != expected && id == 2 && invariant_signal.empty() &&
+                !add_parity_safety_goals(query, problem).empty()) {
+                expected = query_digest();
             }
+            if (supplied != expected)
+                throw std::runtime_error("saved PDR query differs from the regenerated obligation");
             cnf.rewind();
             certificate.obligations.push_back(check_certificate_obligation(cnf, proof_path,
                 metadata(id, digest, expected), memory));
