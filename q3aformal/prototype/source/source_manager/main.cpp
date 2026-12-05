@@ -4719,7 +4719,16 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
     std::size_t seed_input_count = 0;
     bool seed_fallback = false;
     const char* reduced_window_outcome = nullptr;
+    std::optional<q3a::sat::EventSweepStats> event_sweep;
     const auto emit_cone_metrics = [&](std::ostream& out) {
+        if (event_sweep) {
+            out << ",\"incremental_bmc\":{\"encoded_transitions\":" << event_sweep->encoded_transitions
+                << ",\"prefix_queries\":" << event_sweep->prefix_queries
+                << ",\"closed_goals\":" << event_sweep->closed_goals
+                << ",\"reused_base_clauses\":" << event_sweep->reused_base_clauses
+                << ",\"sat_variables\":" << event_sweep->sat_variables
+                << ",\"sat_clauses\":" << event_sweep->sat_clauses << '}';
+        }
         if (reduced_window_outcome)
             out << ",\"reduced_window_outcome\":" << std::quoted(reduced_window_outcome);
         if (watch_scratch_bytes)
@@ -4814,6 +4823,10 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                 }
                 continue;
             }
+            if (bounded && option == "--search" && std::string_view(argv[i + 1]) == "incremental") {
+                event_sweep.emplace();
+                continue;
+            }
             if (bounded && option == "--model" && std::string_view(argv[i + 1]) == "cone") {
                 reduce_model = true;
                 continue;
@@ -4860,6 +4873,8 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
         memory.check();
         enter_stage("source_model");
         const auto project = load_proof_project(std::filesystem::u8path(argv[2]), control);
+        if (event_sweep && (reduce_model || !input_patterns.empty()))
+            throw std::invalid_argument("incremental event BMC currently requires the full, unrestricted input schedule");
         const bool consume_model = reduce_model && project.slice_startup_image;
         const std::function<void()> source_checkpoint = [&memory] { memory.check(); };
         auto model = lower_event_project(project, !consume_model, source_checkpoint);
@@ -5403,6 +5418,8 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                                 : seeded_query ? "seeded_property_search" : nullptr);
                             break;
                         case EventQuery::Boundary: enter_stage("bounded_boundary_search"); break;
+                        case EventQuery::Encode: enter_stage("bounded_encode"); break;
+                        case EventQuery::Prefix: enter_stage("bounded_property_search", "incremental_prefix"); break;
                         }
                     }, startup == StartupFrameUse::EveryFrame);
                 watch_scratch_bytes = std::max(watch_scratch_bytes, solver.watch_scratch_bytes());
@@ -5597,9 +5614,23 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
         q3a::sat::Solver solver([&](std::uint64_t bytes) { memory.check(bytes); },
             compact_sat_storage, consume_model, consume_model ? 128 : 0);
         q3a::sat::TransitionCnfEncoder encoder(solver, model.transition);
-        auto result = early_startup
-            ? solve_window(encoder, solver, StartupFrameUse::FullTrace, pending_roots())
-            : solve_window(encoder, solver);
+        auto result = [&] {
+            if (event_sweep) {
+                return q3a::sat::sweep_event_window(model, property, encoder, solver,
+                    steps, event_limits, *event_sweep, [&](q3a::sat::EventQuery query) {
+                        using q3a::sat::EventQuery;
+                        switch (query) {
+                        case EventQuery::Encode: enter_stage("bounded_encode"); break;
+                        case EventQuery::Prefix: enter_stage("bounded_property_search", "incremental_prefix"); break;
+                        case EventQuery::Feasibility: enter_stage("bounded_feasibility"); break;
+                        case EventQuery::Property: enter_stage("bounded_property_search"); break;
+                        case EventQuery::Boundary: enter_stage("bounded_boundary_search"); break;
+                        }
+                    });
+            }
+            return early_startup ? solve_window(encoder, solver, StartupFrameUse::FullTrace, pending_roots())
+                                 : solve_window(encoder, solver);
+        }();
         if (proving && result.outcome != EventWindowOutcome::Witness) {
             if (cover_fallback_reason)
                 return report("RESOURCE_LIMIT", 1, nullptr, nullptr, nullptr, cover_fallback_reason);
@@ -6174,7 +6205,7 @@ and 3 engine or evidence error. See the User Guide for legacy commands.
 #endif
 #ifdef Q3A_ENABLE_DEVELOPMENT_EVENT_MASK
     out << "Development free-event-mask profile\n"
-           "  dev-check-events PROJECT --property NAME --output-dir DIR --frames N [--model cone]\n"
+           "  dev-check-events PROJECT --property NAME --output-dir DIR --frames N [--model cone | --search incremental]\n"
            "      [--cover-input-pattern NAME=LEVELS[,NAME=LEVELS...]] (witness-only restriction)\n"
            "  dev-verify-events PROJECT --property NAME --evidence-dir DIR\n"
            "  dev-export-event-vcd PROJECT --property NAME --evidence-dir DIR\n"

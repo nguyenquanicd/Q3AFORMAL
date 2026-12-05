@@ -788,6 +788,16 @@ Kết quả `dev-check-events` có trường `phase_us`, ghi thời gian theo mi
 
 `dev-check-events` reports elapsed time in microseconds in `phase_us` for the stages reached, including source-model construction, projection, encoding, search and witness replay. Interrupted runs also report `stop_detail`.
 
+#### Incremental BMC cho Event Mask / Incremental BMC for Event Mask
+
+Thêm `--search incremental` vào `dev-check-events` để mở rộng từng transition trong cùng một phiên. Chế độ thử nghiệm dùng toàn bộ mô hình với lịch tự do. Các kiểm tra prefix được giới hạn tài nguyên. Một mục tiêu chỉ được loại khi truy vấn SAT chứng minh mục tiêu đó không đạt được trong prefix. Kết quả cuối xét giả định và nghĩa vụ còn mở tại bound yêu cầu. Witness được replay trên mô hình đầy đủ. Chạy lại lệnh với cùng tùy chọn khi so sánh; mặc định vẫn dùng BMC chuẩn.
+
+Add `--search incremental` to `dev-check-events` to append transitions in one session. The development mode uses the full model with the free event schedule. Resource-bounded prefix queries retire only goals proved unreachable in the prefix. Final feasibility and pending obligations are evaluated at the requested bound, and witnesses are replayed on the full model. JSON exposes `incremental_bmc` counters for encoded transitions, prefix queries, closed goals and reused base clauses.
+
+```powershell
+& $q3a dev-check-events .\project.q3a --property p_rooted --frames 16 --memory-mib 192 --timeout-ms 240000 --search incremental --output-dir .\fifo-evidence
+```
+
 ### 5.8 Giải file SAT theo DIMACS CNF
 
 Tạo ví dụ file `example.cnf`:

@@ -924,7 +924,14 @@ Result Solver::solve(const Limits& limits,
 }
 
 Result Solver::solve_incremental() {
-    return solve_internal({}, {}, &retained_clauses_, true, &incremental_phase_);
+    return solve_incremental({});
+}
+
+Result Solver::solve_incremental(const Limits& limits, const std::vector<Literal>& assumptions) {
+    if (limits.record_drat_proof)
+        throw std::invalid_argument("incremental SAT reuse is unavailable during proof recording");
+    return solve_internal(limits, assumptions, &retained_clauses_,
+                          assumptions.empty(), &incremental_phase_);
 }
 
 Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& assumptions,

@@ -91,6 +91,10 @@ public:
     // Reuse learned consequences across permanent clause additions only.
     // Standalone proofs use the original CNF.
     Result solve_incremental();
+    // Scoped queries may read the base cache. Their learned clauses are
+    // discarded instead of being promoted to permanent consequences.
+    Result solve_incremental(const Limits& limits,
+                             const std::vector<Literal>& assumptions = {});
 
     // Optionally seed this query with globally entailed clauses and preferred
     // decision phases. Optional goal ordering prefers the last live literal.

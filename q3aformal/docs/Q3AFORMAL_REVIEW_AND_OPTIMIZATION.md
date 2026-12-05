@@ -215,6 +215,43 @@ revalidation.
 Baseline executable SHA-256 `54084460f633adb06601f05e66e9bae1eedaa5b167834d209a20a560b3921524`. Candidate executable SHA-256
 `d4bdbd8e0ed1b9a3d23b340e2d3775394dfcbc90ed35ef6c499889309d9b73af`.
 
+### Incremental Event Mask BMC qualification
+
+The opt-in `--search incremental` path appends transition frames and local
+constraints in the same encoder and solver. Supported temporal assumptions
+are represented by Event Mask monitor state and same-sample constraints.
+The requested final boundary still checks their pending flags. Prefix UNSAT
+discharges only the goals in the tested prefix because any admissible
+extension projects to that prefix. A scoped SAT or unknown prefix keeps its
+goals live. Selector-scoped queries may use the unconditional learned cache
+and discard their scoped learned clauses. Decoded witnesses use the existing
+full-model replay. The solver rebuilds watches and a trail for each solve.
+
+The comparison used the installed `ca893a9` canonical executable and the
+candidate built from that commit plus the incremental patch on Windows x86-64.
+Both used a 240-second deadline and a 192 MiB private-memory cap. The RTL,
+assertion and manifest matched the same 25 archived fixture hashes.
+
+| Transitions | Canonical before | Incremental after | Incremental encoding telemetry |
+| --- | --- | --- | --- |
+| 10 | `BOUNDED_INCOMPLETE`, 1.47 s, 25.97 MiB | `BOUNDED_INCOMPLETE`, 0.84 s, 20.30 MiB | 2 prefix queries, 5 closed goals, 8,559 variables, 27,800 clauses |
+| 16 | `RESOURCE_LIMIT`, 85.31 s, 38.62 MiB | `BOUNDED_INCOMPLETE`, 29.61 s, 23.53 MiB | 3 prefix queries, 5 closed goals, 13,312 variables, 43,516 clauses |
+
+Memory is peak resident set size. The canonical 16-transition run stopped
+during SAT search when the Windows physical-memory reserve was reached.
+Its elapsed time is the time to that stop. A `BOUNDED_INCOMPLETE` result
+reports a finished check of completed violations in the requested window
+and reachable pending obligations at the boundary.
+
+| Qualification scope | Observed evidence |
+| --- | --- |
+| Event Mask assertions and covers | 40 canonical/incremental pairs matched at depths 0, 1, 3, 5 and 8. |
+| Source-backed witness replay | 36 generated witnesses revalidated, including two-clock and temporal scenarios. |
+| Independent finite trace oracle | 30 engine results matched the exhaustive oracle for simultaneous clock events, a temporal assertion and a temporal assumption. |
+| SAT selector isolation | A satisfiable scoped conflict and an unsatisfiable scoped query left a following base query satisfiable. |
+
+Candidate executable SHA-256 `2ed215c46eb70a394b1f480e79afbe99ab58ff07aca14acf8f76afb2beb11d50`.
+
 ## Review chronology
 
 | Milestone | Record |
