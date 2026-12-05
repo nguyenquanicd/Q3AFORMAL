@@ -512,12 +512,12 @@ fn load_simple_project(manifest_path: &Path) -> Option<Project> {
                 {
                     return None;
                 }
-                for directive in filelist::expand(&root, &fields[1])? {
+                for directive in filelist::expand(&root, &project.source_roots, &fields[1])? {
                     match directive {
-                        filelist::Directive::Source(path) => {
-                            let source = read_project_source(&project, &path)?;
+                        filelist::Directive::Source { physical, path } => {
+                            let source = read_project_source_resolved(&project, &physical, &path)?;
                             if !sources_seen.insert(source.path.clone())
-                                || !physical_sources_seen.insert(source_identity(&project, &path)?)
+                                || !physical_sources_seen.insert(physical)
                             {
                                 return None;
                             }
@@ -654,15 +654,26 @@ fn load_simple_project(manifest_path: &Path) -> Option<Project> {
 
 fn read_project_source(project: &Project, listed: &str) -> Option<SourceFile> {
     let physical = source_identity(project, listed)?;
-    let size = fs::metadata(&physical).ok()?.len();
+    let path = virtual_source_path(project, &physical)?;
+    read_project_source_resolved(project, &physical, &path)
+}
+
+fn read_project_source_resolved(
+    project: &Project,
+    physical: &Path,
+    path: &str,
+) -> Option<SourceFile> {
+    if virtual_source_path(project, physical)? != path {
+        return None;
+    }
+    let size = fs::metadata(physical).ok()?.len();
     if size > MAX_SOURCE_BYTES {
         return None;
     }
-    let contents: Arc<[u8]> = fs::read(&physical).ok()?.into();
-    let path = virtual_source_path(project, &physical)?;
+    let contents: Arc<[u8]> = fs::read(physical).ok()?.into();
     let digest = sha256_hex(&contents).ok()?;
     Some(SourceFile {
-        path,
+        path: path.to_owned(),
         contents,
         digest,
     })

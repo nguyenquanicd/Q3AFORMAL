@@ -2,5 +2,5 @@ Q3AFORMAL_PROJECT 2
 top source_root_top
 source_root "../shared-root"
 include_dir "q3a_external/0/include"
-source systemverilog "../shared-root/rtl/leaf.sv"
+filelist "../shared-root/lists/top.f"
 source systemverilog "rtl/top.sv"

@@ -1,3 +1,4 @@
+use super::SourceRoot;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -9,7 +10,7 @@ const FILELIST_NESTING_LIMIT: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Directive {
-    Source(String),
+    Source { physical: PathBuf, path: String },
     IncludeDir(String),
     Define { name: String, value: String },
 }
@@ -22,6 +23,7 @@ struct Token {
 
 struct Expansion {
     root: PathBuf,
+    source_roots: Vec<SourceRoot>,
     active_lists: HashSet<PathBuf>,
     loaded_lists: HashMap<PathBuf, Vec<u8>>,
     directives: Vec<Directive>,
@@ -30,11 +32,16 @@ struct Expansion {
     total_rows: usize,
 }
 
-pub(crate) fn expand(root: &Path, listed: &str) -> Option<Vec<Directive>> {
+pub(crate) fn expand(
+    root: &Path,
+    source_roots: &[SourceRoot],
+    listed: &str,
+) -> Option<Vec<Directive>> {
     let root = fs::canonicalize(root).ok()?;
     let listed = path_operand(listed)?;
     let mut expansion = Expansion {
         root: root.clone(),
+        source_roots: source_roots.to_vec(),
         active_lists: HashSet::new(),
         loaded_lists: HashMap::new(),
         directives: Vec::new(),
@@ -49,7 +56,10 @@ pub(crate) fn expand(root: &Path, listed: &str) -> Option<Vec<Directive>> {
 impl Expansion {
     fn expand_list(&mut self, requested: &Path, entries_relative_to_list: bool) -> Option<()> {
         let file = fs::canonicalize(requested).ok()?;
-        if !file.starts_with(&self.root) || !file.is_file() || self.active_lists.contains(&file) {
+        if self.virtual_path(&file).is_none()
+            || !file.is_file()
+            || self.active_lists.contains(&file)
+        {
             return None;
         }
         if self.active_lists.len() >= FILELIST_NESTING_LIMIT {
@@ -101,7 +111,7 @@ impl Expansion {
                         let operand = std::str::from_utf8(part).ok()?;
                         let relative = path_operand(operand)?;
                         let (path, relative_path) =
-                            self.resolve_local(&base.join(relative), false)?;
+                            self.resolve_allowed(&base.join(relative), false)?;
                         if !path.is_dir() {
                             return None;
                         }
@@ -128,8 +138,8 @@ impl Expansion {
                 _ if value.starts_with('-') || value.starts_with('+') => return None,
                 _ => {
                     let relative = path_operand(value)?;
-                    let (_, relative_path) = self.resolve_local(&base.join(relative), true)?;
-                    self.push(Directive::Source(relative_path))?;
+                    let (physical, path) = self.resolve_allowed(&base.join(relative), true)?;
+                    self.push(Directive::Source { physical, path })?;
                 }
             }
             index += 1;
@@ -139,18 +149,34 @@ impl Expansion {
         Some(())
     }
 
-    fn resolve_local(&self, requested: &Path, file: bool) -> Option<(PathBuf, String)> {
+    fn resolve_allowed(&self, requested: &Path, file: bool) -> Option<(PathBuf, String)> {
         let resolved = fs::canonicalize(requested).ok()?;
-        if !resolved.starts_with(&self.root) {
-            return None;
-        }
         let metadata = fs::metadata(&resolved).ok()?;
         if (file && !metadata.is_file()) || (!file && !metadata.is_dir()) {
             return None;
         }
-        let relative = resolved.strip_prefix(&self.root).ok()?;
-        let relative = relative.to_str()?.replace('\\', "/");
-        Some((resolved, relative))
+        let virtual_path = self.virtual_path(&resolved)?;
+        Some((resolved, virtual_path))
+    }
+
+    fn virtual_path(&self, physical: &Path) -> Option<String> {
+        if physical.starts_with(&self.root) {
+            return Some(
+                physical
+                    .strip_prefix(&self.root)
+                    .ok()?
+                    .to_str()?
+                    .replace('\\', "/"),
+            );
+        }
+        self.source_roots.iter().find_map(|source_root| {
+            let prefix = source_root.virtual_prefix.as_ref()?;
+            let relative = physical
+                .strip_prefix(&source_root.physical)
+                .ok()?
+                .to_str()?;
+            Some(format!("{prefix}/{}", relative.replace('\\', "/")))
+        })
     }
 
     fn push(&mut self, directive: Directive) -> Option<()> {
@@ -333,8 +359,10 @@ mod tests {
 
     #[test]
     fn expansion_preserves_nested_order_and_option_values() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");
-        let directives = expand(&root, "filelist-project/lists/top.f").unwrap();
+        let root =
+            std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures"))
+                .unwrap();
+        let directives = expand(&root, &[], "filelist-project/lists/top.f").unwrap();
         assert_eq!(
             directives,
             vec![
@@ -343,9 +371,18 @@ mod tests {
                     name: "FEATURE_ON".to_owned(),
                     value: "1'b1".to_owned(),
                 },
-                Directive::Source("filelist-project/lists/nested/relative.sv".to_owned()),
-                Directive::Source("filelist-project/rtl/root.sv".to_owned()),
-                Directive::Source("filelist-project/rtl/top.sv".to_owned()),
+                Directive::Source {
+                    physical: root.join("filelist-project/lists/nested/relative.sv"),
+                    path: "filelist-project/lists/nested/relative.sv".to_owned(),
+                },
+                Directive::Source {
+                    physical: root.join("filelist-project/rtl/root.sv"),
+                    path: "filelist-project/rtl/root.sv".to_owned(),
+                },
+                Directive::Source {
+                    physical: root.join("filelist-project/rtl/top.sv"),
+                    path: "filelist-project/rtl/top.sv".to_owned(),
+                },
             ]
         );
     }
