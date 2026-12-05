@@ -12,6 +12,12 @@ pub use solver::{SatStatus, SolveLimits, SolveResult, SolverError, solve_cnf};
 mod drat;
 pub use drat::{DratCheckResult, DratLimits, verify_drat};
 
+mod artifact;
+pub use artifact::{
+    ARTIFACT_SCHEMA, ArtifactMetadata, ArtifactResult, CHECKER_ID, artifact_checker_limits,
+    verify_drat_artifact, write_drat_artifact,
+};
+
 pub type Literal = i32;
 
 #[derive(Clone, Debug, Eq, PartialEq)]

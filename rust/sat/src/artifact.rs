@@ -1,0 +1,565 @@
+//! Schema-2 identity and framing for independently checked DRAT artifacts.
+
+use crate::drat::verify_drat_with_lines;
+use crate::{DratCheckResult, DratLimits};
+use std::io::{self, Write};
+
+pub const CHECKER_ID: &str = "q3a-drat-checker-0.2";
+pub const ARTIFACT_SCHEMA: u32 = 2;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArtifactMetadata {
+    pub query_kind: String,
+    pub checker_id: String,
+    pub model_sha256: String,
+    pub query_sha256: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArtifactResult {
+    pub accepted: bool,
+    pub proof_records: u64,
+    pub message: String,
+    pub resource_limited: bool,
+}
+
+impl From<DratCheckResult> for ArtifactResult {
+    fn from(result: DratCheckResult) -> Self {
+        Self {
+            accepted: result.accepted,
+            proof_records: result.proof_records,
+            message: result.message,
+            resource_limited: result.resource_limited,
+        }
+    }
+}
+
+fn invalid(message: impl Into<String>) -> ArtifactResult {
+    ArtifactResult {
+        accepted: false,
+        proof_records: 0,
+        message: message.into(),
+        resource_limited: false,
+    }
+}
+
+fn resource_limit(message: impl Into<String>) -> ArtifactResult {
+    ArtifactResult {
+        accepted: false,
+        proof_records: 0,
+        message: message.into(),
+        resource_limited: true,
+    }
+}
+
+fn valid_digest(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_query_kind(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+}
+
+fn valid_checker_id(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_lowercase()
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-' || *byte == b'.'
+        })
+}
+
+fn validate_metadata(metadata: &ArtifactMetadata) -> Result<(), &'static str> {
+    if !valid_query_kind(&metadata.query_kind) {
+        return Err("invalid proof query kind");
+    }
+    if !valid_checker_id(&metadata.checker_id) {
+        return Err("invalid proof checker identity");
+    }
+    if !valid_digest(&metadata.model_sha256) {
+        return Err("model_sha256 must contain 64 hexadecimal digits");
+    }
+    if !valid_digest(&metadata.query_sha256) {
+        return Err("query_sha256 must contain 64 hexadecimal digits");
+    }
+    Ok(())
+}
+
+/// Apply the product's larger ceilings for sampled four-state proof queries.
+pub fn artifact_checker_limits(query_kind: &str) -> DratLimits {
+    let mut limits = DratLimits::default();
+    if matches!(
+        query_kind,
+        "four-state-sampled-exact" | "four-state-sampled-sva" | "four-state-sampled-cover"
+    ) {
+        limits.maximum_variables = 2_000_000;
+        limits.maximum_cnf_clauses = 4_000_000;
+        limits.maximum_cnf_literals = 12_000_000;
+    }
+    limits
+}
+
+/// Write the schema-2 envelope around an already staged textual DRAT body.
+/// This function frames bytes only; callers must check a proof before use.
+pub fn write_drat_artifact<W: Write>(
+    records: &[u8],
+    record_count: u64,
+    metadata: &ArtifactMetadata,
+    mut output: W,
+) -> ArtifactResult {
+    if let Err(message) = validate_metadata(metadata) {
+        return invalid(message);
+    }
+    if record_count == 0 {
+        return invalid("artifact requires at least one proof record");
+    }
+    let result = (|| -> io::Result<()> {
+        writeln!(output, "Q3A_DRAT_ARTIFACT {ARTIFACT_SCHEMA}")?;
+        writeln!(output, "query_kind {}", metadata.query_kind)?;
+        writeln!(output, "checker_id {}", metadata.checker_id)?;
+        writeln!(output, "model_sha256 {}", metadata.model_sha256)?;
+        writeln!(output, "query_sha256 {}", metadata.query_sha256)?;
+        writeln!(output, "proof_records {record_count}")?;
+        writeln!(output, "proof_begin")?;
+        output.write_all(records)?;
+        writeln!(output, "proof_end")?;
+        output.flush()
+    })();
+    match result {
+        Ok(()) => ArtifactResult {
+            accepted: true,
+            proof_records: record_count,
+            message: "proof artifact written".to_owned(),
+            resource_limited: false,
+        },
+        Err(error) => invalid(format!("failed while writing proof artifact: {error}")),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LineSpan<'a> {
+    raw: &'a [u8],
+}
+
+struct Lines<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Lines<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, offset: 0 }
+    }
+
+    fn next(&mut self) -> Option<LineSpan<'a>> {
+        if self.offset >= self.bytes.len() {
+            return None;
+        }
+        let start = self.offset;
+        if let Some(relative_end) = self.bytes[start..].iter().position(|byte| *byte == b'\n') {
+            let end = start + relative_end;
+            self.offset = end + 1;
+            Some(LineSpan {
+                raw: &self.bytes[start..end],
+            })
+        } else {
+            self.offset = self.bytes.len();
+            Some(LineSpan {
+                raw: &self.bytes[start..],
+            })
+        }
+    }
+}
+
+fn normalized(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+fn read_line<'a>(
+    lines: &mut Lines<'a>,
+    limits: DratLimits,
+) -> Result<Option<LineSpan<'a>>, ArtifactResult> {
+    let Some(line) = lines.next() else {
+        return Ok(None);
+    };
+    if line.raw.len() > limits.maximum_line_bytes {
+        return Err(resource_limit(
+            "DRAT checker line byte limit exceeded in proof artifact",
+        ));
+    }
+    Ok(Some(line))
+}
+
+fn field_value(line: &[u8], expected_name: &str) -> Result<String, ArtifactResult> {
+    let mut fields = line
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty());
+    let (Some(name), Some(value)) = (fields.next(), fields.next()) else {
+        return Err(invalid(format!(
+            "expected proof artifact field '{expected_name}'"
+        )));
+    };
+    if fields.next().is_some() || name != expected_name.as_bytes() {
+        return Err(invalid(format!(
+            "expected proof artifact field '{expected_name}'"
+        )));
+    }
+    let maximum_value_bytes = if expected_name == "proof_records" {
+        20
+    } else {
+        64
+    };
+    if value.len() > maximum_value_bytes {
+        return Err(if expected_name == "proof_records" {
+            invalid("malformed proof_records count")
+        } else {
+            invalid(match expected_name {
+                "query_kind" => "invalid proof query kind",
+                "checker_id" => "invalid proof checker identity",
+                "model_sha256" => "model_sha256 must contain 64 hexadecimal digits",
+                "query_sha256" => "query_sha256 must contain 64 hexadecimal digits",
+                _ => "invalid proof artifact field value",
+            })
+        });
+    }
+    String::from_utf8(value.to_vec()).map_err(|_| {
+        invalid(format!(
+            "invalid ASCII value for proof artifact field '{expected_name}'"
+        ))
+    })
+}
+
+fn parse_record_count(text: &str) -> Result<u64, ArtifactResult> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid("malformed proof_records count"));
+    }
+    text.parse::<u64>()
+        .map_err(|_| invalid("malformed proof_records count"))
+}
+
+fn parse_metadata_field<'a>(
+    lines: &mut Lines<'a>,
+    expected_name: &str,
+    limits: DratLimits,
+) -> Result<String, ArtifactResult> {
+    let Some(line) = read_line(lines, limits)? else {
+        return Err(invalid("truncated proof artifact metadata"));
+    };
+    field_value(normalized(line.raw), expected_name)
+}
+
+/// Validate schema, metadata identity, declared record count and DRAT body.
+/// The proof body is borrowed directly from `artifact`; verification does not
+/// allocate a second copy of a large artifact body.
+pub fn verify_drat_artifact(
+    cnf: &[u8],
+    artifact: &[u8],
+    expected_metadata: &ArtifactMetadata,
+    limits: DratLimits,
+) -> ArtifactResult {
+    if let Err(message) = validate_metadata(expected_metadata) {
+        return invalid(message);
+    }
+    let mut lines = Lines::new(artifact);
+    let expected_schema = format!("Q3A_DRAT_ARTIFACT {ARTIFACT_SCHEMA}");
+    match read_line(&mut lines, limits) {
+        Ok(Some(line)) if normalized(line.raw) == expected_schema.as_bytes() => {}
+        Err(error) => return error,
+        _ => return invalid("unsupported or missing Q3A DRAT artifact schema"),
+    }
+
+    let actual = ArtifactMetadata {
+        query_kind: match parse_metadata_field(&mut lines, "query_kind", limits) {
+            Ok(value) => value,
+            Err(error) => return error,
+        },
+        checker_id: match parse_metadata_field(&mut lines, "checker_id", limits) {
+            Ok(value) => value,
+            Err(error) => return error,
+        },
+        model_sha256: match parse_metadata_field(&mut lines, "model_sha256", limits) {
+            Ok(value) => value,
+            Err(error) => return error,
+        },
+        query_sha256: match parse_metadata_field(&mut lines, "query_sha256", limits) {
+            Ok(value) => value,
+            Err(error) => return error,
+        },
+    };
+    let count_text = match parse_metadata_field(&mut lines, "proof_records", limits) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let declared_records = match parse_record_count(&count_text) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    if declared_records > limits.maximum_proof_records {
+        return resource_limit("DRAT checker proof record limit exceeded");
+    }
+    if let Err(message) = validate_metadata(&actual) {
+        return invalid(message);
+    }
+    if actual.query_kind != expected_metadata.query_kind {
+        return invalid("proof query kind does not match the expected obligation");
+    }
+    if actual.checker_id != expected_metadata.checker_id {
+        return invalid("proof checker identity does not match the expected checker");
+    }
+    if actual.model_sha256 != expected_metadata.model_sha256 {
+        return invalid("proof model hash does not match the expected model");
+    }
+    if actual.query_sha256 != expected_metadata.query_sha256 {
+        return invalid("proof query hash does not match the exact CNF query");
+    }
+
+    let Some(begin) = (match read_line(&mut lines, limits) {
+        Ok(value) => value,
+        Err(error) => return error,
+    }) else {
+        return invalid("proof artifact is missing proof_begin");
+    };
+    if normalized(begin.raw) != b"proof_begin" {
+        return invalid("proof artifact is missing proof_begin");
+    }
+
+    let mut proof_end_seen = false;
+    let result = verify_drat_with_lines(cnf, limits, Some(declared_records), || {
+        if proof_end_seen {
+            return Ok(None);
+        }
+        let line = read_line(&mut lines, limits)
+            .map_err(|error| (error.message, error.resource_limited))?;
+        let Some(line) = line else {
+            return Err(("proof artifact is missing proof_end".to_owned(), false));
+        };
+        if normalized(line.raw) == b"proof_end" {
+            proof_end_seen = true;
+            while let Some(trailer) = read_line(&mut lines, limits)
+                .map_err(|error| (error.message, error.resource_limited))?
+            {
+                if !normalized(trailer.raw).is_empty() {
+                    return Err(("unexpected data after proof_end".to_owned(), false));
+                }
+            }
+            return Ok(None);
+        }
+        Ok(Some(line.raw))
+    });
+    if result.accepted {
+        ArtifactResult {
+            accepted: true,
+            proof_records: result.proof_records,
+            message: "proof artifact identity and DRAT proof accepted".to_owned(),
+            resource_limited: false,
+        }
+    } else {
+        let prefix = if result.resource_limited {
+            "DRAT checker resource limit: "
+        } else {
+            "DRAT proof rejected: "
+        };
+        ArtifactResult {
+            accepted: false,
+            proof_records: result.proof_records,
+            message: format!("{prefix}{}", result.message),
+            resource_limited: result.resource_limited,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ARTIFACT_SCHEMA, ArtifactMetadata, artifact_checker_limits, verify_drat_artifact,
+        write_drat_artifact,
+    };
+    use crate::DratLimits;
+
+    fn metadata() -> ArtifactMetadata {
+        ArtifactMetadata {
+            query_kind: "bounded-query".to_owned(),
+            checker_id: super::CHECKER_ID.to_owned(),
+            model_sha256: "a".repeat(64),
+            query_sha256: "b".repeat(64),
+        }
+    }
+
+    fn artifact(records: u64, body: &str) -> Vec<u8> {
+        format!(
+            "Q3A_DRAT_ARTIFACT {ARTIFACT_SCHEMA}\nquery_kind bounded-query\nchecker_id {}\nmodel_sha256 {}\nquery_sha256 {}\nproof_records {records}\nproof_begin\n{body}proof_end\n",
+            super::CHECKER_ID,
+            "a".repeat(64),
+            "b".repeat(64),
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn writes_and_checks_a_schema_two_artifact() {
+        let metadata = metadata();
+        let mut encoded = Vec::new();
+        let written = write_drat_artifact(b"0\n", 1, &metadata, &mut encoded);
+        assert!(written.accepted, "{}", written.message);
+        assert_eq!(written.proof_records, 1);
+        assert!(
+            String::from_utf8_lossy(&encoded)
+                .starts_with("Q3A_DRAT_ARTIFACT 2\nquery_kind bounded-query\n")
+        );
+
+        let checked = verify_drat_artifact(
+            b"p cnf 1 2\n1 0\n-1 0\n",
+            &encoded,
+            &metadata,
+            DratLimits::default(),
+        );
+        assert!(checked.accepted, "{}", checked.message);
+        assert_eq!(
+            checked.message,
+            "proof artifact identity and DRAT proof accepted"
+        );
+    }
+
+    #[test]
+    fn checks_schema_metadata_identity_and_record_count() {
+        let metadata = metadata();
+        let cnf = b"p cnf 1 2\n1 0\n-1 0\n";
+        let mut bad_schema = artifact(1, "0\n");
+        bad_schema = String::from_utf8(bad_schema)
+            .unwrap()
+            .replace("Q3A_DRAT_ARTIFACT 2", "Q3A_DRAT_ARTIFACT 3")
+            .into_bytes();
+        assert_eq!(
+            verify_drat_artifact(cnf, &bad_schema, &metadata, DratLimits::default()).message,
+            "unsupported or missing Q3A DRAT artifact schema"
+        );
+
+        let mut wrong_model = metadata.clone();
+        wrong_model.model_sha256 = "c".repeat(64);
+        assert_eq!(
+            verify_drat_artifact(
+                cnf,
+                &artifact(1, "0\n"),
+                &wrong_model,
+                DratLimits::default()
+            )
+            .message,
+            "proof model hash does not match the expected model"
+        );
+        assert!(
+            verify_drat_artifact(cnf, &artifact(2, "0\n"), &metadata, DratLimits::default())
+                .message
+                .contains("proof_records does not match")
+        );
+        assert!(
+            verify_drat_artifact(
+                cnf,
+                &artifact(1, "1 0\n-1 0\n0\n"),
+                &metadata,
+                DratLimits::default()
+            )
+            .message
+            .contains("proof_records does not match")
+        );
+    }
+
+    #[test]
+    fn checks_crlf_comments_trailer_and_missing_sentinels() {
+        let metadata = metadata();
+        let cnf = b"p cnf 1 2\n1 0\n-1 0\n";
+        let with_comments = artifact(1, "c proof note\n0\n\n");
+        assert!(
+            verify_drat_artifact(cnf, &with_comments, &metadata, DratLimits::default()).accepted
+        );
+        let crlf = String::from_utf8(artifact(1, "0\n"))
+            .unwrap()
+            .replace('\n', "\r\n")
+            .into_bytes();
+        assert!(verify_drat_artifact(cnf, &crlf, &metadata, DratLimits::default()).accepted);
+
+        let no_end = artifact(1, "0\n");
+        let no_end = String::from_utf8(no_end)
+            .unwrap()
+            .replace("proof_end\n", "")
+            .into_bytes();
+        assert_eq!(
+            verify_drat_artifact(cnf, &no_end, &metadata, DratLimits::default()).message,
+            "DRAT proof rejected: proof artifact is missing proof_end"
+        );
+        let trailing = artifact(1, "0\n");
+        let trailing = [trailing.as_slice(), b"not-a-trailer\n"].concat();
+        assert_eq!(
+            verify_drat_artifact(cnf, &trailing, &metadata, DratLimits::default()).message,
+            "DRAT proof rejected: unexpected data after proof_end"
+        );
+    }
+
+    #[test]
+    fn zero_records_and_invalid_metadata_are_rejected_before_proof_checking() {
+        let metadata = metadata();
+        let mut zero = artifact(1, "0\n");
+        zero = String::from_utf8(zero)
+            .unwrap()
+            .replace("proof_records 1", "proof_records 0")
+            .into_bytes();
+        assert_eq!(
+            verify_drat_artifact(b"not a cnf", &zero, &metadata, DratLimits::default()).message,
+            "DRAT proof rejected: artifact requires at least one proof record"
+        );
+
+        let mut invalid_expected = metadata.clone();
+        invalid_expected.query_kind = "Uppercase".to_owned();
+        assert_eq!(
+            verify_drat_artifact(b"", b"", &invalid_expected, DratLimits::default()).message,
+            "invalid proof query kind"
+        );
+
+        let mut invalid_actual = artifact(1, "0\n");
+        invalid_actual = String::from_utf8(invalid_actual)
+            .unwrap()
+            .replace(&"a".repeat(64), "not-a-digest")
+            .into_bytes();
+        assert_eq!(
+            verify_drat_artifact(
+                b"p cnf 1 2\n1 0\n-1 0\n",
+                &invalid_actual,
+                &metadata,
+                DratLimits::default()
+            )
+            .message,
+            "model_sha256 must contain 64 hexadecimal digits"
+        );
+    }
+
+    #[test]
+    fn applies_artifact_line_and_query_kind_limits() {
+        let metadata = metadata();
+        let artifact = artifact(1, "0\n");
+        let limits = DratLimits {
+            maximum_line_bytes: 4,
+            ..DratLimits::default()
+        };
+        let result = verify_drat_artifact(b"p cnf 1 2\n1 0\n-1 0\n", &artifact, &metadata, limits);
+        assert!(result.resource_limited);
+        assert_eq!(
+            result.message,
+            "DRAT checker line byte limit exceeded in proof artifact"
+        );
+
+        let sampled = artifact_checker_limits("four-state-sampled-sva");
+        assert_eq!(sampled.maximum_variables, 2_000_000);
+        assert_eq!(sampled.maximum_cnf_clauses, 4_000_000);
+        assert_eq!(sampled.maximum_cnf_literals, 12_000_000);
+        assert_eq!(
+            artifact_checker_limits("bounded-query").maximum_variables,
+            1_000_000
+        );
+    }
+}

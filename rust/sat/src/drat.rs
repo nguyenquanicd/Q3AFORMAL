@@ -663,15 +663,29 @@ fn parse_proof_record(
     Ok((deletion, clause))
 }
 
-fn verify(input: &[u8], proof: &[u8], limits: DratLimits) -> Result<u64, CheckError> {
+fn verify<'a, F>(
+    input: &[u8],
+    limits: DratLimits,
+    declared_records: Option<u64>,
+    mut next_line: F,
+) -> Result<u64, CheckError>
+where
+    F: FnMut() -> Result<Option<&'a [u8]>, CheckError>,
+{
+    if declared_records == Some(0) {
+        return Err(CheckError::invalid(
+            "artifact requires at least one proof record",
+        ));
+    }
     let mut formula = parse_dimacs(input, limits)?;
     checked_memory(limits, formula_storage_bytes(&formula)?)?;
     let mut checked_records = 0_u64;
     let mut proof_literals = 0_u64;
     let mut derived_empty = false;
 
-    for (line_index, raw_line) in proof.split(|byte| *byte == b'\n').enumerate() {
-        let line_number = line_index + 1;
+    let mut line_number = 0;
+    while let Some(raw_line) = next_line()? {
+        line_number += 1;
         if raw_line.len() > limits.maximum_line_bytes {
             return Err(CheckError::limit(
                 "DRAT checker line byte limit exceeded in DRAT proof",
@@ -684,6 +698,11 @@ fn verify(input: &[u8], proof: &[u8], limits: DratLimits) -> Result<u64, CheckEr
         };
         if token == b"c" {
             continue;
+        }
+        if declared_records == Some(checked_records) {
+            return Err(CheckError::invalid(
+                "proof_records does not match the artifact body",
+            ));
         }
         if checked_records >= limits.maximum_proof_records {
             return Err(CheckError::limit(
@@ -728,6 +747,11 @@ fn verify(input: &[u8], proof: &[u8], limits: DratLimits) -> Result<u64, CheckEr
         formula.clauses.push(clause);
         checked_memory(limits, formula_storage_bytes(&formula)?)?;
     }
+    if declared_records.is_some_and(|expected| checked_records != expected) {
+        return Err(CheckError::invalid(
+            "proof_records does not match the artifact body",
+        ));
+    }
     if !derived_empty {
         return Err(CheckError::invalid(
             "incomplete DRAT proof: empty clause was not derived",
@@ -739,7 +763,26 @@ fn verify(input: &[u8], proof: &[u8], limits: DratLimits) -> Result<u64, CheckEr
 
 /// Verify a DIMACS CNF and its textual DRAT proof without invoking the solver.
 pub fn verify_drat(cnf: &[u8], proof: &[u8], limits: DratLimits) -> DratCheckResult {
-    match verify(cnf, proof, limits) {
+    let mut lines = proof.split(|byte| *byte == b'\n');
+    verify_drat_with_lines(cnf, limits, None, || Ok(lines.next()))
+}
+
+pub(crate) fn verify_drat_with_lines<'a, F>(
+    cnf: &[u8],
+    limits: DratLimits,
+    declared_records: Option<u64>,
+    mut next_line: F,
+) -> DratCheckResult
+where
+    F: FnMut() -> Result<Option<&'a [u8]>, (String, bool)>,
+{
+    let mut read = || {
+        next_line().map_err(|(message, resource_limited)| CheckError {
+            message,
+            resource_limited,
+        })
+    };
+    match verify(cnf, limits, declared_records, &mut read) {
         Ok(proof_records) => DratCheckResult {
             accepted: true,
             proof_records,
