@@ -8,9 +8,9 @@ Hướng dẫn này cũng áp dụng cho bản development Windows R151 dùng đ
 
 **Contents / Mục lục** · [Install / Cài đặt](#3-cài-đặt-và-build) · [Examples and waveform / Ví dụ và waveform](#chạy-thử-và-xem-waveform) · [Source build / Build mã nguồn](#build-từ-mã-nguồn) · [Project inputs / Đầu vào](#4-chuẩn-bị-project-rtl) · [Commands / Lệnh](#5-các-lệnh-chạy) · [Results and exit codes / Kết quả và mã thoát](#8-output-và-exit-code)
 
-Q3AFORMAL R17 Preview có gói cho Ubuntu 24.04 x86-64 và Windows x64. Gói Windows là bản R16 đã nghiệm thu Phase 0 đến Phase 3 theo phạm vi Windows. Gói Linux đã qua hồi quy dòng lệnh và 15 lượt benchmark Phase 2 trên máy ảo Ubuntu 24.04 ngoài Windows Subsystem for Linux (WSL). Các gói CLI macOS 15 cho Apple silicon và Intel được cung cấp dưới dạng development artifacts trong GitHub Actions. [Release R17 Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview) · [Nghiệm thu Linux](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46002227798) · [Nghiệm thu Windows R16](evidence/r16/release-acceptance.json) · [Gói macOS](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46013581165#artifacts)
+Q3AFORMAL R17 Preview có gói cho Ubuntu 24.04 x86-64 và Windows x64. Gói Windows hiện tại được build từ commit [33f2e4a](https://github.com/nguyenquanicd/Q3AFORMAL/commit/33f2e4a23cc5f552c514dc3e26db3c6c8100af54). Gói R16 cũ được giữ để tái tạo kết quả nghiệm thu Windows từ Phase 0 đến Phase 3. Gói Linux đã qua hồi quy dòng lệnh và 15 lượt benchmark Phase 2 trên máy ảo Ubuntu 24.04 ngoài Windows Subsystem for Linux (WSL). Các gói CLI macOS 15 cho Apple silicon và Intel được cung cấp dưới dạng development artifacts trong GitHub Actions. [Release R17 Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview) · [Nghiệm thu Linux](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46002227798) · [Nghiệm thu Windows R16](evidence/r16/release-acceptance.json) · [Gói macOS](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46013581165#artifacts)
 
-**English.** Q3AFORMAL R17 Preview provides Ubuntu 24.04 x86-64 and Windows x64 packages. The Windows payload is the R16 build qualified through Phases 0–3 for the Windows scope. The Linux package passed command-line regression and 15 Phase 2 benchmark runs on an Ubuntu 24.04 virtual machine outside Windows Subsystem for Linux (WSL). macOS 15 command-line builds for Apple silicon and Intel are available as GitHub Actions development artifacts.
+**English.** Q3AFORMAL R17 Preview provides Ubuntu 24.04 x86-64 and Windows x64 packages. The current Windows payload is built from commit 33f2e4a. The legacy R16 package remains available for reproducing the Windows qualification through Phases 0–3. The Linux package passed command-line regression and 15 Phase 2 benchmark runs on an Ubuntu 24.04 virtual machine outside Windows Subsystem for Linux (WSL). macOS 15 command-line builds for Apple silicon and Intel are available as GitHub Actions development artifacts.
 
 Bắt đầu tại [Cài đặt](#3-cài-đặt-và-build) và [Chạy thử và xem waveform](#chạy-thử-và-xem-waveform). Các ví dụ chuyên sâu dùng cú pháp PowerShell. Trên Linux, dùng `./prototype/bin/q3aformal-sourcecheck` với các lệnh dòng lệnh tương ứng.
 
@@ -355,25 +355,28 @@ Gói phát hành tích hợp bộ giải Boolean satisfiability (SAT). Tùy ch�
 
 | Gói / Package | Tải về / Download | Sau cài / Expanded | Tải về + cài / Both kept | RAM tham khảo / RAM reference |
 | --- | ---: | ---: | ---: | --- |
-| Windows x64, gói R16 dùng cho R17 Preview | 2.92 MiB | 9.87 MiB | Khoảng 12.79 MiB, chưa tính output | Working set đỉnh 2.62 MiB ở ví dụ proof lớn hơn trong hai project mẫu; qualification R16 ghi nhận đỉnh 55.62 MiB trong các lượt chạy đã lưu. |
+| Windows x64, R17 Preview (`33f2e4a`) | 4.11 MiB | 12.88 MiB | 16.99 MiB | No separate RAM benchmark / Chưa có benchmark RAM riêng |
+| Windows x64, legacy R16 / R16 cũ | 2.92 MiB | 9.87 MiB | 12.79 MiB | 55.62 MiB maximum in the recorded R16 qualification / Đỉnh 55.62 MiB trong nghiệm thu R16 đã ghi nhận |
 | Ubuntu 24.04 x86-64 | 1.31 MiB | 3.43 MiB | Khoảng 4.74 MiB, chưa tính output | Resident memory tối đa được lấy mẫu là 8.0 MiB qua 15 lượt benchmark Phase 2 trên GitHub Actions. |
 | macOS 15 | Thay đổi theo kiến trúc và artifact | Thay đổi theo artifact | Chưa đo | Chưa có số đo tương đương được công bố trong repo. |
 
-Các số đo Windows được lấy từ gói cài trên Windows x64 vào ngày 2026-11-29; số đo Linux là kết quả qualification R17 trên máy ảo Ubuntu 24.04 x86-64. Tổng tải về + cài đặt là mức sàn khi giữ lại cả archive lẫn thư mục cài; chưa gồm source snapshot, chứng chỉ, bundle và waveform. Chưa có một mức RAM tối thiểu áp dụng cho mọi RTL. Nhu cầu thay đổi theo số trạng thái, độ rộng tín hiệu, thuộc tính, độ sâu và quá trình tìm chứng minh. Qualification Secure Ibex từng cấu hình ngân sách tìm kiếm 4 GiB cho mỗi thuộc tính; đây là giới hạn của lượt chạy, không phải mức RAM tiêu thụ đo được. Với proof lớn, nên chạy ít thuộc tính đồng thời và để đủ RAM trống cho mô hình cùng quá trình tìm kiếm.
-
-Riêng tool chiếm khoảng 9.87 MiB sau cài đặt trên Windows và 3.43 MiB sau giải nén trên Linux. Nên chừa thêm dung lượng cho thư mục làm việc và kết quả. Gói tải về chiếm 2.92 MiB trên Windows và 1.31 MiB trên Linux.
+Dung lượng Windows R17 được đo từ ZIP tải lại từ GitHub và thư mục cài đặt. Số liệu R16 và Linux áp dụng cho từng gói trong bảng. Tổng tải về + cài đặt là mức sàn khi giữ lại cả archive lẫn thư mục cài; chưa gồm source snapshot, chứng chỉ, bundle và waveform. Chưa có một mức RAM tối thiểu áp dụng cho mọi RTL. Nhu cầu thay đổi theo số trạng thái, độ rộng tín hiệu, thuộc tính, độ sâu và quá trình tìm chứng minh. Qualification Secure Ibex từng cấu hình ngân sách tìm kiếm 4 GiB cho mỗi thuộc tính; đây là giới hạn của lượt chạy, không phải mức RAM tiêu thụ đo được. Với proof lớn, nên chạy ít thuộc tính đồng thời và để đủ RAM trống cho mô hình cùng quá trình tìm kiếm.
 
 **English.** The archive-plus-install figure is the minimum storage footprint when keeping both the download and installed files; it excludes proof evidence, source snapshots, witness bundles and waveforms. There is no single RAM minimum for every RTL design. Memory use varies with state size, signal widths, properties, proof depth and solver search. Secure Ibex qualification used a 4 GiB per-property search budget; this is a configured limit, not measured memory consumption. For large proofs, run fewer properties concurrently and leave enough free memory for the model and proof search. The tool reports a resource-limited status when a configured budget is reached.
-
-**English.** The installed tool occupies about 9.87 MiB on Windows and 3.43 MiB after extracting the Linux archive. Keep additional disk space for work products. The downloads are 2.92 MiB for Windows and 1.31 MiB for Linux. The small-run memory readings above are examples, not a universal RAM minimum or ceiling.
 
 ## 3. Cài đặt và build
 
 ### Cài đặt bằng trình cài tự nhận diện hệ điều hành
 
 1. Tải [install.py](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/install.py) và [INSTALL_SHA256SUMS](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/INSTALL_SHA256SUMS) từ [R17 Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview).
-2. Tải [ZIP Windows x64](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/q3aformal-windows-x64-development-preview-r16.zip) hoặc [gói Ubuntu 24.04 x86-64](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/q3aformal-linux-x64.tar.gz) vào cùng thư mục với hai tệp trên. Tên ZIP Windows có hậu tố `r16` vì R17 Preview sử dụng đúng gói Windows R16 đã nghiệm thu.
+2. Tải [ZIP Windows x64 R17 Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/q3aformal-windows-x64.zip) hoặc [gói Ubuntu 24.04 x86-64](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/q3aformal-linux-x64.tar.gz) vào cùng thư mục với hai tệp trên.
 3. Mở terminal tại thư mục tải về và chạy lệnh phù hợp. Trình cài đặt nhận diện hệ điều hành và kiến trúc, kiểm tra mã băm SHA‑256 rồi giải nén.
+
+**English.** For a new Windows installation, put the [Windows x64 R17 Preview ZIP](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/q3aformal-windows-x64.zip), [install.py](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/install.py) and [INSTALL_SHA256SUMS](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/INSTALL_SHA256SUMS) in the same folder. On Ubuntu, use the Linux archive with the same installer and checksum file. The installer detects your platform, verifies the archive and extracts it.
+
+To reproduce the earlier Windows qualification, use the [legacy R16 ZIP](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/q3aformal-windows-x64-development-preview-r16.zip) in a separate download folder with the installer and checksum file. If both ZIPs are present, the installer selects R17.
+
+Để tái tạo kết quả nghiệm thu Windows trước đây, dùng [ZIP R16 cũ](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/q3aformal-windows-x64-development-preview-r16.zip) trong thư mục tải riêng cùng trình cài và tệp checksum. Nếu có cả hai ZIP, trình cài chọn R17.
 
 Trên macOS, tải artifact phù hợp với Apple silicon (arm64) hoặc Intel (x86-64) từ [workflow macOS](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46013581165#artifacts) rồi làm theo [hướng dẫn cài đặt macOS](docs/macos.md). GUI native hiện chỉ có trên Windows.
 
@@ -394,6 +397,20 @@ python3 install.py
 ~~~
 
 Windows mặc định cài vào `%LOCALAPPDATA%\Q3AFORMAL`. Linux mặc định cài vào `~/.local/opt/q3aformal`. Dùng `--prefix PATH` để chọn thư mục đích mới hoặc `--assets-dir PATH` để chỉ định nơi chứa các tệp tải về. Nếu thư mục đích đã tồn tại, hãy chọn một thư mục mới.
+
+**English.** The installer requires a new destination. Use `--prefix PATH` to choose one or `--assets-dir PATH` if the downloads are elsewhere.
+
+**Verify Windows R17 / Xác minh Windows R17.** Run from the download folder and choose a fresh installation directory. / Chạy trong thư mục tải về và chọn một thư mục cài mới.
+
+~~~powershell
+$prefix = Join-Path $env:LOCALAPPDATA 'Q3AFORMAL-R17-33f2e4a'
+python install.py --prefix $prefix
+$q3a = Join-Path $prefix 'prototype\bin\q3aformal-sourcecheck.exe'
+& $q3a --version
+& $q3a gui
+~~~
+
+Check that `source_commit` starts with `33f2e4a` and that **Help → About Q3AFORMAL** lists **Nguyễn Đắc Tâm** and **Nguyễn Quân**. / Kiểm tra `source_commit` bắt đầu bằng `33f2e4a` và **Help → About Q3AFORMAL** hiển thị **Nguyễn Đắc Tâm** và **Nguyễn Quân**.
 
 ### Cài thủ công
 

@@ -31,7 +31,7 @@ Chạy `q3aformal-sourcecheck.exe gui` để mở GUI. Chọn **Open bundle** đ
 
 | Platform / Hệ điều hành | Distribution / Gói | Waveform viewer / Xem waveform |
 | --- | --- | --- |
-| Windows x64 | [R17 Preview Windows ZIP](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/q3aformal-windows-x64-development-preview-r16.zip), the qualified R16 binary / bản R16 đã nghiệm thu | Native viewer or offline Hypertext Markup Language (HTML) / GUI native hoặc HTML ngoại tuyến |
+| Windows x64 | [R17 Preview Windows ZIP](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/q3aformal-windows-x64.zip), source commit / commit nguồn [33f2e4a](https://github.com/nguyenquanicd/Q3AFORMAL/commit/33f2e4a23cc5f552c514dc3e26db3c6c8100af54) | Native viewer or offline Hypertext Markup Language (HTML) / GUI native hoặc HTML ngoại tuyến |
 | Ubuntu 24.04 x86-64 | [R17 Preview Linux archive](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/q3aformal-linux-x64.tar.gz) | Offline HTML / HTML ngoại tuyến |
 | macOS 15, Apple silicon (arm64) | GitHub Actions development artifact / Gói phát triển từ GitHub Actions `q3aformal-macos-arm64` | Offline HTML / HTML ngoại tuyến |
 | macOS 15, Intel (x86-64) | GitHub Actions development artifact / Gói phát triển từ GitHub Actions `q3aformal-macos-x64` | Offline HTML / HTML ngoại tuyến |
@@ -46,7 +46,8 @@ Bảng dùng số liệu gói Windows/Linux đã phát hành và các bài nghi�
 
 | Platform / Hệ điều hành | Download size / Kích thước tải | Installed files / Dung lượng cài | Archive + install kept / Giữ gói và bản cài | RAM evidence / Số đo RAM |
 | --- | ---: | ---: | ---: | --- |
-| Windows x64 | 2.92 MiB (R16 payload used by R17 Preview) | 9.87 MiB | About 12.79 MiB, before outputs | 2.62 MiB peak working set in the larger bundled example proof (working set đỉnh); the R16 qualification record reports 55.62 MiB maximum across its recorded runs. |
+| Windows x64, R17 Preview (`33f2e4a`) | 4.11 MiB | 12.88 MiB | 16.99 MiB | No separate RAM benchmark / Chưa có benchmark RAM riêng |
+| Windows x64, legacy R16 / R16 cũ | 2.92 MiB | 9.87 MiB | 12.79 MiB | 55.62 MiB maximum in the recorded R16 qualification / Đỉnh 55.62 MiB trong nghiệm thu R16 đã ghi nhận |
 | Ubuntu 24.04 x86-64 | 1.31 MiB compressed archive | 3.43 MiB | About 4.74 MiB, before outputs | 8.0 MiB maximum sampled process-tree resident memory (RAM thường trú của cây tiến trình) across 15 R17 Phase 2 runs. |
 | macOS 15 | Architecture-specific Actions artifact | Varies by artifact | Not measured here | Package sizes and comparable memory readings are not published in this repository. |
 
@@ -82,6 +83,22 @@ The default installation directory is `%LOCALAPPDATA%\Q3AFORMAL` on Windows and 
 **Tiếng Việt.** Trên Windows và Ubuntu, tải gói tương ứng cùng `install.py` và `INSTALL_SHA256SUMS`, rồi đặt chúng cùng thư mục. Trên macOS, giải nén artifact GitHub Actions đúng kiến trúc và dùng Python 3 chạy native. Chạy `python install.py` trên Windows hoặc `python3 install.py` trên Ubuntu và macOS. Trình cài tự nhận hệ điều hành và kiến trúc, xác minh SHA-256 rồi giải nén.
 
 Thư mục mặc định là `%LOCALAPPDATA%\Q3AFORMAL` trên Windows và `~/.local/opt/q3aformal` trên Ubuntu/macOS. Dùng `--prefix PATH` để đổi nơi cài hoặc `--assets-dir PATH` để chỉ định nơi tải gói. Khi cài thủ công, kiểm tra SHA-256 với `INSTALL_SHA256SUMS` trước khi giải nén. [Hướng dẫn cài đặt](q3aformal/USER_GUIDE.md#3-cài-đặt-và-build)
+
+To reproduce the earlier Windows qualification, use the [legacy R16 ZIP](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/q3aformal-windows-x64-development-preview-r16.zip) in a separate download folder with the installer and checksum file. If both ZIPs are present, the installer selects R17.
+
+Để tái tạo kết quả nghiệm thu Windows trước đây, dùng [ZIP R16 cũ](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/q3aformal-windows-x64-development-preview-r16.zip) trong thư mục tải riêng cùng trình cài và tệp checksum. Nếu có cả hai ZIP, trình cài chọn R17.
+
+**Verify Windows R17 / Xác minh Windows R17.** Run from the download folder and choose a fresh installation directory. / Chạy trong thư mục tải về và chọn một thư mục cài mới.
+
+~~~powershell
+$prefix = Join-Path $env:LOCALAPPDATA 'Q3AFORMAL-R17-33f2e4a'
+python install.py --prefix $prefix
+$q3a = Join-Path $prefix 'prototype\bin\q3aformal-sourcecheck.exe'
+& $q3a --version
+& $q3a gui
+~~~
+
+Check that `source_commit` starts with `33f2e4a` and that **Help → About Q3AFORMAL** lists **Nguyễn Đắc Tâm** and **Nguyễn Quân**. / Kiểm tra `source_commit` bắt đầu bằng `33f2e4a` và **Help → About Q3AFORMAL** hiển thị **Nguyễn Đắc Tâm** và **Nguyễn Quân**.
 
 ## Quick start / Chạy thử nhanh
 
