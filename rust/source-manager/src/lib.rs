@@ -249,7 +249,26 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
                         ClockedScalarUpdate::IfElse {
                             condition: *condition,
                             when_true,
-                            when_false,
+                            when_false: Some(when_false),
+                            location: location.clone(),
+                        },
+                    )
+                }
+                StatementSyntax::If {
+                    location,
+                    qualifier,
+                    condition,
+                    then_statement,
+                    else_statement: None,
+                } if qualifier.is_none() => {
+                    let (target, when_true) =
+                        scalar_nonblocking_assignment(then_statement, &source.tokens)?;
+                    (
+                        target,
+                        ClockedScalarUpdate::IfElse {
+                            condition: *condition,
+                            when_true,
+                            when_false: None,
                             location: location.clone(),
                         },
                     )
@@ -297,8 +316,24 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
                         lower_scalar_expression(condition, &source.tokens, &model.signals)?;
                     let when_true =
                         lower_scalar_expression(when_true, &source.tokens, &model.signals)?;
-                    let when_false =
-                        lower_scalar_expression(when_false, &source.tokens, &model.signals)?;
+                    let when_false = match when_false {
+                        Some(span) => {
+                            lower_scalar_expression(span, &source.tokens, &model.signals)?
+                        }
+                        None => {
+                            let state = model.signals.iter().find(|s| s.name == target_name)?;
+                            TypedExpression {
+                                kind: "signal".to_owned(),
+                                value: target_name.clone(),
+                                width: state.width,
+                                is_signed: state.is_signed,
+                                location: process.location.clone(),
+                                operands: Vec::new(),
+                                enum_type: None,
+                                module_capture: false,
+                            }
+                        }
+                    };
                     if condition.width != 1 || when_true.width != 1 || when_false.width != 1 {
                         return None;
                     }
@@ -468,7 +503,7 @@ enum ClockedScalarUpdate {
     IfElse {
         condition: ExpressionSpan,
         when_true: ExpressionSpan,
-        when_false: ExpressionSpan,
+        when_false: Option<ExpressionSpan>,
         location: SourceLocation,
     },
 }
@@ -2040,15 +2075,28 @@ mod tests {
     }
 
     #[test]
-    fn lower_clocked_if_without_else_stays_on_reference_path() {
+    fn lower_enable_without_else_holds_pre_edge_state_and_matches_frozen_cpp_tir() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-enable-hold/project.q3a");
+        let model = lower_scalar_assignments_json(&manifest)
+            .expect("single-target scalar if-without-else is in the Rust subset");
+        assert_eq!(
+            model,
+            include_str!("../fixtures/lower-enable-hold/reference.json")
+                .trim_end_matches(['\r', '\n'])
+        );
+    }
+
+    #[test]
+    fn lower_clocked_if_with_block_branch_stays_on_reference_path() {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("fixtures/lower-sync-reset/lower_sync_reset.sv");
         let source = std::fs::read_to_string(fixture)
             .unwrap()
-            .replace("    else q <= d;\n", "");
-        assert!(!source.contains("else q <= d;"));
+            .replace("if (!rst_n) q <= 1'b0;", "if (!rst_n) begin q <= 1'b0; end");
+        assert!(source.contains("if (!rst_n) begin"));
         let root = std::env::temp_dir().join(format!(
             "q3a-lower-scalar-no-else-{}-{}",
             std::process::id(),
