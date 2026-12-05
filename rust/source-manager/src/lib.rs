@@ -10,12 +10,13 @@ mod filelist;
 
 use q3aformal_frontend::{
     ExpressionSpan, Include, ParsedModuleSyntax, PortDirection, Preprocessor, PropertyKindSyntax,
-    ScalarType, SyntaxProfile, Token, TokenKind, parse_module_bodies, tokenize,
+    ScalarType, SignalStorageSyntax, SyntaxProfile, Token, TokenKind, parse_module_bodies,
+    tokenize,
 };
 use q3aformal_model::{TIREquation, TIRModule, TIRSignal, TypedExpression, serialize_tir};
 use q3aformal_sat::sha256_hex;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -103,8 +104,8 @@ pub fn inspect_project_json(manifest_path: &Path) -> Option<String> {
     ))
 }
 
-/// Lower a restricted single-module scalar continuous-assignment design to
-/// byte-compatible T-IR. Unsupported constructs return `None` for C++ fallback.
+/// Lower a restricted single-module scalar combinational design to byte-compatible T-IR.
+/// Unsupported constructs return `None` for C++ fallback.
 pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
     let mut project = load_simple_project(manifest_path)?;
     if project.profile != DEFAULT_PROFILE
@@ -127,7 +128,6 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
         || !syntax.body.processes.is_empty()
         || !syntax.body.typedefs.is_empty()
         || !syntax.body.properties.is_empty()
-        || !syntax.body.signals.is_empty()
     {
         return None;
     }
@@ -167,14 +167,38 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
         return None;
     }
 
-    let mut driven_outputs = HashSet::new();
+    for declaration in &syntax.body.signals {
+        if !names.insert(declaration.name.clone())
+            || declaration.type_name.is_some()
+            || !matches!(
+                declaration.scalar_type,
+                Some(ScalarType::Logic | ScalarType::Bit)
+            )
+            || declaration.is_signed
+            || !declaration.packed_ranges.is_empty()
+            || !declaration.unpacked_ranges.is_empty()
+            || declaration.storage == SignalStorageSyntax::Reg
+        {
+            return None;
+        }
+        model.signals.push(TIRSignal {
+            name: declaration.name.clone(),
+            width: 1,
+            is_signed: false,
+            role: "internal".to_owned(),
+            location: declaration.location.clone(),
+            ..TIRSignal::default()
+        });
+    }
+
+    let mut driven_signals = HashSet::new();
     for assignment in &syntax.body.continuous_assignments {
         let target_name = single_identifier(assignment.lvalue, &source.tokens)?;
         let target = model
             .signals
             .iter()
             .find(|signal| signal.name == target_name)?;
-        if target.role != "output" || !driven_outputs.insert(target_name.to_owned()) {
+        if target.role == "input" || !driven_signals.insert(target_name.to_owned()) {
             return None;
         }
         let expression =
@@ -191,11 +215,83 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
     if model
         .signals
         .iter()
-        .any(|signal| signal.role == "output" && !driven_outputs.contains(&signal.name))
+        .any(|signal| signal.role != "input" && !driven_signals.contains(&signal.name))
+        || !combinational_equations_are_acyclic(&model.signals, &model.combinational_equations)
     {
         return None;
     }
     Some(serialize_tir(&model))
+}
+
+fn combinational_equations_are_acyclic(signals: &[TIRSignal], equations: &[TIREquation]) -> bool {
+    let driven: HashSet<&str> = equations
+        .iter()
+        .map(|equation| equation.target.as_str())
+        .collect();
+    if driven.len() != equations.len() {
+        return false;
+    }
+
+    let roles: HashMap<&str, &str> = signals
+        .iter()
+        .map(|signal| (signal.name.as_str(), signal.role.as_str()))
+        .collect();
+    let mut indegree: HashMap<&str, usize> = driven.iter().map(|target| (*target, 0)).collect();
+    let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+    for equation in equations {
+        let mut dependencies = HashSet::new();
+        collect_signal_dependencies(&equation.expression, &mut dependencies);
+        for dependency in dependencies {
+            let Some(role) = roles.get(dependency) else {
+                return false;
+            };
+            if *role == "input" {
+                continue;
+            }
+            if !driven.contains(dependency) {
+                return false;
+            }
+            let Some(count) = indegree.get_mut(equation.target.as_str()) else {
+                return false;
+            };
+            *count += 1;
+            dependents
+                .entry(dependency)
+                .or_default()
+                .push(equation.target.as_str());
+        }
+    }
+
+    let mut ready: VecDeque<&str> = indegree
+        .iter()
+        .filter_map(|(target, count)| (*count == 0).then_some(*target))
+        .collect();
+    let mut visited = 0;
+    while let Some(signal) = ready.pop_front() {
+        visited += 1;
+        for dependent in dependents.get(signal).into_iter().flatten() {
+            let Some(count) = indegree.get_mut(dependent) else {
+                return false;
+            };
+            *count -= 1;
+            if *count == 0 {
+                ready.push_back(dependent);
+            }
+        }
+    }
+    visited == driven.len()
+}
+
+fn collect_signal_dependencies<'a>(
+    expression: &'a TypedExpression,
+    dependencies: &mut HashSet<&'a str>,
+) {
+    if expression.kind == "signal" {
+        dependencies.insert(expression.value.as_str());
+    }
+    for operand in &expression.operands {
+        collect_signal_dependencies(operand, dependencies);
+    }
 }
 
 fn single_identifier(span: ExpressionSpan, tokens: &[Token]) -> Option<&str> {
@@ -335,13 +431,13 @@ impl ScalarExpressionParser<'_> {
                 module_capture: false,
             });
         }
-        let expression = scalar_input_expression(self.index, self.tokens, self.signals)?;
+        let expression = scalar_signal_expression(self.index, self.tokens, self.signals)?;
         self.index += 1;
         Some(expression)
     }
 }
 
-fn scalar_input_expression(
+fn scalar_signal_expression(
     token_index: usize,
     tokens: &[Token],
     signals: &[TIRSignal],
@@ -351,7 +447,14 @@ fn scalar_input_expression(
         return None;
     }
     let name = std::str::from_utf8(&token.text).ok()?;
-    if signals.iter().find(|signal| signal.name == name)?.role != "input" {
+    if !matches!(
+        signals
+            .iter()
+            .find(|signal| signal.name == name)?
+            .role
+            .as_str(),
+        "input" | "internal" | "output"
+    ) {
         return None;
     }
     Some(TypedExpression {
@@ -1668,6 +1771,79 @@ mod tests {
             include_str!("../fixtures/lower-conditional/reference.json")
                 .trim_end_matches(['\r', '\n'])
         );
+    }
+
+    #[test]
+    fn lower_scalar_internal_wire_chain_matches_frozen_cpp_tir() {
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-internal/project.q3a");
+        let model = lower_scalar_assignments_json(&manifest)
+            .expect("acyclic scalar internal wire assignments are in the Rust subset");
+        assert_eq!(
+            model,
+            include_str!("../fixtures/lower-internal/reference.json")
+                .trim_end_matches(['\r', '\n'])
+        );
+    }
+
+    #[test]
+    fn lower_scalar_internal_wire_cycle_stays_on_reference_path() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-internal/lower_internal.sv");
+        let source = std::fs::read_to_string(fixture)
+            .unwrap()
+            .replace("assign n0 = sel & a;", "assign n0 = n1 & a;");
+        let root = std::env::temp_dir().join(format!(
+            "q3a-lower-scalar-cycle-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join("project.q3a"),
+            "Q3AFORMAL_PROJECT 2\ntop lower_internal\nsource lower_internal.sv\noption profile Q3A-P0-R0.9.1\noption engine pdr\noption depth 4\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("lower_internal.sv"), source).unwrap();
+
+        let result = lower_scalar_assignments_json(&root.join("project.q3a"));
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn lower_scalar_undriven_internal_wire_stays_on_reference_path() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-internal/lower_internal.sv");
+        let source = std::fs::read_to_string(fixture)
+            .unwrap()
+            .replace("logic n1;", "logic n1;\n  logic unused_wire;");
+        let root = std::env::temp_dir().join(format!(
+            "q3a-lower-scalar-undriven-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join("project.q3a"),
+            "Q3AFORMAL_PROJECT 2\ntop lower_internal\nsource lower_internal.sv\noption profile Q3A-P0-R0.9.1\noption engine pdr\noption depth 4\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("lower_internal.sv"), source).unwrap();
+
+        let result = lower_scalar_assignments_json(&root.join("project.q3a"));
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(result.is_none());
     }
 
     #[test]
