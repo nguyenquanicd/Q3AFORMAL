@@ -169,7 +169,7 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
         .flat_map(|source| &source.modules)
         .any(|module| !module.body.instances.is_empty())
     {
-        let model = lower_hierarchical_scalar_assignments(&project, &parsed)?;
+        let model = lower_hierarchical_assignments(&project, &parsed)?;
         return Some(serialize_tir(&model));
     }
     let mut modules = parsed
@@ -389,10 +389,7 @@ struct HierarchicalLowering<'a> {
     driven_signals: HashSet<String>,
 }
 
-fn lower_hierarchical_scalar_assignments(
-    project: &Project,
-    parsed: &[ParsedSource],
-) -> Option<TIRModule> {
+fn lower_hierarchical_assignments(project: &Project, parsed: &[ParsedSource]) -> Option<TIRModule> {
     let mut modules = HashMap::<String, ParsedModuleRef<'_>>::new();
     for source in parsed {
         for syntax in &source.modules {
@@ -405,7 +402,7 @@ fn lower_hierarchical_scalar_assignments(
         }
     }
     let (top_source, top_syntax) = *modules.get(&project.top)?;
-    let top_signals = scalar_module_signals(top_syntax, &top_source.tokens)?;
+    let top_signals = hierarchical_module_signals(top_syntax, &top_source.tokens)?;
     let mut lowering = HierarchicalLowering {
         modules,
         active_modules: Vec::new(),
@@ -447,7 +444,10 @@ fn lower_hierarchical_scalar_assignments(
     Some(lowering.model)
 }
 
-fn scalar_module_signals(syntax: &ParsedModuleSyntax, tokens: &[Token]) -> Option<Vec<TIRSignal>> {
+fn hierarchical_module_signals(
+    syntax: &ParsedModuleSyntax,
+    tokens: &[Token],
+) -> Option<Vec<TIRSignal>> {
     if syntax.header.parameter_port_list_present
         || !syntax.header.parameters.is_empty()
         || !syntax.body.localparams.is_empty()
@@ -471,9 +471,6 @@ fn scalar_module_signals(syntax: &ParsedModuleSyntax, tokens: &[Token]) -> Optio
         }
         let (width, left, right) =
             simple_packed_shape(&port.packed_ranges, &port.unpacked_ranges, tokens)?;
-        if width != 1 {
-            return None;
-        }
         let role = match port.direction? {
             PortDirection::Input => "input",
             PortDirection::Output => "output",
@@ -506,9 +503,6 @@ fn scalar_module_signals(syntax: &ParsedModuleSyntax, tokens: &[Token]) -> Optio
             &declaration.unpacked_ranges,
             tokens,
         )?;
-        if width != 1 {
-            return None;
-        }
         signals.push(TIRSignal {
             name: declaration.name.clone(),
             width,
@@ -559,12 +553,15 @@ fn lower_hierarchical_module<'a>(
         {
             return None;
         }
-        let expression =
-            lower_scalar_expression(assignment.expression, &source.tokens, local_signals)?;
+        let expression = if local_target.width == 1 {
+            lower_scalar_expression(assignment.expression, &source.tokens, local_signals)?
+        } else {
+            lower_direct_signal_expression(assignment.expression, &source.tokens, local_signals)?
+        };
         let expression = if instance_path.is_empty() {
             expression
         } else {
-            substitute_scalar_aliases(expression, aliases)?
+            substitute_scalar_aliases(expression, aliases, local_signals)?
         };
         if expression.width != local_target.width {
             return None;
@@ -588,7 +585,7 @@ fn lower_hierarchical_module<'a>(
             return None;
         }
         let (child_source, child_syntax) = *lowering.modules.get(&instance.module_type)?;
-        let child_signals = scalar_module_signals(child_syntax, &child_source.tokens)?;
+        let child_signals = hierarchical_module_signals(child_syntax, &child_source.tokens)?;
         let connections_are_named = instance
             .port_connections
             .first()
@@ -626,12 +623,19 @@ fn lower_hierarchical_module<'a>(
                 .find(|signal| signal.name == port.name)?;
             let actual = match port.direction? {
                 PortDirection::Input => {
-                    let expression =
-                        lower_scalar_expression(connection.actual, &source.tokens, local_signals)?;
+                    let expression = if formal_signal.width == 1 {
+                        lower_scalar_expression(connection.actual, &source.tokens, local_signals)?
+                    } else {
+                        lower_direct_signal_expression(
+                            connection.actual,
+                            &source.tokens,
+                            local_signals,
+                        )?
+                    };
                     if instance_path.is_empty() {
                         expression
                     } else {
-                        substitute_scalar_aliases(expression, aliases)?
+                        substitute_scalar_aliases(expression, aliases, local_signals)?
                     }
                 }
                 PortDirection::Output => {
@@ -642,12 +646,19 @@ fn lower_hierarchical_module<'a>(
                     if parent_local.role == "input" {
                         return None;
                     }
-                    let expression =
-                        lower_scalar_expression(connection.actual, &source.tokens, local_signals)?;
+                    let expression = if formal_signal.width == 1 {
+                        lower_scalar_expression(connection.actual, &source.tokens, local_signals)?
+                    } else {
+                        lower_direct_signal_expression(
+                            connection.actual,
+                            &source.tokens,
+                            local_signals,
+                        )?
+                    };
                     if instance_path.is_empty() {
                         expression
                     } else {
-                        substitute_scalar_aliases(expression, aliases)?
+                        substitute_scalar_aliases(expression, aliases, local_signals)?
                     }
                 }
                 PortDirection::Inout => return None,
@@ -716,17 +727,45 @@ fn scalar_signal_reference(
     }
 }
 
+fn lower_direct_signal_expression(
+    span: ExpressionSpan,
+    tokens: &[Token],
+    signals: &[TIRSignal],
+) -> Option<TypedExpression> {
+    let name = single_identifier(span, tokens)?;
+    let signal = signals.iter().find(|signal| signal.name == name)?;
+    if !matches!(
+        signal.role.as_str(),
+        "input" | "internal" | "output" | "state"
+    ) {
+        return None;
+    }
+    Some(scalar_signal_reference(
+        name,
+        signal,
+        tokens.get(span.first_token)?.location.clone(),
+    ))
+}
+
 fn substitute_scalar_aliases(
     mut expression: TypedExpression,
     aliases: &HashMap<String, TypedExpression>,
+    local_signals: &[TIRSignal],
 ) -> Option<TypedExpression> {
     if expression.kind == "signal" {
-        return aliases.get(&expression.value).cloned();
+        let mut replacement = aliases.get(&expression.value)?.clone();
+        if local_signals
+            .iter()
+            .any(|signal| signal.name == expression.value && signal.role == "internal")
+        {
+            replacement.location = expression.location;
+        }
+        return Some(replacement);
     }
     expression.operands = expression
         .operands
         .into_iter()
-        .map(|operand| substitute_scalar_aliases(operand, aliases))
+        .map(|operand| substitute_scalar_aliases(operand, aliases, local_signals))
         .collect::<Option<Vec<_>>>()?;
     Some(expression)
 }
@@ -2609,6 +2648,66 @@ mod tests {
                 "{\"schema_version\":1,\"exit_code\":0,\"status\":\"ELABORATED\",\"profile\":\"Q3A-P0-R0.9.1\",\"top\":\"lower_hierarchy_positional_top\",\"source_set_sha256\":\"d4cf00dd3bd9a04034220f120c66114ec7cea796091ea4a8b4cc73c4e22845cd\",\"source_count\":1}\n"
             )
         );
+    }
+
+    #[test]
+    fn lower_vector_hierarchy_matches_frozen_cpp_tir_and_elaboration_json() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-hierarchy-vector/project.q3a");
+        let model = lower_scalar_assignments_json(&manifest)
+            .expect("exact-width vector pass-through hierarchy fits the bounded alias subset");
+        assert_eq!(
+            model,
+            include_str!("../fixtures/lower-hierarchy-vector/reference.json")
+                .trim_end_matches(['\r', '\n'])
+        );
+        let expected_metadata = format!(
+            "{}\n",
+            include_str!("../fixtures/lower-hierarchy-vector/elaborate.json")
+                .trim_end_matches(['\r', '\n'])
+        );
+        assert_eq!(
+            inspect_elaborated_project_json(&manifest).as_deref(),
+            Some(expected_metadata.as_str())
+        );
+    }
+
+    #[test]
+    fn vector_hierarchy_operator_stays_on_reference_path() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-hierarchy-vector/lower_hierarchy_vector.sv");
+        let source = std::fs::read_to_string(fixture).unwrap();
+        let source = source.replace(
+            "assign leaf_out = leaf_in;",
+            "assign leaf_out = leaf_in ^ 4'b0001;",
+        );
+        let root = std::env::temp_dir().join(format!(
+            "q3a-vector-hierarchy-fallback-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join("project.q3a"),
+            r#"Q3AFORMAL_PROJECT 2
+top vector_pass_top
+source systemverilog "lower_hierarchy_vector.sv"
+option profile Q3A-P0-R0.9.1
+option engine pdr
+option depth 4
+"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("lower_hierarchy_vector.sv"), source).unwrap();
+
+        let result = lower_scalar_assignments_json(&root.join("project.q3a"));
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(result.is_none());
     }
 
     #[test]
