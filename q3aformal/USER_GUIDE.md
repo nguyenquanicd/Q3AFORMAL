@@ -805,6 +805,19 @@ Kết quả `dev-check-events` có trường `phase_us`, ghi thời gian theo mi
 
 `dev-check-events` reports elapsed time in microseconds in `phase_us` for the stages reached, including source-model construction, projection, encoding, search and witness replay. Interrupted runs also report `stop_detail`.
 
+#### Ghép chuỗi hữu hạn trong Event Mask / Finite sequence composition in Event Mask
+
+Trong profile `Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT`, `dev-check-events` hỗ trợ `or`, `and`, `intersect` và `first_match(sequence)` với một miền lấy mẫu cho mỗi assertion. `or` giữ các điểm kết thúc của hai nhánh. `and` kết thúc tại điểm muộn hơn của hai match cùng bắt đầu. `intersect` yêu cầu hai match có cùng điểm bắt đầu và kết thúc. `first_match` giữ các match kết thúc sớm nhất của lần kích hoạt hiện tại. Dùng các chuỗi hữu hạn với điều kiện một bit. Match item trong `first_match`, chuyển clock trong cùng assertion và cận vô hạn nằm ngoài phạm vi này.
+
+In `Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT`, `dev-check-events` supports `or`, `and`, `intersect` and `first_match(sequence)` with one sampling domain per assertion. `or` keeps the endpoints of either operand. `and` ends at the later endpoint of two matches that start together. `intersect` requires the same start and end samples. `first_match` keeps the earliest-ending matches for the current attempt. Use finite sequences with one-bit predicates. Match items in `first_match`, cross-clock handoffs within an assertion and unbounded ranges are outside this scope.
+
+~~~systemverilog
+first_response: cover property (@(posedge clk) disable iff (!rst_n)
+    first_match((req ##[1:3] ack) or (req ##[1:3] retry)) ##1 ready);
+~~~
+
+Trường `sequence_monitor_state_bits` đếm các bit trạng thái do monitor chuỗi tạo trong mô hình đầy đủ trước khi thu gọn theo cone. / `sequence_monitor_state_bits` counts generated sequence-monitor state bits in the full model before projection.
+
 #### Incremental BMC cho Event Mask / Incremental BMC for Event Mask
 
 Thêm `--search incremental` vào `dev-check-events` để mở rộng từng transition trong cùng một phiên. Chế độ thử nghiệm dùng toàn bộ mô hình với lịch tự do. Các kiểm tra prefix được giới hạn tài nguyên. Một mục tiêu chỉ được loại khi truy vấn SAT chứng minh mục tiêu đó không đạt được trong prefix. Kết quả cuối xét giả định và nghĩa vụ còn mở tại bound yêu cầu. Witness được replay trên mô hình đầy đủ. Chạy lại lệnh với cùng tùy chọn khi so sánh; mặc định vẫn dùng BMC chuẩn.

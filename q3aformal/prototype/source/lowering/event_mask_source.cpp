@@ -1111,7 +1111,8 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
             TypedExpression enabled{"unary", "!", 1, false, location, {*disabled}};
             return TypedExpression{"binary", "&&", 1, false, location, {std::move(enabled), std::move(predicate)}};
         };
-        if (property.consequent || !is_same_sample_sequence(sequence)) {
+        if (property.consequent || !is_same_sample_sequence(sequence) ||
+            sequence.terms.front().predicate.kind == "event_sequence_composition") {
             property.clock = kGlobalEventStep;
             const auto start = model.next_state_equations.size();
             std::string pending;

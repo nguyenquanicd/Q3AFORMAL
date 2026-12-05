@@ -3,6 +3,7 @@
 #include "../source_manager/platform_support.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <map>
 #include <unordered_set>
 
@@ -26,7 +27,8 @@ std::optional<CoverWindow> cover_window(const TIRProperty& property) {
     const auto scalar = [](const TIRSequenceTerm& term) {
         return term.delay_from_previous == 0 && term.repeat_min == 1 && term.repeat_max == 1;
     };
-    if (!scalar(first) || !scalar(last) || gap.repeat_min != 1 || gap.repeat_max <= 1 ||
+    if (!scalar(first) || !scalar(last) || first.predicate.kind == "event_sequence_composition" ||
+        gap.repeat_min != 1 || gap.repeat_max <= 1 ||
         gap.predicate.kind != "literal" || gap.predicate.value != "1'b1" ||
         gap.delay_from_previous > kMaximumCompactCoverOffset ||
         gap.repeat_max - 1 > kMaximumCompactCoverOffset - gap.delay_from_previous) return std::nullopt;
@@ -246,11 +248,34 @@ private:
         return value;
     }
 
+    TypedExpression sampled_predicate(const TypedExpression& value) {
+        if (value.kind == "event_sequence_composition") return sampled_predicate(value.operands.front());
+        if (value.kind == "first_match_past") {
+            const auto key = expression_semantic_key(value);
+            const auto prior = sampled_predicates_.find(key);
+            if (prior != sampled_predicates_.end()) return prior->second;
+            std::uint64_t cycles = 0;
+            const auto end = value.value.data() + value.value.size();
+            const auto parsed = std::from_chars(value.value.data(), end, cycles);
+            if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                cycles == 0 || cycles > 128 || value.operands.size() != 1) {
+                throw lowering::LoweringError(value.location, "invalid first_match sample offset");
+            }
+            auto history = delay(sampled_predicate(value.operands.front()), cycles);
+            sampled_predicates_.emplace(key, history);
+            return history;
+        }
+        auto result = value;
+        for (auto& operand : result.operands) operand = sampled_predicate(operand);
+        return result;
+    }
+
     TypedExpression sequence_end(const lowering::TIRSequence& sequence, TypedExpression active, bool track = false) {
         for (const auto& term : sequence.terms) {
-            active = binary("&&", delay(std::move(active), term.delay_from_previous, track), term.predicate);
+            auto predicate = sampled_predicate(term.predicate);
+            active = binary("&&", delay(std::move(active), term.delay_from_previous, track), predicate);
             for (std::uint64_t repeat = 1; repeat < term.repeat_min; ++repeat) {
-                active = binary("&&", delay(std::move(active), 1, track), term.predicate);
+                active = binary("&&", delay(std::move(active), 1, track), predicate);
             }
         }
         return active;
@@ -259,21 +284,45 @@ private:
     TypedExpression matches(const lowering::TIRSequence& sequence, const TypedExpression& active,
                             std::optional<std::uint64_t> decision_offset, bool track = false) {
         std::optional<TypedExpression> any_match;
-        for (const auto& path : lowering::sequence_paths(sequence)) {
+        const auto paths = lowering::sequence_paths(sequence);
+        const bool share_prefixes = paths.size() > 1 &&
+            sequence.terms.front().predicate.kind == "event_sequence_composition";
+        std::map<std::pair<std::string, std::uint64_t>, TypedExpression> shared_delays;
+        std::map<std::pair<std::string, std::string>, TypedExpression> shared_matches;
+        const auto advance = [&](TypedExpression start, std::uint64_t cycles) {
+            if (!share_prefixes || cycles == 0) return delay(std::move(start), cycles, track);
+            auto key = std::make_pair(expression_semantic_key(start), cycles);
+            const auto found = shared_delays.find(key);
+            if (found != shared_delays.end()) return found->second;
+            auto value = delay(std::move(start), cycles, track);
+            shared_delays.emplace(std::move(key), value);
+            return value;
+        };
+        const auto require = [&](TypedExpression start, const TypedExpression& predicate) {
+            if (!share_prefixes) return share(binary("&&", std::move(start), predicate));
+            auto key = std::make_pair(expression_semantic_key(start), expression_semantic_key(predicate));
+            const auto found = shared_matches.find(key);
+            if (found != shared_matches.end()) return found->second;
+            auto value = share(binary("&&", std::move(start), predicate));
+            shared_matches.emplace(std::move(key), value);
+            return value;
+        };
+        for (const auto& path : paths) {
             std::map<std::uint64_t, TypedExpression> endpoints{{0, active}};
             for (auto index = path.begin; index < path.end; ++index) {
                 const auto& term = sequence.terms[index];
                 std::map<std::uint64_t, TypedExpression> next;
                 for (auto& [offset, partial] : endpoints) {
-                    auto match = delay(std::move(partial), term.delay_from_previous, track);
+                    auto match = advance(std::move(partial), term.delay_from_previous);
+                    const auto predicate = sampled_predicate(term.predicate);
                     for (std::uint64_t repeat = 1; repeat <= term.repeat_max; ++repeat) {
-                        match = share(binary("&&", std::move(match), term.predicate));
+                        match = require(std::move(match), predicate);
                         if (repeat >= term.repeat_min) {
                             const auto end = offset + term.delay_from_previous + repeat - 1;
                             auto [slot, inserted] = next.try_emplace(end, match);
                             if (!inserted) slot->second = share(binary("||", std::move(slot->second), match));
                         }
-                        if (repeat < term.repeat_max) match = delay(std::move(match), 1, track);
+                        if (repeat < term.repeat_max) match = advance(std::move(match), 1);
                     }
                 }
                 endpoints = std::move(next);
@@ -299,6 +348,7 @@ private:
     std::string_view sample_enable_;
     std::string* boundary_pending_;
     std::vector<TypedExpression> pending_terms_;
+    std::map<std::string, TypedExpression> sampled_predicates_;
 };
 
 } // namespace

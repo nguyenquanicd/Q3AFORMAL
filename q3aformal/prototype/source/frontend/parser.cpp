@@ -2781,6 +2781,11 @@ private:
         if (block) expect("end");
     }
 
+    bool supports_finite_sequence_composition() const {
+        return profile_ == SyntaxProfile::FourStateDevelopment ||
+            profile_ == SyntaxProfile::EventMaskSynthesisDevelopment;
+    }
+
     void parse_sva_sequence(bool allow_implication) {
         const bool previous = in_sva_;
         in_sva_ = true;
@@ -2802,9 +2807,10 @@ private:
                 parse_expression();
                 parse_repetition_suffix();
             }
-        } while (profile_ == SyntaxProfile::FourStateDevelopment &&
-                 (accept("or") || accept("and") || accept("intersect") ||
-                  accept("within") || accept("throughout")));
+        } while ((supports_finite_sequence_composition() &&
+                  (accept("or") || accept("and") || accept("intersect"))) ||
+                 (profile_ == SyntaxProfile::FourStateDevelopment &&
+                  (accept("within") || accept("throughout"))));
         if (allow_implication && (at("|->") || at("|=>"))) {
             advance();
             if (at("s_eventually")) {
@@ -3945,7 +3951,7 @@ private:
                 expect(")");
                 return;
             }
-            if (in_sva_ && profile_ == SyntaxProfile::FourStateDevelopment && accept("first_match")) {
+            if (in_sva_ && supports_finite_sequence_composition() && accept("first_match")) {
                 expect("(");
                 parse_sva_sequence(false);
                 if (at(",")) {

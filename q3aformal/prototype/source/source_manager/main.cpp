@@ -4878,6 +4878,10 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
         const bool consume_model = reduce_model && project.slice_startup_image;
         const std::function<void()> source_checkpoint = [&memory] { memory.check(); };
         auto model = lower_event_project(project, !consume_model, source_checkpoint);
+        const auto sequence_monitor_state_bits = std::count_if(
+            model.transition.signals.begin(), model.transition.signals.end(), [](const auto& signal) {
+                return signal.role == "history_valid" && signal.name.rfind("__q3a_pdr_monitor_", 0) == 0;
+            });
         // A top-level RTL name in the startup namespace requires the original
         // numbering and collision checks before any source signals are erased.
         const bool early_startup = consume_model && std::none_of(model.transition.signals.begin(),
@@ -4929,7 +4933,8 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
             }
             emit_cone_metrics(std::cout);
             if (witness || bounded) {
-                std::cout << ",\"global_frames\":" << (witness ? witness->frame_count : steps + 1);
+                std::cout << ",\"global_frames\":" << (witness ? witness->frame_count : steps + 1)
+                          << ",\"sequence_monitor_state_bits\":" << sequence_monitor_state_bits;
             }
             if (certificate) {
                 std::cout << ",\"certificate_model_sha256\":" << json_string(certificate->model_sha256)

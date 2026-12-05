@@ -6096,6 +6096,7 @@ struct SvaSequenceScope {
     std::set<std::string> active;
     std::size_t expansions = 0;
     const SubprogramScope* subprograms = nullptr;
+    bool event_mask = false;
 };
 
 TypedExpression at_earlier_sample(TypedExpression predicate, std::uint64_t delay,
@@ -6120,7 +6121,7 @@ TypedExpression join_sva_predicates(std::vector<TypedExpression> values, std::st
 }
 
 LoweredSvaSequence lower_first_match(LoweredSvaSequence body, std::uint64_t delay,
-                                    const frontend::SourceLocation& location) {
+                                    const frontend::SourceLocation& location, bool four_state) {
     const std::string operation = "first_match";
     const auto alternatives = expand_sequence_operand(body.sequence, operation, location);
     if (delay > 128) {
@@ -6159,7 +6160,7 @@ LoweredSvaSequence lower_first_match(LoweredSvaSequence body, std::uint64_t dela
                 auto term = body.sequence.terms[sampled.index];
                 if (following != alternatives.end()) {
                     auto predicate = at_earlier_sample(term.predicate, end - sampled.sample, term.location);
-                    constraints.push_back(TypedExpression{"binary", "===", 1, false, term.location,
+                    constraints.push_back(TypedExpression{"binary", four_state ? "===" : "==", 1, false, term.location,
                         {std::move(predicate), TypedExpression{"literal", "1'b1", 1, false, term.location, {}}}});
                 }
                 term.delay_from_previous = sampled.sample - previous + (i == 0 ? delay : 0);
@@ -6246,7 +6247,8 @@ LoweredSvaSequence lower_sva_term(
     std::optional<frontend::ExpressionSpan> reference;
     const auto term_length = unwrapped.after_last_token - unwrapped.first_token;
     std::optional<frontend::ExpressionSpan> first_match;
-    if (four_state && term_length >= 4 &&
+    const bool finite_composition = four_state || (scope && scope->event_mask);
+    if (finite_composition && term_length >= 4 &&
         tokens[unwrapped.first_token].text == "first_match" &&
         tokens[unwrapped.first_token + 1].text == "(") {
         const auto begin = unwrapped.first_token + 2;
@@ -6270,7 +6272,8 @@ LoweredSvaSequence lower_sva_term(
         }
     }
     if (first_match || reference || find_top_level_token(unwrapped, tokens, {"##", "[*"}) ||
-        (four_state && find_top_level_token(unwrapped, tokens, {"or", "and", "intersect", "within", "throughout"}))) {
+        (finite_composition && find_top_level_token(unwrapped, tokens, {"or", "and", "intersect"})) ||
+        (four_state && find_top_level_token(unwrapped, tokens, {"within", "throughout"}))) {
         const auto& name = tokens[unwrapped.first_token];
         if (reference && (scope->active.size() >= 128 || !scope->active.insert(name.text).second)) {
             throw LoweringError(name.location, "recursive or excessively nested named sequence '" + name.text + "'");
@@ -6280,7 +6283,7 @@ LoweredSvaSequence lower_sva_term(
         }
         auto repeated = first_match
             ? lower_first_match(lower_sva_sequence(*first_match, 0, tokens, signals, constants, four_state, scope),
-                                delay_from_previous, name.location)
+                                delay_from_previous, name.location, four_state)
             : lower_sva_sequence(reference.value_or(unwrapped), delay_from_previous, tokens,
                                  signals, constants, four_state, scope);
         if (reference) scope->active.erase(name.text);
@@ -6391,7 +6394,8 @@ LoweredSvaSequence lower_sva_sequence(
             "nested SVA implication is outside the sequence grammar");
     }
     LoweredSvaSequence result;
-    auto alternative = four_state ? find_top_level_token(span, tokens, {"or"}) : std::nullopt;
+    const bool finite_composition = four_state || (scope && scope->event_mask);
+    auto alternative = finite_composition ? find_top_level_token(span, tokens, {"or"}) : std::nullopt;
     if (alternative) {
         // Every operand starts at the same sample. Preserve its match endpoints
         // for implication, concatenation, and subsequent repetition.
@@ -6417,9 +6421,10 @@ LoweredSvaSequence lower_sva_sequence(
     }
     std::optional<std::size_t> combination;
     const char* op = nullptr;
-    if (four_state) {
+    if (finite_composition) {
         // Check the lowest-precedence pairing operator first.
         for (const auto* candidate : {"and", "intersect", "within"}) {
+            if (!four_state && std::string_view(candidate) == "within") continue;
             combination = find_top_level_token(span, tokens, {candidate});
             if (combination) {
                 op = candidate;
@@ -6644,21 +6649,32 @@ LoweredSvaProperty lower_sva_property(
     span = strip_outer_parentheses(span, tokens);
     const auto implication = find_top_level_token(span, tokens, {"|->", "|=>"});
     LoweredSvaProperty result;
+    const auto lower_operand = [&](frontend::ExpressionSpan operand) {
+        auto value = lower_sva_sequence(operand, 0, tokens, signals, constants, four_state, scope);
+        if (scope && scope->event_mask &&
+            std::any_of(tokens.begin() + operand.first_token, tokens.begin() + operand.after_last_token,
+                [](const auto& token) {
+                    return token.text == "or" || token.text == "and" ||
+                        token.text == "intersect" || token.text == "first_match";
+                })) {
+            // Keep the monitor layout stable for previously supported source and its witnesses.
+            auto& predicate = value.sequence.terms.front().predicate;
+            const auto location = predicate.location;
+            predicate = {"event_sequence_composition", "", 1, false, location, {std::move(predicate)}};
+        }
+        return value;
+    };
     if (!implication) {
-        result.antecedent = lower_sva_sequence(span, 0, tokens, signals, constants, four_state, scope);
+        result.antecedent = lower_operand(span);
         return result;
     }
     const auto op = tokens[*implication].text;
     result.implication = op == "|->" ? "overlapped" : "nonoverlapped";
-    result.antecedent = lower_sva_sequence(
-        frontend::ExpressionSpan{span.first_token, *implication}, 0,
-        tokens, signals, constants, four_state, scope);
+    result.antecedent = lower_operand({span.first_token, *implication});
     auto consequent_start = *implication + 1;
     const bool eventual = tokens[consequent_start].text == "s_eventually";
     if (eventual) ++consequent_start;
-    result.consequent = lower_sva_sequence(
-        frontend::ExpressionSpan{consequent_start, span.after_last_token}, 0,
-        tokens, signals, constants, four_state, scope);
+    result.consequent = lower_operand({consequent_start, span.after_last_token});
     if (eventual) {
         const auto scalar = [](const LoweredSvaSequence& sequence) {
             const auto& terms = sequence.sequence.terms;
@@ -6721,6 +6737,13 @@ public:
     }
 
     TypedExpression lower_past_nodes(const TypedExpression& expression, bool falling_edge = false) {
+        if (expression.kind == "first_match_past" &&
+            module_.semantic_profile == frontend::kEventMaskSynthesisProfile) {
+            // The event monitor supplies the property's actual sample enable.
+            auto result = expression;
+            result.operands.front() = lower_past_nodes(result.operands.front(), falling_edge);
+            return result;
+        }
         if (expression.kind == "past" || expression.kind == "first_match_past") {
             if (expression.operands.size() != 1) {
                 throw LoweringError(expression.location,
@@ -7137,7 +7160,10 @@ static void lower_top_checks(
         const SubprogramScope property_subprograms{selected.functions, selected.tasks, constants, {},
             dynamic_packed_reads, dynamic_packed_reads ? &signals : nullptr, packed_reads};
         SvaSequenceScope sequence_scope;
+        sequence_scope.event_mask = result.semantic_profile == frontend::kEventMaskSynthesisProfile;
         sequence_scope.subprograms = generated_scope ? generated_scope : &property_subprograms;
+        SvaSequenceScope standalone_sequence_scope;
+        standalone_sequence_scope.event_mask = sequence_scope.event_mask;
         if (reusable) {
             for (const auto& declaration : selected.sequence_declarations) {
                 if (signals.count(declaration.name) || constants.count(declaration.name) ||
@@ -7265,7 +7291,8 @@ static void lower_top_checks(
             sequence_scope.expansions = 0;
             auto lowered = lower_sva_property(sequence_span, resolve_hierarchical_names ? scoped_tokens : unit.tokens,
                 resolve_hierarchical_names ? standalone_signals : signals, constants, four_state,
-                standalone ? nullptr : &sequence_scope);
+                standalone ? (sequence_scope.event_mask ? &standalone_sequence_scope : nullptr)
+                           : &sequence_scope);
             for (auto& term : lowered.antecedent.sequence.terms) {
                 if (resolve_hierarchical_names) resolve_port_references(resolve_port_references, term.predicate);
                 if (generated_scope) qualify_generated(qualify_generated, term.predicate);

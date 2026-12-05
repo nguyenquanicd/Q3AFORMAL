@@ -252,6 +252,53 @@ and reachable pending obligations at the boundary.
 
 Candidate executable SHA-256 `2ed215c46eb70a394b1f480e79afbe99ab58ff07aca14acf8f76afb2beb11d50`.
 
+### M2.1 finite sequence operators in Event Mask
+
+The Event Mask synthesis development profile accepts finite sequence `or`,
+`and`, `intersect` and `first_match(sequence)`. Every operand uses the
+assertion's sampling event. `first_match` excludes later endpoints of the
+same attempt while retaining ties. Its generated history advances on the
+property's sample enable. Aborted attempts are cleared by the existing
+`disable iff` guard, including global steps without a sampling event.
+The monitor shares identical prefix gates and delays for the newly
+accepted compositions only, preserving the layout of prior Event Mask
+monitors. Existing finite lowering limits and the bounded boundary
+classification still apply.
+
+An independent trace evaluator matched 1,773
+endpoint queries across 197 trace-and-endpoint selections,
+including tied endpoints, skipped samples, asynchronous abort, overlapping
+starts and an intersection with disjoint endpoint sets. Canonical and
+incremental results matched in 66
+additional pairs. The candidate revalidated 267 newly
+generated witnesses and reopened 36 previous Event Mask witnesses.
+
+The standalone property-source path also produced a cover witness. Match items and the next-stage within operator were rejected with source diagnostics.
+
+Boundary reporting remains conservative. The disjoint intersection fixture had no matching endpoint in the trace checks and still reported BOUNDED_INCOMPLETE in the unrestricted three-transition run. That status describes pending monitor states and does not establish that they can complete.
+
+The FIFO comparison used the installed `33f2e4a` baseline and a Windows
+development source build based on `8002060` with the M2.1 changes.
+Each row has three independent processes at a 192 MiB configured private
+memory cap and a 240-second deadline. All 25 input hashes matched before and
+after each run. The source RTL, assertions and manifest were unchanged.
+
+| Configuration | Transitions | Status | Median wall seconds | Maximum peak resident MiB | Sequence monitor state bits |
+| --- | ---: | --- | ---: | ---: | ---: |
+| before-canonical | 10 | BOUNDED_INCOMPLETE | 1.03 | 26.12 | — |
+| before-incremental | 10 | BOUNDED_INCOMPLETE | 0.64 | 20.39 | — |
+| after-incremental | 10 | BOUNDED_INCOMPLETE | 0.58 | 20.28 | 49 |
+| before-canonical | 16 | TIMEOUT | 240.05 | 39.66 | — |
+| before-incremental | 16 | BOUNDED_INCOMPLETE | 19.69 | 23.63 | — |
+| after-incremental | 16 | BOUNDED_INCOMPLETE | 19.02 | 23.40 | 49 |
+
+A resource-limited or timed-out row measures time to stop. A
+`BOUNDED_INCOMPLETE` result indicates reachable pending obligations at the
+boundary and no completed violation within the checked window. The M2.1
+state counter is collected before projection. The installed baseline did
+not emit that counter. Per-run evidence includes time for model
+construction, encoding, feasibility, property search and boundary search.
+
 ## Review chronology
 
 | Milestone | Record |
