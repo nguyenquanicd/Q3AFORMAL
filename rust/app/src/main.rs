@@ -1,6 +1,7 @@
 mod cli;
 mod help;
 mod lexer;
+mod no_args;
 mod original;
 mod project_parse;
 mod properties;
@@ -14,6 +15,10 @@ fn main() -> ExitCode {
     original::report_fallbacks();
     let argv: Vec<OsString> = std::env::args_os().collect();
     let rust_enabled = std::env::var_os("RUST_ANYTHING_MODE").is_none_or(|mode| mode != "old");
+    if rust_enabled && argv.len() == 1 {
+        eprint!("{}", no_args::rendered_usage());
+        return ExitCode::from(2);
+    }
     if rust_enabled
         && argv.len() == 4
         && argv[1] == "--parse-project"
