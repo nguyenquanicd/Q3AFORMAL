@@ -106,6 +106,15 @@ pub fn inspect_project_json(manifest_path: &Path) -> Option<String> {
     ))
 }
 
+/// Elaborate a project only when the current Rust lowerer can construct a complete
+/// T-IR model for its supported single-module subset. Unsupported projects remain
+/// on the reference path rather than being reported as elaborated from parsing alone.
+pub fn inspect_elaborated_project_json(manifest_path: &Path) -> Option<String> {
+    lower_scalar_assignments_json(manifest_path)?;
+    let output = inspect_project_json(manifest_path)?;
+    Some(output.replace("\"status\":\"PARSED\"", "\"status\":\"ELABORATED\""))
+}
+
 fn simple_packed_shape(
     packed_ranges: &[PackedRangeSyntax],
     unpacked_ranges: &[PackedRangeSyntax],
@@ -2169,9 +2178,9 @@ fn json_string(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_PROFILE, capture_project_source_snapshot, inspect_project_json,
-        inspect_properties_json, load_simple_project, lower_scalar_assignments_json, sha256_hex,
-        split_manifest_line,
+        DEFAULT_PROFILE, capture_project_source_snapshot, inspect_elaborated_project_json,
+        inspect_project_json, inspect_properties_json, load_simple_project,
+        lower_scalar_assignments_json, sha256_hex, split_manifest_line,
     };
     use std::path::{Path, PathBuf};
 
@@ -2184,6 +2193,25 @@ mod tests {
             report,
             "{\"schema_version\":1,\"exit_code\":0,\"status\":\"PARSED\",\"profile\":\"Q3A-P0-R0.9.1\",\"top\":\"pdr_example\",\"source_set_sha256\":\"19c48dfd4ca83d006317d0b72e90971921ae345bf7c9f13344710a66a7059142\",\"source_count\":1}\n"
         );
+    }
+
+    #[test]
+    fn elaborated_project_json_matches_the_frozen_cpp_vector_fixture() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-vector-copy/project.q3a");
+        let report = inspect_elaborated_project_json(&manifest)
+            .expect("the bounded Rust T-IR lowerer fully elaborates this vector fixture");
+        assert_eq!(
+            report,
+            "{\"schema_version\":1,\"exit_code\":0,\"status\":\"ELABORATED\",\"profile\":\"Q3A-P0-R0.9.1\",\"top\":\"lower_vector_copy\",\"source_set_sha256\":\"33d3a4120c4b27adc2515f9296f085e4c1ef6e40ad6ff0957721fc63fdbe4fde\",\"source_count\":1}\n"
+        );
+    }
+
+    #[test]
+    fn elaboration_declines_projects_outside_the_native_lowering_subset() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../q3aformal/prototype/pdr-pipeline.q3a");
+        assert!(inspect_elaborated_project_json(&manifest).is_none());
     }
 
     #[test]

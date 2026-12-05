@@ -1,4 +1,5 @@
 mod cli;
+mod elaborate_project;
 mod help;
 mod lexer;
 mod lower_project;
@@ -19,6 +20,14 @@ fn main() -> ExitCode {
     if rust_enabled && argv.len() == 1 {
         eprint!("{}", no_args::rendered_usage());
         return ExitCode::from(2);
+    }
+    if rust_enabled
+        && argv.len() == 4
+        && argv[1] == "--elaborate-project"
+        && argv[3] == "--json"
+        && let Some(code) = elaborate_project::run(&argv[2])
+    {
+        return code;
     }
     if rust_enabled
         && argv.len() == 3
