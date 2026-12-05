@@ -107,6 +107,7 @@ pub enum PropertyKindSyntax {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PropertySyntax {
     pub name: Option<String>,
+    pub location: SourceLocation,
     pub kind: PropertyKindSyntax,
     pub clock_edge: String,
     pub clock: String,
@@ -818,17 +819,18 @@ impl ModuleBodyParser<'_> {
     }
 
     fn parse_property(&mut self) -> Result<PropertySyntax, SyntaxParseError> {
-        let name = if self.current().kind == TokenKind::Identifier
+        let (name, location) = if self.current().kind == TokenKind::Identifier
             && self
                 .tokens
                 .get(self.index + 1)
                 .is_some_and(|token| token.text == b":")
         {
-            let label = display(&self.advance().text);
+            let label_token = self.advance();
+            let label = display(&label_token.text);
             self.expect(b":")?;
-            Some(label)
+            (Some(label), label_token.location)
         } else {
-            None
+            (None, self.current().location.clone())
         };
         let kind_token = self.advance();
         let kind = match kind_token.text.as_slice() {
@@ -869,6 +871,7 @@ impl ModuleBodyParser<'_> {
         self.expect(b";")?;
         Ok(PropertySyntax {
             name,
+            location,
             kind,
             clock_edge: display(&edge.text),
             clock: display(&clock.text),

@@ -6,7 +6,10 @@
 //! front door can then delegate them to the frozen C++ reference without pretending
 //! that the Rust parser accepted them.
 
-use q3aformal_frontend::{Preprocessor, SyntaxProfile, parse_module_bodies, tokenize};
+use q3aformal_frontend::{
+    ParsedModuleSyntax, Preprocessor, PropertyKindSyntax, SyntaxProfile, Token, TokenKind,
+    parse_module_bodies, tokenize,
+};
 use q3aformal_sat::sha256_hex;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -21,6 +24,11 @@ struct SourceFile {
     path: String,
     contents: Vec<u8>,
     digest: String,
+}
+
+struct ParsedSource {
+    tokens: Vec<Token>,
+    modules: Vec<ParsedModuleSyntax>,
 }
 
 #[derive(Default)]
@@ -49,6 +57,149 @@ pub fn inspect_project_json(manifest_path: &Path) -> Option<String> {
         json_string(&digest),
         project.sources.len(),
     ))
+}
+
+/// Returns the exact product JSON for direct-signal properties in a single
+/// module. Temporal properties and generated history state stay on C++.
+pub fn inspect_properties_json(manifest_path: &Path) -> Option<String> {
+    let project = load_simple_project(manifest_path)?;
+    if project.profile != DEFAULT_PROFILE
+        || !project.parameters.is_empty()
+        || !project.input_domains.is_empty()
+        || project.sources.len() != 1
+    {
+        return None;
+    }
+    let parsed = parse_project_sources(&project)?;
+    let module_count: usize = parsed.iter().map(|source| source.modules.len()).sum();
+    if module_count != 1 {
+        return None;
+    }
+    let source = parsed.iter().find(|source| !source.modules.is_empty())?;
+    let module = source.modules.first()?;
+    if module.header.name != project.top
+        || module.header.parameter_port_list_present
+        || !module.header.parameters.is_empty()
+    {
+        return None;
+    }
+
+    let mut declared = HashSet::new();
+    let mut one_bit = HashSet::new();
+    for port in &module.header.ports {
+        if port.direction.is_none() || port.type_name.is_some() || !port.unpacked_ranges.is_empty()
+        {
+            return None;
+        }
+        if !declared.insert(port.name.clone()) {
+            return None;
+        }
+        if port.packed_ranges.is_empty()
+            && port.scalar_type != Some(q3aformal_frontend::ScalarType::Integer)
+        {
+            one_bit.insert(port.name.clone());
+        }
+    }
+    for signal in &module.body.signals {
+        if signal.type_name.is_some() || !signal.unpacked_ranges.is_empty() {
+            return None;
+        }
+        if !declared.insert(signal.name.clone()) {
+            return None;
+        }
+        if signal.packed_ranges.is_empty()
+            && signal.scalar_type != Some(q3aformal_frontend::ScalarType::Integer)
+        {
+            one_bit.insert(signal.name.clone());
+        }
+    }
+
+    let mut output = format!(
+        "{{\"schema_version\":1,\"status\":\"PROPERTIES\",\"exit_code\":0,\"source_set_sha256\":{},\"properties\":[",
+        json_string(&canonical_source_digest(&project)?)
+    );
+    let mut property_separator = "";
+    let mut property_names = HashSet::new();
+    for property in &module.body.properties {
+        let name = property.name.as_deref()?;
+        if property.clock_edge != "posedge"
+            || !property_names.insert(name.to_owned())
+            || !declared.contains(&property.clock)
+            || !one_bit.contains(&property.clock)
+        {
+            return None;
+        }
+        let expression_tokens = source
+            .tokens
+            .get(property.expression.first_token..property.expression.after_last_token)?;
+        let mut signals = std::collections::BTreeSet::new();
+        signals.insert(property.clock.as_str());
+        for token in expression_tokens {
+            if token.kind == TokenKind::Identifier {
+                let signal = std::str::from_utf8(&token.text).ok()?;
+                if signal.starts_with('$')
+                    || !declared.contains(signal)
+                    || !one_bit.contains(signal)
+                {
+                    return None;
+                }
+                signals.insert(signal);
+            } else if token.kind == TokenKind::Number {
+                if !matches!(token.text.as_slice(), b"1'b0" | b"1'b1" | b"1'B0" | b"1'B1") {
+                    return None;
+                }
+            } else if !matches!(
+                token.text.as_slice(),
+                b"(" | b")"
+                    | b"!"
+                    | b"~"
+                    | b"&"
+                    | b"|"
+                    | b"^"
+                    | b"~^"
+                    | b"^~"
+                    | b"&&"
+                    | b"||"
+                    | b"=="
+                    | b"!="
+                    | b"<"
+                    | b">"
+                    | b"<="
+                    | b">="
+                    | b"?"
+                    | b":"
+            ) {
+                return None;
+            }
+        }
+        let signal_array = format!(
+            "[{}]",
+            signals
+                .iter()
+                .map(|signal| json_string(signal))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let kind = match property.kind {
+            PropertyKindSyntax::Assert => "assert",
+            PropertyKindSyntax::Assume => "assume",
+            PropertyKindSyntax::Cover => "cover",
+        };
+        let location = &property.location;
+        output.push_str(&format!(
+            "{property_separator}{{\"name\":{},\"kind\":{},\"clock\":{},\"edge\":{},\"source\":{{\"file\":{},\"line\":{},\"column\":{}}},\"signals\":{{\"rtl\":{signal_array},\"model\":{signal_array}}}}}",
+            json_string(name),
+            json_string(kind),
+            json_string(&property.clock),
+            json_string(&property.clock_edge),
+            json_string(&location.file),
+            location.line,
+            location.column,
+        ));
+        property_separator = ",";
+    }
+    output.push_str("]}\n");
+    Some(output)
 }
 
 fn load_simple_project(manifest_path: &Path) -> Option<Project> {
@@ -295,6 +446,40 @@ fn parse_sources(project: &Project) -> Option<()> {
     Some(())
 }
 
+fn parse_project_sources(project: &Project) -> Option<Vec<ParsedSource>> {
+    if project.profile != DEFAULT_PROFILE || !project.input_domains.is_empty() {
+        return None;
+    }
+    let mut preprocessor = if project.version == 2 {
+        Some(Preprocessor::new(&project.macros).ok()?)
+    } else {
+        None
+    };
+    let mut parsed_sources = Vec::with_capacity(project.sources.len());
+    for source in &project.sources {
+        let tokens = match preprocessor.as_mut() {
+            Some(processor) => processor
+                .tokenize_unit(&source.contents, &source.path)
+                .ok()?,
+            None => tokenize(&source.contents, &source.path).ok()?,
+        };
+        if tokens.iter().any(|token| {
+            matches!(
+                token.text.as_slice(),
+                b"package" | b"interface" | b"program" | b"checker" | b"bind"
+            )
+        }) {
+            return None;
+        }
+        let modules = parse_module_bodies(&tokens, SyntaxProfile::Released).ok()?;
+        if modules.is_empty() {
+            return None;
+        }
+        parsed_sources.push(ParsedSource { tokens, modules });
+    }
+    Some(parsed_sources)
+}
+
 fn v2_source_path_is_quoted(line: &str) -> bool {
     let Some((directive, rest)) = line.trim_start().split_once(char::is_whitespace) else {
         return false;
@@ -422,7 +607,7 @@ fn json_string(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{inspect_project_json, split_manifest_line};
+    use super::{inspect_project_json, inspect_properties_json, split_manifest_line};
     use std::path::PathBuf;
 
     #[test]
@@ -443,5 +628,84 @@ mod tests {
             ["source", "systemverilog", "rtl/a b\"c.sv"]
         );
         assert!(split_manifest_line("source systemverilog \"rtl/a.sv").is_none());
+    }
+
+    #[test]
+    fn direct_signal_property_inventory_has_stable_json_and_source_locations() {
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/direct-properties.q3a");
+        let report = inspect_properties_json(&manifest)
+            .expect("direct scalar properties are in the native inventory subset");
+        assert!(report.starts_with(
+            "{\"schema_version\":1,\"status\":\"PROPERTIES\",\"exit_code\":0,\"source_set_sha256\":\""
+        ));
+        assert!(report.contains(
+            "{\"name\":\"p_req\",\"kind\":\"assert\",\"clock\":\"clk\",\"edge\":\"posedge\",\"source\":{\"file\":\"direct-properties.sv\",\"line\":2,\"column\":1},\"signals\":{\"rtl\":[\"clk\",\"req\"],\"model\":[\"clk\",\"req\"]}}"
+        ));
+        assert!(report.contains(
+            "{\"name\":\"p_ack\",\"kind\":\"assume\",\"clock\":\"clk\",\"edge\":\"posedge\",\"source\":{\"file\":\"direct-properties.sv\",\"line\":3,\"column\":1},\"signals\":{\"rtl\":[\"ack\",\"clk\"],\"model\":[\"ack\",\"clk\"]}}"
+        ));
+        assert!(report.contains(
+            "{\"name\":\"p_valid\",\"kind\":\"cover\",\"clock\":\"clk\",\"edge\":\"posedge\",\"source\":{\"file\":\"direct-properties.sv\",\"line\":4,\"column\":1},\"signals\":{\"rtl\":[\"ack\",\"clk\",\"req\"],\"model\":[\"ack\",\"clk\",\"req\"]}}"
+        ));
+        assert!(report.ends_with("]}\n"));
+    }
+
+    #[test]
+    fn reference_rejected_falling_edge_properties_stay_on_fallback_path() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/direct-properties.sv");
+        let source = std::fs::read_to_string(fixture)
+            .unwrap()
+            .replace("posedge", "negedge");
+        let root = std::env::temp_dir().join(format!(
+            "q3a-properties-fallback-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join("project.q3a"),
+            "Q3AFORMAL_PROJECT 1\ntop direct_properties\nsource direct-properties.sv\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("direct-properties.sv"), source).unwrap();
+
+        assert!(inspect_properties_json(&root.join("project.q3a")).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn vector_valued_property_expressions_stay_on_fallback_path() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/direct-properties.sv");
+        let source = std::fs::read_to_string(fixture)
+            .unwrap()
+            .replace("input logic req", "input logic [1:0] req");
+        let root = std::env::temp_dir().join(format!(
+            "q3a-properties-width-fallback-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join("project.q3a"),
+            "Q3AFORMAL_PROJECT 1\ntop direct_properties\nsource direct-properties.sv\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("direct-properties.sv"), source).unwrap();
+
+        assert!(inspect_properties_json(&root.join("project.q3a")).is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

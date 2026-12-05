@@ -1,13 +1,13 @@
 # App replay
 
-Build: `'C:\HQuan\102_MyGithub\Q3AFORMAL\rust\app\target\debug\q3aformal-sourcecheck.exe'`
+Build: `rust/app/target/debug/q3aformal-sourcecheck.exe`
 
-Passed: 17/17
+Saved Rust Anything replay: **17/17 passed**.
 
-Fallback rate: 17.6% (3/17 cases answered by the original)
+Fallback rate: 17.6% (3/17 saved cases answered by the C++ reference).
 
-Product-interface breakdown: 4 of the 7 original CLI cases execute natively (--help, both saved --lex cases, and the supported --parse-project --json fixture); 3 still fall back to C++ (42.9%).
+The saved set contains seven product CLI cases and ten Rust-only `--sat-dimacs` diagnostic cases. On the seven product cases, four execute natively (`--help`, both saved `--lex` cases, and restricted `--parse-project --json`); three use the reference (`no-args`, `elaborate-project`, and `$past`-based `properties`). The ten SAT diagnostic cases are not shipped product-interface coverage.
 
-The other 10 cases exercise the Rust-only --sat-dimacs diagnostic harness and do not count as shipped product parity.
+Additional direct-property parity: a one-source/one-module fixture with labeled `assert`, `assume`, and `cover` properties returned the same JSON and exit code from Rust and the frozen C++ reference (1/1). This manual comparison is not included in the 17 saved replay cases. A negedge property was checked against the reference; because C++ currently rejects it, the Rust path falls back instead of reporting native success. Vector-valued property expressions also remain on fallback until semantic type resolution is implemented.
 
-Every case matches.
+Validation for this checkpoint: frontend 50/50 tests; source-manager 5/5; app 1/1; source-manager/app Clippy with warnings denied; formatting checks passed. The parse-project command still processes one source at a time. No RTL/SVA proof is produced by the new property-list path.

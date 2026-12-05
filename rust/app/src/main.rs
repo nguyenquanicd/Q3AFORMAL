@@ -3,6 +3,7 @@ mod help;
 mod lexer;
 mod original;
 mod project_parse;
+mod properties;
 mod sat_dimacs;
 mod units;
 
@@ -18,6 +19,14 @@ fn main() -> ExitCode {
         && argv[1] == "--parse-project"
         && argv[3] == "--json"
         && let Some(code) = project_parse::run(&argv[2])
+    {
+        return code;
+    }
+    if rust_enabled
+        && argv.len() == 4
+        && argv[1] == "properties"
+        && argv[3] == "--json"
+        && let Some(code) = properties::run(&argv[2])
     {
         return code;
     }
