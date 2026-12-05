@@ -11,7 +11,7 @@ use q3aformal_frontend::{
     parse_module_bodies, tokenize,
 };
 use q3aformal_sat::sha256_hex;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -59,13 +59,14 @@ pub fn inspect_project_json(manifest_path: &Path) -> Option<String> {
     ))
 }
 
-/// Returns the exact product JSON for direct-signal properties in a single
-/// module. Temporal properties and generated history state stay on C++.
+/// Returns the exact product JSON for a single-module, one-bit property subset.
+/// Unsupported sequence constructs or types fall back to the reference.
 pub fn inspect_properties_json(manifest_path: &Path) -> Option<String> {
     let project = load_simple_project(manifest_path)?;
     if project.profile != DEFAULT_PROFILE
         || !project.parameters.is_empty()
         || !project.input_domains.is_empty()
+        || !project.initial_resets.is_empty()
         || project.sources.len() != 1
     {
         return None;
@@ -80,6 +81,7 @@ pub fn inspect_properties_json(manifest_path: &Path) -> Option<String> {
     if module.header.name != project.top
         || module.header.parameter_port_list_present
         || !module.header.parameters.is_empty()
+        || !module.body.localparams.is_empty()
     {
         return None;
     }
@@ -114,12 +116,29 @@ pub fn inspect_properties_json(manifest_path: &Path) -> Option<String> {
         }
     }
 
-    let mut output = format!(
-        "{{\"schema_version\":1,\"status\":\"PROPERTIES\",\"exit_code\":0,\"source_set_sha256\":{},\"properties\":[",
-        json_string(&canonical_source_digest(&project)?)
-    );
-    let mut property_separator = "";
+    struct HistoryChain {
+        number: usize,
+        stages: Vec<String>,
+    }
+    struct PropertyInventory {
+        name: String,
+        kind: &'static str,
+        clock: String,
+        edge: String,
+        source_file: String,
+        source_line: usize,
+        source_column: usize,
+        rtl: std::collections::BTreeSet<String>,
+        model: std::collections::BTreeSet<String>,
+        guard_delays: std::collections::BTreeSet<usize>,
+    }
+
+    let mut inventories = Vec::with_capacity(module.body.properties.len());
     let mut property_names = HashSet::new();
+    let mut history_chains: HashMap<String, HistoryChain> = HashMap::new();
+    let mut next_chain_number = 0usize;
+    let mut used_names = declared.clone();
+    let mut maximum_guard_delay = 0usize;
     for property in &module.body.properties {
         let name = property.name.as_deref()?;
         if property.clock_edge != "posedge"
@@ -132,9 +151,78 @@ pub fn inspect_properties_json(manifest_path: &Path) -> Option<String> {
         let expression_tokens = source
             .tokens
             .get(property.expression.first_token..property.expression.after_last_token)?;
-        let mut signals = std::collections::BTreeSet::new();
-        signals.insert(property.clock.as_str());
-        for token in expression_tokens {
+        let mut relation_index = None;
+        for (index, token) in expression_tokens.iter().enumerate() {
+            if matches!(token.text.as_slice(), b"|->" | b"|=>")
+                && relation_index.replace(index).is_some()
+            {
+                return None;
+            }
+        }
+        let mut rtl = std::collections::BTreeSet::new();
+        let mut model = std::collections::BTreeSet::new();
+        let mut guard_delays = std::collections::BTreeSet::new();
+        rtl.insert(property.clock.clone());
+        model.insert(property.clock.clone());
+        let mut side_guard_delays = [0usize; 2];
+        let mut past_count = 0usize;
+        let mut cursor = 0usize;
+        while cursor < expression_tokens.len() {
+            let token = &expression_tokens[cursor];
+            if token.text == b"$past" {
+                past_count += 1;
+                if past_count > 1 || relation_index.is_some() {
+                    return None;
+                }
+                let call = expression_tokens.get(cursor..cursor + 6)?;
+                if call[1].text != b"("
+                    || call[2].kind != TokenKind::Identifier
+                    || call[3].text != b","
+                    || call[4].kind != TokenKind::Number
+                    || call[5].text != b")"
+                {
+                    return None;
+                }
+                let signal = std::str::from_utf8(&call[2].text).ok()?;
+                if !declared.contains(signal) || !one_bit.contains(signal) {
+                    return None;
+                }
+                let depth_text = std::str::from_utf8(&call[4].text).ok()?;
+                if !depth_text.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                let depth = depth_text.parse::<usize>().ok()?;
+                if depth == 0 || depth > 256 {
+                    return None;
+                }
+                let side = usize::from(relation_index.is_some_and(|index| cursor > index));
+                side_guard_delays[side] = side_guard_delays[side].max(depth);
+                rtl.insert(signal.to_owned());
+
+                let chain = history_chains.entry(signal.to_owned()).or_insert_with(|| {
+                    let number = next_chain_number;
+                    next_chain_number += 1;
+                    HistoryChain {
+                        number,
+                        stages: Vec::new(),
+                    }
+                });
+                while chain.stages.len() < depth {
+                    let stage = chain.stages.len();
+                    let base = format!("__q3a_history_data_{}_stage_{stage}", chain.number);
+                    let mut candidate = base.clone();
+                    let mut suffix = 0usize;
+                    while !used_names.insert(candidate.clone()) {
+                        suffix += 1;
+                        candidate = format!("{base}_{suffix}");
+                    }
+                    chain.stages.push(candidate);
+                }
+                model.insert(chain.stages[depth - 1].clone());
+                cursor += 6;
+                continue;
+            }
+
             if token.kind == TokenKind::Identifier {
                 let signal = std::str::from_utf8(&token.text).ok()?;
                 if signal.starts_with('$')
@@ -143,7 +231,8 @@ pub fn inspect_properties_json(manifest_path: &Path) -> Option<String> {
                 {
                     return None;
                 }
-                signals.insert(signal);
+                rtl.insert(signal.to_owned());
+                model.insert(signal.to_owned());
             } else if token.kind == TokenKind::Number {
                 if !matches!(token.text.as_slice(), b"1'b0" | b"1'b1" | b"1'B0" | b"1'B1") {
                     return None;
@@ -168,33 +257,94 @@ pub fn inspect_properties_json(manifest_path: &Path) -> Option<String> {
                     | b">="
                     | b"?"
                     | b":"
+                    | b"|->"
+                    | b"|=>"
             ) {
                 return None;
             }
+            cursor += 1;
         }
-        let signal_array = format!(
-            "[{}]",
-            signals
-                .iter()
-                .map(|signal| json_string(signal))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
+
+        if relation_index.is_some() {
+            for delay in side_guard_delays {
+                if delay > 0 {
+                    guard_delays.insert(delay);
+                }
+            }
+        } else if side_guard_delays[0] > 0 {
+            guard_delays.insert(side_guard_delays[0]);
+        }
+        maximum_guard_delay =
+            maximum_guard_delay.max(guard_delays.iter().copied().max().unwrap_or(0));
         let kind = match property.kind {
             PropertyKindSyntax::Assert => "assert",
             PropertyKindSyntax::Assume => "assume",
             PropertyKindSyntax::Cover => "cover",
         };
-        let location = &property.location;
+        inventories.push(PropertyInventory {
+            name: name.to_owned(),
+            kind,
+            clock: property.clock.clone(),
+            edge: property.clock_edge.clone(),
+            source_file: property.location.file.clone(),
+            source_line: property.location.line,
+            source_column: property.location.column,
+            rtl,
+            model,
+            guard_delays,
+        });
+    }
+
+    let mut validity_stages = Vec::with_capacity(maximum_guard_delay);
+    for stage in 0..maximum_guard_delay {
+        let base = format!("__q3a_history_valid_stage_{stage}");
+        let mut candidate = base.clone();
+        let mut suffix = 0usize;
+        while !used_names.insert(candidate.clone()) {
+            suffix += 1;
+            candidate = format!("{base}_{suffix}");
+        }
+        validity_stages.push(candidate);
+    }
+
+    let mut output = format!(
+        "{{\"schema_version\":1,\"status\":\"PROPERTIES\",\"exit_code\":0,\"source_set_sha256\":{},\"properties\":[",
+        json_string(&canonical_source_digest(&project)?)
+    );
+    let mut property_separator = "";
+    for mut property in inventories {
+        for delay in &property.guard_delays {
+            property
+                .model
+                .insert(validity_stages.get(delay - 1)?.clone());
+        }
+        let rtl_array = format!(
+            "[{}]",
+            property
+                .rtl
+                .iter()
+                .map(|signal| json_string(signal))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let model_array = format!(
+            "[{}]",
+            property
+                .model
+                .iter()
+                .map(|signal| json_string(signal))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
         output.push_str(&format!(
-            "{property_separator}{{\"name\":{},\"kind\":{},\"clock\":{},\"edge\":{},\"source\":{{\"file\":{},\"line\":{},\"column\":{}}},\"signals\":{{\"rtl\":{signal_array},\"model\":{signal_array}}}}}",
-            json_string(name),
-            json_string(kind),
+            "{property_separator}{{\"name\":{},\"kind\":{},\"clock\":{},\"edge\":{},\"source\":{{\"file\":{},\"line\":{},\"column\":{}}},\"signals\":{{\"rtl\":{rtl_array},\"model\":{model_array}}}}}",
+            json_string(&property.name),
+            json_string(property.kind),
             json_string(&property.clock),
-            json_string(&property.clock_edge),
-            json_string(&location.file),
-            location.line,
-            location.column,
+            json_string(&property.edge),
+            json_string(&property.source_file),
+            property.source_line,
+            property.source_column,
         ));
         property_separator = ",";
     }
@@ -649,6 +799,17 @@ mod tests {
             "{\"name\":\"p_valid\",\"kind\":\"cover\",\"clock\":\"clk\",\"edge\":\"posedge\",\"source\":{\"file\":\"direct-properties.sv\",\"line\":4,\"column\":1},\"signals\":{\"rtl\":[\"ack\",\"clk\",\"req\"],\"model\":[\"ack\",\"clk\",\"req\"]}}"
         ));
         assert!(report.ends_with("]}\n"));
+    }
+
+    #[test]
+    fn simple_past_property_inventory_matches_the_frozen_cpp_fixture() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../q3aformal/prototype/pdr-pipeline.q3a");
+        let report = inspect_properties_json(&manifest)
+            .expect("single-signal bounded $past properties are in the native subset");
+        let expected =
+            include_str!("../../app-cases/properties-pdr-pipeline.stdout").replace("\r\n", "\n");
+        assert_eq!(report, expected);
     }
 
     #[test]
