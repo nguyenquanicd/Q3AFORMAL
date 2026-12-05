@@ -38,6 +38,30 @@ The proof run uses the free-event-mask synthesis development profile with `compa
 
 For this reconstructed suite, the combined evidence closes 17 assertions and five covers. The counter results apply to the low word under the original consecutive-read guards and do not establish high-word or simultaneous software-write behavior. The timings describe these four local obligations.
 
+### December 5 campaign issue review
+
+The archive reports a false verdict, syntax and profile restrictions, and resource limits from dirty macOS development builds. The Windows comparison uses the current C++ line. The archived labels identify the fixtures and the report does not transfer the macOS timings to Windows.
+
+| Finding | Disposition |
+| --- | --- |
+| C1 | Corrected the false failure on an assigned clock alias and a net declaration assignment. Both share the root clock history and event. The direct-child control remains proven. A wrong-edge negative control fails and its witness replays. |
+| R01–R03 | Constant-select folding was already present. The remaining GPIO mux failure came from the selected branch keeping a separate event domain. The clock fix resolves it and handles one-bit inversion and falling-edge assertion sampling. A runtime clock mux remains rejected. |
+| R04, R09, R13, P1 | The current baseline already passes the supplied generated-array writer, zero-argument function, case-generate and function-loop reproducers. These results qualify the reduced cases. They do not cover the full designs named in the archive. |
+| R05 | An exact-width child output can drive a fixed in-range unpacked element in event-mask synthesis. Existing ownership and overlap checks still apply. |
+| R06–R07 | A complete plain case may discard an unreachable X-valued default, as an exhaustive casez could already do. The archive uses `t.p_ok`, but this top-level property is selected as `p_ok`. Reachable X remains a four-state operation. The R07 stimulus passes the bounded four-state run for six steps with binary asynchronous reset. |
+| R08 | The baseline accepts variable-base part-select writes. Replacing the dynamic readback assertion with four fixed-lane obligations proves all four input selections. The monolithic proof remains resource-sensitive. |
+| R10 | Module-local names shadow wildcard imports, including a compilation-unit import. An explicit same-scope import conflict remains invalid. |
+| R11 | The event-mask latch subset now accepts a single nonblocking write to the fixed destination. Product and sampled four-state latch support remains outside the qualified profiles. |
+| R12 | The event-mask limit of 64 cells and 4096 bits per inferred memory remains. The experimental exact-memory path is selected with `dev-prove-memory`, not by setting `Q3A-EXACT-MEMORY-DEVELOPMENT` as a manifest profile. |
+| R14 | A fixed part-select of a simple packed vector supplies its own width to `$bits` and size casts. Width bounds are evaluated in the query scope. Elaboration and a functional truncation proof pass. |
+| R15 | The sampled-value development profile now accepts an integral size cast with `$stable` in the same non-event project. Released R0.10 sampling semantics remain separate. |
+| R16 | Function-local aggregate support remains a profile limitation in the P0 reproducers. The vector control and event-mask unpacked control pass. |
+| R17 | A one-bit reset expression formed from non-clock inputs works both at a child reset port and through a named wire. Independent assertions check that either input can reset the child. The model observes settled levels and does not represent sub-step glitches. |
+| P2–P3 | The small Gray encoder still hits a PDR propagation limit or a bounded search timeout. An explicit cone and encodings `compact-v7` and `compact-v8` did not close that query in the measured run. SAT search time need not increase monotonically with the bound. |
+| P4 | The archived Windows baseline check stayed below 35 MiB of sampled private memory under an external watchdog. The source-lowering checkpoint now checks the configured memory budget in addition to polling timeout and cancellation. With a 12 MiB budget, the archived project returns RESOURCE_LIMIT in source_model. The Windows trace starts with reset deasserted and reports a response mismatch from unconstrained startup state. This leaves the reset-rooted RTL behavior and the old macOS resource result unqualified. |
+
+The clock regressions check both edge polarities, revalidate the two proof certificates, and replay a deliberately incorrect opposite-edge assertion. Dynamic clock selection and reachable X in the two-state profile remain fail-closed. The work uses copies of the archived fixtures and changes no design RTL.
+
 ## Review chronology
 
 | Milestone | Record |

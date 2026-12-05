@@ -745,7 +745,8 @@ private:
             }
             expect("::");
             const auto prefix = package.text + "::";
-            const auto import = [&](const std::string& name) {
+            const auto import = [&](const std::string& name, bool wildcard) {
+                if (current_module_active_ && !wildcard) explicit_module_imports_.insert(name);
                 const auto origin = prefix + name;
                 const auto existing = imports.find(name);
                 if (existing != imports.end()) {
@@ -764,17 +765,17 @@ private:
             if (accept("*")) {
                 for (auto type = package_types_.lower_bound(prefix);
                      type != package_types_.end() && type->first.compare(0, prefix.size(), prefix) == 0; ++type) {
-                    import(type->first.substr(prefix.size()));
+                    import(type->first.substr(prefix.size()), true);
                 }
                 for (auto value = package_constant_index_.lower_bound(prefix);
                      value != package_constant_index_.end() && value->first.compare(0, prefix.size(), prefix) == 0;
                      ++value) {
-                    import(value->first.substr(prefix.size()));
+                    import(value->first.substr(prefix.size()), true);
                 }
                 for (auto function = package_functions_.lower_bound(prefix);
                      function != package_functions_.end() && function->first.compare(0, prefix.size(), prefix) == 0;
                      ++function) {
-                    import(function->first.substr(prefix.size()));
+                    import(function->first.substr(prefix.size()), true);
                 }
             } else {
                 const auto name = expect_identifier("imported member");
@@ -783,18 +784,33 @@ private:
                     !package_functions_.count(origin)) {
                     fail(name, "package contains no member '" + name.text + "'");
                 }
-                import(name.text);
+                import(name.text, false);
             }
         } while (accept(","));
         expect(";");
     }
 
     void add_module_package_members() {
+        std::set<std::string> declared;
+        const auto remember = [&](const auto& declarations) {
+            for (const auto& item : declarations) declared.insert(item.name);
+        };
+        remember(current_module_.parameters);
+        remember(current_module_.localparams);
+        remember(current_module_.ports);
+        remember(current_module_.signals);
+        for (const auto& memory : current_module_.memories) declared.insert(memory.element.name);
+        for (const auto& function : current_module_.functions) declared.insert(function.first);
         for (const auto& value : package_constants_) current_module_.localparams.push_back(value);
         current_module_.functions.insert(package_functions_.begin(), package_functions_.end());
         auto imports = unit_imports_;
         for (const auto& [name, origin] : module_imports_) imports.insert_or_assign(name, origin);
         for (const auto& [name, origin] : imports) {
+            if (declared.count(name)) {
+                if (explicit_module_imports_.count(name))
+                    throw ParseError(current_module_.location, "local declaration conflicts with explicit import '" + name + "'");
+                continue;
+            }
             const auto function = package_functions_.find(origin);
             if (function != package_functions_.end()) {
                 current_module_.functions.try_emplace(name, function->second);
@@ -1021,6 +1037,7 @@ private:
         wire_names_.clear();
         packed_types_.clear();
         module_imports_.clear();
+        explicit_module_imports_.clear();
         current_module_.name = name.text;
         current_module_.location = module_token.location;
         current_module_.first_token = first;
@@ -1664,8 +1681,7 @@ private:
     }
 
     std::vector<ArgumentSyntax> parse_subprogram_arguments(const Token& name, bool task) {
-        if (!task && (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment ||
-                profile_ == SyntaxProfile::FourStateDevelopment) && accept(";")) {
+        if (!task && accept(";")) {
             if (at("input") || at("output") || at("inout") || at("ref")) {
                 fail(current(), "functions with non-ANSI argument declarations are outside the supported profile",
                      InputDiagnosticKind::Unsupported);
@@ -2511,7 +2527,7 @@ private:
                 expect(":");
             }
             auto* enclosing_default = deferred_case_default_;
-            if (item.is_default && keyword == "casez" &&
+            if (item.is_default && (keyword == "case" || keyword == "casez") &&
                 profile_ == SyntaxProfile::EventMaskSynthesisDevelopment) {
                 deferred_case_default_ = &item;
             }
@@ -2664,8 +2680,9 @@ private:
         }
         expect(";");
         bool falling_edge = false;
+        const bool edge_sampling = reusable || profile_ == SyntaxProfile::EventMaskSynthesisDevelopment;
         const auto clock = reusable && !at("@") ? std::string{} :
-            parse_event_control(nullptr, reusable ? &falling_edge : nullptr);
+            parse_event_control(nullptr, edge_sampling ? &falling_edge : nullptr);
         const auto disabled = parse_disable_iff(";");
         const auto sequence_first = index_;
         parse_property_body(";");
@@ -2700,8 +2717,9 @@ private:
             check.kind = PropertyCheckKind::Cover;
         }
         if (at("@")) {
-            check.clock = parse_event_control(nullptr, profile_ == SyntaxProfile::FourStateDevelopment
-                ? &check.falling_edge : nullptr);
+            const bool edge_sampling = profile_ == SyntaxProfile::FourStateDevelopment ||
+                profile_ == SyntaxProfile::EventMaskSynthesisDevelopment;
+            check.clock = parse_event_control(nullptr, edge_sampling ? &check.falling_edge : nullptr);
             check.disable_iff = parse_disable_iff(")");
             const auto sequence_first = index_;
             parse_property_body(")");
@@ -3579,6 +3597,20 @@ private:
             while (at("[") || at(".")) {
                 auto& type = *expression_type;
                 if (accept("[")) {
+                    // A constant part-select on an integral vector has its own
+                    // width, evaluated in the query scope rather than the declaration scope.
+                    if (!unpacked_element && type.range && type.additional_ranges.empty() && type.fields.empty()) {
+                        const auto saved = index_;
+                        const auto left = parse_constant_expression_span();
+                        if (accept(":")) {
+                            const auto right = parse_constant_expression_span();
+                            expect("]");
+                            type = PackedType{ScalarType::Logic, false, PackedRangeSyntax{left, right}, std::nullopt, {}, {}};
+                            owner_depth = generate_scopes_.size();
+                            continue;
+                        }
+                        index_ = saved;
+                    }
                     if (unpacked_element) {
                         unpacked_element = false;
                     } else if (type.range) {
@@ -3703,6 +3735,7 @@ private:
         }
         if (apostrophe >= source_end_ || tokens_[apostrophe].text != "'") return false;
         if (profile_ != SyntaxProfile::ExpandedReleased &&
+            profile_ != SyntaxProfile::SampledValueDevelopment &&
             profile_ != SyntaxProfile::EventMaskSynthesisDevelopment &&
             profile_ != SyntaxProfile::FourStateDevelopment) {
             fail(current(), "integral size casts require Q3A-P0-R0.10 or a supporting development profile",
@@ -4163,6 +4196,7 @@ private:
     std::map<std::string, std::size_t> package_constant_index_;
     std::set<std::string> package_names_;
     std::map<std::string, std::string> module_imports_;
+    std::set<std::string> explicit_module_imports_;
     std::map<std::string, std::string> unit_imports_;
     PackageTypeContext* external_packages_ = nullptr;
     std::string active_package_;

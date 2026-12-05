@@ -113,6 +113,28 @@ ResetSources resolve_reset_aliases(EventMaskModel& model, const std::set<std::st
         return domain != model.state_domains.end() && domain->second != kGlobalEventStep &&
             signals.at(name).role == "state";
     };
+    std::map<std::string, bool> reset_inputs;
+    const auto input_boolean = [&](const auto& self, const TypedExpression& value) -> bool {
+        if (value.width != 1) return false;
+        if (value.kind == "signal") {
+            if (clocks.count(value.value) || model.state_domains.count(value.value)) return false;
+            if (signals.at(value.value).role == "input") return true;
+            const auto [entry, inserted] = reset_inputs.try_emplace(value.value, false);
+            if (inserted) {
+                const auto* expression = driver(value.value);
+                entry->second = expression && self(self, *expression);
+            }
+            return entry->second;
+        }
+        if (value.kind == "constant" || value.kind == "literal") return true;
+        const bool supported = value.kind == "assignment_resize" ||
+            (value.kind == "unary" && (value.value == "!" || value.value == "~")) ||
+            (value.kind == "binary" && (value.value == "&" || value.value == "&&" ||
+                value.value == "|" || value.value == "||" || value.value == "^" ||
+                value.value == "~^" || value.value == "^~"));
+        return supported && std::all_of(value.operands.begin(), value.operands.end(),
+            [&](const auto& operand) { return self(self, operand); });
+    };
     for (auto& [target, reset] : model.async_resets) {
         std::set<std::string> visited;
         auto name = reset.signal;
@@ -148,8 +170,9 @@ ResetSources resolve_reset_aliases(EventMaskModel& model, const std::set<std::st
                     break;
                 }
             }
+            if (allow_registered && value && input_boolean(input_boolean, *value)) break;
             throw LoweringError(signal.location,
-                "asynchronous reset must resolve through direct wire aliases to an input or supported register bit: " + name,
+                "asynchronous reset requires a direct alias, input-only Boolean expression or supported register bit: " + name,
                 frontend::InputDiagnosticKind::Unsupported);
         }
         if (sources.aliases.count(name)) name = sources.aliases.at(name);
@@ -233,6 +256,59 @@ const TypedExpression& clock_expression(const TypedExpression& source,
             return *value;
         }
     }
+}
+
+// Aliases must share the parent's history even in the unconstrained first
+// frame. A one-bit inversion swaps the two edge polarities.
+std::map<std::string, std::string> canonicalize_clock_edges(EventMaskModel& model) {
+    auto& transition = model.transition;
+    std::map<std::string, const TypedExpression*> definitions;
+    for (const auto& equation : transition.combinational_equations)
+        if (equation.target_width == 1) definitions.emplace(equation.target, &equation.expression);
+    using Edge = std::pair<std::string, bool>;
+    std::map<std::string, Edge> resolved;
+    const auto resolve = [&](const auto& self, const std::string& name) -> const Edge& {
+        const auto [entry, inserted] = resolved.try_emplace(name, name, false);
+        if (!inserted) return entry->second;
+        const auto definition = definitions.find(name);
+        if (definition == definitions.end()) return entry->second;
+        const auto* expression = definition->second;
+        bool inverted = false;
+        for (;;) {
+            if (expression->width != 1) return entry->second;
+            if (expression->kind == "signal") {
+                const auto& [clock, falling] = self(self, expression->value);
+                entry->second = {clock, inverted != falling};
+                return entry->second;
+            }
+            if (expression->kind == "unary" && (expression->value == "~" || expression->value == "!")) {
+                inverted = !inverted;
+            } else if (expression->kind != "assignment_resize") {
+                return entry->second;
+            }
+            expression = &expression->operands.front();
+        }
+    };
+    std::vector<std::string> clocks;
+    for (const auto& domain : transition.clocks) {
+        const auto& root = resolve(resolve, domain).first;
+        if (std::find(clocks.begin(), clocks.end(), root) == clocks.end()) clocks.push_back(root);
+    }
+    for (auto& [target, domain] : model.state_domains) {
+        if (domain == kGlobalEventStep) continue;
+        const auto& [root, inverted] = resolve(resolve, domain);
+        if (inverted && !model.falling_edge_states.erase(target)) model.falling_edge_states.insert(target);
+        domain = root;
+    }
+    for (auto& property : transition.properties) {
+        const auto& [root, inverted] = resolve(resolve, property.clock);
+        property.clock = root;
+        property.falling_edge = property.falling_edge != inverted;
+    }
+    transition.clocks = std::move(clocks);
+    std::map<std::string, std::string> roots;
+    for (const auto& [name, edge] : resolved) roots.emplace(name, edge.first);
+    return roots;
 }
 
 void validate_derived_clocks(EventMaskModel& model, const std::map<std::string, TIRSignal>& signals) {
@@ -701,6 +777,8 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
     if (checkpoint) checkpoint();
     model.cnf_encoding = cnf_encoding;
     materialize_invalid_reads(result.transition, &result);
+    const auto clock_roots = design.profile_id == frontend::kEventMaskSynthesisProfile
+        ? canonicalize_clock_edges(result) : std::map<std::string, std::string>{};
     if (model.clocks.empty() || model.next_state_equations.size() != result.state_domains.size()) {
         throw std::invalid_argument("event-mask RTL needs clocked state with a unique owner per equation");
     }
@@ -725,6 +803,8 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
     std::set<std::string> falling_clocks;
     for (const auto& state : result.falling_edge_states)
         falling_clocks.insert(result.state_domains.at(state));
+    for (const auto& property : model.properties)
+        if (property.falling_edge) falling_clocks.insert(property.clock);
     const bool physical_clocks = derived_clocks || clock_read != nullptr || !falling_clocks.empty();
     const auto falling_domain = [](const std::string& clock) { return "negedge " + clock; };
     if (!physical_clocks) {
@@ -816,7 +896,9 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
     };
     const auto check_rtl_clock_reads = [&](const auto& self, const TypedExpression& expression,
                                            const std::string& domain) -> void {
-        if (expression.kind == "signal" && expression.value != domain && reads_clock(reads_clock, expression)) {
+        const auto root = clock_roots.find(expression.value);
+        if (expression.kind == "signal" && expression.value != domain &&
+            (root == clock_roots.end() || root->second != domain) && reads_clock(reads_clock, expression)) {
             throw LoweringError(expression.location,
                 "clock-dependent RTL state must read its own clock directly; sampling another clock or "
                 "combinational clock logic requires a delta-cycle model: " + expression.value,
@@ -998,7 +1080,7 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
     std::size_t monitor_signals = 0;
     for (auto& property : model.properties) {
         if (checkpoint) checkpoint();
-        const auto domain = property.clock;
+        const auto domain = property.falling_edge ? falling_domain(property.clock) : property.clock;
         result.property_domains.emplace(property.name, domain);
         auto& sequence = property.antecedent;
         if (physical_clocks) {
@@ -1068,7 +1150,7 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
             auto term = std::move(sequence.terms[index].predicate);
             predicate = {"binary", "&&", 1, false, property.location, {std::move(predicate), std::move(term)}};
         }
-        TypedExpression event{"signal", result.edge_signals.at(property.clock), 1, false, property.location, {}};
+        TypedExpression event{"signal", result.edge_signals.at(domain), 1, false, property.location, {}};
         const char* operation = "&&";
         if (property.kind != "cover") {
             event = {"unary", "!", 1, false, property.location, {std::move(event)}};
