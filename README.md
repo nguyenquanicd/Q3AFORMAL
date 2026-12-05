@@ -6,6 +6,8 @@ Q3AFORMAL verifies application-specific integrated circuit (ASIC) register-trans
 
 Q3AFORMAL là công cụ formal verification cho thiết kế RTL ASIC viết bằng SystemVerilog. Tool kiểm tra các thuộc tính SystemVerilog Assertions (SVA) trong profile được hỗ trợ, tạo chứng minh có thể kiểm tra độc lập, và phát lại counterexample/cover witness từ source.
 
+**Authors / Tác giả** · Nguyễn Đắc Tâm và Nguyễn Quân
+
 [Downloads / Gói tải](#platforms-and-downloads--nền-tảng-và-gói-tải) · [Quick start / Chạy thử](#quick-start--chạy-thử-nhanh) · [Native Windows GUI](#native-windows-gui--giao-diện-windows) · [User Guide / Hướng dẫn sử dụng](q3aformal/USER_GUIDE.md) · [AXI2TLUL example / Ví dụ AXI2TLUL](#axi2tlul-bridge-example--ví-dụ-bridge-axi2tlul)
 
 ## Native Windows GUI / Giao diện Windows
