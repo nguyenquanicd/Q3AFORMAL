@@ -7,7 +7,9 @@
 use std::fmt;
 
 mod solver;
-pub use solver::{SatStatus, SolveLimits, SolveResult, SolverError, solve_cnf};
+pub use solver::{
+    SatStatus, SolveLimits, SolveResult, SolverError, solve_cnf, solve_cnf_with_drat,
+};
 
 mod drat;
 pub use drat::{DratCheckResult, DratLimits, verify_drat};

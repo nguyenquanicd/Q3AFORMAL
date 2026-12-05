@@ -1,12 +1,14 @@
 //! Initial Rust port of Q3AFORMAL's watched-literal CDCL search core.
 //!
-//! This unit intentionally exposes no DRAT recording, incremental learning,
-//! memory callback, compression, or spill-to-disk mode. It is not wired into
-//! the product CLI until those behaviors and independent proof checks are
-//! ported and gated.
+//! The initial port includes watched propagation, 1-UIP learning, standalone
+//! DRAT streaming, assumptions for ordinary SAT queries, and bounded search.
+//! Incremental learning, memory callbacks, compact/clipped proof buffering,
+//! and spill-to-disk support are not implemented. The solver is not wired into
+//! the product CLI until those behaviors and proof integration are gated.
 
 use crate::{Cnf, Literal};
 use std::collections::HashMap;
+use std::io::Write;
 
 const NO_LINK: u32 = u32::MAX;
 const NO_CLAUSE: u32 = u32::MAX;
@@ -41,6 +43,9 @@ pub struct SolveResult {
     pub backjumps: u64,
     pub nonchronological_backjumps: u64,
     pub restarts: u64,
+    /// Number of DRAT records successfully streamed for a complete UNSAT
+    /// result. Zero for ordinary solves, SAT, UNKNOWN, or an incomplete proof.
+    pub proof_record_count: u64,
     pub limit_reason: Option<&'static str>,
 }
 
@@ -49,6 +54,8 @@ pub enum SolverError {
     InvalidAssumption(Literal),
     ClauseIndexLimit,
     ClauseWidthLimit,
+    ProofAssumptionsUnsupported,
+    ProofOutputFailed(String),
     SearchInvariant(&'static str),
 }
 
@@ -66,6 +73,11 @@ impl std::fmt::Display for SolverError {
             }
             Self::ClauseWidthLimit => {
                 formatter.write_str("SAT clause width exceeds the supported watch-position range")
+            }
+            Self::ProofAssumptionsUnsupported => formatter
+                .write_str("DRAT recording requires assumptions to be encoded as CNF unit clauses"),
+            Self::ProofOutputFailed(message) => {
+                write!(formatter, "DRAT proof output failed: {message}")
             }
             Self::SearchInvariant(message) => formatter.write_str(message),
         }
@@ -171,22 +183,109 @@ fn empty_result(variable_count: u32, status: SatStatus) -> SolveResult {
         backjumps: 0,
         nonchronological_backjumps: 0,
         restarts: 0,
+        proof_record_count: 0,
         limit_reason: None,
     }
+}
+
+struct DratRecorder<'a> {
+    output: &'a mut dyn Write,
+    record_limit: u64,
+    records: u64,
+}
+
+fn record_drat_clause(
+    recorder: &mut Option<DratRecorder<'_>>,
+    result: &mut SolveResult,
+    clause: &[Literal],
+) -> Result<bool, SolverError> {
+    let Some(recorder) = recorder else {
+        return Ok(true);
+    };
+    if recorder.record_limit != 0 && recorder.records >= recorder.record_limit {
+        result.limit_reason = Some("sat_proof_records");
+        return Ok(false);
+    }
+    for literal in clause {
+        write!(recorder.output, "{literal} ")
+            .map_err(|error| SolverError::ProofOutputFailed(error.to_string()))?;
+    }
+    recorder
+        .output
+        .write_all(b"0\n")
+        .map_err(|error| SolverError::ProofOutputFailed(error.to_string()))?;
+    recorder.records += 1;
+    result.proof_record_count = recorder.records;
+    Ok(true)
+}
+
+fn discard_partial_drat(recorder: &mut Option<DratRecorder<'_>>, result: &mut SolveResult) {
+    if let Some(recorder) = recorder {
+        recorder.records = 0;
+    }
+    result.proof_record_count = 0;
+}
+
+fn finish_unsat(
+    recorder: &mut Option<DratRecorder<'_>>,
+    result: &mut SolveResult,
+) -> Result<(), SolverError> {
+    if recorder.is_some() && !record_drat_clause(recorder, result, &[])? {
+        result.status = SatStatus::Unknown;
+        result.limit_reason = Some("sat_proof_records");
+        discard_partial_drat(recorder, result);
+    } else {
+        result.status = SatStatus::Unsatisfiable;
+    }
+    Ok(())
 }
 
 /// Solve a normalized CNF with Q3AFORMAL's initial Rust CDCL core.
 ///
 /// This implements watched propagation, 1-UIP learning, deterministic
 /// activity selection, assumptions, decision/propagation limits, and optional
-/// restarts. Proof logging and the C++ solver's adaptive memory policies are
-/// not implemented here, so callers must not use this result as a proof
-/// artifact or product result yet.
+/// restarts. For a standalone CNF proof, use [`solve_cnf_with_drat`]. The Rust
+/// SAT library is not wired into the product CLI or PDR engine yet.
 pub fn solve_cnf(
     cnf: &Cnf,
     limits: SolveLimits,
     assumptions: &[Literal],
 ) -> Result<SolveResult, SolverError> {
+    solve_cnf_internal(cnf, limits, assumptions, None, 0)
+}
+
+/// Solve a standalone CNF and stream a DRAT refutation as textual records.
+///
+/// The output is complete only when the returned status is `Unsatisfiable`
+/// and `proof_record_count` is nonzero. Discard staged output on every other
+/// status and on any returned error. Temporary assumptions are rejected;
+/// encode them as unit clauses in the input CNF instead. A zero record limit
+/// means unlimited.
+pub fn solve_cnf_with_drat<W: Write>(
+    cnf: &Cnf,
+    limits: SolveLimits,
+    assumptions: &[Literal],
+    proof_record_limit: u64,
+    output: &mut W,
+) -> Result<SolveResult, SolverError> {
+    if !assumptions.is_empty() {
+        return Err(SolverError::ProofAssumptionsUnsupported);
+    }
+    solve_cnf_internal(cnf, limits, assumptions, Some(output), proof_record_limit)
+}
+
+fn solve_cnf_internal(
+    cnf: &Cnf,
+    limits: SolveLimits,
+    assumptions: &[Literal],
+    proof_output: Option<&mut dyn Write>,
+    proof_record_limit: u64,
+) -> Result<SolveResult, SolverError> {
+    let mut proof = proof_output.map(|output| DratRecorder {
+        output,
+        record_limit: proof_record_limit,
+        records: 0,
+    });
     for &literal in assumptions {
         if literal == 0 || variable(literal) > cnf.variable_count as usize {
             return Err(SolverError::InvalidAssumption(literal));
@@ -195,6 +294,7 @@ pub fn solve_cnf(
     if cnf.contains_empty_clause {
         let mut result = empty_result(cnf.variable_count, SatStatus::Unsatisfiable);
         result.conflicts = 1;
+        finish_unsat(&mut proof, &mut result)?;
         return Ok(result);
     }
     if cnf.clause_count() > (u32::MAX as usize / 2) {
@@ -263,15 +363,15 @@ pub fn solve_cnf(
             .clause(clause_index)
             .expect("clause count is consistent");
         if clause.len() == 1 && !engine.enqueue(clause[0], clause_index as u32) {
-            engine.result.status = SatStatus::Unsatisfiable;
             engine.result.conflicts = 1;
+            finish_unsat(&mut proof, &mut engine.result)?;
             return Ok(engine.finish());
         }
     }
     for &literal in assumptions {
         if !engine.enqueue(literal, NO_CLAUSE) {
-            engine.result.status = SatStatus::Unsatisfiable;
             engine.result.conflicts = 1;
+            finish_unsat(&mut proof, &mut engine.result)?;
             return Ok(engine.finish());
         }
     }
@@ -280,11 +380,12 @@ pub fn solve_cnf(
         Propagation::Stable => {}
         Propagation::LimitReached => {
             engine.unknown("sat_propagations");
+            discard_partial_drat(&mut proof, &mut engine.result);
             return Ok(engine.finish());
         }
         Propagation::Conflict(_) => {
-            engine.result.status = SatStatus::Unsatisfiable;
             engine.result.conflicts = 1;
+            finish_unsat(&mut proof, &mut engine.result)?;
             return Ok(engine.finish());
         }
     }
@@ -298,12 +399,13 @@ pub fn solve_cnf(
             Propagation::Stable => {}
             Propagation::LimitReached => {
                 engine.unknown("sat_propagations");
+                discard_partial_drat(&mut proof, &mut engine.result);
                 return Ok(engine.finish());
             }
             Propagation::Conflict(conflict_clause) => {
                 engine.result.conflicts += 1;
                 if engine.trail_limits.is_empty() {
-                    engine.result.status = SatStatus::Unsatisfiable;
+                    finish_unsat(&mut proof, &mut engine.result)?;
                     return Ok(engine.finish());
                 }
                 let (learned, target_level) =
@@ -318,6 +420,11 @@ pub fn solve_cnf(
                 engine.backtrack(target_level)?;
                 let learned_clause = engine.append_learned(&learned)?;
                 engine.result.learned_clauses += 1;
+                if !record_drat_clause(&mut proof, &mut engine.result, &learned)? {
+                    engine.unknown("sat_proof_records");
+                    discard_partial_drat(&mut proof, &mut engine.result);
+                    return Ok(engine.finish());
+                }
                 if !engine.enqueue(learned[0], learned_clause as u32) {
                     return Err(SolverError::SearchInvariant(
                         "SAT learned clause was not asserting after backtracking",
@@ -347,10 +454,12 @@ pub fn solve_cnf(
                 ));
             }
             engine.result.status = SatStatus::Satisfiable;
+            discard_partial_drat(&mut proof, &mut engine.result);
             return Ok(engine.finish());
         }
         if engine.limits.decisions != 0 && engine.result.decisions >= engine.limits.decisions {
             engine.unknown("sat_decisions");
+            discard_partial_drat(&mut proof, &mut engine.result);
             return Ok(engine.finish());
         }
 
@@ -701,8 +810,12 @@ impl Engine<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SatStatus, SolveLimits, SolverError, solve_cnf};
-    use crate::read_dimacs;
+    use super::{SatStatus, SolveLimits, SolverError, solve_cnf, solve_cnf_with_drat};
+    use crate::{
+        ArtifactMetadata, CHECKER_ID, DratLimits, read_dimacs, verify_drat, verify_drat_artifact,
+        write_drat_artifact,
+    };
+    use std::io::{self, Write};
 
     fn status(cnf: &[u8], assumptions: &[i32], limits: SolveLimits) -> SatStatus {
         let parsed = read_dimacs(cnf).unwrap();
@@ -939,5 +1052,172 @@ mod tests {
         assert_eq!(result.status, SatStatus::Satisfiable);
         assert_eq!(result.assignment[300], 1);
         assert_eq!(result.propagations, 300);
+    }
+
+    #[test]
+    fn streams_complete_rup_refutations_and_checks_them_independently() {
+        let source = b"p cnf 3 4\n-1 2 0\n-1 -2 0\n1 3 0\n1 -3 0\n";
+        let cnf = read_dimacs(source).unwrap();
+        let mut proof = Vec::new();
+        let result = solve_cnf_with_drat(&cnf, SolveLimits::default(), &[], 0, &mut proof).unwrap();
+
+        assert_eq!(result.status, SatStatus::Unsatisfiable);
+        assert!(result.proof_record_count >= 2);
+        let proof_text = std::str::from_utf8(&proof).unwrap();
+        assert_eq!(proof_text.lines().count() as u64, result.proof_record_count);
+        assert_eq!(proof_text.lines().last(), Some("0"));
+        let checked = verify_drat(source, &proof, DratLimits::default());
+        assert!(checked.accepted, "{}", checked.message);
+        assert_eq!(checked.proof_records, result.proof_record_count);
+
+        let metadata = ArtifactMetadata {
+            query_kind: "bounded-query".to_owned(),
+            checker_id: CHECKER_ID.to_owned(),
+            model_sha256: "a".repeat(64),
+            query_sha256: "b".repeat(64),
+        };
+        let mut artifact = Vec::new();
+        let written =
+            write_drat_artifact(&proof, result.proof_record_count, &metadata, &mut artifact);
+        assert!(written.accepted, "{}", written.message);
+        let artifact_check =
+            verify_drat_artifact(source, &artifact, &metadata, DratLimits::default());
+        assert!(artifact_check.accepted, "{}", artifact_check.message);
+        assert_eq!(artifact_check.proof_records, result.proof_record_count);
+    }
+
+    #[test]
+    fn explicit_empty_input_clause_emits_the_terminal_empty_record() {
+        let source = b"p cnf 1 1\n0\n";
+        let cnf = read_dimacs(source).unwrap();
+        let mut proof = Vec::new();
+        let result = solve_cnf_with_drat(&cnf, SolveLimits::default(), &[], 0, &mut proof).unwrap();
+
+        assert_eq!(result.status, SatStatus::Unsatisfiable);
+        assert_eq!(result.proof_record_count, 1);
+        assert_eq!(proof, b"0\n");
+        let checked = verify_drat(source, &proof, DratLimits::default());
+        assert!(checked.accepted, "{}", checked.message);
+    }
+
+    #[test]
+    fn satisfiable_search_discards_any_staged_conflict_clauses_as_a_proof() {
+        let source = b"p cnf 3 3\n-1 2 0\n-1 -2 0\n1 3 0\n";
+        let cnf = read_dimacs(source).unwrap();
+        let mut proof = Vec::new();
+        let result = solve_cnf_with_drat(&cnf, SolveLimits::default(), &[], 0, &mut proof).unwrap();
+
+        assert_eq!(result.status, SatStatus::Satisfiable);
+        assert_eq!(result.proof_record_count, 0);
+        assert!(!proof.is_empty(), "this case should stage a learned clause");
+        assert!(
+            !verify_drat(source, &proof, DratLimits::default()).accepted,
+            "a SAT query cannot publish its partial learning trace as a proof"
+        );
+    }
+
+    #[test]
+    fn every_unsatisfiable_two_variable_formula_has_a_checkable_refutation() {
+        let candidate_clauses = [
+            vec![1],
+            vec![-1],
+            vec![2],
+            vec![-2],
+            vec![1, 2],
+            vec![1, -2],
+            vec![-1, 2],
+            vec![-1, -2],
+        ];
+        for mask in 0_u16..256 {
+            let clauses: Vec<Vec<i32>> = candidate_clauses
+                .iter()
+                .enumerate()
+                .filter(|(bit, _)| mask & (1 << bit) != 0)
+                .map(|(_, clause)| clause.clone())
+                .collect();
+            if brute_force_satisfiable(2, &clauses) {
+                continue;
+            }
+
+            let mut source = format!("p cnf 2 {}\n", clauses.len());
+            for clause in &clauses {
+                for literal in clause {
+                    source.push_str(&format!("{literal} "));
+                }
+                source.push_str("0\n");
+            }
+            let cnf = read_dimacs(source.as_bytes()).unwrap();
+            let mut proof = Vec::new();
+            let result =
+                solve_cnf_with_drat(&cnf, SolveLimits::default(), &[], 0, &mut proof).unwrap();
+            assert_eq!(result.status, SatStatus::Unsatisfiable, "mask {mask:#010b}");
+            let checked = verify_drat(source.as_bytes(), &proof, DratLimits::default());
+            assert!(checked.accepted, "mask {mask:#010b}: {}", checked.message);
+            assert_eq!(checked.proof_records, result.proof_record_count);
+        }
+    }
+
+    #[test]
+    fn incomplete_or_limited_proofs_are_never_reported_as_complete() {
+        let source = b"p cnf 3 4\n-1 2 0\n-1 -2 0\n1 3 0\n1 -3 0\n";
+        let cnf = read_dimacs(source).unwrap();
+        let mut proof = Vec::new();
+        let result = solve_cnf_with_drat(&cnf, SolveLimits::default(), &[], 1, &mut proof).unwrap();
+        assert_eq!(result.status, SatStatus::Unknown);
+        assert_eq!(result.limit_reason, Some("sat_proof_records"));
+        assert_eq!(result.proof_record_count, 0);
+        assert!(
+            !proof.is_empty(),
+            "the staging sink should contain partial data"
+        );
+        assert!(
+            !verify_drat(source, &proof, DratLimits::default()).accepted,
+            "a partial proof must not pass independent validation"
+        );
+
+        let source = b"p cnf 5 3\n-1 5 0\n-3 -4 0\n-3 -5 4 0\n";
+        let cnf = read_dimacs(source).unwrap();
+        let mut partial = Vec::new();
+        let result = solve_cnf_with_drat(
+            &cnf,
+            SolveLimits {
+                decisions: 3,
+                ..SolveLimits::default()
+            },
+            &[],
+            0,
+            &mut partial,
+        )
+        .unwrap();
+        assert_eq!(result.status, SatStatus::Unknown);
+        assert_eq!(result.limit_reason, Some("sat_decisions"));
+        assert_eq!(result.proof_record_count, 0);
+    }
+
+    #[test]
+    fn rejects_assumptions_and_propagates_proof_sink_errors() {
+        let cnf = read_dimacs(b"p cnf 1 2\n1 0\n-1 0\n").unwrap();
+        let mut proof = Vec::new();
+        assert_eq!(
+            solve_cnf_with_drat(&cnf, SolveLimits::default(), &[1], 0, &mut proof),
+            Err(SolverError::ProofAssumptionsUnsupported)
+        );
+
+        struct BrokenWriter;
+        impl Write for BrokenWriter {
+            fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("injected write failure"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        assert!(matches!(
+            solve_cnf_with_drat(&cnf, SolveLimits::default(), &[], 0, &mut BrokenWriter),
+            Err(SolverError::ProofOutputFailed(message))
+                if message.contains("injected write failure")
+        ));
     }
 }
