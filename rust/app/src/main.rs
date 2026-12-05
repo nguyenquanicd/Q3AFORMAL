@@ -2,6 +2,7 @@ mod cli;
 mod help;
 mod lexer;
 mod original;
+mod project_parse;
 mod sat_dimacs;
 mod units;
 
@@ -12,6 +13,14 @@ fn main() -> ExitCode {
     original::report_fallbacks();
     let argv: Vec<OsString> = std::env::args_os().collect();
     let rust_enabled = std::env::var_os("RUST_ANYTHING_MODE").is_none_or(|mode| mode != "old");
+    if rust_enabled
+        && argv.len() == 4
+        && argv[1] == "--parse-project"
+        && argv[3] == "--json"
+        && let Some(code) = project_parse::run(&argv[2])
+    {
+        return code;
+    }
     if rust_enabled && argv.len() == 2 && argv[1] == "--help" {
         print!("{}", help::rendered_product_help());
         return ExitCode::SUCCESS;

@@ -1,0 +1,14 @@
+[package]
+name = "q3aformal-source-manager"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Bounded Rust reader for simple Q3AFORMAL project manifests"
+
+[lib]
+name = "q3aformal_source_manager"
+path = "src/lib.rs"
+
+[dependencies]
+q3aformal-frontend = { path = "../frontend" }
+q3aformal-sat = { path = "../sat" }

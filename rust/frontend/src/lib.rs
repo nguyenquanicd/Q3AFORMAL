@@ -16,7 +16,8 @@ pub use expression::{
 pub use module_body::{
     ContinuousAssignmentSyntax, EnumMemberSyntax, InstanceSyntax, ModuleBodySyntax,
     PackedFieldSyntax, PackedTypeSyntax, ParameterOverrideSyntax, ParsedModuleSyntax,
-    PortConnectionSyntax, SignalStorageSyntax, SignalSyntax, TypeAliasSyntax, parse_module_bodies,
+    PortConnectionSyntax, PropertyKindSyntax, PropertySyntax, SignalStorageSyntax, SignalSyntax,
+    TypeAliasSyntax, parse_module_bodies,
 };
 pub use module_header::{
     ModuleHeaderSyntax, PackedRangeSyntax, ParameterHeaderSyntax, PortDirection, PortHeaderSyntax,

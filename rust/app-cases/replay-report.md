@@ -1,13 +1,13 @@
 # App replay
 
-Build: `rust/app/target/debug/q3aformal-sourcecheck.exe`
+Build: `'C:\HQuan\102_MyGithub\Q3AFORMAL\rust\app\target\debug\q3aformal-sourcecheck.exe'`
 
 Passed: 17/17
 
-Fallback rate: 23.5% (4/17 cases answered by the original)
+Fallback rate: 17.6% (3/17 cases answered by the original)
 
-Product-interface breakdown: 3 of the 7 original CLI cases execute natively in Rust; 4 still fall back to C++ (57.1%).
+Product-interface breakdown: 4 of the 7 original CLI cases execute natively (--help, both saved --lex cases, and the supported --parse-project --json fixture); 3 still fall back to C++ (42.9%).
 
-The other 10 cases exercise the Rust-only `--sat-dimacs` diagnostic harness. That harness is not a shipped Q3AFORMAL command, so those cases do not count as product CLI parity.
+The other 10 cases exercise the Rust-only --sat-dimacs diagnostic harness and do not count as shipped product parity.
 
 Every case matches.

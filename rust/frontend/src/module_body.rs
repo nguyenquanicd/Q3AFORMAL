@@ -97,6 +97,22 @@ pub struct EnumMemberSyntax {
     pub explicit_value: Option<ExpressionSpan>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PropertyKindSyntax {
+    Assert,
+    Assume,
+    Cover,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PropertySyntax {
+    pub name: Option<String>,
+    pub kind: PropertyKindSyntax,
+    pub clock_edge: String,
+    pub clock: String,
+    pub expression: ExpressionSpan,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PackedFieldSyntax {
     pub name: String,
@@ -112,6 +128,7 @@ pub struct ModuleBodySyntax {
     pub instances: Vec<InstanceSyntax>,
     pub processes: Vec<ProcessSyntax>,
     pub typedefs: Vec<TypeAliasSyntax>,
+    pub properties: Vec<PropertySyntax>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -265,6 +282,8 @@ impl ModuleBodyParser<'_> {
                 self.parse_parameter_declaration(&mut body.localparams)?;
             } else if self.at(b"typedef") {
                 self.parse_type_alias(&mut body.typedefs)?;
+            } else if self.looks_like_property() {
+                body.properties.push(self.parse_property()?);
             } else if self.at(b"wire") || self.at(b"reg") || self.starts_builtin_scalar_signal() {
                 self.parse_signal_declaration(&mut body)?;
             } else if self.current().kind == TokenKind::Identifier && self.looks_like_instance() {
@@ -782,6 +801,183 @@ impl ModuleBodyParser<'_> {
         Ok(expression)
     }
 
+    fn looks_like_property(&self) -> bool {
+        let start = if self.current().kind == TokenKind::Identifier
+            && self
+                .tokens
+                .get(self.index + 1)
+                .is_some_and(|token| token.text == b":")
+        {
+            self.index + 2
+        } else {
+            self.index
+        };
+        self.tokens
+            .get(start)
+            .is_some_and(|token| matches!(token.text.as_slice(), b"assert" | b"assume" | b"cover"))
+    }
+
+    fn parse_property(&mut self) -> Result<PropertySyntax, SyntaxParseError> {
+        let name = if self.current().kind == TokenKind::Identifier
+            && self
+                .tokens
+                .get(self.index + 1)
+                .is_some_and(|token| token.text == b":")
+        {
+            let label = display(&self.advance().text);
+            self.expect(b":")?;
+            Some(label)
+        } else {
+            None
+        };
+        let kind_token = self.advance();
+        let kind = match kind_token.text.as_slice() {
+            b"assert" => PropertyKindSyntax::Assert,
+            b"assume" => PropertyKindSyntax::Assume,
+            b"cover" => PropertyKindSyntax::Cover,
+            _ => {
+                return self.fail(
+                    ParseDiagnosticKind::InvalidInput,
+                    "expected assertion, assumption, or cover",
+                );
+            }
+        };
+        self.expect(b"property")?;
+        self.expect(b"(")?;
+        self.expect(b"@")?;
+        self.expect(b"(")?;
+        let edge = self.advance();
+        if !matches!(edge.text.as_slice(), b"posedge" | b"negedge") {
+            return self.fail(
+                ParseDiagnosticKind::Unsupported,
+                "property clocking must use one explicit posedge or negedge event",
+            );
+        }
+        let clock = self.expect_identifier("property clock")?;
+        self.expect(b")")?;
+        let expression_start = self.index;
+        let expression_end = self.find_property_expression_end()?;
+        if expression_start == expression_end {
+            return self.fail(
+                ParseDiagnosticKind::InvalidInput,
+                "property expression is empty",
+            );
+        }
+        self.validate_property_expression(expression_start, expression_end)?;
+        self.index = expression_end;
+        self.expect(b")")?;
+        self.expect(b";")?;
+        Ok(PropertySyntax {
+            name,
+            kind,
+            clock_edge: display(&edge.text),
+            clock: display(&clock.text),
+            expression: ExpressionSpan {
+                first_token: expression_start,
+                after_last_token: expression_end,
+            },
+        })
+    }
+
+    fn find_property_expression_end(&self) -> Result<usize, SyntaxParseError> {
+        let mut parentheses = 0usize;
+        let mut brackets = 0usize;
+        let mut braces = 0usize;
+        for (index, token) in self
+            .tokens
+            .iter()
+            .enumerate()
+            .take(self.end)
+            .skip(self.index)
+        {
+            match token.text.as_slice() {
+                b"(" => parentheses += 1,
+                b")" if parentheses == 0 && brackets == 0 && braces == 0 => return Ok(index),
+                b")" => parentheses -= 1,
+                b"[" => brackets += 1,
+                b"]" => brackets = brackets.saturating_sub(1),
+                b"{" => braces += 1,
+                b"}" => braces = braces.saturating_sub(1),
+                _ => {}
+            }
+        }
+        self.fail(
+            ParseDiagnosticKind::InvalidInput,
+            "unterminated property expression",
+        )
+    }
+
+    fn validate_property_expression(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Result<(), SyntaxParseError> {
+        let mut parentheses = 0usize;
+        let mut brackets = 0usize;
+        let mut braces = 0usize;
+        let mut implication = None;
+        for (index, token) in self.tokens.iter().enumerate().take(end).skip(start) {
+            match token.text.as_slice() {
+                b"(" => parentheses += 1,
+                b")" => parentheses = parentheses.saturating_sub(1),
+                b"[" => brackets += 1,
+                b"]" => brackets = brackets.saturating_sub(1),
+                b"{" => braces += 1,
+                b"}" => braces = braces.saturating_sub(1),
+                b"|->" | b"|=>" if parentheses == 0 && brackets == 0 && braces == 0 => {
+                    if implication.replace(index).is_some() {
+                        return self.fail(
+                            ParseDiagnosticKind::Unsupported,
+                            "multiple top-level implications in one property are outside this parser stage",
+                        );
+                    }
+                }
+                b"##" | b"[*" | b"[->" | b"[="
+                    if parentheses == 0 && brackets == 0 && braces == 0 =>
+                {
+                    return self.fail(
+                        ParseDiagnosticKind::Unsupported,
+                        "delay and repetition sequences are outside this property parser stage",
+                    );
+                }
+                _ => {}
+            }
+        }
+        let mut spans = Vec::with_capacity(2);
+        if let Some(operator) = implication {
+            if operator == start || operator + 1 == end {
+                return self.fail(
+                    ParseDiagnosticKind::InvalidInput,
+                    "implication requires antecedent and consequent",
+                );
+            }
+            spans.push((start, operator));
+            spans.push((operator + 1, end));
+        } else {
+            spans.push((start, end));
+        }
+        for (first, last) in spans {
+            let mut cursor = first;
+            let parsed = parse_expression(
+                self.tokens,
+                &mut cursor,
+                last,
+                self.profile,
+                ExpressionContext {
+                    in_sva: true,
+                    ..ExpressionContext::default()
+                },
+            )?;
+            if parsed.first_token != first || cursor != last {
+                return self.fail(
+                    ParseDiagnosticKind::Unsupported,
+                    "property sequence syntax is outside this parser stage",
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn parse_continuous_assignment(
         &mut self,
     ) -> Result<ContinuousAssignmentSyntax, SyntaxParseError> {
@@ -1260,5 +1456,29 @@ mod tests {
         let error = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap_err();
         assert_eq!(error.kind, ParseDiagnosticKind::Unsupported);
         assert!(error.message.contains("asynchronous reset"));
+    }
+
+    #[test]
+    fn parses_clocked_assertions_with_past_and_nonoverlapped_implication() {
+        let source = "module m(input logic clk, input logic a, output logic q); p_past: assert property (@(posedge clk) q == $past(a, 2)); p_next: assert property (@(posedge clk) a |=> q); endmodule";
+        let tokens = tokenize(source.as_bytes(), "properties.sv").unwrap();
+        let modules = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap();
+        let properties = &modules[0].body.properties;
+        assert_eq!(properties.len(), 2);
+        assert_eq!(properties[0].name.as_deref(), Some("p_past"));
+        assert_eq!(properties[0].kind, super::PropertyKindSyntax::Assert);
+        assert_eq!(properties[0].clock_edge, "posedge");
+        assert_eq!(properties[0].clock, "clk");
+        assert_eq!(properties[1].name.as_deref(), Some("p_next"));
+        assert!(properties[1].expression.after_last_token > properties[1].expression.first_token);
+    }
+
+    #[test]
+    fn rejects_unsupported_property_delay_as_explicit_gap() {
+        let source = "module m(input logic clk, input logic a); p_delay: assert property (@(posedge clk) a |-> ##1 a); endmodule";
+        let tokens = tokenize(source.as_bytes(), "property_delay.sv").unwrap();
+        let error = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap_err();
+        assert_eq!(error.kind, ParseDiagnosticKind::Unsupported);
+        assert!(error.message.contains("delay and repetition"));
     }
 }
