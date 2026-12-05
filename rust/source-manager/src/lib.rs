@@ -9,9 +9,9 @@
 mod filelist;
 
 use q3aformal_frontend::{
-    ExpressionSpan, Include, ParsedModuleSyntax, PortDirection, Preprocessor, ProcessKindSyntax,
-    PropertyKindSyntax, ScalarType, SignalStorageSyntax, StatementSyntax, SyntaxProfile, Token,
-    TokenKind, parse_module_bodies, tokenize,
+    CaseKindSyntax, ExpressionSpan, Include, ParsedModuleSyntax, PortDirection, Preprocessor,
+    ProcessKindSyntax, PropertyKindSyntax, ScalarType, SignalStorageSyntax, StatementSyntax,
+    SyntaxProfile, Token, TokenKind, parse_module_bodies, tokenize,
 };
 use q3aformal_model::{
     SourceLocation, TIREquation, TIRModule, TIRSignal, TypedExpression, serialize_tir,
@@ -208,7 +208,9 @@ pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
             return None;
         }
         let assignments: Vec<&StatementSyntax> = match &process.body {
-            StatementSyntax::Assignment { .. } | StatementSyntax::If { .. } => {
+            StatementSyntax::Assignment { .. }
+            | StatementSyntax::If { .. }
+            | StatementSyntax::Case { .. } => {
                 vec![&process.body]
             }
             StatementSyntax::Block {
@@ -417,6 +419,12 @@ enum ClockedScalarUpdate {
         when_false: Box<ClockedScalarUpdate>,
         location: SourceLocation,
     },
+    Case {
+        selector: ExpressionSpan,
+        arms: Vec<(ExpressionSpan, ClockedScalarUpdate, SourceLocation)>,
+        default: Box<ClockedScalarUpdate>,
+        location: SourceLocation,
+    },
 }
 
 fn clocked_scalar_update<'a>(
@@ -451,6 +459,45 @@ fn clocked_scalar_update<'a>(
                     condition: *condition,
                     when_true: Box::new(when_true),
                     when_false: Box::new(when_false),
+                    location: location.clone(),
+                },
+            ))
+        }
+        StatementSyntax::Case {
+            location,
+            kind: CaseKindSyntax::Case,
+            qualifier,
+            selector,
+            items,
+        } if qualifier.is_none() => {
+            let mut target_name = None;
+            let mut default = None;
+            let mut arms = Vec::with_capacity(items.len().saturating_sub(1));
+            for item in items {
+                let (target, expression) = scalar_nonblocking_assignment(&item.statement, tokens)?;
+                if target_name.is_some_and(|previous| previous != target) {
+                    return None;
+                }
+                target_name = Some(target);
+                let update = ClockedScalarUpdate::Direct(expression);
+                if item.is_default {
+                    if !item.labels.is_empty() || default.is_some() {
+                        return None;
+                    }
+                    default = Some(Box::new(update));
+                } else {
+                    if item.labels.len() != 1 {
+                        return None;
+                    }
+                    arms.push((item.labels[0], update, item.location.clone()));
+                }
+            }
+            Some((
+                target_name?,
+                ClockedScalarUpdate::Case {
+                    selector: *selector,
+                    arms,
+                    default: default?,
                     location: location.clone(),
                 },
             ))
@@ -510,6 +557,48 @@ fn lower_clocked_scalar_update(
                 enum_type: None,
                 module_capture: false,
             })
+        }
+        ClockedScalarUpdate::Case {
+            selector,
+            arms,
+            default,
+            location,
+        } => {
+            let selector = lower_scalar_expression(selector, tokens, signals)?;
+            if selector.width != 1 {
+                return None;
+            }
+            let mut fallback =
+                lower_clocked_scalar_update(*default, target, process_location, tokens, signals)?;
+            for (label, branch, item_location) in arms.into_iter().rev() {
+                let label = lower_scalar_expression(label, tokens, signals)?;
+                let branch =
+                    lower_clocked_scalar_update(branch, target, process_location, tokens, signals)?;
+                if label.width != 1 || branch.width != 1 {
+                    return None;
+                }
+                let condition = TypedExpression {
+                    kind: "binary".to_owned(),
+                    value: "==".to_owned(),
+                    width: 1,
+                    is_signed: false,
+                    location: item_location,
+                    operands: vec![selector.clone(), label],
+                    enum_type: None,
+                    module_capture: false,
+                };
+                fallback = TypedExpression {
+                    kind: "conditional".to_owned(),
+                    value: "case".to_owned(),
+                    width: 1,
+                    is_signed: false,
+                    location: location.clone(),
+                    operands: vec![condition, branch, fallback],
+                    enum_type: None,
+                    module_capture: false,
+                };
+            }
+            Some(fallback)
         }
     }
 }
@@ -2103,6 +2192,53 @@ mod tests {
             model,
             include_str!("../fixtures/lower-else-if/reference.json").trim_end_matches(['\r', '\n'])
         );
+    }
+
+    #[test]
+    fn lower_scalar_case_matches_frozen_cpp_tir() {
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-case/project.q3a");
+        let model = lower_scalar_assignments_json(&manifest)
+            .expect("same-target one-bit case with default is in the Rust subset");
+        assert_eq!(
+            model,
+            include_str!("../fixtures/lower-case/reference.json").trim_end_matches(['\r', '\n'])
+        );
+    }
+
+    #[test]
+    fn lower_case_without_default_and_casez_stay_on_reference_path() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-case/lower_case.sv");
+        let source = std::fs::read_to_string(fixture).unwrap();
+        let variants = [
+            source.replace("default: q <= c;\n", ""),
+            source.replace("case (sel)", "casez (sel)"),
+        ];
+        for (index, source) in variants.into_iter().enumerate() {
+            let root = std::env::temp_dir().join(format!(
+                "q3a-lower-case-fallback-{}-{}-{}",
+                std::process::id(),
+                index,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(
+                root.join("project.q3a"),
+                "Q3AFORMAL_PROJECT 2\ntop lower_case\nsource lower_case.sv\noption profile Q3A-P0-R0.9.1\noption engine pdr\noption depth 4\n",
+            )
+            .unwrap();
+            std::fs::write(root.join("lower_case.sv"), source).unwrap();
+
+            let result = lower_scalar_assignments_json(&root.join("project.q3a"));
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(result.is_none());
+        }
     }
 
     #[test]
