@@ -1,6 +1,7 @@
 mod cli;
 mod help;
 mod lexer;
+mod lower_project;
 mod no_args;
 mod original;
 mod project_parse;
@@ -18,6 +19,13 @@ fn main() -> ExitCode {
     if rust_enabled && argv.len() == 1 {
         eprint!("{}", no_args::rendered_usage());
         return ExitCode::from(2);
+    }
+    if rust_enabled
+        && argv.len() == 3
+        && argv[1] == "--lower-project"
+        && let Some(code) = lower_project::run(&argv[2])
+    {
+        return code;
     }
     if rust_enabled
         && argv.len() == 4

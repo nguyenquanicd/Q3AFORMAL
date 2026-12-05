@@ -11,4 +11,5 @@ path = "src/lib.rs"
 
 [dependencies]
 q3aformal-frontend = { path = "../frontend" }
+q3aformal-model = { path = "../model" }
 q3aformal-sat = { path = "../sat" }

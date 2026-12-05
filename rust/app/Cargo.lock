@@ -129,6 +129,7 @@ name = "q3aformal-source-manager"
 version = "0.1.0"
 dependencies = [
  "q3aformal-frontend",
+ "q3aformal-model",
  "q3aformal-sat",
 ]
 

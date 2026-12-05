@@ -9,9 +9,10 @@
 mod filelist;
 
 use q3aformal_frontend::{
-    Include, ParsedModuleSyntax, Preprocessor, PropertyKindSyntax, SyntaxProfile, Token, TokenKind,
-    parse_module_bodies, tokenize,
+    ExpressionSpan, Include, ParsedModuleSyntax, PortDirection, Preprocessor, PropertyKindSyntax,
+    ScalarType, SyntaxProfile, Token, TokenKind, parse_module_bodies, tokenize,
 };
+use q3aformal_model::{TIREquation, TIRModule, TIRSignal, TypedExpression, serialize_tir};
 use q3aformal_sat::sha256_hex;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -100,6 +101,128 @@ pub fn inspect_project_json(manifest_path: &Path) -> Option<String> {
         json_string(&digest),
         project.sources.len(),
     ))
+}
+
+/// Lower a restricted single-module scalar continuous-assignment design to
+/// byte-compatible T-IR. Unsupported constructs return `None` for C++ fallback.
+pub fn lower_scalar_assignments_json(manifest_path: &Path) -> Option<String> {
+    let mut project = load_simple_project(manifest_path)?;
+    if project.profile != DEFAULT_PROFILE
+        || !project.parameters.is_empty()
+        || !project.input_domains.is_empty()
+    {
+        return None;
+    }
+    let parsed = parse_project_sources(&mut project)?;
+    let mut modules = parsed
+        .iter()
+        .flat_map(|source| source.modules.iter().map(move |module| (source, module)));
+    let (source, syntax) = modules.next()?;
+    if modules.next().is_some()
+        || syntax.header.name != project.top
+        || syntax.header.parameter_port_list_present
+        || !syntax.header.parameters.is_empty()
+        || !syntax.body.localparams.is_empty()
+        || !syntax.body.instances.is_empty()
+        || !syntax.body.processes.is_empty()
+        || !syntax.body.typedefs.is_empty()
+        || !syntax.body.properties.is_empty()
+        || !syntax.body.signals.is_empty()
+    {
+        return None;
+    }
+
+    let mut model = TIRModule {
+        semantic_profile: project.profile.clone(),
+        input_hash: canonical_source_digest(&project)?,
+        name: project.top.clone(),
+        ..TIRModule::default()
+    };
+    let mut names = HashSet::new();
+    for port in &syntax.header.ports {
+        if !names.insert(port.name.clone())
+            || port.direction.is_none()
+            || port.type_name.is_some()
+            || !matches!(port.scalar_type, Some(ScalarType::Logic | ScalarType::Bit))
+            || !port.packed_ranges.is_empty()
+            || !port.unpacked_ranges.is_empty()
+        {
+            return None;
+        }
+        let role = match port.direction? {
+            PortDirection::Input => "input",
+            PortDirection::Output => "output",
+            PortDirection::Inout => return None,
+        };
+        model.signals.push(TIRSignal {
+            name: port.name.clone(),
+            width: 1,
+            is_signed: false,
+            role: role.to_owned(),
+            location: port.location.clone(),
+            ..TIRSignal::default()
+        });
+    }
+    if model.signals.is_empty() {
+        return None;
+    }
+
+    let mut driven_outputs = HashSet::new();
+    for assignment in &syntax.body.continuous_assignments {
+        let target_name = single_identifier(assignment.lvalue, &source.tokens)?;
+        let target = model
+            .signals
+            .iter()
+            .find(|signal| signal.name == target_name)?;
+        if target.role != "output" || !driven_outputs.insert(target_name.to_owned()) {
+            return None;
+        }
+        let expression_name = single_identifier(assignment.expression, &source.tokens)?;
+        let expression_signal = model
+            .signals
+            .iter()
+            .find(|signal| signal.name == expression_name)?;
+        if expression_signal.role != "input" {
+            return None;
+        }
+        let token = source.tokens.get(assignment.expression.first_token)?;
+        model.combinational_equations.push(TIREquation {
+            target: target_name.to_owned(),
+            target_width: 1,
+            expression: TypedExpression {
+                kind: "signal".to_owned(),
+                value: expression_name.to_owned(),
+                width: 1,
+                is_signed: false,
+                location: token.location.clone(),
+                operands: Vec::new(),
+                enum_type: None,
+                module_capture: false,
+            },
+            location: assignment.location.clone(),
+            falling_edge: false,
+            four_state_async_reset: None,
+        });
+    }
+    if model
+        .signals
+        .iter()
+        .any(|signal| signal.role == "output" && !driven_outputs.contains(&signal.name))
+    {
+        return None;
+    }
+    Some(serialize_tir(&model))
+}
+
+fn single_identifier(span: ExpressionSpan, tokens: &[Token]) -> Option<&str> {
+    if span.after_last_token != span.first_token.checked_add(1)? {
+        return None;
+    }
+    let token = tokens.get(span.first_token)?;
+    if token.kind != TokenKind::Identifier {
+        return None;
+    }
+    std::str::from_utf8(&token.text).ok()
 }
 
 /// Load the currently supported project subset and retain exact source bytes
@@ -1326,7 +1449,8 @@ fn json_string(value: &str) -> String {
 mod tests {
     use super::{
         DEFAULT_PROFILE, capture_project_source_snapshot, inspect_project_json,
-        inspect_properties_json, load_simple_project, sha256_hex, split_manifest_line,
+        inspect_properties_json, load_simple_project, lower_scalar_assignments_json, sha256_hex,
+        split_manifest_line,
     };
     use std::path::{Path, PathBuf};
 
@@ -1338,6 +1462,19 @@ mod tests {
         assert_eq!(
             report,
             "{\"schema_version\":1,\"exit_code\":0,\"status\":\"PARSED\",\"profile\":\"Q3A-P0-R0.9.1\",\"top\":\"pdr_example\",\"source_set_sha256\":\"19c48dfd4ca83d006317d0b72e90971921ae345bf7c9f13344710a66a7059142\",\"source_count\":1}\n"
+        );
+    }
+
+    #[test]
+    fn lower_scalar_continuous_assignment_matches_frozen_cpp_tir() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../model/tests/fixtures/serializer_simple.q3a");
+        let model = lower_scalar_assignments_json(&manifest)
+            .expect("simple one-bit continuous assignment is in the Rust lowerer subset");
+        assert_eq!(
+            model,
+            include_str!("../../model/tests/fixtures/serializer_simple.reference.json")
+                .trim_end_matches(['\r', '\n'])
         );
     }
 
