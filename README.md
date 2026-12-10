@@ -1,20 +1,52 @@
-# Q3AFORMAL
+<p align="center">
+  <img src="q3aformal/docs/images/q3aformal-logo-vlsit.png" alt="Q3AFORMAL logo" width="560">
+</p>
 
-<img src="q3aformal/docs/images/q3aformal-logo-vlsit.png" alt="Q3AFORMAL logo" width="440">
+<h1 align="center">Q3AFORMAL</h1>
+
+<h3 align="center">Formal verification for SystemVerilog ASIC designs</h3>
+
+<p align="center">
+  Kiểm chứng hình thức cho thiết kế ASIC viết bằng SystemVerilog
+</p>
+
+---
 
 Q3AFORMAL verifies application-specific integrated circuit (ASIC) register-transfer level (RTL) designs written in SystemVerilog. It checks properties from the supported SystemVerilog Assertions (SVA) profiles, produces independently checkable proofs, and replays counterexamples and cover witnesses from source.
 
 Q3AFORMAL là công cụ formal verification cho thiết kế RTL ASIC viết bằng SystemVerilog. Tool kiểm tra các thuộc tính SystemVerilog Assertions (SVA) trong profile được hỗ trợ, tạo chứng minh có thể kiểm tra độc lập, và phát lại counterexample/cover witness từ source.
 
-**Authors / Tác giả** · Nguyễn Đắc Tâm và Nguyễn Quân
+| | |
+| --- | --- |
+| **Authors / Tác giả** | Nguyễn Đắc Tâm và Nguyễn Quân |
+| **Release / Bản phát hành** | [R17 Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview) |
+| **Platforms / Nền tảng** | [Windows, Ubuntu, macOS](#platforms-and-downloads--nền-tảng-và-gói-tải) |
+| **License / Giấy phép** | [Apache License 2.0](LICENSE) |
 
-[Downloads / Gói tải](#platforms-and-downloads--nền-tảng-và-gói-tải) · [Quick start / Chạy thử](#quick-start--chạy-thử-nhanh) · [Native Windows GUI](#native-windows-gui--giao-diện-windows) · [User Guide / Hướng dẫn sử dụng](q3aformal/USER_GUIDE.md) · [AXI2TLUL example / Ví dụ AXI2TLUL](#axi2tlul-bridge-example--ví-dụ-bridge-axi2tlul)
+## Contents / Mục lục
+
+1. [Native Windows GUI / Giao diện Windows](#native-windows-gui--giao-diện-windows)
+2. [Version and documentation / Phiên bản và tài liệu](#version-and-documentation--phiên-bản-và-tài-liệu)
+3. [Platforms and downloads / Nền tảng và gói tải](#platforms-and-downloads--nền-tảng-và-gói-tải)
+4. [Capabilities / Chức năng](#capabilities--chức-năng)
+5. [Install / Cài đặt](#install--cài-đặt) · [Quick start / Chạy thử nhanh](#quick-start--chạy-thử-nhanh)
+6. [AXI2TLUL example / Ví dụ AXI2TLUL](#axi2tlul-bridge-example--ví-dụ-bridge-axi2tlul)
+7. [Repository layout / Cấu trúc repository](#repository-layout--cấu-trúc-repository)
+8. [Release qualification / Nghiệm thu bản phát hành](#release-qualification--nghiệm-thu-bản-phát-hành)
+
+[User Guide / Hướng dẫn sử dụng](q3aformal/USER_GUIDE.md)
+
+---
 
 ## Native Windows GUI / Giao diện Windows
 
-![Q3AFORMAL native Windows debugger showing the purple toolbar, expanded project tree, startup-reset waveform and linked RTL source](q3aformal/docs/images/native-debug-gui-vlsit.png)
+<p align="center">
+  <img src="q3aformal/docs/images/native-debug-gui-vlsit.png" alt="Q3AFORMAL native Windows debugger showing the purple toolbar, expanded project tree, startup-reset waveform and linked RTL source">
+</p>
 
-*The current Windows source build displaying a startup-reset counterexample at transition 8. / Bản Windows build từ mã nguồn hiện tại đang hiển thị phản ví dụ startup reset tại transition 8.*
+<p align="center"><em>
+  The current Windows source build displaying a startup-reset counterexample at transition 8. / Bản Windows build từ mã nguồn hiện tại đang hiển thị phản ví dụ startup reset tại transition 8.
+</em></p>
 
 Run `q3aformal-sourcecheck.exe gui` to start the debugger. Select **Open bundle** to load a verified witness, or **Project folder** to browse project files in a read-only preview. The toolbar has two rows of eight controls. Drag the dividers to resize the panels and use `F11` for full screen.
 
