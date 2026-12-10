@@ -13,9 +13,15 @@ ctest --test-dir q3aformal/build/macos --output-on-failure
 cpack --config q3aformal/build/macos/CPackConfig.cmake -B q3aformal/dist
 ~~~
 
-This produces `q3aformal-macos-arm64.tar.gz` or `q3aformal-macos-x64.tar.gz`. A package downloaded from the macOS qualification workflow includes the installer and checksum manifest. With the three files in one directory, run `python3 install.py`. Use a native Python process so the architecture reported to the installer matches the machine. The default location is `~/.local/opt/q3aformal`. Choose a fresh directory with `--prefix` when testing multiple builds. The packages are development builds from the repository workflow. The R17 Preview release assets cover Windows and Linux.
+This produces `q3aformal-macos-arm64.tar.gz` or `q3aformal-macos-x64.tar.gz`. To select the target explicitly, configure a separate build directory with `-DCMAKE_OSX_ARCHITECTURES=arm64` or `-DCMAKE_OSX_ARCHITECTURES=x86_64`. Each package contains binaries for a single architecture. A package downloaded from the macOS qualification workflow includes the installer and checksum manifest. With the three files in one directory, run `python3 install.py`. Use a native Python process so the architecture reported to the installer matches the machine. The default location is `~/.local/opt/q3aformal`. Choose a fresh directory with `--prefix` when testing multiple builds. The packages are development builds from the repository workflow. The R17 Preview release assets cover Windows and Linux.
 
-For a local build, create `INSTALL_SHA256SUMS` from the archive in `q3aformal/dist` with `shasum -a 256` and run the installer from the repository root.
+For a local build, generate the checksum from inside the distribution directory. From the repository root, choose the file name for the architecture you built.
+
+~~~sh
+package=q3aformal-macos-arm64.tar.gz
+(cd q3aformal/dist && shasum -a 256 "$package" > INSTALL_SHA256SUMS)
+python3 install.py --assets-dir q3aformal/dist
+~~~
 
 ## Run a proof and view the waveform
 
