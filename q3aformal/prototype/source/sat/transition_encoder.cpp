@@ -55,7 +55,7 @@ TransitionCnfEncoder::TransitionCnfEncoder(
     }
     for (const auto& signal : module_.signals) {
         if (signal.name.empty() || signal.width == 0 ||
-            signal.width > lowering::PackedValue::max_width) {
+            signal.width > lowering::PackedValue::max_storage_width) {
             throw std::invalid_argument(source_prefix(signal.location) +
                 "signal has an empty name or width outside the packed profile: " + signal.name);
         }
@@ -888,14 +888,24 @@ Literal TransitionCnfEncoder::encode_induction_assertion_at_frame(
 
 TransitionCnfEncoder::CoverQuery TransitionCnfEncoder::add_cover_hit(
     const std::string& property_name, bool skip_closed_attempts) {
-    const auto* property = bounded_property(property_name, "cover");
+    return add_sequence_hit(*bounded_property(property_name, "cover"), skip_closed_attempts);
+}
+
+TransitionCnfEncoder::CoverQuery TransitionCnfEncoder::add_assertion_endpoint(
+    const std::string& property_name) {
+    return add_sequence_hit(*bounded_property(property_name, "assert"), false);
+}
+
+TransitionCnfEncoder::CoverQuery TransitionCnfEncoder::add_sequence_hit(
+    const lowering::TIRProperty& selected, bool skip_closed_attempts) {
+    const auto* property = &selected;
     const bool implication_cover = property->implication == "overlapped" ||
         property->implication == "nonoverlapped";
     if ((implication_cover != property->consequent.has_value()) ||
         (!implication_cover && !property->implication.empty() &&
          property->implication != "sequence")) {
         throw std::invalid_argument(source_prefix(property->location) +
-            "bounded cover supports scalar, linear sequence, and linear implication goals");
+            "bounded match query supports scalar, linear sequence, and linear implication goals");
     }
 
     CoverQuery query;

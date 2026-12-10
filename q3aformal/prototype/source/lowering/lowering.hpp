@@ -87,7 +87,14 @@ struct TIRConstant {
     bool unpacked_array = false;
     std::optional<std::string> enum_type = std::nullopt;
     elaboration::ConstantArrayElements array_elements{};
+    std::string four_state_literal{};
 };
+
+#ifdef Q3A_ENABLE_DEVELOPMENT_FOUR_STATE
+TypedExpression lower_four_state_constant(const std::vector<frontend::Token>& tokens,
+    frontend::ExpressionSpan span, const std::map<std::string, TIRConstant>& constants,
+    std::uint64_t destination_width, std::optional<bool> comparison_signed = std::nullopt);
+#endif
 
 struct TIREquation {
     std::string target;
@@ -96,7 +103,13 @@ struct TIREquation {
     frontend::SourceLocation location;
     bool falling_edge = false;
     std::optional<frontend::AsyncResetSyntax> four_state_async_reset{};
+    std::string four_state_clock{};
 };
+
+inline bool is_event_sequence_method(const TypedExpression& expression) {
+    return expression.kind == "event_sequence_triggered" ||
+           expression.kind == "event_sequence_matched";
+}
 
 struct TIRSequenceTerm {
     std::uint64_t delay_from_previous = 0;
@@ -134,6 +147,8 @@ struct TIRSequencePath {
     std::size_t begin;
     std::size_t end;
 };
+
+void build_sva_sequence_automaton(TIRSequence& sequence);
 
 // The automaton serializes disjoint nonempty paths with shared start/accept.
 std::vector<TIRSequencePath> sequence_paths(const TIRSequence& sequence);
@@ -211,6 +226,64 @@ struct TIRInitialValue {
           location(std::move(source)) {}
 };
 
+struct TIRCoverageBinRef {
+    std::string name;
+    std::string property;
+};
+
+struct TIRCoverageCrossAxis {
+    std::string point;
+    std::vector<TIRCoverageBinRef> bins;
+    std::size_t stride = 0;
+
+    std::size_t coordinate(std::size_t tuple) const noexcept {
+        return (tuple / stride) % bins.size();
+    }
+};
+
+struct TIRCoverageCross {
+    std::string instance;
+    std::string name;
+    std::vector<TIRCoverageCrossAxis> axes;
+    std::map<std::string, std::vector<std::size_t>> targets;
+    // A guarded exclusion can suppress an individual normal tuple at replay.
+    std::vector<std::string> tuple_vetoes;
+};
+
+struct TIRCoverageTypeOptions {
+    std::uint64_t weight = 1;
+    std::uint64_t goal = 100;
+};
+
+struct TIRCoverageScoreItem {
+    std::string name;
+    std::uint64_t weight;
+    std::uint64_t at_least;
+    std::uint64_t goal;
+    std::vector<std::string> targets;
+    TIRCoverageTypeOptions type_options{};
+};
+
+struct TIRCoverageScoreInstance {
+    std::string name;
+    std::string type;
+    std::uint64_t weight;
+    bool per_instance;
+    std::uint64_t goal;
+    std::vector<TIRCoverageScoreItem> items;
+    TIRCoverageTypeOptions type_options{};
+    bool merge_instances = false;
+};
+
+struct TIRCoverageOverlap {
+    std::string instance;
+    std::string point;
+    std::string first;
+    std::string second;
+    bool transition;
+    frontend::SourceLocation location;
+};
+
 struct TIRModule {
     std::string schema_version = "Q3A-TIR-0.5";
     std::string semantic_profile;
@@ -222,6 +295,10 @@ struct TIRModule {
     std::vector<TIRHistoryGuard> history_guards;
     std::vector<TIRInitialValue> initial_values;
     std::vector<TIRProperty> properties;
+    // Source-only attribution; the canonical transition model is unchanged.
+    std::vector<TIRCoverageCross> coverage_crosses;
+    std::vector<TIRCoverageScoreInstance> coverage_scores;
+    std::vector<TIRCoverageOverlap> coverage_overlaps;
     std::vector<TIREquation> combinational_equations;
     std::vector<TIREquation> next_state_equations;
     std::string cnf_encoding;

@@ -9,6 +9,23 @@ struct UnsizedBasedLiteral {
     bool is_signed;
 };
 
+inline std::string_view unsized_based_digits(std::string_view text) {
+    if (text.size() < 3 || text.front() != '\'') return {};
+    const auto radix = text[1] == 's' || text[1] == 'S' ? 2U : 1U;
+    return text.substr(radix + 1);
+}
+
+// Unknown and high-impedance digits occupy their full radix digit width.
+inline std::size_t unsized_based_unknown_width(std::string_view text) {
+    const auto digits = unsized_based_digits(text);
+    if (digits.find_first_of("xXzZ?") == std::string_view::npos) return 0;
+    const char radix = text[text.size() - digits.size() - 1];
+    const unsigned digit_width = radix == 'b' || radix == 'B' ? 1 :
+        radix == 'o' || radix == 'O' ? 3 : radix == 'h' || radix == 'H' ? 4 : 0;
+    const auto count = digits.size() - std::count(digits.begin(), digits.end(), '_');
+    return std::max(std::size_t{32}, count * digit_width);
+}
+
 inline UnsizedBasedLiteral decode_unsized_based_literal(std::string_view text) {
     const bool is_signed = text.size() > 1 && (text[1] == 's' || text[1] == 'S');
     const std::size_t radix_index = is_signed ? 2 : 1;

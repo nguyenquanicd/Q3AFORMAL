@@ -13,9 +13,10 @@ namespace q3a::sat::detail {
 // original query for proof recording, replay and witness validation.
 class WitnessReduction {
 public:
-    WitnessReduction(std::uint32_t variables, std::size_t clauses)
+    WitnessReduction(std::uint32_t variables, std::size_t clauses,
+                     std::function<void(const std::vector<Literal>&)> record = {})
         : metadata_(2 * (variables + 1U)), values_(variables + 1U, -1),
-          clause_limit_(clauses + clauses / 2) {
+          clause_limit_(clauses + clauses / 2), record_(std::move(record)) {
         clauses_.reserve(clause_limit_);
     }
 
@@ -58,7 +59,10 @@ public:
             RemovedVariable entry{var, positive};
             entry.clauses.insert(entry.clauses.end(), negative.begin(), negative.end());
             for (const auto row : entry.clauses) clauses_[row].live = false;
-            for (auto& clause : consequences) add(std::move(clause));
+            for (auto& clause : consequences) {
+                if (record_) record_(clause);
+                add(std::move(clause));
+            }
             removed_.push_back(std::move(entry));
         }
         return propagate_units(checkpoint);
@@ -88,7 +92,22 @@ public:
         decltype(metadata_){}.swap(metadata_);
         decltype(units_){}.swap(units_);
         decltype(remap){}.swap(remap);
-        auto result = solver.solve(limits);
+        auto residual_limits = limits;
+        if (record_) {
+            // The residual solver numbers only surviving variables. Proof
+            // records must still refer to the unmodified input formula.
+            residual_limits.proof_records = 0;
+            residual_limits.proof_sink = [&](const std::vector<Literal>& clause) {
+                std::vector<Literal> original;
+                original.reserve(clause.size());
+                for (const auto lit : clause) {
+                    const auto var = static_cast<Literal>(inverse.at(variable(lit)));
+                    original.push_back(lit < 0 ? -var : var);
+                }
+                record_(original);
+            };
+        }
+        auto result = solver.solve(residual_limits);
         if (result.status != Status::Satisfiable) return result;
         for (std::size_t index = 1; index < inverse.size(); ++index)
             values_[inverse[index]] = result.assignment[index];
@@ -151,6 +170,7 @@ private:
                 if (!clause.live) continue;
                 clause.terms.erase(std::remove(clause.terms.begin(), clause.terms.end(), -lit), clause.terms.end());
                 if (clause.terms.empty()) return false;
+                if (record_) record_(clause.terms);
                 if (clause.terms.size() == 1) units_.push_back(clause.terms.front());
             }
         }
@@ -175,6 +195,7 @@ private:
     std::vector<Literal> units_;
     std::vector<RemovedVariable> removed_;
     const std::size_t clause_limit_;
+    std::function<void(const std::vector<Literal>&)> record_;
     std::size_t next_unit_ = 0;
 };
 

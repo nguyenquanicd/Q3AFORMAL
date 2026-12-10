@@ -60,6 +60,7 @@ struct TypedConstant {
     bool unpacked_array = false;
     std::optional<std::string> enum_type = std::nullopt;
     ConstantArrayElements array_elements{};
+    std::string four_state_literal{};
 };
 
 struct TypedSignal {
@@ -99,6 +100,8 @@ struct GenerateResolution {
     std::optional<TypedConstant> declared_constant;
     std::optional<std::size_t> function_token;
     std::optional<std::size_t> property_token;
+    std::optional<std::size_t> assertion_declaration_token;
+    std::optional<std::size_t> assertion_default_token;
     std::optional<std::size_t> startup_assertion_token;
     std::optional<std::size_t> statement_token;
     std::map<std::string, TypedConstant> scoped_constants;
@@ -139,6 +142,8 @@ struct ElaboratedConnection {
     bool open = false;
     using DefaultValue = std::variant<lowering::PackedValue, frontend::ExpressionSpan>;
     std::optional<DefaultValue> default_value{};
+    std::optional<bool> event_falling{};
+    std::optional<std::size_t> inferred_disable_token{};
 };
 
 struct BindOrigin {
@@ -225,6 +230,7 @@ inline std::string constant_value_text(const TypedConstant& constant) {
     if (constant.array_elements) {
         return "[" + std::to_string(constant.array_elements->size()) + " constant elements]";
     }
+    if (!constant.four_state_literal.empty()) return constant.four_state_literal;
     return integral_value_text(constant.value, constant.is_signed, constant.wide_value);
 }
 

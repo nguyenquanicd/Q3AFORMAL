@@ -1,6 +1,9 @@
 #include "elaborator.hpp"
 #include "../lowering/packed_value.hpp"
 #include "../lowering/unsized_based_literal.hpp"
+#ifdef Q3A_ENABLE_DEVELOPMENT_FOUR_STATE
+#include "../four_state/source.hpp"
+#endif
 #include "../frontend/decimal_literal.hpp"
 
 #include "../frontend/lexer.hpp"
@@ -145,6 +148,7 @@ struct ConstantType {
     bool unpacked_array = false;
     ConstantArrayElements array_elements{};
     std::optional<bool> four_state{};
+    std::string four_state_literal{};
 };
 struct ConstantValue {
     std::int64_t value;
@@ -173,9 +177,59 @@ ConstantValue make_constant(PackedValue bits, ConstantType type) {
 }
 
 PackedValue constant_bits(std::int64_t value, const ConstantType& type) {
+    if (!type.four_state_literal.empty()) {
+        throw std::invalid_argument("constant requires a known integral value, but contains X or Z");
+    }
     if (type.wide_value) return *type.wide_value;
     return PackedValue(type.width, static_cast<std::uint64_t>(value));
 }
+
+#ifdef Q3A_ENABLE_DEVELOPMENT_FOUR_STATE
+std::optional<lowering::TypedExpression> lower_unknown_constant(
+    const std::vector<frontend::Token>& tokens, frontend::ExpressionSpan span,
+    const Environment& environment, const ConstantTypes* types, std::uint64_t destination_width,
+    std::optional<bool> comparison_signed = std::nullopt) {
+    bool needs_four_state = false;
+    for (auto index = span.first_token; index < span.after_last_token; ++index) {
+        const auto& token = tokens[index];
+        if (frontend::has_unknown_digits(token)) {
+            needs_four_state = true;
+            break;
+        }
+        if (!types || token.kind != frontend::TokenKind::Identifier) continue;
+        if (index >= span.first_token + 2 && tokens[index - 1].text == "(" &&
+            frontend::is_fixed_array_query(tokens[index - 2].text)) continue;
+        const auto name = frontend::read_scoped_name(tokens, index, span.after_last_token);
+        --index;
+        const auto found = types->find(name);
+        if (found != types->end() && !found->second.four_state_literal.empty()) {
+            needs_four_state = true;
+            break;
+        }
+    }
+    if (!needs_four_state) return std::nullopt;
+    std::map<std::string, lowering::TIRConstant> constants;
+    if (types) {
+        for (const auto& [name, type] : *types) {
+            const auto entry = environment.find(name);
+            if (entry == environment.end()) continue;
+            constants.emplace(name, lowering::TIRConstant{name, "constant", entry->second, type.width,
+                type.is_signed, {}, type.packed_bounds, type.wide_value, type.members, type.dimensions,
+                type.unpacked_array, type.enum_type, type.array_elements, type.four_state_literal});
+        }
+    }
+    return lowering::lower_four_state_constant(tokens, span, constants, destination_width, comparison_signed);
+}
+
+ConstantValue make_four_state_constant(four_state::Word value, ConstantType type) {
+    if (type.four_state == false) {
+        return make_constant(value.data() & ~value.meta(), std::move(type));
+    }
+    if (!value.meta().any()) return make_constant(value.data(), std::move(type));
+    type.four_state_literal = std::to_string(type.width) + (type.is_signed ? "'sb" : "'b") + value.bits();
+    return {0, std::move(type)};
+}
+#endif
 
 class ConstantExpression {
 public:
@@ -189,6 +243,22 @@ public:
           destination_width_(destination_width) {}
 
     std::int64_t evaluate(bool require_signed_index = true) {
+#ifdef Q3A_ENABLE_DEVELOPMENT_FOUR_STATE
+        if (const auto expression = lower_unknown_constant(tokens_, {index_, end_}, environment_,
+                bound_types_, destination_width_)) {
+            const auto value = four_state::evaluate_constant(*expression);
+            if (value.meta().any()) {
+                if (!require_signed_index && destination_width_ == 0) {
+                    return four_state::truth(value) == four_state::Logic::One;
+                }
+                fail_at(index_, "constant index or dimension requires a known value");
+            }
+            const auto scalar = host_value(value.data(), expression->is_signed, index_);
+            if (require_signed_index && !destination_width_ && !expression->is_signed && scalar < 0)
+                fail_at(index_, "constant select bound exceeds the signed 64-bit index range");
+            return scalar;
+        }
+#endif
         const auto expression = parse_complete_expression();
         // Keep the prior untyped integer policy at call sites that do not
         // supply declaration types, and for untyped parameter dependencies.
@@ -206,6 +276,13 @@ public:
     }
 
     ConstantValue infer() {
+#ifdef Q3A_ENABLE_DEVELOPMENT_FOUR_STATE
+        if (const auto expression = lower_unknown_constant(tokens_, {index_, end_}, environment_, bound_types_, 0)) {
+            ConstantType type{expression->width, expression->is_signed,
+                frontend::PackedBounds{static_cast<std::int64_t>(expression->width - 1), 0}};
+            return make_four_state_constant(four_state::evaluate_constant(*expression), std::move(type));
+        }
+#endif
         const auto expression = parse_complete_expression();
         if (!types_complete_) {
             fail_at(expression.token, "inferred integral constant requires resolved packed operand widths");
@@ -216,18 +293,49 @@ public:
     }
 
     ConstantType expression_type() {
+#ifdef Q3A_ENABLE_DEVELOPMENT_FOUR_STATE
+        if (bound_types_ && index_ < end_ && tokens_[index_].kind == frontend::TokenKind::Identifier) {
+            auto end = index_;
+            const auto name = frontend::read_scoped_name(tokens_, end, end_);
+            const auto type = bound_types_->find(name);
+            if (end == end_ && type != bound_types_->end() && !type->second.four_state_literal.empty())
+                return type->second;
+        }
+        if (const auto expression = lower_unknown_constant(tokens_, {index_, end_}, environment_, bound_types_, 0)) {
+            ConstantType type{expression->width, expression->is_signed};
+            type.enum_type = expression->enum_type;
+            return type;
+        }
+#endif
         return parse_complete_expression().type;
     }
 
-    PackedValue comparison_bits(ConstantType type) {
+    std::pair<PackedValue, std::optional<PackedValue>> comparison_bits(const ConstantType& type) {
+#ifdef Q3A_ENABLE_DEVELOPMENT_FOUR_STATE
+        if (const auto expression = lower_unknown_constant(tokens_, {index_, end_}, environment_,
+                bound_types_, type.width, type.is_signed)) {
+            const auto value = four_state::evaluate_constant(*expression);
+            if (value.meta().any()) return {value.data(), value.meta()};
+            return {value.data(), std::nullopt};
+        }
+#endif
         const auto expression = parse_complete_expression();
         if (!types_complete_) {
             fail_at(expression.token, "generate case requires resolved constant operand widths");
         }
-        return evaluate_bits(expression, type).resized(type.width);
+        return {evaluate_bits(expression, type).resized(type.width), std::nullopt};
     }
 
     ConstantValue initialize(ConstantType destination) {
+#ifdef Q3A_ENABLE_DEVELOPMENT_FOUR_STATE
+        if (const auto expression = lower_unknown_constant(tokens_, {index_, end_}, environment_,
+                bound_types_, destination.width)) {
+            if (destination.enum_type && expression->enum_type != destination.enum_type)
+                fail_at(index_, "enum initializer requires a value of the same enum type");
+            return make_four_state_constant(four_state::evaluate_constant(*expression)
+                .resized(destination.width, expression->is_signed), std::move(destination));
+        }
+#endif
         const auto expression = parse_complete_expression();
         if (destination.enum_type && expression.type.enum_type != destination.enum_type) {
             fail_at(expression.token, "enum initializer requires a value of the same enum type");
@@ -469,6 +577,10 @@ private:
                     type = declared->second;
                     saw_typed_operand_ = true;
                 }
+            }
+            // The known-value evaluator can use an X/Z constant's shape, but cannot project its data.
+            if (!type.four_state_literal.empty()) {
+                fail_at(position, "constant expression requires a known integral value, but '" + name + "' contains X or Z");
             }
             // Identifier values already carry their declaration conversion.
             auto bits = type.array_elements ? PackedValue(1, 0) : constant_bits(found->second, type);
@@ -1003,6 +1115,12 @@ private:
             return decimal->width;
         }
         if (quote == 0) {
+            if (const auto width = lowering::unsized_based_unknown_width(token.text)) {
+                if (width > lowering::PackedValue::max_width) {
+                    fail("literal width exceeds the packed implementation limit");
+                }
+                return width;
+            }
             try {
                 return lowering::decode_unsized_based_literal(token.text).bits.width();
             } catch (const std::invalid_argument& error) {
@@ -1337,6 +1455,8 @@ std::string resolved_expression_text(
             const auto type = types.find(token.text);
             if (type != types.end() && type->second.array_elements) {
                 result += token.text;
+            } else if (type != types.end() && !type->second.four_state_literal.empty()) {
+                result += type->second.four_state_literal;
             } else if (type != types.end() && type->second.wide_value) {
                 result += packed_literal_text(*type->second.wide_value, type->second.is_signed);
             } else {
@@ -1456,13 +1576,14 @@ PackedLayout packed_layout(const std::vector<frontend::PackedFieldSyntax>& field
 
 // Keep the representation of existing unpacked tables stable in serialized models.
 constexpr std::uint64_t kInlineUnpackedBits = 4096;
+constexpr std::uint64_t kFourStateUnpackedShapeBits = 1'048'576;
 
 template <typename Evaluate>
 void add_unpacked_dimension(std::uint64_t& width, std::optional<frontend::PackedBounds>& packed_bounds,
     std::vector<frontend::PackedDimension>& dimensions, bool has_members, bool element_signed,
     const frontend::PackedRangeSyntax& range, const frontend::SourceLocation& location,
     const Evaluate& evaluate,
-    bool large_constant = false) {
+    bool large_constant = false, std::uint64_t variable_array_bits = kInlineUnpackedBits) {
     auto right = evaluate(range.right);
     std::int64_t left = 0;
     if (range.left.first_token != range.left.after_last_token) {
@@ -1472,15 +1593,30 @@ void add_unpacked_dimension(std::uint64_t& width, std::optional<frontend::Packed
         --right;
     }
     const frontend::PackedBounds bounds{left, right};
-    const auto count = packed_width(bounds, location);
+    const auto first = static_cast<std::uint64_t>(std::min(left, right));
+    const auto last = static_cast<std::uint64_t>(std::max(left, right));
+    const auto distance = last - first;
+    if (distance == std::numeric_limits<std::uint64_t>::max())
+        throw ElaborationError(location, "unpacked array depth cannot be represented");
+    const auto count = distance + 1;
     constexpr std::uint64_t table_bit_limit = 1'048'576;
     constexpr std::uint64_t table_element_limit = 1024;
-    if (large_constant && width != 0 && count > kInlineUnpackedBits / width) {
-        if (width == 0 || count > table_bit_limit / width || count > table_element_limit) {
-            throw ElaborationError(location, "unpacked constant array exceeds its element or storage limit");
-        }
-    } else if (width == 0 || count > kInlineUnpackedBits / width) {
-        throw ElaborationError(location, "unpacked array requires a fixed element type and at most 4096 bits");
+    if (width == 0)
+        throw ElaborationError(location, "unpacked array requires a fixed-width element type");
+    const auto size_text = [&] {
+        auto text = std::to_string(count) + " x " + std::to_string(width);
+        if (count <= std::numeric_limits<std::uint64_t>::max() / width)
+            text += " = " + std::to_string(count * width) + " bits";
+        return text;
+    };
+    if (large_constant && count > kInlineUnpackedBits / width) {
+        if (count > table_element_limit)
+            throw ElaborationError(location, "unpacked constant array " + size_text() + " exceeds 1024 elements");
+        if (count > table_bit_limit / width)
+            throw ElaborationError(location, "unpacked constant array " + size_text() + " exceeds 1048576 bits");
+    } else if (count > variable_array_bits / width) {
+        throw ElaborationError(location, "unpacked array " + size_text() + " exceeds the " +
+            std::to_string(variable_array_bits) + "-bit elaboration limit");
     }
     if (dimensions.empty() && packed_bounds && !has_members) dimensions.push_back({*packed_bounds, false});
     dimensions.insert(dimensions.begin(), {bounds, element_signed});
@@ -1492,11 +1628,12 @@ void add_unpacked_dimension(std::uint64_t& width, std::optional<frontend::Packed
     std::vector<frontend::PackedDimension>& dimensions, bool has_members, bool element_signed,
     const frontend::PackedRangeSyntax& range, const frontend::SourceLocation& location,
     const std::vector<frontend::Token>& tokens, const Environment& environment,
-    const ConstantTypes& types, bool large_constant = false) {
+    const ConstantTypes& types, bool large_constant = false,
+    std::uint64_t variable_array_bits = kInlineUnpackedBits) {
     add_unpacked_dimension(width, packed_bounds, dimensions, has_members, element_signed,
         range, location, [&](frontend::ExpressionSpan span) {
             return evaluate_span(tokens, span, environment, &types);
-        }, large_constant);
+        }, large_constant, variable_array_bits);
 }
 
 bool four_state_type(frontend::ScalarType type, const std::vector<frontend::PackedFieldSyntax>& fields) {
@@ -1509,20 +1646,22 @@ bool four_state_type(frontend::ScalarType type, const std::vector<frontend::Pack
 template <typename Declaration>
 TypedSignal elaborate_packed_signal(const Declaration& signal, frontend::PortDirection direction,
     bool is_port, const std::vector<frontend::Token>& tokens, const Environment& environment,
-    const ConstantTypes& types) {
+    const ConstantTypes& types, std::uint64_t variable_array_bits) {
     auto layout = packed_layout(signal.packed_fields, signal_bounds(signal, tokens, environment, types),
         signal.packed_range && signal.packed_range->signed_element, signal.additional_packed_ranges,
         signal.location, tokens, environment, types);
     if (signal.unpacked_range) {
         add_unpacked_dimension(layout.width, layout.bounds, layout.dimensions, !layout.members.empty(),
-            signal.is_signed, *signal.unpacked_range, signal.location, tokens, environment, types);
+            signal.is_signed, *signal.unpacked_range, signal.location, tokens, environment, types, false,
+            variable_array_bits);
     }
+    const auto type = signal.type == frontend::ScalarType::CheckerEvent ? frontend::ScalarType::Logic : signal.type;
     return TypedSignal{signal.name, layout.width, signal.is_signed && !signal.unpacked_range, signal.type,
         direction, is_port, signal.location,
         layout.bounds ? std::optional{layout.bounds->first} : std::nullopt,
         layout.bounds ? std::optional{layout.bounds->second} : std::nullopt,
         std::move(layout.members), signal.enum_type, std::move(layout.dimensions), signal.unpacked_range.has_value(),
-        four_state_type(signal.type, signal.packed_fields)};
+        four_state_type(type, signal.packed_fields)};
 }
 
 bool same_packed_dimensions(const std::vector<frontend::PackedDimension>& a,
@@ -1584,6 +1723,13 @@ ConstantValue resolve_initializer(const std::vector<frontend::Token>& tokens,
             destination.array_elements = existing->second.array_elements;
             return {0, std::move(destination)};
         }
+#ifdef Q3A_ENABLE_DEVELOPMENT_FOUR_STATE
+        if (!existing->second.four_state_literal.empty()) {
+            return make_four_state_constant(four_state::decode_literal(
+                {"constant", existing->second.four_state_literal, existing->second.width,
+                 existing->second.is_signed, location, {}}), std::move(destination));
+        }
+#endif
         return make_constant(constant_bits(environment.at(name), existing->second), std::move(destination));
     }
     ConstantExpression initializer(tokens, span, environment, &types, destination.width);
@@ -1641,7 +1787,7 @@ ConstantValue resolve_assignment_pattern(
     const std::vector<frontend::Token>& tokens, const Environment& environment,
     const ConstantTypes& types, ConstantType destination, const frontend::SourceLocation& location);
 
-PackedValue pattern_element_bits(const frontend::AssignmentPatternEntry& entry, std::size_t start,
+ConstantValue resolve_pattern_element(const frontend::AssignmentPatternEntry& entry, std::size_t start,
     const std::vector<frontend::Token>& tokens, const Environment& environment,
     const ConstantTypes& types, ConstantType destination) {
     ConstantValue value{};
@@ -1654,9 +1800,8 @@ PackedValue pattern_element_bits(const frontend::AssignmentPatternEntry& entry, 
             if (source.unpacked_array || destination.width != source.width || destination.enum_type != source.enum_type ||
                 !same_packed_dimensions(destination.dimensions, source.dimensions) ||
                 !matching_packed_members(constant_members(destination), constant_members(source))) {
-                value = resolve_assignment_pattern({entry}, start, tokens, environment, types,
-                                                   std::move(destination), entry.location);
-                return constant_bits(value.value, value.type);
+                return resolve_assignment_pattern({entry}, start, tokens, environment, types,
+                                                  std::move(destination), entry.location);
             }
         }
         value = resolve_initializer(tokens, span, environment, types, std::move(destination), entry.location);
@@ -1664,18 +1809,62 @@ PackedValue pattern_element_bits(const frontend::AssignmentPatternEntry& entry, 
         value = resolve_assignment_pattern(entry.nested, start, tokens, environment, types,
                                            std::move(destination), entry.location);
     }
+    return value;
+}
+
+PackedValue binary_table_element(const frontend::AssignmentPatternEntry& entry, std::size_t start,
+    const std::vector<frontend::Token>& tokens, const Environment& environment,
+    const ConstantTypes& types, ConstantType destination) {
+    const auto value = resolve_pattern_element(entry, start, tokens, environment, types, std::move(destination));
+    if (!value.type.four_state_literal.empty()) {
+        throw ElaborationError(entry.location, "large constant table entries require known values");
+    }
     return constant_bits(value.value, value.type);
 }
 
-void set_pattern_element(PackedValue& result, std::size_t offset,
-    const frontend::AssignmentPatternEntry& entry, std::size_t start,
-    const std::vector<frontend::Token>& tokens, const Environment& environment,
-    const ConstantTypes& types, ConstantType destination) {
-    const auto bits = pattern_element_bits(entry, start, tokens, environment, types, std::move(destination));
-    for (std::size_t bit = 0; bit < bits.width(); ++bit) {
-        if (bits.bit(bit)) result.set_bit(offset + bit);
+class PackedPattern {
+public:
+    explicit PackedPattern(std::size_t width) : data_(width, 0) {}
+
+    void insert(std::size_t offset, const ConstantValue& value, const frontend::SourceLocation& location) {
+#ifdef Q3A_ENABLE_DEVELOPMENT_FOUR_STATE
+        if (!value.type.four_state_literal.empty()) {
+            const auto word = four_state::decode_literal(
+                {"constant", value.type.four_state_literal, value.type.width, value.type.is_signed, location, {}});
+            if (!meta_) meta_.emplace(data_.width(), 0);
+            insert_bits(*meta_, offset, word.meta());
+            insert_bits(data_, offset, word.data());
+            return;
+        }
+#else
+        (void)location;
+#endif
+        insert_bits(data_, offset, constant_bits(value.value, value.type));
     }
-}
+
+    ConstantValue finish(ConstantType destination) && {
+#ifdef Q3A_ENABLE_DEVELOPMENT_FOUR_STATE
+        if (meta_) {
+            const auto width = static_cast<unsigned>(data_.width());
+            return make_four_state_constant(
+                four_state::Word(width, std::move(*meta_), std::move(data_)), std::move(destination));
+        }
+#endif
+        return make_constant(std::move(data_), std::move(destination));
+    }
+
+private:
+    static void insert_bits(PackedValue& result, std::size_t offset, const PackedValue& bits) {
+        for (std::size_t bit = 0; bit < bits.width(); ++bit) {
+            if (bits.bit(bit)) result.set_bit(offset + bit);
+        }
+    }
+
+    PackedValue data_;
+#ifdef Q3A_ENABLE_DEVELOPMENT_FOUR_STATE
+    std::optional<PackedValue> meta_;
+#endif
+};
 
 ConstantValue resolve_assignment_pattern(
     const std::vector<frontend::AssignmentPatternEntry>& entries, std::size_t start,
@@ -1702,30 +1891,32 @@ ConstantValue resolve_assignment_pattern(
         if (destination.unpacked_array && destination.width > kInlineUnpackedBits) {
             auto values = std::make_shared<std::vector<PackedValue>>();
             if (entries.size() == 1 && entries.front().key == "default") {
-                values->assign(count, pattern_element_bits(entries.front(), start, tokens, environment, types, element));
+                values->assign(count, binary_table_element(entries.front(), start, tokens, environment, types, element));
             } else {
                 values->reserve(count);
                 for (const auto* entry : ordered)
-                    values->push_back(pattern_element_bits(*entry, start, tokens, environment, types, element));
+                    values->push_back(binary_table_element(*entry, start, tokens, environment, types, element));
             }
             destination.array_elements = std::move(values);
             return {0, std::move(destination)};
         }
-        PackedValue packed(destination.width, 0);
+        PackedPattern packed(destination.width);
         for (std::size_t i = 0; i < count; ++i) {
-            set_pattern_element(packed, (count - i - 1) * element.width, *ordered[i],
-                                start, tokens, environment, types, element);
+            const auto& entry = *ordered[i];
+            packed.insert((count - i - 1) * element.width,
+                resolve_pattern_element(entry, start, tokens, environment, types, element), entry.location);
         }
-        return make_constant(std::move(packed), std::move(destination));
+        return std::move(packed).finish(std::move(destination));
     }
     if (!destination.members) throw ElaborationError(location, "nested assignment pattern requires a packed struct field");
     const auto& members = *destination.members;
-    PackedValue packed(destination.width, 0);
+    PackedPattern packed(destination.width);
     for (const auto& [field, entry] : bind_struct_pattern(members, entries, location)) {
-        set_pattern_element(packed, members.at(field).offset, *entry, start, tokens, environment, types,
-                            field_constant_type(members, field));
+        packed.insert(members.at(field).offset,
+            resolve_pattern_element(*entry, start, tokens, environment, types, field_constant_type(members, field)),
+            entry->location);
     }
-    return make_constant(std::move(packed), std::move(destination));
+    return std::move(packed).finish(std::move(destination));
 }
 
 std::optional<ElaboratedConnection::DefaultValue> resolve_port_default(
@@ -1747,6 +1938,7 @@ std::optional<ElaboratedConnection::DefaultValue> resolve_port_default(
         resolve_initializer(tokens, *port.default_value, environment, types, std::move(destination), port.location) :
         resolve_assignment_pattern(port.default_pattern, port.default_value->first_token, tokens, environment,
             types, std::move(destination), port.location);
+    if (!value.type.four_state_literal.empty()) return *port.default_value;
     return constant_bits(value.value, value.type);
 }
 
@@ -1868,7 +2060,7 @@ void resolve_generate_node(
     std::vector<GenerateResolution>& output,
     std::vector<ActiveInstance>& instances,
     ScopedConstants& scoped_constants,
-    std::map<std::string, std::int64_t>& generate_variables);
+    std::map<std::string, std::int64_t>& generate_variables, std::uint64_t variable_array_bits);
 
 void resolve_generate_list(
     const std::vector<frontend::GenerateSyntax>& nodes,
@@ -1879,7 +2071,7 @@ void resolve_generate_list(
     std::vector<GenerateResolution>& output,
     std::vector<ActiveInstance>& instances,
     ScopedConstants& scoped_constants,
-    std::map<std::string, std::int64_t>& generate_variables) {
+    std::map<std::string, std::int64_t>& generate_variables, std::uint64_t variable_array_bits) {
     struct PriorBinding {
         std::string name;
         std::optional<std::int64_t> value;
@@ -1933,7 +2125,7 @@ void resolve_generate_list(
                 declaration.type == frontend::ScalarType::Untyped
                     ? frontend::ScalarType::Logic : declaration.type,
                 resolved.type.is_signed, resolved.type.width, declaration.location, resolved.type.packed_bounds,
-                resolved.type.wide_value, resolved.type.members, resolved.type.dimensions, resolved.type.unpacked_array, resolved.type.enum_type, resolved.type.array_elements};
+                resolved.type.wide_value, resolved.type.members, resolved.type.dimensions, resolved.type.unpacked_array, resolved.type.enum_type, resolved.type.array_elements, resolved.type.four_state_literal};
             environment.insert_or_assign(name, resolved.value);
             types.insert_or_assign(name, resolved.type);
             scoped_constants.insert_or_assign(name, constant);
@@ -1951,7 +2143,7 @@ void resolve_generate_list(
     }
     for (const auto& node : nodes) {
         resolve_generate_node(node, tokens, environment, types, prefix, output,
-                              instances, scoped_constants, generate_variables);
+                              instances, scoped_constants, generate_variables, variable_array_bits);
     }
     for (const auto& key : local_enum_types) {
         types.erase(key);
@@ -1976,7 +2168,7 @@ void resolve_generate_node(
     std::vector<GenerateResolution>& output,
     std::vector<ActiveInstance>& instances,
     ScopedConstants& scoped_constants,
-    std::map<std::string, std::int64_t>& generate_variables) {
+    std::map<std::string, std::int64_t>& generate_variables, std::uint64_t variable_array_bits) {
     if (node.kind == frontend::GenerateKind::Other) {
         if (node.elaboration_fatal) {
             throw ElaborationError(node.location, "active elaboration $fatal" +
@@ -1994,10 +2186,31 @@ void resolve_generate_node(
                 std::nullopt, 0, node.location, generate_variables, prefix, name});
             output.back().function_token = node.first_token;
             output.back().scoped_constants = scoped_constants;
+        } else if (node.property_declaration || node.sequence_declaration) {
+            if (prefix.empty())
+                throw ElaborationError(node.location, "generate-local assertion declarations require a generate block");
+            if (!node.body.empty())
+                resolve_generate_list(node.body, tokens, environment, types, prefix, output,
+                                      instances, scoped_constants, generate_variables, variable_array_bits);
+            const auto& name = node.property_declaration ? node.property_declaration->name :
+                node.sequence_declaration->name;
+            output.push_back(GenerateResolution{"assertion_declaration", child_path(prefix, name), true,
+                std::nullopt, 0, node.location, generate_variables, prefix, name});
+            output.back().assertion_declaration_token = node.first_token;
+            if (node.assertion_default) output.back().assertion_default_token = node.first_token;
+            output.back().scoped_constants = scoped_constants;
         } else if (node.property_check) {
+            if (!node.body.empty())
+                resolve_generate_list(node.body, tokens, environment, types, prefix, output,
+                                      instances, scoped_constants, generate_variables, variable_array_bits);
             output.push_back(GenerateResolution{"property", prefix, true,
                 std::nullopt, 0, node.location, generate_variables});
             output.back().property_token = node.first_token;
+            output.back().scoped_constants = scoped_constants;
+        } else if (node.assertion_default) {
+            output.push_back(GenerateResolution{"assertion_default", prefix, true,
+                std::nullopt, 0, node.location, generate_variables});
+            output.back().assertion_default_token = node.first_token;
             output.back().scoped_constants = scoped_constants;
         } else if (node.startup_assertion) {
             output.push_back(GenerateResolution{"startup_assertion", prefix, true,
@@ -2017,7 +2230,7 @@ void resolve_generate_node(
             }
             const auto qualified_name = child_path(prefix, declaration.name);
             auto signal = elaborate_packed_signal(declaration, frontend::PortDirection::Input, false,
-                                                  tokens, environment, types);
+                                                  tokens, environment, types, variable_array_bits);
             signal.name = qualified_name;
             bind_generate_enum(signal.enum_type, types);
             bind_generate_members(signal.packed_members, types);
@@ -2027,6 +2240,17 @@ void resolve_generate_node(
             resolution.local_name = declaration.name;
             resolution.declared_signal = std::move(signal);
             output.push_back(std::move(resolution));
+        }
+        return;
+    }
+
+    if (node.kind == frontend::GenerateKind::Let) {
+        for (const auto& capture : node.body) {
+            const auto alias = std::string(frontend::let_capture_prefix) +
+                std::to_string(node.first_token) + "/" + capture.variable;
+            output.push_back(GenerateResolution{"let_capture", alias, true, std::nullopt,
+                0, node.location, generate_variables, prefix, capture.variable});
+            output.back().scoped_constants = scoped_constants;
         }
         return;
     }
@@ -2049,7 +2273,7 @@ void resolve_generate_node(
         output.push_back(GenerateResolution{"block", path, true, std::nullopt,
                                             0, node.location, {}});
         resolve_generate_list(node.body, tokens, environment, types, path, output,
-                              instances, scoped_constants, generate_variables);
+                              instances, scoped_constants, generate_variables, variable_array_bits);
         return;
     }
 
@@ -2066,7 +2290,7 @@ void resolve_generate_node(
                                             std::nullopt, 0, node.location, {}});
         const auto& branch = selected ? node.body : node.else_body;
         resolve_generate_list(branch, tokens, environment, types, prefix, output,
-                              instances, scoped_constants, generate_variables);
+                              instances, scoped_constants, generate_variables, variable_array_bits);
         return;
     }
 
@@ -2105,7 +2329,7 @@ void resolve_generate_node(
                                             std::nullopt, 0, node.location, {}});
         if (selected) {
             resolve_generate_node(*selected, tokens, environment, types, prefix, output,
-                                  instances, scoped_constants, generate_variables);
+                                  instances, scoped_constants, generate_variables, variable_array_bits);
         }
         return;
     }
@@ -2161,16 +2385,16 @@ void resolve_generate_node(
             const auto iteration_path = child_path(
                 prefix, body_name + "[" + std::to_string(value) + "]");
             output.push_back(GenerateResolution{"for-iteration", iteration_path,
-                true, value, 0, node.location, {}});
+                true, value, 0, node.location, {}, iteration_path, node.variable});
             if (!node.body.empty() &&
                 node.body.front().kind == frontend::GenerateKind::Block) {
                 resolve_generate_list(node.body.front().body, tokens,
                                       environment, types, iteration_path, output,
-                                      instances, scoped_constants, generate_variables);
+                                      instances, scoped_constants, generate_variables, variable_array_bits);
             } else {
                 resolve_generate_list(node.body, tokens, environment, types,
                                       iteration_path, output,
-                                      instances, scoped_constants, generate_variables);
+                                      instances, scoped_constants, generate_variables, variable_array_bits);
             }
             const auto next_value = next_genvar(value);
             if (next_value == value) {
@@ -2215,6 +2439,10 @@ find_module(const std::vector<frontend::SyntaxUnit>& source_units,
             : "module '" + name + "' has multiple declarations");
     }
     return {found_module, found_unit};
+}
+
+bool is_checker(const frontend::ParsedModule& unit, const frontend::SyntaxUnit& source) {
+    return source.tokens.at(unit.first_token).text == "checker";
 }
 
 std::vector<const frontend::ParameterSyntax*> constants_in_source_order(
@@ -2339,7 +2567,7 @@ void elaborate_direct_instances(
     std::vector<GenerateResolution>& generate_scopes,
     const std::vector<std::string>& module_stack,
     const std::string& parent_path,
-    std::vector<ActiveBind>& binds) {
+    std::vector<ActiveBind>& binds, std::uint64_t variable_array_bits) {
     std::vector<ActiveInstance> active_instances;
     for (const auto& instance : parent.instances) {
         active_instances.push_back(ActiveInstance{
@@ -2351,10 +2579,13 @@ void elaborate_direct_instances(
     ScopedConstants scoped_constants;
     resolve_generate_list(parent.generate_items, parent_unit.tokens,
         generate_environment, generate_types, {}, generate_scopes,
-        active_instances, scoped_constants, generate_variables);
+        active_instances, scoped_constants, generate_variables, variable_array_bits);
     for (auto& entry : binds) {
         const auto& binding = *entry.binding;
         if (binding.target == (binding.hierarchical ? parent_path : parent.name)) {
+            if (is_checker(parent, parent_unit)) {
+                throw ElaborationError(binding.location, "a checker cannot be a bind target");
+            }
             entry.matched = true;
             active_instances.push_back({&binding.instance, parent_environment,
                 binding.instance.instance_name, {}, {}, entry.origin});
@@ -2426,7 +2657,7 @@ void elaborate_direct_instances(
         for (const auto& [name, value] : active.scoped_constants) {
             connection_constant_types[name] = ConstantType{
                 value.width, value.is_signed, value.packed_bounds, value.wide_value, value.packed_members,
-                value.enum_type, value.packed_dimensions, value.unpacked_array, value.array_elements};
+                value.enum_type, value.packed_dimensions, value.unpacked_array, value.array_elements, std::nullopt, value.four_state_literal};
             connection_shapes.erase(name);
             connection_memories.erase(name);
             connection_symbols.insert_or_assign(name, value.width);
@@ -2462,7 +2693,7 @@ void elaborate_direct_instances(
                         environment.insert_or_assign(constant, value.value);
                         types.insert_or_assign(constant, ConstantType{value.width, value.is_signed, value.packed_bounds,
                             value.wide_value, value.packed_members, value.enum_type, value.packed_dimensions,
-                            value.unpacked_array, value.array_elements});
+                            value.unpacked_array, value.array_elements, std::nullopt, value.four_state_literal});
                     }
                     auto result = elaborate_subprogram_input(syntax.result, [&](frontend::ExpressionSpan span) {
                         return evaluate_span(parent_unit.tokens, span, environment, &types);
@@ -2535,7 +2766,7 @@ void elaborate_direct_instances(
             result.parameters.push_back(TypedConstant{
                 parameter.name, value, parameter.type == frontend::ScalarType::Untyped
                     ? frontend::ScalarType::Logic : parameter.type, type.is_signed, type.width,
-                parameter.location, type.packed_bounds, type.wide_value, type.members, type.dimensions, type.unpacked_array, type.enum_type, type.array_elements});
+                parameter.location, type.packed_bounds, type.wide_value, type.members, type.dimensions, type.unpacked_array, type.enum_type, type.array_elements, type.four_state_literal});
         }
         for (const auto& localparam : child->localparams) {
             const auto value = child_environment.at(localparam.name);
@@ -2543,7 +2774,7 @@ void elaborate_direct_instances(
             result.localparams.push_back(TypedConstant{
                 localparam.name, value, localparam.type == frontend::ScalarType::Untyped
                     ? frontend::ScalarType::Logic : localparam.type, type.is_signed, type.width,
-                localparam.location, type.packed_bounds, type.wide_value, type.members, type.dimensions, type.unpacked_array, type.enum_type, type.array_elements});
+                localparam.location, type.packed_bounds, type.wide_value, type.members, type.dimensions, type.unpacked_array, type.enum_type, type.array_elements, type.four_state_literal});
         }
         std::set<std::string> child_symbol_names;
         for (const auto& port : child->ports) {
@@ -2553,7 +2784,7 @@ void elaborate_direct_instances(
                     port.name + "'");
             }
             result.ports.push_back(elaborate_packed_signal(port, port.direction, true,
-                child_unit->tokens, child_environment, child_types));
+                child_unit->tokens, child_environment, child_types, variable_array_bits));
         }
         for (const auto& signal : child->signals) {
             if (!child_symbol_names.insert(signal.name).second) {
@@ -2562,7 +2793,7 @@ void elaborate_direct_instances(
                     "' declares a duplicate port/signal '" + signal.name + "'");
             }
             result.signals.push_back(elaborate_packed_signal(signal, frontend::PortDirection::Input, false,
-                child_unit->tokens, child_environment, child_types));
+                child_unit->tokens, child_environment, child_types, variable_array_bits));
         }
         for (const auto& memory : child->memories) {
             if (!child_symbol_names.insert(memory.element.name).second) {
@@ -2586,10 +2817,78 @@ void elaborate_direct_instances(
                 connection = positional[i];
             }
             const auto formal_width = result.ports[i].width;
-            auto default_bits = resolve_port_default(formal, result.ports[i], child_unit->tokens, child_environment,
-                child_types);
-            if (default_bits && (!connection ||
-                connection->actual.first_token == connection->actual.after_last_token)) {
+            if (formal.type == frontend::ScalarType::CheckerEvent) {
+                const auto& location = connection ? connection->location : instance.location;
+                const auto lookup = [](const auto& shapes, const std::string& name) -> const TypedSignal* {
+                    const auto entry = shapes.find(name);
+                    return entry == shapes.end() ? nullptr : entry->second;
+                };
+                const TypedSignal* signal = nullptr;
+                bool falling = false;
+                if (!connection || connection->actual.first_token == connection->actual.after_last_token) {
+                    if (!formal.default_value)
+                        throw ElaborationError(location, "missing actual for checker event input '" + formal.name + "'");
+                    const auto& clock = active.binding ? parent.default_assertion_clock : instance.default_assertion_clock;
+                    if (!clock || !clock->declaration)
+                        throw ElaborationError(location, "$inferred_clock requires default clocking at the checker instance");
+                    falling = clock->falling;
+                    if (*clock->declaration == parent.first_token) {
+                        signal = lookup(parent_shapes, clock->signal);
+                    } else {
+                        // Resolve the signal at the clocking declaration, before
+                        // any inner generate block can shadow the clock's name.
+                        const auto owner = std::find_if(generate_scopes.begin(), generate_scopes.end(),
+                            [&](const auto& scope) {
+                                return scope.assertion_default_token == clock->declaration &&
+                                    (instance_scope == scope.path ||
+                                     instance_scope.compare(0, scope.path.size() + 1, scope.path + ".") == 0);
+                            });
+                        if (owner != generate_scopes.end()) {
+                            const auto visible = visible_generate_signals(generate_scopes, owner->path,
+                                owner->scoped_constants);
+                            signal = lookup(visible, clock->signal);
+                            if (!signal && !owner->scoped_constants.count(clock->signal))
+                                signal = lookup(parent_shapes, clock->signal);
+                        }
+                    }
+                } else {
+                    const auto begin = connection->actual.first_token;
+                    const auto& edge = connection_tokens.at(begin);
+                    if ((edge.text != "posedge" && edge.text != "negedge") ||
+                        connection->actual.after_last_token - begin != 2) {
+                        throw ElaborationError(location,
+                            "checker event input '" + formal.name + "' requires an explicit posedge or negedge actual");
+                    }
+                    falling = edge.text == "negedge";
+                    signal = lookup(connection_shapes, connection_tokens.at(begin + 1).text);
+                }
+                if (!signal || signal->width != 1 || signal->unpacked_array)
+                    throw ElaborationError(location, "checker event actual requires a visible scalar clock signal");
+                result.connections.push_back({formal.name, signal->name, 1, 1, frontend::PortDirection::Input,
+                                              false, {}, falling});
+                continue;
+            }
+            const bool omitted = !connection || connection->actual.first_token == connection->actual.after_last_token;
+            const bool infer_disable = formal.default_value && is_checker(*child, *child_unit) &&
+                child_unit->tokens.at(formal.default_value->first_token).text == "$inferred_disable";
+            if (infer_disable && omitted) {
+                std::optional<std::size_t> declaration = instance.default_disable_token;
+                if (active.binding) {
+                    declaration = parent.assertion_disable_expressions.count(parent.first_token)
+                        ? std::optional{parent.first_token} : std::nullopt;
+                }
+                if (declaration) {
+                    result.connections.push_back({formal.name, "$inferred_disable", formal_width, formal_width,
+                                                  formal.direction, false, {}, {}, declaration});
+                } else {
+                    result.connections.push_back({formal.name, "1'b0", formal_width, formal_width,
+                                                  formal.direction, false, PackedValue{formal_width, 0}});
+                }
+                continue;
+            }
+            auto default_bits = infer_disable ? std::nullopt :
+                resolve_port_default(formal, result.ports[i], child_unit->tokens, child_environment, child_types);
+            if (default_bits && omitted) {
                 const auto* packed = std::get_if<PackedValue>(&*default_bits);
                 const auto label = packed ? packed_literal_text(*packed) : "<four-state-port-default>";
                 result.connections.push_back({formal.name, label, formal_width, formal_width,
@@ -2612,6 +2911,10 @@ void elaborate_direct_instances(
                 continue;
             }
             const auto& actual_start = connection_tokens[connection->actual.first_token];
+            const bool edge_actual = actual_start.text == "posedge" || actual_start.text == "negedge";
+            if (edge_actual) {
+                throw ElaborationError(connection->location, "event actual requires an event-typed checker input");
+            }
             auto actual_end = connection->actual.first_token;
             const auto actual_name = frontend::read_packed_designator(connection_tokens, actual_end,
                                                                      connection->actual.after_last_token);
@@ -2722,7 +3025,7 @@ void elaborate_direct_instances(
         elaborate_direct_instances(source_units, *child, *child_unit,
             child_environment, child_types, result.ports, result.signals, result.memories,
             result.child_instances, result.generate_scopes, child_stack,
-            child_path(parent_path, instance_path), binds);
+            child_path(parent_path, instance_path), binds, variable_array_bits);
         output.push_back(std::move(result));
     }
 }
@@ -2785,6 +3088,9 @@ ElaborationResult elaborate_top(
     }
 
     const auto& tokens = selected_unit->tokens;
+    if (is_checker(*selected, *selected_unit)) {
+        throw ElaborationError(selected->location, "a checker cannot be the project top module");
+    }
     ElaboratedModule elaborated;
     elaborated.name = selected->name;
     Environment environment;
@@ -2814,6 +3120,10 @@ ElaborationResult elaborate_top(
                 throw ElaborationError(parameter.location,
                                        "empty value for parameter override '" + parameter.name + "'");
             }
+            if (profile_id != frontend::kFourStateProfile &&
+                std::any_of(override_tokens.begin(), override_tokens.end(), frontend::has_unknown_digits)) {
+                throw ElaborationError(parameter.location, "X/Z parameter overrides require the Four-State profile");
+            }
             const frontend::ExpressionSpan span{0, override_tokens.size() - 1};
             resolved = resolve_initializer(override_tokens, span, environment,
                 constant_types, destination, parameter.location);
@@ -2831,7 +3141,7 @@ ElaborationResult elaborate_top(
             parameter.name, resolved.value, parameter.type == frontend::ScalarType::Untyped
                 ? frontend::ScalarType::Logic : parameter.type, resolved.type.is_signed,
             resolved.type.width, parameter.location, resolved.type.packed_bounds, resolved.type.wide_value,
-            resolved.type.members, resolved.type.dimensions, resolved.type.unpacked_array, resolved.type.enum_type, resolved.type.array_elements});
+            resolved.type.members, resolved.type.dimensions, resolved.type.unpacked_array, resolved.type.enum_type, resolved.type.array_elements, resolved.type.four_state_literal});
     }
     for (const auto& item : parameter_overrides) {
         if (parameter_names.find(item.first) == parameter_names.end()) {
@@ -2841,13 +3151,16 @@ ElaborationResult elaborate_top(
         }
     }
 
+    const auto variable_array_bits = profile_id == frontend::kFourStateProfile
+        ? kFourStateUnpackedShapeBits : kInlineUnpackedBits;
     std::set<std::string> symbol_names;
     for (const auto& port : selected->ports) {
         if (!symbol_names.insert(port.name).second) {
             throw ElaborationError(port.location,
                                    "duplicate port declaration '" + port.name + "'");
         }
-        elaborated.ports.push_back(elaborate_packed_signal(port, port.direction, true, tokens, environment, constant_types));
+        elaborated.ports.push_back(elaborate_packed_signal(port, port.direction, true,
+            tokens, environment, constant_types, variable_array_bits));
         (void)resolve_port_default(port, elaborated.ports.back(), tokens, environment, constant_types);
     }
     for (const auto& signal : selected->signals) {
@@ -2856,7 +3169,7 @@ ElaborationResult elaborate_top(
                                    "duplicate port/signal declaration '" + signal.name + "'");
         }
         elaborated.signals.push_back(elaborate_packed_signal(signal, frontend::PortDirection::Input, false,
-            tokens, environment, constant_types));
+            tokens, environment, constant_types, variable_array_bits));
     }
 
     for (const auto& memory : selected->memories) {
@@ -2885,7 +3198,7 @@ ElaborationResult elaborate_top(
     const std::vector<std::string> module_stack(1, selected->name);
     elaborate_direct_instances(source_units, *selected, *selected_unit,
         environment, constant_types, elaborated.ports, elaborated.signals, elaborated.memories, elaborated.instances,
-        elaborated.generate_scopes, module_stack, selected->name, binds);
+        elaborated.generate_scopes, module_stack, selected->name, binds, variable_array_bits);
     for (const auto& entry : binds) {
         if (entry.binding->hierarchical && !entry.matched) {
             throw ElaborationError(entry.binding->location,
@@ -2902,6 +3215,7 @@ const char* scalar_type_name(frontend::ScalarType type) noexcept {
     case frontend::ScalarType::Integer: return "integer";
     case frontend::ScalarType::Logic: return "logic";
     case frontend::ScalarType::Bit: return "bit";
+    case frontend::ScalarType::CheckerEvent: return "event";
     }
     return "unknown";
 }

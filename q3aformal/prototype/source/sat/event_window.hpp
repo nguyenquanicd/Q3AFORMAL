@@ -11,6 +11,7 @@ namespace q3a::sat {
 enum class EventWindowOutcome { Witness, Complete, Incomplete, Inconsistent, Inconclusive };
 
 enum class EventQuery { Feasibility, Property, Boundary, Encode, Prefix };
+using EventQueryObserver = std::function<void(EventQuery, const Result&)>;
 
 struct EventGoals {
     std::vector<Literal> literals;
@@ -31,6 +32,8 @@ struct EventWindowResult {
     std::optional<std::size_t> witness_frame;
     std::vector<std::int8_t> assignment;
     bool witness_has_open_assumption = false;
+    bool boundary_target_pending = false;
+    std::vector<std::string> boundary_pending_assumptions;
 };
 
 // Use a window with encoded transitions and constrained assumptions from
@@ -40,11 +43,13 @@ EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
     const std::string& property, TransitionCnfEncoder& encoder, Solver& solver,
     const Limits& limits = {}, bool witness_first = false,
     const std::function<void(EventQuery)>& before_query = {},
-    bool full_frames = false, EventGoals* goals = nullptr);
+    bool full_frames = false, EventGoals* goals = nullptr,
+    const EventQueryObserver& observe = {});
 
 EventWindowResult sweep_event_window(const lowering::EventMaskModel& model,
     const std::string& property, TransitionCnfEncoder& encoder, Solver& solver,
     std::uint64_t transitions, const Limits& limits, EventSweepStats& stats,
-    const std::function<void(EventQuery)>& before_query = {});
+    const std::function<void(EventQuery)>& before_query = {},
+    const EventQueryObserver& observe = {});
 
 } // namespace q3a::sat

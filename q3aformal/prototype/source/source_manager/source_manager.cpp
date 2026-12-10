@@ -407,7 +407,19 @@ q3a::lowering::PackedValue parse_initial_packed_value(std::string text, std::siz
 void apply_startup_reset_constraints(lowering::TIRModule& model, const ProjectInput& project,
                                      const lowering::EventMaskModel* events, bool projected_startup) {
     if (project.startup_resets.empty()) return;
-    const auto& steps = project.startup_reset_steps;
+    const auto resolve_domain = [&](const std::string& domain) -> const std::string& {
+        if (events) {
+            const auto alias = events->clock_domain_aliases.find(domain);
+            if (alias != events->clock_domain_aliases.end()) return alias->second;
+        }
+        return domain;
+    };
+    auto steps = project.startup_reset_steps;
+    for (auto& step : steps) {
+        for (auto& domain : step) domain = resolve_domain(domain);
+        std::sort(step.begin(), step.end());
+        step.erase(std::unique(step.begin(), step.end()), step.end());
+    }
     if (model.clocks.size() != 1 ||
         (events ? (model.semantic_profile != frontend::kEventMaskSynthesisProfile || steps.empty()) :
             (model.semantic_profile != kProfileId && model.semantic_profile != frontend::kExpandedTwoStateProfile))) {
@@ -444,7 +456,7 @@ void apply_startup_reset_constraints(lowering::TIRModule& model, const ProjectIn
             throw std::invalid_argument("reset must name a one-bit data input other than the clock: " + name);
         }
         if (events) {
-            if (reset.clock.empty() || edge_counts[reset.clock] < reset.cycles) {
+            if (reset.clock.empty() || edge_counts[resolve_domain(reset.clock)] < reset.cycles) {
                 throw std::invalid_argument("startup schedule lacks the required edges for reset input: " + name);
             }
             for (const auto& [state, reset_source] : events->async_resets) {
@@ -512,7 +524,7 @@ void apply_startup_reset_constraints(lowering::TIRModule& model, const ProjectIn
             const auto copy = add_signal(signal, is_reset || is_clock || drivers.count(signal.name) ? "internal" : "input");
             names.emplace(signal.name, copy);
             if (is_reset || is_clock) {
-                const bool level = is_clock || (((events ? edge_counts[reset->second.clock] : cycle) <
+                const bool level = is_clock || (((events ? edge_counts[resolve_domain(reset->second.clock)] : cycle) <
                     reset->second.cycles) == reset->second.active_high);
                 drive_level(copy, signal, level);
                 levels.emplace(signal.name, level);

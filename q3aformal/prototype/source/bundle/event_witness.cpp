@@ -1,5 +1,6 @@
 #include "event_witness.hpp"
 #include "indexed_trace.hpp"
+#include "run_bundle.hpp"
 #include "../source_manager/platform_support.hpp"
 
 #include <algorithm>
@@ -7,6 +8,7 @@
 #include <istream>
 #include <iomanip>
 #include <ostream>
+#include <sstream>
 #include <stdexcept>
 
 namespace q3a::trace {
@@ -92,7 +94,8 @@ void write_bindings(std::ostream& output, const lowering::EventMaskModel& model)
 
 EventWitnessLocation write_schedule(std::ostream& output, const lowering::EventMaskModel& model,
     const lowering::TIRProperty& property, std::size_t frame_count, const TraceValueReader& read,
-    std::size_t candidate, const MemoryBudget& memory, EventCursorSamples* samples = nullptr,
+    std::size_t candidate, const replay::Frame& candidate_values,
+    const MemoryBudget& memory, EventCursorSamples* samples = nullptr,
     std::istream* verification_input = nullptr) {
     const auto identity_for = [&](std::string_view encoding) {
         return sha256_generated([&](auto& identity) {
@@ -103,7 +106,14 @@ EventWitnessLocation write_schedule(std::ostream& output, const lowering::EventM
     };
     const auto model_identity = identity_for(model.transition.cnf_encoding);
     const auto& target_domain = model.property_domains.at(property.name);
-    EventWitnessLocation result{candidate, target_domain, 0, frame_count, false};
+    EventWitnessLocation result{candidate, target_domain, 0, frame_count, false, {}};
+    if (const auto* cross = bundle::find_coverage_cross(model.transition, property.name)) {
+        std::ostringstream attribution;
+        attribution.exceptions(std::ios::badbit | std::ios::failbit);
+        bundle::write_cross_witness(attribution, model.transition, *cross, candidate_values, property.name, candidate);
+        result.cross_attribution = attribution.str();
+        result.cross_attribution.pop_back();  // The shared writer ends the JSON with a newline.
+    }
     for (const auto& check : model.transition.properties) {
         if (check.kind != "assume") continue;
         const auto pending = model.pending_at_boundary.find(check.name);
@@ -112,9 +122,22 @@ EventWitnessLocation write_schedule(std::ostream& output, const lowering::EventM
             break;
         }
     }
-    output << "Q3AFORMAL_EVENT_SCHEDULE "
-           << (model.transition.initial_values.empty() ? 1 : 2)
-           << "\nmodel_sha256 ";
+    const auto legacy_version = model.transition.initial_values.empty() ? 1 : 2;
+    const auto version = result.cross_attribution.empty() ? legacy_version : 3;
+    bool write_attribution = version == 3;
+    if (verification_input) {
+        constexpr std::string_view prefix = "Q3AFORMAL_EVENT_SCHEDULE ";
+        std::array<char, prefix.size() + 2> header{};
+        if (!verification_input->read(header.data(), header.size()) ||
+            std::string_view(header.data(), prefix.size()) != prefix || header.back() != '\n' ||
+            (header[prefix.size()] != '0' + version && header[prefix.size()] != '0' + legacy_version)) {
+            throw std::invalid_argument("unsupported event schedule schema for this source property");
+        }
+        write_attribution = header[prefix.size()] == '3';
+    } else {
+        output << "Q3AFORMAL_EVENT_SCHEDULE " << version << '\n';
+    }
+    output << "model_sha256 ";
     if (verification_input) {
         std::array<char, 64> digest{};
         if (!verification_input->read(digest.data(), digest.size())) {
@@ -126,8 +149,7 @@ EventWitnessLocation write_schedule(std::ostream& output, const lowering::EventM
             // The development commands can select these encodings after
             // lowering. Recreate only those identities; all frames and the
             // remainder of the schedule still require exact source replay.
-            if (property.kind == "cover") matches = supplied == identity_for("compact-v1");
-            for (const auto* encoding : {"compact-v6", "compact-v7", "compact-v8"}) {
+            for (const auto* encoding : {"compact-v1", "compact-v6", "compact-v7", "compact-v8"}) {
                 if (matches) break;
                 matches = supplied == identity_for(encoding);
             }
@@ -141,7 +163,11 @@ EventWitnessLocation write_schedule(std::ostream& output, const lowering::EventM
     write_bindings(output, model);
     if (samples) for (const auto& domain : model.edge_signals) samples->try_emplace(domain.first);
     std::vector<std::uint64_t> next_sample(model.edge_signals.size());
-    bool sampled_candidate = false;
+    // A multi-stage or asynchronously rejected assertion can fail outside
+    // its source clock. Its witness time is the global step.
+    const bool global_verdict = target_domain == lowering::kGlobalEventStep;
+    bool sampled_candidate = global_verdict;
+    if (global_verdict) result.domain_sample = candidate;
     for (std::size_t step = 0; step < frame_count; ++step) {
         memory.check();
         output << "step " << std::to_string(step);
@@ -165,6 +191,7 @@ EventWitnessLocation write_schedule(std::ostream& output, const lowering::EventM
         output << '\n';
     }
     if (!sampled_candidate) throw std::invalid_argument("candidate step has no edge in its source domain");
+    if (write_attribution) output << "cross_attribution " << result.cross_attribution << '\n';
     if (!output) throw std::runtime_error("failed to write event schedule");
     return result;
 }
@@ -191,7 +218,7 @@ EventWitnessLocation write_event_witness(std::ostream& indexed, std::ostream& sc
     memory.check();
     check_replay(model, property, frames, candidate);
     write_indexed_trace(indexed, model.transition, frames.size(), read, name, candidate);
-    return write_schedule(schedule, model, property, frames.size(), read, candidate, memory);
+    return write_schedule(schedule, model, property, frames.size(), read, candidate, frames[candidate], memory);
 }
 
 EventWitnessLocation verify_event_witness(std::istream& indexed, std::istream& schedule,
@@ -210,7 +237,7 @@ EventWitnessLocation verify_event_witness(std::istream& indexed, std::istream& s
             expected.exceptions(std::ios::badbit | std::ios::failbit);
             result = write_schedule(expected, model, property, frames.size(),
                 [&](std::size_t frame, const std::string& signal) { return frames[frame].at(signal); },
-                candidate, memory, samples ? &validated : nullptr, &schedule);
+                candidate, frames[candidate], memory, samples ? &validated : nullptr, &schedule);
             if (schedule.peek() != std::istream::traits_type::eof() || schedule.bad()) {
                 throw std::invalid_argument("event schedule has unexpected trailing data");
             }

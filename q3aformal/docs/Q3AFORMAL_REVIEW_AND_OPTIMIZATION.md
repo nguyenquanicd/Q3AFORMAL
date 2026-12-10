@@ -4,7 +4,7 @@
 
 The owner accepted **R151** on **2026-12-02** as the Windows development-build closeout for the verified functional issues. The baseline and Event Mask command-line regressions passed. All 191 product model-lowering comparisons matched, and prior Event Mask certificates and witnesses revalidated. R151 adds read-only property discovery to the Event Mask development build. Proof and replay for that profile continue through the development commands. [Finding status and R151 closeout](#finding-status-and-r151-closeout) · [User Guide](../USER_GUIDE.md)
 
-**Open work.** Q3A-05 and performance benchmarking remain deferred. The original nine-transition bounded model checking (BMC) workload still lacks a conclusive result. Its recorded attempts reached a time limit or the host memory reserve. The earlier 30% source-line reduction target is retained as historical context. The owner removed source-line reduction from the functional closeout scope. Size and runtime measurements apply to the candidate, workload, and platform recorded with each result. [Resource optimization](#resource-optimization-plan-and-targeted-results) · [Footprint measurements](#source-and-package-footprint-measurements)
+**Current status.** The pinned nine-transition Q3A-05 check now returns `BOUNDED_COMPLETE` on the current Windows candidate. The earlier resource stops remain part of the historical record. The CAN FD 95-second target is outside acceptance. The owner removed the earlier 30% source-line reduction target from the functional closeout scope. [Q3A-05 evidence](Q3AFORMAL_INCREMENTAL_BMC_PLAN.md#current-windows-requalification) · [Resource optimization](#resource-optimization-plan-and-targeted-results) · [Footprint measurements](#source-and-package-footprint-measurements)
 
 ### Product startup reset and BMC bundle review (2026-12-03)
 
@@ -298,6 +298,2200 @@ boundary and no completed violation within the checked window. The M2.1
 state counter is collected before projection. The installed baseline did
 not emit that counter. Per-run evidence includes time for model
 construction, encoding, feasibility, property search and boundary search.
+
+### M2.2 Event Mask containment and hold operators
+
+The Event Mask synthesis development profile now accepts `throughout` and
+`within` through the finite sequence matcher. Containment considers every
+inner start that fits inside the outer match and returns the outer endpoint.
+A throughout guard is checked on every sample in the selected interval.
+The lexer and compiler continue to isolate the operators to the eligible
+development profiles.
+
+The independent trace evaluator matched 985 endpoint checks over 197 trace
+and endpoint selections. Coverage included an inner start at a later sample,
+a throughout guard failing between samples required by its operand, mixed
+operator precedence, asynchronous abort, and nested first_match.
+Canonical and incremental Event Mask matched on 42 paired runs.
+The candidate replayed 132 witnesses.
+
+The original AXI2TLUL skid buffer was copied byte for byte. Its stall and
+accept-to-release covers each returned COVERED in canonical and incremental
+Event Mask, and all four witnesses returned REVALIDATED. The test covers
+were added in a scratch property source.
+
+#### Full AXI2TLUL read path lowering issue
+
+Both the M2.1 baseline and this candidate reject the original full bridge
+read-burst setup during transition encoding. The baseline reproducer is
+`dev-check-events example/axi2tlul-read-burst.q3a --property u_sva.c_tl_a_stall --frames 4 --search incremental`.
+The candidate also rejects canonical and cone runs with the protocol
+covers in a scratch copy. The source location is
+`example/design/rtl/m_vlsit_axi2tlul_rd_req.sv:161:27`. The RTL statement
+`aligned = f_align(addr, size);` passes the `f_next` formal `addr` to
+`f_align`. The resulting intermediate representation references a signal
+named `dut.u_rd_req.addr`, which is absent from the elaborated signal set.
+This points to nested function argument binding or substitution during
+lowering. A targeted fixture should compare nested calls against a
+directly inlined expression before a compiler fix is applied. No design
+defect was established by these runs.
+
+The failure also reproduces with the unchanged read-request module as top,
+a scratch cover checking only reset deassertion, and two transitions.
+Both canonical and incremental searches reject the unqualified formal
+name addr at the same source line. This isolates the issue from bridge
+hierarchy, the new sequence operators, and the incremental search path.
+
+The compiler now captures a substituted nested-call argument before a
+callee can retain it in a shared local expression. When that binding
+changes, even a small runtime value is bound outside the callee's local
+namespace. A four-bit equivalence fixture with a shadowed `addr` name
+returned FAIL on the previous build and BOUNDED_COMPLETE on the fixed
+build in both searches. An intentional one-bit mutation still returned
+FAIL and its witnesses reopened. A separate eight-bit equivalence stress
+run on the fixed build exceeded its 25-second budget.
+
+The original read-request module returned COVERED in both searches. The
+unchanged full-bridge manifest and existing `u_sva.c_tl_a_stall` cover also
+returned COVERED at four transitions. The scratch request/response cover
+returned COVERED and REVALIDATED at twelve transitions. The unrestricted
+backpressure cover produced a replay-backed WITNESS_PENDING_ASSUMPTION.
+A separate cover run used a documented input pattern with consecutive
+clock samples, idle write inputs, and release of TL request backpressure
+at sample 6. It returned COVERED and REVALIDATED with no open assumption.
+All original RTL and published manifest hashes were preserved. The final
+candidate also reopened the 36 previous Event Mask witnesses.
+
+#### Event Mask occurrence repetition
+
+The monitor holds active states by occurrence count instead of unrolling
+the gaps between hits. Goto emits a match only on an occurrence.
+Nonconsecutive repetition can emit a match on a subsequent nonmatching
+sample while the count remains in range. A finite count does not bound
+the gaps. The supported development slice includes covers, concatenation,
+union, and implication antecedents with finite consequents. The
+subsequent per-attempt monitor extends this to counted consequents.
+The extensions below add earliest-endpoint selection and endpoint
+correlation for compound counted sequences.
+
+The independent evaluator matched 1,182 endpoint queries across 197 trace
+and endpoint selections. The two Event Mask search modes matched in all
+48 paired cases, and 442 new witnesses replayed. The long-gap case replayed
+with 135 samples from the first hit to the second. Five negative cases
+checked invalid bounds and source diagnostics. The candidate reopened
+36 prior Event Mask witnesses.
+
+The two full AXI2TLUL backpressure covers using `[->2]` and `[=2]`
+reached sample 6 and replayed with all assumptions closed under a fixed
+input schedule. All twelve input source files were byte-identical.
+
+
+The unchanged asynchronous FIFO returned BOUNDED_INCOMPLETE at both 10
+and 16 transitions under the 192 MiB cap. The one-run timings were
+0.58 s and 13.42 s, with peak resident memory 20.20 MiB and 23.34 MiB.
+All 25 source, assertion and manifest hashes matched the original cases.
+
+##### Counted implication consequents
+
+The Event Mask monitor tracks each triggered consequent as a set of live
+alternatives. A successful alternative discharges that attempt. The
+monitor reports a finite violation when its alternatives have all died.
+It merges attempts with identical remaining alternatives because they
+have the same future behaviour. Sampling holds monitor state between
+events, and `disable iff` aborts open attempts. The monitor retains up to
+256 distinct live sets and explores up to 2,048 predicate decision nodes
+per property before issuing a source diagnostic.
+
+The independent trace evaluator agreed on 335 assumption cases
+with 67 covered, 92 rejected by the assumptions and 176 pending
+assumption witnesses. All 243 available witnesses replayed. Another
+50 paired assertion cases agreed in canonical and incremental bounded
+model checking, including 28 counterexample replays across both modes.
+The directed cases exercised gaps longer than 128 samples, both counted
+implication operands and the count limit of 128. The 136-transition gap
+cases each used three monitor state bits.
+
+For a directed Property-Directed Reachability (PDR) safety case, the
+source-backed verifier reopened the proof and the standalone Deletion
+Resolution Asymmetric Tautology (DRAT) checker accepted initiation,
+consecution and safety. A deliberately unsafe companion produced a
+replayed counterexample. The candidate also reopened 36 legacy Event
+Mask witnesses and the original AXI2TLUL stall cover.
+
+The unchanged FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions
+under a 192 MiB cap. Candidate one-run timings and peak working sets
+were 0.828 s / 21.11 MiB and 32.187 s / 24.07 MiB. The prior build
+reported 0.657 s / 21.36 MiB and 16.250 s / 24.22 MiB. All 25 input
+hashes and both sets of encoding counters matched. These single runs
+record observed timing variation without estimating a speed change.
+
+##### First match with counted operands
+
+In Event Mask, each invocation of a counted `first_match` body tracks its
+own live alternatives and discards later endpoints once the earliest
+endpoint is reached. Suffix terms begin at the selected endpoint.
+Alternatives outside the `first_match` group remain active independently.
+Equal live state sets can share one state bit. Module-scope named
+sequences with zero parameters can be referenced from the same module.
+
+The independent endpoint evaluator agreed on 423 cases across inline,
+nested and named bodies. The runs produced 128 replayed witnesses,
+including 47 with an open assumption. Seven paired canonical and
+incremental assertion cases agreed, including six counterexample
+replays across the two modes. The case where only a later endpoint
+satisfied the suffix failed as expected. The 128-occurrence case replayed
+with 129 monitor state bits. Separate named-child, standalone
+single-occurrence and single-term named covers replayed. Four unsupported
+inputs produced diagnostics for recursion, parameters, match items and
+counted intersection. The candidate reopened 36 prior Event Mask
+witnesses and the original AXI2TLUL stall cover.
+
+The unchanged asynchronous FIFO reported `BOUNDED_INCOMPLETE` at 10 and
+16 transitions under 192 MiB. One-run wall time and peak working set
+were 0.750 s / 21.20 MiB and 26.032 s / 24.18 MiB, respectively. The
+prior measured values were 0.828 s / 21.11 MiB and 32.187 s / 24.07 MiB.
+All 25 input hashes and the encoding counts matched in both runs.
+
+##### Pairing and interval operators on counted operands
+
+Event Mask preserves each attempted start while matching `and`,
+`intersect`, `within` and `throughout` on counted operands. A shorter
+`and` match remains eligible for a later endpoint from the same start.
+`intersect` requires both operands to end on the same sample. `within`
+can start a fresh inner match on each sample of the outer interval.
+`throughout` checks every sample in its interval, including gaps.
+A nested `first_match` discards later endpoints for its own invocation.
+
+The independent evaluator agreed on 427 cover queries and replayed
+68 cover witnesses. It included a trace with coincident endpoints from
+different starts that must not match `intersect`. Eleven directed
+assumption cases exercised completed, rejected and pending matches.
+Seven paired assertion cases agreed across canonical and incremental
+bounded model checking, with eight counterexample replays. A
+136-transition `throughout` and `intersect` composition replayed with
+five monitor state bits. A Property-Directed Reachability (PDR) safety
+case produced a revalidated proof with all three standalone Deletion
+Resolution Asymmetric Tautology (DRAT) checks accepted. Its unsafe
+companion produced a replayed counterexample.
+
+The 423 earlier first-match queries still agreed with their oracle.
+The candidate reopened all 36 legacy Event Mask witnesses and the
+original AXI2TLUL stall cover. The unchanged asynchronous FIFO
+returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions with a 192 MiB
+cap. Candidate wall time and peak working set were 0.906 s / 21.16 MiB
+and 20.313 s / 24.40 MiB. The corresponding prior single-run numbers
+were 0.750 s / 21.20 MiB and 26.032 s / 24.18 MiB. All 25 input
+hashes and both sets of SAT encoding counters matched.
+
+#### Event Mask module assertion defaults
+
+The frontend resolves module `default clocking` and `default disable iff`
+after parsing the module, including forward references to a named clocking
+block. Inline and named properties use explicit clocking and disable
+conditions first. Generated checks inherit module defaults, and each
+instantiated child uses its own module's defaults. Clocking items and skews
+remain outside the supported syntax.
+
+A direct trace evaluator matched all 72 clock/reset checks and 30
+source-backed witness replays. It covered explicit overrides, forward
+declarations, generated checks, module boundaries, asynchronous
+`disable iff` between clock edges, and two-sample `$past` on the inferred
+falling edge. The five invalid declaration cases emitted source
+diagnostics. The candidate also reopened 36 existing Event Mask witnesses.
+The verified published full-bridge stall cover uses the original
+AXI2TLUL RTL and manifest.
+
+#### Event Mask gated sampled history
+
+Scalar Event Mask checks can use `$past(value, N, gate)`. Each data
+stage advances on a gated sampling edge and otherwise holds its value.
+A separate zero-initialized pipeline records which stages are ready.
+The same preponed gate controls data and readiness. The first observed
+value remains unavailable until the requested number of prior enabled
+samples exists. Covers require readiness, and assert and assume
+obligations start once the relevant history is ready.
+
+An independent trace evaluator matched 320 comparisons with 41 cover
+witness replays across parent and child modules, both clock edges,
+multi-bit data, sparse enables and reset. All twelve canonical and
+incremental assertion runs matched expectations, including two replayed
+counterexamples after history became ready. A separate assumption check verified
+that the constraint starts applying only after history is ready. The startup and dual-gate
+checks matched before and after readiness, and the 128-sample case
+produced a replayed witness. Five unsupported inputs emitted diagnostics.
+
+The candidate reopened 36 prior Event Mask witnesses and replayed the
+original AXI2TLUL stall cover. The unchanged FIFO fixture returned
+BOUNDED_INCOMPLETE at both 10 and 16 transitions under a 192 MiB limit.
+The 25 original input hashes matched. One-run wall time and peak
+resident results were 0.89 s / 21.28 MiB and 35.13 s / 24.39 MiB,
+respectively. The incremental encoding counters matched the previous
+qualification at both bounds. Timing of individual runs is not a
+performance regression gate.
+
+This qualification originally covered single-sample checks. The
+temporal extension below adds dynamic readiness at each sequence sample.
+The nested-history extension below adds independently clocked value and gate operands.
+
+##### Explicit clock for scalar sampled history
+
+Event Mask can bind a scalar `$past` data and readiness pipeline to its
+own named one-bit sampling clock, including a clock used only in that
+expression. The edge and gate select eligible samples. A check reads
+the pre-update history when its evaluation edge coincides with a sampling
+edge. The binding follows child port mappings and generated clock aliases.
+
+The independent evaluator agreed on all 245 comparisons across 35 traces
+and seven cover checks. It modeled separate host and sample edges, default
+arguments, sparse enable, abort, coincident edges and startup. Q3AFORMAL
+revalidated 103 cover witnesses and two assertion counterexamples from
+12 canonical and incremental assertion runs. Two more cases exercised
+the free event mask without edge-to-level conversion. Four directed
+assumption cases checked the readiness boundary with three witness replays.
+Five out-of-scope inputs were rejected. The build reopened 36 prior Event Mask witnesses
+and revalidated the original AXI2TLUL stall cover.
+
+The asynchronous FIFO fixture retained all 25 input hashes. Incremental
+bounded model checking reported `BOUNDED_INCOMPLETE` in both candidate
+runs. The configured memory limit was 192 MiB. The comparison uses one run
+per build and bound. The two builds encoded identical SAT variable and
+clause counts.
+
+| Transitions | Prior wall time / peak working set | Candidate wall time / peak working set |
+| ---: | ---: | ---: |
+| 10 | 0.687 s / 21.23 MiB | 0.875 s / 21.12 MiB |
+| 16 | 23.235 s / 24.46 MiB | 26.203 s / 24.48 MiB |
+
+##### Gated history in temporal operands
+
+Event Mask tests readiness at the sample where a live sequence path reads
+the history, including delayed consequents, counted repetition and nested
+sequence alternatives. The property and sampling clocks can differ.
+If a live attempt reads unavailable history, the profile cancels that
+attempt and records the missing coverage for bounded checking. A later
+attempt can still produce a violation. A disable event clears the
+guarded attempt state and its pending flag without resetting the
+sampled-value pipeline. This uses the Event Mask guarded startup policy.
+An unbounded safety proof covers the eligible attempts.
+
+The trace oracle agreed on 200 assumption queries and 50 cover queries.
+It revalidated 70 closed-assumption witnesses, 88 witnesses with
+pending assumptions and four direct cover witnesses. Eleven pairs
+of canonical and incremental assertion runs agreed and produced ten
+replayed counterexamples. The scalar explicit-clock oracle still
+matched 245 queries. The Event Mask safety proof revalidated and the
+standalone checker accepted its three DRAT obligations. An unsafe
+companion returned a replayed failure once the required history was
+available. All 36 legacy Event Mask witnesses and the original
+AXI2TLUL stall cover reopened.
+
+The 427 earlier counted-composition cover queries still matched their
+oracle. A separate assertion without implication produced incomplete
+bounded coverage when history was absent, while its deliberate mutation
+failed after the sample became available and replayed. The original
+asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions
+under 192 MiB. The prior single-run timings and peak working sets were
+0.906 s / 21.16 MiB and 20.313 s / 24.40 MiB. This build recorded
+0.860 s / 21.27 MiB and 17.000 s / 24.12 MiB. All 25 input hashes and the
+SAT encoding counters matched.
+
+##### Nested sampled history in values and gates
+
+Nested calls sample each stage on that call's explicit or inferred event.
+A known true outer gate advances its position even when the inner value
+is unavailable. The new position carries that unavailability. An
+unavailable gate invalidates the positions that may have shifted.
+Known eligible samples then refill the history. All simultaneous
+updates read the pre-update snapshots of the nested histories.
+
+The independent trace evaluator agreed on 400 queries over eight
+properties, with 110 witness replays. It covered gated and ungated
+nesting, three clock domains, rising and falling sample edges, packed
+data, and history across assertion abort. Eight pairs of temporal
+assertion runs agreed in canonical and incremental bounded checking
+and replayed eight counterexamples across both modes. The previous 250
+temporal history queries retained their verdicts. The equivalence of
+two nested one-sample calls and a single two-sample call on the same
+gated clock was proven. The source-backed verifier and three standalone
+DRAT checks accepted the proof. The deliberate inequality produced
+a replayed failure after the history was ready.
+
+The build reopened 36 older Event Mask witnesses and the original
+AXI2TLUL stall cover.
+
+The unchanged asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and
+16 transitions with a 192 MiB cap. This build's single-run wall time and
+peak working set were 0.750 s / 21.40 MiB and 23.234 s / 24.40 MiB.
+The prior build measured 0.860 s / 21.27 MiB and 17.000 s / 24.12 MiB.
+All 25 input hashes and the SAT encoding counters matched.
+
+##### Sampled disable conditions
+
+The Event Mask synthesis development profile recognizes `$sampled(expr)`
+inside assertion operands and explicit or default disable conditions.
+The guard reads pre-update state and pre-edge clock levels inside
+`$sampled`. A mixed guard retains observed input semantics outside it.
+An unsampled disable expression that reads RTL state still receives the
+post-update scheduling diagnostic. The monitor evaluates disable on
+each global event step, so a sampled guard can abort an active attempt
+between property clock edges.
+
+The prior build rejected the fixture. The new build matched 315 independent
+trace queries over nine properties, including same-step state changes,
+clock-level comparisons, abort between clock edges and a generated default
+that uses a combinational alias. It replayed 148 trace witnesses.
+Canonical and incremental verdicts matched in all 36 paired cases, with
+56 additional witness replays. Three deliberate invalid inputs were
+rejected. The explicit sampling clock oracle still matched 245
+comparisons and 12 assertion searches. The candidate reopened 36 prior
+Event Mask witnesses and the original AXI2TLUL stall cover.
+
+Incremental checking of the unchanged asynchronous FIFO completed at 10
+and 16 transitions with `BOUNDED_INCOMPLETE` under the 192 MiB limit.
+One-run wall time and peak working set were 0.657 s / 21.36 MiB and
+16.250 s / 24.22 MiB, respectively. The 25 input hashes and the SAT
+encoding counters matched the explicit-clock build at both bounds.
+
+#### Event Mask scoped assertion defaults in generate blocks
+
+Generate blocks can declare local default clocking and disable conditions.
+Defaults inherit into nested blocks. Explicit property settings take
+precedence. A named default clock refers to the block visible at the
+declaration. The elaborator records which active generate instance owns
+a default, so a nested assertion uses the original clock and disable
+bindings even when a nested scope shadows their names. Generate-loop
+indices and local constants remain those of the owning instance.
+
+The independent trace evaluator matched 72 scope and timing checks and
+49 source-backed witness replays. It checked forward declarations,
+a clocking name shadowed in a nested scope, shadowed clock and reset
+values, explicit overrides, conditional branches, genvar iteration
+bindings and a disable between sampling edges. Four negative checks
+verified duplicate-default and out-of-scope diagnostics. Clocking
+block items and skews remain outside the supported syntax. The final
+build reopened 36 prior Event Mask witnesses. The original AXI2TLUL stall cover
+replayed successfully. The unchanged FIFO returned BOUNDED_INCOMPLETE
+at both 10 and 16 transitions under the 192 MiB cap. All 25 input hashes
+matched the original fixture.
+
+### M2.3 Explicit clock handoff in Event Mask
+
+An explicit consequent event selects the destination domain for
+implication, local delays and inferred history. Overlap uses the
+nearest destination edge including a coincident edge. Nonoverlap
+waits for a strictly later edge. The same handoff rules apply to the
+supported `##0` and `##1` cross-clock cover concatenations.
+A waiting bit represents all source endpoints that launch identical
+consequents on the same destination edge. An asynchronous disable
+aborts pending attempts. The witness reports the destination domain and
+its sample index. This qualification covers one handoff without
+per-attempt local capture.
+
+The independent trace evaluator agreed on 693 queries across 11
+properties and revalidated 112 cover witnesses. It exercised coincident
+edges, independent edges, falling destinations, an inverted clock
+alias, child-module clock binding, destination history, counted
+consequents and abort between domains. Four pairs of canonical and
+incremental assertion cases agreed. Six directed assumption cases
+covered pending, completed and rejected handoffs. A wait of 135
+transitions replayed at destination sample zero with one monitor state
+bit. Four syntax controls replayed and six invalid or out-of-scope
+constructs emitted source diagnostics.
+
+A Property-Directed Reachability (PDR) safety proof revalidated and
+all three standalone Deletion Resolution Asymmetric Tautology (DRAT)
+checks accepted it. The unsafe companion replayed on the destination
+edge. The 400 nested-history regression queries retained their
+verdicts. All 36 legacy Event Mask witnesses and the original
+AXI2TLUL stall cover reopened.
+
+The original FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions
+with a 192 MiB cap. The candidate's single-run wall time and peak
+working set were 1.562 s / 21.34 MiB and 29.578 s / 24.48 MiB.
+The earlier build recorded 0.750 s / 21.40 MiB and 23.234 s / 24.40 MiB.
+All 25 input hashes and the SAT encoding counters matched.
+
+#### Multiple handoffs in one consequent or cover
+
+A consequent or cover can traverse a chain of clocked segments joined
+by `##0` and `##1`. Each live sequence cursor advances only on its
+segment's event. At a boundary it can consume a coincident destination
+event for `##0`. For `##1` it enters the destination segment on a later
+global step. The matcher keeps the alternatives of each launched
+obligation correlated across segments. A finite failure requires
+that no alternative of that obligation can still match. An explicit
+`first_match` discards later endpoints in its own operand. The
+schedule records a multi-stage assertion counterexample by global
+step, with the physical edge indices preserved.
+
+The independent evaluator agreed on 630 queries across 10 properties
+and replayed 127 witnesses. The cases included four domains, a return
+to the source clock, falling edges, inverted aliases, destination
+history, reset between edges and child-module clock binding. Six
+directed assumption cases checked alternative retention, first-match
+pruning and missing destination edges. Three pairs of assertion runs
+agreed in canonical and incremental bounded checking, including
+failures before and after a later handoff. A 149-transition witness
+used three monitor state bits and replayed on the final clock at
+sample one. A safety proof revalidated and the standalone DRAT checker
+accepted all three obligations. The 693 earlier single-handoff queries
+still agreed with their oracle. All 36 pre-handoff Event Mask witnesses
+and the original AXI2TLUL stall cover reopened.
+
+The unchanged FIFO stayed `BOUNDED_INCOMPLETE` under 192 MiB at both
+bounds. The 10-transition run took 1.703 s and peaked at 21.16 MiB.
+The 16-transition run took 37.312 s and peaked at 24.54 MiB. All
+25 input hashes and the SAT encoding counters matched the previous
+build. These runs shared the host with trace qualification.
+
+#### Handoffs in antecedents and standalone obligations
+
+An antecedent can traverse explicit clocked segments and emit each
+endpoint as a separate implication obligation. A parenthesized
+antecedent keeps its inner clock change inside the parentheses.
+An unparenthesized final clock change flows to an otherwise unclocked
+consequent. A consequent can also begin on an inherited clock and
+change clocks in a later segment. Standalone assertions and assumptions
+with linear clock handoffs use the same per-attempt matcher. A waiting
+attempt contributes to the bounded pending result.
+
+The independent trace evaluator agreed on 670 queries across 10
+properties, with 134 replayed witnesses. It checked implicit clock
+flow with and without parentheses, history on the inherited clock,
+multiple antecedent endpoints and clock changes on both sides.
+Ten directed assumption cases covered the universal obligation across
+antecedent endpoints, the pruning effect of `first_match`, standalone
+assumptions, and abort while pending. Three paired assertion cases
+agreed in canonical and incremental search, with four counterexample
+replays. A standalone multi-clock safety case revalidated from source
+and passed all three standalone DRAT checks.
+
+The 630 earlier clock-chain queries retained their results. The build
+reopened the 36 legacy Event Mask witnesses and the original AXI2TLUL
+stall cover. The unchanged asynchronous FIFO returned
+`BOUNDED_INCOMPLETE` at 10 and 16 transitions under 192 MiB.
+The candidate measured 1.421 s / 21.31 MiB and 39.719 s / 24.29 MiB
+during concurrent trace qualification. The prior run measured
+1.703 s / 21.16 MiB and 37.312 s / 24.54 MiB. All 25 input hashes and
+both sets of SAT encoding counters matched.
+
+#### Clock scope in named and parenthesized sequences
+
+Event Mask preserves the caller's clock for the continuation after a
+parameterless named sequence or a parenthesized linear subchain. The
+subchain retains its explicit clock transitions and inherits its entry
+clock from the reference when it has no explicit leading clock. A true
+cross-clock sequence concatenation uses `##0` or `##1`. Per-attempt
+local variables and match-item assignments remain outside this slice.
+
+An independent trace evaluator agreed on 567 queries across nine
+properties. All 111 cover witnesses replayed on the expected final
+clock. The 670 earlier source-chain comparisons still agreed, with
+134 replayed witnesses. Three paired canonical and incremental cases
+agreed, a clock-scope equivalence proof revalidated from source, and
+three invalid compositions produced source diagnostics. The legacy
+Event Mask witnesses and original AXI2TLUL stall cover also reopened.
+
+The asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16
+transitions with the 192 MiB search limit. The candidate measured
+1.688 s / 20.28 MiB and 24.609 s / 23.56 MiB during concurrent trace
+qualification. The preceding build measured 1.421 s / 21.31 MiB
+and 39.719 s / 24.29 MiB. All 25 input hashes and both sets of SAT
+encoding counters matched. These individual measurements do not
+establish a speedup.
+
+#### Assertion-local variable syntax
+
+The Event Mask frontend retains packed local types and initializer
+spans with their property or sequence declaration. It accepts
+whole-variable assignments as match items in parenthesized sequences
+and `first_match`. Attempt-local transition state remains open.
+Lowering reports the source location and identifies the missing
+monitor support.
+
+Capture storage must carry the values that each live attempt can
+read. Attempts sharing a sequence position and endpoint can still
+produce different consequent obligations when their captured values
+differ. A bounded window can reuse storage after an attempt matches,
+fails, or is aborted. A thread waiting for a destination edge keeps
+its capture until that edge or an abort.
+
+A trace oracle evaluates a bounded response against the data sampled
+at each trigger. An independent streaming evaluator agreed with that
+oracle on all 32,768 three-sample Boolean traces. The directed cases
+exercise simultaneous outstanding attempts with different data, abort
+during the response interval, and two distinct captures on the same
+earliest `first_match` endpoint. These checks establish expected
+results for monitor qualification. [IEEE 1800-2017, §16.10](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=419)
+
+The Windows development build reported source-located diagnostics
+for four capture probes and matched the existing wrapped
+concatenation cover. Clock-scope and source-chain regressions agreed
+on all 1,237 queries and replayed 245 witnesses. The directed
+multi-clock equivalence proof was revalidated from source and its
+three DRAT obligations passed the standalone checker.
+
+Under the 192 MiB search limit, the asynchronous FIFO again returned
+`BOUNDED_INCOMPLETE` at both depths. The build measured 1.063 s /
+20.30 MiB at 10 transitions and 32.687 s / 23.75 MiB at 16 during
+parallel regression. All 25 input hashes and both SAT encoding
+counter sets matched the preceding build.
+
+#### Capture in single-clock properties and sequences
+
+The Event Mask development engine now lowers packed locals and
+whole-variable match item assignments in named single-clock properties.
+A declaration initializer samples at attempt start. A match item
+updates the local at that term's endpoint. A read uses the captured
+value at the age of its own path, so overlapping attempts can hold
+different payloads. Shared history chains store values with the same
+expression and sampling edge. The monitor's existing abort logic
+removes the corresponding attempt on `disable iff`.
+
+This implementation accepts a fixed antecedent endpoint, finite
+linear terms, ranged or disjunctive consequents, a `first_match`
+term with a single endpoint and direct named sequence checks.
+Assignments use the declared packed width and signedness.
+Capture through multi-clock paths, competing `first_match` endpoints
+and compound calls to a named capturing sequence remain open.
+
+Seven source properties agreed with the independent trace evaluator
+on 504 queries. All 121 cover witnesses replayed. Directed checks
+proved capture against a one-stage register with a deliberately
+wider input, accepted three independent DRAT obligations, replayed
+two counterexamples in canonical and incremental search, and
+confirmed that the same capture works as an assumption. The
+previous 1,237 clock queries retained their verdicts and 245
+witnesses. A variable read before assignment, a write to RTL, a
+variable antecedent endpoint and excessive expansion each produced
+a source-located diagnostic.
+
+The unchanged asynchronous FIFO again returned `BOUNDED_INCOMPLETE`
+at both bounds under 192 MiB. Concurrent regression measured
+1.500 s / 20.30 MiB at 10 transitions and 35.187 s / 23.95 MiB at 16
+transitions. Twenty-five input hashes and both SAT encoding counter
+sets matched the preceding build.
+
+#### Capture at competing finite endpoints
+
+The single-clock capture compiler retains independent local values
+for finite antecedent paths. The existing first-match guard discards
+paths ending after the first matching sample and keeps every tied
+path. An implication launches each selected consequent with the
+local values of its own antecedent. Assertions and assumptions
+require every obligation to pass. A cover can use any matching
+obligation. The compiler reuses the finite sequence automaton for
+each path and shares sampled expressions within a monitor.
+[IEEE 1800-2017, §16.9.8](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=409)
+
+Ten source properties agreed with the independent trace evaluator
+on 720 queries and replayed all 166 cover witnesses. On the directed
+suite, tied payloads of zero and one produced an assertion
+counterexample from the zero path and a cover from the one path.
+A later endpoint failed when all endpoints were checked and was
+pruned by `first_match`. Both search modes agreed and replayed all
+six outcomes. The pruned case proved with PDR and revalidated from
+source. Its three DRAT obligations passed the standalone checker.
+An assumption accepted the compatible single path and excluded a
+trace with a contradictory tied path. All 1,237 clock regressions
+and 245 witness replays passed.
+
+The asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16
+transitions with the 192 MiB search limit. Concurrent qualification
+measured 1.125 s / 20.37 MiB and 34.516 s / 23.84 MiB. The 25 input
+hashes, verdicts and SAT encoding counters matched the preceding
+build. Capture across clock handoffs and scoped calls to named
+capturing sequences within compound expressions remain open.
+
+#### Capture in nested named sequence calls
+
+A parameterless named sequence with locals can now appear in a
+finite compound property on the same clock edge. Its initializer
+runs at the sample where the call starts. The called sequence uses
+its own declarations and the module scope. A match item attached
+outside the call can update the caller's locals at the call's
+endpoint. Repeated calls and calls inside `first_match` preserve
+their independent start samples and lexical scope.
+[IEEE 1800-2017, §16.10](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=414)
+
+The independent trace evaluator agreed on 552 queries across six
+properties and replayed 129 cover witnesses. The cases covered
+an alias chain, two calls to the same sequence, an inherited
+negedge, caller and callee locals with the same name, a caller
+match item after a call, and a call under `first_match`. PDR
+proved a named register-capture sequence and revalidated it
+against the source. The standalone DRAT checker accepted all
+three obligations. Canonical and incremental BMC replayed the
+deliberately corrupted capture. The negative cases diagnosed
+recursion, a cross-clock call, a read before assignment and a
+read of a callee local outside its scope.
+
+The 720 prior capture queries and 1,237 clock queries retained
+their verdicts. All 411 corresponding witnesses replayed. The
+asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16
+transitions under 192 MiB. Concurrent qualification measured
+1.078 s / 20.57 MiB and 35.515 s / 24.18 MiB. The 25 input hashes
+and SAT encoding counters matched the preceding build. Multi-clock
+capture and local variable formal arguments remain open.
+
+#### Read-only capture across one clock handoff
+
+Event Mask supports assertion and cover implications with one fixed
+source path and an explicit destination clock event. The source
+captures remain available while the selected attempt waits for the
+destination. Overlap can forward the sampled value on a coincident
+edge. Nonoverlap waits for the first strictly later destination edge.
+The existing disable condition aborts the handoff between edges.
+
+The monitor adds a free selection input for the launch. An assertion
+proof ranges over every possible selection, so any failing source
+attempt can supply a counterexample. A cover can select any successful
+attempt. The model stores one copy of each referenced payload and a
+selection bit. It uses the same amount of payload storage when several
+source launches wait for the same edge. A witness can select an
+older or newer pending capture, and replay checks that capture. Assumptions with such
+captures need universal tracking, and the current profile diagnoses
+them at the source. The same diagnostic boundary applies when the
+source branches or a destination match item overwrites a capture.
+
+Five source properties agreed with the independent trace evaluator
+on 360 queries and replayed 149 witnesses. Directed traces included
+two pending source values before one destination edge, coincident
+edges, abort between edges and an aliased destination clock. Both
+search modes replayed a deliberately failing assertion and a 64-bit
+payload cover. PDR revalidated the positive proof from source, and
+the standalone checker accepted all three DRAT obligations. A signed
+capture matched a negative comparison and rejected a positive one.
+
+The build retained the previous 2,509 regression verdicts and
+replayed all 540 witnesses. The unchanged asynchronous FIFO ran
+under 192 MiB and returned `BOUNDED_INCOMPLETE` at 10 and 16
+transitions. During concurrent qualification it measured 1.890 s /
+20.36 MiB and 37.969 s / 24.35 MiB. All 25 input hashes and both
+SAT encoding counter sets matched the preceding build.
+
+#### Branching antecedents and capture through successive destination clocks
+
+Event Mask evaluates finite antecedent alternatives on their source
+edge, including ties at the earliest `first_match` endpoint. A free
+branch selector identifies the matching path and a balanced
+multiplexer forwards that path's local values. The monitor stores
+one copy of the selected payload even when the number of source
+paths grows. Each destination stage reads the same selected values.
+Transitions through explicitly named destination clocks use `##0`
+for coincident or later edges and `##1` for strictly later edges.
+Delay on a repeated annotation of the same edge uses that clock's
+ordinary sample count.
+
+Five properties agreed with an independent trace evaluator on 480
+queries, including overlapping branches, tied captures, a return
+to the source clock on its opposite edge, and successive
+destination clocks. All 198 cover witnesses replayed. In directed
+tests, the failing tied capture violated the assertion and the
+successful tie produced a cover. Canonical and incremental search
+replayed both outcomes. A proof that excluded the later competing
+capture revalidated from source. The standalone DRAT checker
+accepted all three obligations. Illegal handoff delay and a read
+without an assignment on every path each produced a source
+diagnostic.
+
+The previous 2,869 queries and 689 witness replays retained their
+results. FIFO returned `BOUNDED_INCOMPLETE` at both bounds under
+192 MiB. Measured at 10 and 16 transitions during concurrent
+qualification, the preceding build used 1.890 s / 20.36 MiB and
+37.969 s / 24.35 MiB. This build used 1.610 s / 20.61 MiB and
+46.422 s / 24.02 MiB. All 25 input hashes and both SAT encoding
+counter sets matched. These are individual timings with concurrent
+test workloads.
+
+Cross-clock capture in assumptions, clock changes inside a capturing
+antecedent, and match items that update captures in the destination
+remain open.
+
+#### Universal capture assumptions across destination clocks
+
+The assumption monitor evaluates each feasible captured value on
+the source edge and keeps a destination obligation for that value.
+Launches carrying the same payload can share a pending obligation
+at the same point in the sequence. Distinct values each receive
+their own check even if their first destination edge coincides.
+The monitor uses the property disable condition to abort pending
+obligations between clock edges.
+
+The development profile enumerates up to 64 payload values. It
+counts the combined declared widths of the captured variables read
+by the consequent and reports a source diagnostic above six bits.
+This limit bounds the size of the exact universal monitor. The
+assertion and cover monitor retains its symbolic launch selection.
+
+An independent trace evaluator agreed on 295 queries across five
+properties. The tool replayed 91 closed witnesses and 63 witnesses
+with a pending assumption. It rejected 141 incompatible patterns,
+including a trace where a reply satisfied one pending payload
+and violated another. A property implied by a three-clock
+assumption passed PDR, source revalidation and three standalone
+DRAT checks. Canonical and incremental BMC returned the same
+bounded result. Directed tests exercised the six-bit boundary
+with compatible and incompatible patterns and verified the
+diagnostic at seven bits.
+
+The final build retained 3,349 earlier verdicts and 887 witness
+replays. FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16
+transitions under 192 MiB. Concurrent qualification measured
+1.953 s / 20.41 MiB and 40.968 s / 23.95 MiB. All 25 input hashes
+and the SAT encoding counters matched the preceding build.
+Broader payload handling, clock changes within a capturing
+antecedent, and updates in a destination match item remain open.
+
+#### Projecting observed bits of a wide capture
+
+The cross-clock assumption monitor builds its payload from the
+union of the bits used by the destination. A static select uses
+the frontend's normalized bit offset. When different selects
+overlap, each shared bit occupies one position in the projected
+payload. The monitor packs those positions once per source path
+and tracks all possible projected values. A whole-local read
+continues to include every bit of that local. This preserves
+the six-observed-bit limit while admitting wider declarations.
+
+An independent evaluator agreed on 375 fixed input schedules
+across five properties with 64-bit locals. Replay validated 172
+closed witnesses and 59 with an open assumption. The tool rejected
+144 patterns that violated an assumption. The cases included
+ascending indices, noncontiguous and overlapping slices, multiple
+captured fields, source history, a third clock, and tied captures
+that differed only outside the observed bits. A 64-bit assumption
+implied a matching assertion in PDR, revalidated from source, and
+passed all three standalone DRAT obligations. Seven distinct
+observed bits produced a source-located diagnostic.
+
+The build retained 3,644 earlier query results and 1,041 witness
+replays. FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16
+transitions under 192 MiB. Concurrent qualification measured
+2.187 s / 20.30 MiB and 41.812 s / 24.16 MiB. All 25 input hashes
+and both SAT encoding counter sets matched the preceding build.
+
+#### Updating captured variables in the final destination stage
+
+A whole-variable match item can update a captured value on the final
+destination clock. Terms at the same sample see the new value.
+Later terms read it at the age of the active match path. The
+monitor shares a history chain when the value expression and
+sampling edge agree. The property disable condition aborts the
+attempt and clears the generated state between edges. The same
+semantics apply to assertion, cover and supported assumptions.
+
+The reference evaluator agreed on 552 queries and replayed 198
+cover witnesses. The cases exercised overlapping source payloads,
+coincident edges, a falling final clock, ranged delays,
+`first_match`, and ordered writes within one sample. A separate
+signed case verified negative and positive comparisons after the
+update. PDR proved an invariant relating two independently
+updated captures across three clocks. Source revalidation and all
+three standalone DRAT obligations passed. Canonical and
+incremental BMC replayed a deliberately failing variant.
+Assumption tests distinguished a consistent reply, a reply
+that violates one of two pending values, an aborted earlier
+attempt, and a witness with a pending assumption.
+
+All 4,019 earlier verdicts and 1,272 witness replays passed.
+FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions
+under 192 MiB. Concurrent qualification measured
+1.844 s / 20.96 MiB and 49.344 s / 23.96 MiB. The 25 input hashes
+and both SAT encoding counter sets matched the preceding build.
+
+A write before a further clock handoff produces a source
+diagnostic. Moving updated state across later handoffs and
+clock changes inside a capturing antecedent remain open.
+
+#### Transferring updated captures between destination stages
+
+An assertion or cover can now update a capture before another
+destination clock handoff. Each intermediate stage has one fixed
+match path. On a successful endpoint the monitor stores the
+updated value and starts the next stage. A coincident `##0` edge
+can read the value forwarded at that endpoint. A `##1` handoff
+waits for the first strictly later destination edge. The history
+for each update uses the edge of the stage that produced it.
+An assertion checks intermediate violations as they occur.
+
+The independent evaluator agreed on 516 schedules and all 194
+cover witnesses replayed. Tests exercised consecutive updates
+across clock domains, capture of an earlier sample within a
+stage, reset between stages, tied source captures, and a
+branching final stage. A four-clock PDR proof revalidated from
+source and passed all three standalone DRAT checks. Canonical
+and incremental BMC replayed a final-stage violation. A separate
+case replayed an intermediate violation with the final clock
+edge excluded by an assumption.
+
+Assumptions with transported updates and assertions with
+branching intermediate stages produced source diagnostics.
+These cases and clock changes in a capturing antecedent
+remain open.
+
+The exact build retained 4,571 earlier verdicts and all 1,470
+witness replays. FIFO returned `BOUNDED_INCOMPLETE` at 10 and
+16 transitions under 192 MiB. With other regressions running, it
+used 1.938 s / 20.85 MiB and 52.360 s / 24.50 MiB. All 25 input
+hashes and the SAT encoding counters matched the preceding build.
+
+#### Universal assumptions with updates across destination stages
+
+The Event Mask assumption monitor now tracks all captured values
+when match items update them before a later clock transfer.
+Each intermediate destination stage has one fixed path.
+Backward analysis identifies the captured bits needed at each
+stage. At a matching endpoint an update forms the next payload
+from the carried bits and the newly sampled values. Distinct
+values retain separate obligations. Equal values entering the
+same stage can share an obligation because they have identical
+continuations. The six-bit limit applies per stage.
+
+An independent evaluator agreed on 395 schedules across five
+properties. Replay confirmed 188 closed witnesses and 59 with
+an open assumption. The tool rejected 148 incompatible schedules.
+The tests exercised coincident edges, consecutive updates,
+retained values, abort between clocks, tied values that converge
+after an update, and values that still disagree. A four-clock
+PDR proof revalidated from source and passed three standalone
+DRAT checks. A directed case used three separate three-bit values
+over successive stages. A seven-bit stage returned a source
+diagnostic. The current build reopened 154 pre-existing
+assumption bundles directly.
+
+The exact build retained 5,087 prior query results and 1,664
+witness replays. FIFO returned `BOUNDED_INCOMPLETE` at 10 and
+16 transitions under 192 MiB. Concurrent qualification measured
+1.954 s / 20.95 MiB and 51.344 s / 24.05 MiB. The 25 input hashes
+and SAT encoding counters matched the preceding build.
+
+Updates at branching intermediate stages, clock changes in a
+capturing antecedent, and assumptions with more than six live
+bits at a stage remain open.
+
+### Formal restrictions in source
+
+The frontend accepts concurrent `restrict property` declarations and preserves their labels and source locations. It lowers them through the assumption path and checks the required semicolon before processing any action block. [IEEE 1800-2017, §16.14.4](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=461)
+
+- On the product source build, both the restriction and its equivalent assumption yielded `PROVEN`. Removing the constraint produced a revalidated `BOUNDED_FAIL`. Contradictory restrictions returned `INCONSISTENT_MODEL_OR_ASSUMPTIONS`.
+- Event Mask proved a target constrained by a bound restriction and an active generate restriction with inherited clock and disable defaults. Independent DRAT validation passed for initiation, consecution, and safety in both tested profiles. Four input pattern probes checked scope and disable behavior. The two reachable patterns revalidated.
+- An independent trace evaluator agreed on all 395 checks after replacing the temporal assumption with `restrict property` in the capture transfer suite. The results were 188 covered, 59 pending assumptions, and 148 pattern misses.
+- The unchanged asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions under the 192 MiB limit. Peak working sets were 20.43 and 23.57 MiB. SAT variables and clauses matched the preceding build at both depths.
+
+### Negation of finite strong sequences in Event Mask
+
+The development frontend accepts top-level `not strong(sequence)` with a single sampling clock and a finite sample offset of at most 128. An assertion or restriction detects a positive match as a violation. A cover detects a conclusive miss. The monitor stops tracking the alternatives of an attempt at its first match and keeps still-viable attempts pending at the bound. Existing `disable iff` handling aborts attempts between edges. General property negation, weak sequence negation, cross-clock operands, and occurrence repetition in this form remain open. [IEEE 1800-2017, §16.12.3](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=426)
+
+- An independent trace evaluator matched all 450 comparisons across scalar and ranged operands, `first_match`, `and`, and `intersect`. All 338 covered traces revalidated. The other 112 traces had no matching cover witness.
+- A directed assertion yielded a replayed `FAIL`. A PDR proof under a temporal assumption returned `PROVEN`. Source-based revalidation and the standalone DRAT checker accepted initiation, consecution, and safety. Restriction probes covered a forbidden match, a conclusive miss, a pending assumption, and reset abort. Four out-of-scope probes returned rejection.
+- The antecedent clock-chain regression matched all 670 comparisons and replayed 134 witnesses. The product and Event Mask restriction cases passed again, including scope and action-block diagnostics.
+- The original asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions under the 192 MiB search limit. The candidate measured 0.891 s / 20.44 MiB and 29.875 s / 23.52 MiB. All 25 RTL, assertion, and manifest hashes matched the reference and SAT variable and clause counts were identical at both depths.
+
+### Negated strong sequence as an implication consequent
+
+Event Mask also accepts `not strong(sequence)` on the right of `|->` and `|=>`. It uses the same sequence matcher and launches an obligation at every antecedent endpoint. An overlapped launch starts on the endpoint sample. A nonoverlapped launch starts at the next edge. Implication cover requires a trigger and a conclusive miss of the negated operand. Cross-clock implications and local capture with this consequent remain open.
+
+- The independent trace evaluator matched 400 comparisons for the two implication forms and multi-endpoint antecedents. All 208 covered cases replayed. The remaining 192 cases had no matching witness. A separate boundary suite confirmed a forbidden match, a completed miss, a pending assumption and a reset abort.
+- The standalone 450-comparison negation suite and the product and Event Mask restriction suites passed again. A new assertion failure replayed and the constrained PDR proof passed source revalidation and standalone DRAT checks for all three obligations.
+- The asynchronous FIFO retained the same results and SAT encoding counts under a 192 MiB limit. The 10-transition run used 1.203 s and 20.34 MiB. The 16-transition run used 31.843 s and 23.98 MiB. Timings were sampled during parallel regression. All 25 input hashes matched the reference.
+
+### Conditional properties in Event Mask
+
+A conditional property selects its branch at the start of each attempt. The selected branch shares the sequence matcher with ordinary assertions, covers, and restrictions. The frontend preserves nearest-else binding and the branch monitor carries the selection through temporal operators. A false condition with no alternative creates no cover hit and leaves no pending branch. This development slice covers single-clock properties with current-sample selectors. Selectors using `$past`, local captures, and branches that change clocks remain open. [IEEE 1800-2017, §16.12.6](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=426)
+
+- The independent trace model agreed on 498 comparisons across six forms. It found 249 hits whose witnesses all revalidated. The remaining 249 queries returned `PATTERN_MISS`. Cases exercised nested conditionals, a packed selector, both temporal branches, branch implication and negation, and a conditional consequent.
+- The standalone DRAT checker accepted initiation, consecution, and safety for the constrained PDR proof. Its source certificate revalidated. An unconstrained directed failure replayed. Five assumption probes exercised mismatch, match, no alternative, reset abort, and an open boundary. Three probes rejected an unsupported history selector, clock change, and excessive sample offset.
+- The 400-case negated-consequent suite still passed and revalidated its 208 witnesses on the final build.
+
+- The unchanged asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions within 192 MiB. The final build used 1.297 s / 20.39 MiB and 29.531 s / 23.46 MiB while running in parallel with regression. All 25 input hashes and both SAT encoding counts matched the reference.
+
+### Sampled history in conditional selectors
+
+Selectors support deep, gated, nested, and explicitly clocked `$past`. The launch sample uses history from before that sample's updates. If history is unavailable, neither branch starts and the monitor records an unchecked interval. Existing `disable iff` clears that interval without stopping sampled-history capture.
+
+- An independent clock-event and history model matched 456 source queries. All 129 covered traces revalidated. The older 400-query nested-history and 498-query conditional suites passed again.
+- The constrained assertion proved and the source verifier and standalone DRAT checker accepted its three obligations. A counterexample replayed. A separate assertion reported `BOUNDED_INCOMPLETE` when its nested selector never acquired eligible history. Five pattern probes covered readiness, an unfinished assumption, incompatibility, and reset.
+- The asynchronous FIFO remained `BOUNDED_INCOMPLETE` at 10 and 16 transitions, at 1.110 s / 20.25 MiB and 31.781 s / 23.86 MiB. Both runs stayed below the 192 MiB limit.
+
+### Logical implication between finite sequences
+
+The Event Mask development frontend accepts `implies` with two finite single-clock sequence operands, including within a conditional branch. Two operand matchers advance from the same attempt start. Their first successful endpoints are retained independently. For assertion or restriction violations the monitor requires a left match and a conclusive right miss. For cover the monitor requires both matches. Neither decision combines endpoints from different attempts. Arbitrary property operands and mixed sequential implication forms remain open. [IEEE 1800-2017, §§16.12.8 and 16.14.8](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=430)
+
+- The independent trace evaluator matched all 560 comparisons. The cover suite returned 74 replayed hits and 386 misses. The restriction suite accepted 91 patterns and rejected the nine patterns with independently predicted violations. Additional probes exercised stale clocks at the boundary, reset abort, vacuity, and unsupported operands.
+- A failure witness replayed. The PDR proof used separate antecedent- and next-sample assumptions to establish the right operand. Source revalidation and independent DRAT checks for initiation, consecution, and safety passed. All 456 history-selector regression comparisons passed.
+- The unchanged FIFO stayed `BOUNDED_INCOMPLETE` at 10 and 16 transitions. The candidate used 0.829 s / 20.45 MiB and 20.781 s / 23.59 MiB under the 192 MiB limit. The 25 input digests and the SAT encoding counts matched the previous build.
+
+### Logical implication as a sequential consequent
+
+The Event Mask development profile evaluates `implies` in the consequent of `|->` and `|=>`. By operator precedence, `req |=> a implies b` starts both `a` and `b` at the sample after the antecedent endpoint. Parentheses around the logical implication produce the same result. Different antecedent endpoints launch independent obligations. [IEEE 1800-2017, Table 16–3](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=424)
+
+- A separate trace evaluator agreed on 605 comparisons with named sequence operands, ranged antecedents, nested conditionals, and reset edges between samples. The 485 cover checks returned 40 replayed witnesses. The 120 restriction checks exposed nine forbidden patterns and replayed 111 permitted ones.
+- The assertion failure replayed and the PDR proof passed source revalidation and all three standalone DRAT checks. The 560 standalone logical-implication comparisons passed again. The 400 negated-consequent and 498 conditional comparisons also passed.
+- The unchanged asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions. The candidate used 0.969 s / 20.52 MiB and 25.656 s / 23.90 MiB under the 192 MiB limit. Input hashes and SAT encoding counts matched the reference.
+
+### Reachable fair-cycle graph and startup reset
+
+The old direct-signal liveness builder seeded any RTL state that passed same-sample assumptions and history initialization. It could ignore a generated startup-reset predicate stored as a frame-zero constraint. A sticky-bit counterexample started with `q = 1` even though the declared reset forces `q = 0`. After using the same model's initial constraints the result is `NO_VIOLATION`. The fair-run witness revalidated and exported to VCD.
+
+The explicit builder now expands successor groups starting at legal initial vertices. Each reachable vertex still includes the complete RTL state, inputs, and the outstanding-response bit. Frame-zero constraints are checked only at the initial sample. Size limits apply to reachable vertices and their edges. Candidate enumeration keeps a separate upper bound.
+
+- The independent finite-graph evaluator matched 192 source checks with zero, one, or two justice predicates. It independently checked the loop closure, source transitions, obligation state, and fairness for all 112 witnesses. The 96 named-property cases without a startup reset matched the previous engine as well.
+- A sparse 8-bit test finished with eight reachable vertices under a cap of 32. The earlier engine returned `RESOURCE_LIMIT` at the same cap. Separate one-vertex and one-edge limits still returned `RESOURCE_LIMIT`.
+- The existing source, named SVA, evidence, and VCD suites passed, including tamper rejection and waveform round trips.
+
+### Symbolic fair-cycle proof through PDR
+
+The development command adds a state-recording liveness-to-safety reduction for the supported single-clock eventual-response class. The loop must close over all RTL registers and the outstanding-response bit. Justice bits accumulate only in the chosen period. A second reduction checks fair-environment feasibility. Assumption failures permanently disarm the loop monitor, preserving dead-end semantics while giving the safety engine a total transition relation.
+
+- The symbolic and explicit engines agreed on all 48 qualified runs. These included 11 violations, 15 safe runs with a fair execution, and 22 environments with no fair execution. Witness loops were checked independently and both certificate forms passed source regeneration and standalone DRAT validation.
+- On a 24-bit counter example, the symbolic engine returned `NO_VIOLATION` while the explicit graph reached its vertex limit. The new certificate revalidated from the source. A changed fairness condition, the wrong certificate kind, and modified safety CNF were rejected.
+- The startup-reset counterexample from the earlier engine remained excluded on the symbolic engine. The explicit source, named-property, evidence and waveform suites passed after sharing query validation.
+
+At initial qualification, symbolic runs emitted their lasso in JSON. General liveness syntax and multi-clock liveness remain open. [State-recording reduction](https://cca.informatik.uni-freiburg.de/papers/BiereArthoSchuppan-FMICS02.pdf)
+
+### Archived symbolic liveness witness and waveform
+
+Symbolic liveness can save an indexed prefix-and-loop witness and reopen it against the source model. The same source replay validates the initially generated witness and the archived witness. It checks frame-zero constraints, transition equations, assumptions, the exact closing sample, the outstanding-response bit, and fairness. VCD export runs after verification and shares the graph engine's loop markers.
+
+- All 48 symbolic comparisons retained their previous outcomes. The 11 violation witnesses and 15 fair-execution witnesses reopened, and all 26 VCDs had their loop-start, active-period, and loop-close markers verified. The named-property, direct-source, evidence, and explicit VCD regression suites also passed.
+- A structurally valid archive with a falsified combinational signal failed source replay. A zero-length loop, inconsistent witness kind, and changed fairness query were rejected. Reopening from a relocated copy of the same source passed. Existing witness and VCD destinations were preserved.
+
+### Finite sequence triggers for eventual response
+
+Named eventual-response assertions accept a finite single-clock antecedent. The liveness command compiles the selected antecedent into a sequence endpoint monitor before search. Both the explicit fair-cycle graph and the symbolic reduction include its initialized state. Every matching endpoint starts an obligation. An overlapped response can satisfy that obligation on the endpoint itself. A nonoverlapped response first becomes eligible on the next sample.
+
+- The independent recurrence evaluator matched 208 queries for each engine across 13 models and eight antecedent forms. Both engines returned 141 `NO_VIOLATION`, 43 `VIOLATION`, and 24 `NO_FAIR_EXECUTION` results. The forms included named and ranged sequences, positive repetition, `first_match`, `or`, `and`, and `intersect`.
+- In a directed example, the unfiltered range had a second endpoint after the last response and produced a replayed violation. `first_match` selected the earlier endpoint and passed the independent DRAT checks. Both archived witnesses reopened and exported VCD.
+- An intermediate build hit the PDR limit because it materialized monitors for unselected liveness assertions. The selected-monitor build completed the same query with two endpoint-monitor state bits.
+- The existing liveness, archive, and VCD suites passed. The unrelated asynchronous FIFO retained `BOUNDED_INCOMPLETE` at 10 and 16 transitions under 192 MiB policy. It used 20.43 and 23.84 MiB peak working set. All 25 FIFO input hashes and both SAT variables and clause counts matched the reference.
+
+### Static coverage targets and reachability reporting
+
+The single-clock R0.10 source build lowers instantiated top-level covergroups into ordinary cover obligations. Static interval subtraction removes ignored and illegal values from overlapping normal bins. Fully removed normal bins remain visible as excluded targets. Illegal values have separate obligations and witness bundles. Cross tuples use only eligible bins and apply the guards on both source bins and the cross. [IEEE 1800-2017, Clauses 19.5 and 19.6](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=559)
+
+- The independent finite-state oracle agreed on 176 classifications from 44 targets across two instances. Bounded model checking found 6, 14 and 18 normal-bin or cross hits out of 38 eligible targets at 1, 4 and 8 transitions. Property Directed Reachability confirmed 18 hits and proved the other 20 eligible targets unreachable. Both illegal obligations had witnesses at the longer bounds. Four exclusions stayed outside the denominator.
+- The artifact checks reopened 62 witness bundles and verified 20 reachability certificates. A directed illegal-bin witness also passed source-model regeneration. Seven out-of-profile fixtures returned source-located diagnostics. A frame-zero hit was replayed and inconsistent assumptions produced unknown coverage with both engines.
+- The 21 named liveness and safety-dispatch regression cases passed. The asynchronous FIFO retained `BOUNDED_INCOMPLETE` at 10 and 16 transitions with the 192 MiB limit. Peak working set was 20.36 and 23.50 MiB. All 25 input hashes matched the original records.
+- The original command used existing proof and witness paths and checked targets serially. Report totals measure formal reachability. Aggregate simulation scoring remains open.
+
+### Finite transition bins and shared history
+
+Transition bins accept ordered value sets or ranges, alternative paths and positive bounded consecutive repetition. The compiler subtracts ignored and illegal transition subpaths from the symbolic product of value sets. This preserves partial overlap without enumerating individual values. It uses the existing gated-history lowering to retain samples selected by the coverpoint. Bin `iff` gates the completion sample, and an eligible cross can use that completion. [IEEE 1800-2017, Clause 19.5](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=564) · [Questa SIM transition-bin enable semantics](https://ww1.microchip.com/downloads/aemDocuments/documents/FPGA/swdocs/questasim/questa_sim_user_2024_2.pdf#page=1238)
+
+- The independent sample-trace evaluator agreed on 204 classifications. At 13 transitions, BMC found 15 hits out of 29 eligible bins and cross tuples. PDR confirmed those hits and proved 14 targets unreachable. Four exclusions stayed outside the denominator, and the enabled illegal sequence produced a witness. All 63 hit bundles across the runs reopened with source regeneration and had their exact witness frames checked independently. All 14 PDR certificates revalidated.
+- The emitted transition model used three shared two-bit history stages and three validity bits for the whole coverpoint. Six unsupported forms or budgets produced source-located diagnostics. The earlier 176 static-bin classifications and 21 liveness and safety-dispatch regressions also passed.
+- The asynchronous FIFO retained `BOUNDED_INCOMPLETE` at 10 and 16 transitions under the 192 MiB policy. Peak working sets were 20.34 and 23.68 MiB. All 25 original input hashes still matched.
+
+### Wildcard coverage and symbolic value sets
+
+R0.10 static coverpoints accept two-state wildcard matches for value and finite transition bins, including ignored and illegal patterns. Numeric intervals and wildcard patterns share a symbolic mask representation. Intersection and subtraction operate on fixed bits, including when excluding a matching subpath. Signed extension preserves the relationship between an unknown sign bit and its extension. [IEEE 1800-2017, Clauses 19.5.4 and 19.5.7](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=568)
+
+- The directed oracle agreed on 252 classifications, and a separate exhaustive four-bit mask oracle agreed on 256 classifications. At 16 transitions, bounded model checking found 22 hits out of 35 eligible targets. Property Directed Reachability confirmed those hits and proved the other 13 targets unreachable. Five exclusions and two reached illegal bins stayed outside the denominator.
+- All 103 reached bundles reopened from source, had their exact witness frames checked, and passed replay. All 13 reachability certificates revalidated. Four invalid or unsupported wildcard forms produced diagnostics at the covered declaration. The 176 previous value-bin and 204 transition-bin classifications also passed, along with the 21 liveness and safety-dispatch cases.
+- A 63-bit pattern with 61 free bits admitted 2^61 values before exclusion. Removing one value generated 61 predicates for the exact remaining set, including one exact equality. The proof established that the reachable design could not hit that remaining set.
+- The original asynchronous FIFO retained `BOUNDED_INCOMPLETE` at 10 and 16 transitions under the 192 MiB policy, with peak working sets of 20.64 and 23.45 MiB. The 25 input hashes remained identical.
+
+### Named cross bins and tuple selection
+
+Static two-point crosses accept named bins using `binsof(point)`, `binsof(point.bin)`, `intersect`, open ranges and Boolean combinations. Selectors run on bin membership during elaboration. The proof target retains complete sampled predicates for the surviving tuples, using the final value set for selection of a transition bin. Named bins share the first point's predicate across selected tuples in the same row. [IEEE 1800-2017 §19.6](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=574)
+
+- Named normal bins count once. Ignored and illegal tuples are removed from the normal and automatic bins. An illegal bin overlapping an ignore bin still has a witness target. The `cross_retain_auto_bins` option controls unclaimed automatic tuples in crosses with named bin declarations. [IEEE 1800-2023](https://standards.ieee.org/ieee/1800/7743/)
+- Two independent finite trace checks matched 222 directed results and 80 signed-value results. At 15 transitions, bounded checking found 26 of 29 eligible targets. Property Directed Reachability proved the remaining three unreachable. One illegal bin had a witness and a second was proved unreachable. Six excluded bins stayed out of the denominator.
+- All 120 witness bundles across the directed runs passed source regeneration, exact-frame oracle comparison and replay. All four certificates revalidated. Eight invalid selector or option declarations returned source-located diagnostics.
+- Regression checks covered 632 previous coverage classifications and 21 liveness and safety-dispatch cases. A one-sample transition was diagnosed at its declaration. The original asynchronous FIFO retained `BOUNDED_INCOMPLETE` at 10 and 16 transitions under the 192 MiB policy. Peak working sets were 20.33 and 23.45 MiB. All 25 input hashes remained identical.
+
+### Shared bounded search across coverage bins
+
+The opt-in `coverage --engine bmc --search shared` path builds one transition encoding and checks assumptions once at the selected bound. It queries a disjunction of remaining goals in each group of up to 64 targets. A satisfying assignment can supply multiple witnesses, and an unsatisfiable disjunction classifies every remaining member as unreached within that bound. Each hit is replayed independently against the source model and published with the original canonical query format. Generating those bundles does not perform a second SAT search. The canonical path remains available for miss bundles. Unbounded coverage with Property Directed Reachability still uses independently checked certificates per target.
+
+- Six canonical-versus-shared runs agreed on 331 classifications across state bins, finite transitions, wildcard bins and named crosses. All 114 shared hit bundles regenerated their source models and replayed. Each archived query was byte-identical to its canonical counterpart. The searches used six feasibility calls and 21 goal calls, with 13 satisfying assignments covering the 114 hits. On the 130-target fixture, one feasibility solve and seven goal solves classified all targets.
+- Inconsistent assumptions, a 1 ms timeout, and a 1 MiB memory budget produced unknown statuses without witness bundles. An all-excluded covergroup allocated no shared solver. The 21 liveness and safety-dispatch regression cases passed. The startup-reset assertion produced its expected candidate at frame 5, and the eight-transition bundle reopened in the native GUI.
+- The asynchronous FIFO retained `BOUNDED_INCOMPLETE` at 10 and 16 transitions under the 192 MiB policy, with peak working sets of 20.27 and 23.34 MiB. All 25 input hashes remained identical.
+
+### Cross witness attribution and replay
+
+Each reached cross target records its matching source bin tuples in `cross-witness.json`. The source-only tuple roster refers to existing coverpoint predicates. It adds no solver state and leaves the canonical transition model and query format intact. The report links directly to the artifact. Verification regenerates the roster from the source snapshot, replays the witness, evaluates the constituent bins at the recorded sample, and compares the complete tuple list.
+
+- All 61 attributed bundles passed exact-frame tuple comparison and source-backed verification across canonical bounded model checking, shared bounded search and Property Directed Reachability witnesses. A directed case recorded three overlapping tuples at sample 4 and opened in the Windows native viewer. An older cross bundle without attribution still verified from its source snapshot.
+- Three edited bundles were rejected after both the artifact and manifest digests were regenerated. They contained an incorrect tuple, an incorrect candidate frame, or an extra tuple. The Windows build fingerprint now includes the coverage report implementation.
+- The 331-result shared BMC comparison and 21 liveness and safety-dispatch cases passed again. The asynchronous FIFO retained `BOUNDED_INCOMPLETE` at 10 and 16 transitions under the 192 MiB limit. Peak working sets were 20.42 and 23.38 MiB. All 25 input hashes remained identical.
+
+### Counterexample-guided state refinement
+
+Optional product PDR state refinement cuts selected source next-state equations while retaining clocks, assumptions, initial constraints and state numbering. Every source execution remains representable because each cut receives a fresh unconstrained value on each transition. A bounded check searches the original model for a failure at the candidate depth. If that check rules out a failure, the abstract trace identifies the first diverging source equations to restore. The search uses up to four rounds and shares the original SAT query, memory, and time budgets. It falls back to exact PDR when the optional search cannot proceed. The original model supplies the final replay and the initiation, consecution and safety obligations. [Counterexample-Guided Abstraction Refinement](https://cs.uwaterloo.ca/~bbonakda/teaching/ECE725/papers/CEGAR.pdf#page=1)
+
+On Windows, a register-pair case discarded two spurious candidates and a two-stage pipeline discarded four. Both produced source-model proofs with independently checked DRAT obligations. An abstract-safe goal, a concrete failure, contradictory assumptions, an extended feasibility prefix and a query limit also passed their expected verdict and evidence checks. The 32-bit Gray encoder returned `PROVEN` and its proof revalidated. FIFO at 10 and 16 transitions remained `BOUNDED_INCOMPLETE` under 192 MiB, with all 25 input hashes unchanged. Peak resident memory was 20.53 and 23.61 MiB. These tests qualify correctness and fallback behavior on the exercised cases.
+
+### Event Mask PDR state refinement
+
+The development command `dev-prove-events ... --state-refinement on` applies refinement to assertion searches while retaining global clock and reset scheduling and temporal monitor state. All final certificates and failure witnesses are revalidated on the full model. An initial Gray encoder trial exhausted the shared 10,000-query limit. The Event Mask trial now uses at most one eighth of the query budget, preserving the rest for exact PDR.
+
+Windows development build, three sequential runs on each configuration with a 15-second timeout and a 192 MiB configured limit. All 19 input files retained the same SHA-256 digests.
+
+| Assertion | PDR result, exact / refined | Median wall seconds, exact / refined | Search queries, exact / refined | CNF builds, exact / refined |
+|---|---|---:|---:|---:|
+| 32-bit Gray encoder | `PROVEN` / `PROVEN` | 1.526 / 1.377 | 7,216 / 7,847 | 512 / 537 |
+| AXI2TLUL `u_sva.as_tl_a_valid_stable` | `PROVEN` / `PROVEN` | 0.652 / 0.659 | 83 / 197 | 8 / 25 |
+
+Both verifiers accepted every proof. The register-pair fixture restored two equations after two spurious candidates. Both deliberately false assertions, sampled on separate positive and negative edges, produced replay-verified witnesses. The command rejected explicit refinement on a cover property. These measurements qualify the opt-in mode on the exercised cases. Both real-design cases used more SAT queries with refinement enabled. The product PDR refinement regression also passed. The unchanged FIFO incremental BMC returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions, with peak resident memory of 20.42 MiB and 23.46 MiB under 192 MiB. All 25 original FIFO inputs retained their recorded digests.
+
+
+### Bounded lasso search before PDR
+
+The symbolic liveness engine checks a short prefix of the same safety reduction before PDR. A hit requires replay of the reduction and the original fair cycle. A miss or a speculative memory limit falls back to PDR. Small models default to 16 transitions, capped by the PDR depth. The option `--bounded-probe-frames 0` selects PDR without the speculative query. Timings are reported separately for reduction, bounded encoding, SAT search, PDR, replay and certification.
+
+For the unchanged wrapping-counter fixture on Windows with a 192 MiB cap, the disabled probe used the full 30-second deadline in PDR. Five enabled runs ranged from 92.0 to 120.3 ms with a median of 96.8 ms. The violating loop reopened and exported to Value Change Dump (VCD). Two-transition probing remained inconclusive, while the no-violation and no-fair-execution cases still required checked certificates. A model above the probe size threshold exercised PDR directly. All 12 unbounded-repetition and 21 named-liveness regressions passed. FIFO at 10 and 16 transitions remained `BOUNDED_INCOMPLETE` with peak resident memory of 21.11 and 24.12 MiB. All 25 original input hashes matched.
+
+### Unbounded consecutive hold in liveness
+
+The liveness profile accepts `strong(hold[*m:$] ##0 ack)`, `strong(hold[*m:$] ##1 ack)`, and the `[+]` shorthand for a minimum of one. A pipeline delays each launch to its own first eligible terminal sample. An acknowledgement can discharge eligible requests while newer requests still require hold. The sticky-violation reduction and the fair-cycle engine check hold and eventual termination together. [IEEE 1800-2017 §16.9.2](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=393)
+
+On Windows the independent oracle, explicit graph and PDR agreed on six exclusions and six violating lassos. Both evidence formats reopened, and the independent DRAT checker accepted all exclusion obligations. An additional wrapping-counter waveform showed both an eligible and an immature request at the same sample, with a sticky hold violation on the following sample. Graph replay passed. The symbolic PDR run for this additional cyclic fixture exceeded a 30-second external test deadline. The nine delayed-liveness regression cases passed, and the build revalidated a strong-until certificate from the preceding build. FIFO at 10 and 16 transitions remained `BOUNDED_INCOMPLETE` under the 192 MiB cap. Peak resident memory was 20.80 and 24.02 MiB. All 25 input hashes matched.
+
+### Strong until in liveness
+
+The liveness profile supports `s_until` and `s_until_with` for same-clock Boolean operands. The reduction preserves each antecedent endpoint and the additional tick of nonoverlapped implication. Once an active attempt violates the hold rule, the monitor remembers the failure and keeps its response obligation open even if the terminal condition becomes true later. The explicit graph and PDR engines use the same reduced model. [IEEE 1800-2017 §16.12.12](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=435)
+
+On Windows, the timing oracle, graph and PDR agreed on seven exclusions and six violating lassos. Both evidence formats reopened, and the standalone DRAT checker accepted all three obligations for each exclusion. The no-fair-execution case also produced a revalidated certificate. Waveform checks distinguished a sticky hold failure despite a later terminal condition from a loop where the terminal condition never appeared. Existing suites passed 21 liveness cases and 256 weak-until comparisons. The asynchronous FIFO remained `BOUNDED_INCOMPLETE` at 10 and 16 transitions under 192 MiB. Peak resident memory was 20.91 and 24.09 MiB, and all 25 input hashes matched.
+
+### Weak until in Event Mask
+
+`until` and `until_with` compile same-clock Boolean operands to one bit of state per until monitor. Concurrent attempts share the same future and need a single waiting bit. The cover pulse comes from the terminal sample. A violation is emitted when the hold condition fails before termination, or at termination for the inclusive form. [IEEE 1800-2017 §16.12.12](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=435)
+
+Windows qualification compared 256 patterns against an independent evaluator, producing 133 hits and 123 misses. Seven directed tests covered the terminal sample, missing terminal, reset and the bounded frontier. Canonical and incremental counterexamples both replayed. The standalone DRAT checker accepted initiation, consecution and safety for a weak property with no terminal event. The 320-case asynchronous abort regression passed. FIFO at 10 and 16 transitions remained `BOUNDED_INCOMPLETE` under 192 MiB with 20.62 and 23.76 MiB peak resident memory. All 25 input hashes matched.
+
+### Delayed unbounded response in liveness
+
+The liveness profile accepts `s_eventually [m:$] response` and `strong(##[m:$] response)` as implication consequents. A fixed delay on every finite antecedent endpoint starts the existing eventual-response obligation. The construction retains the extra tick for nonoverlap and uses the same graph and PDR proof and replay engines. [IEEE 1800-2017 §16.12.13](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=436)
+
+On Windows, the independent timing oracle, explicit graph and PDR agreed on nine fixtures with five exclusions and four violating lassos. The verifier reopened both kinds of evidence. A waveform check confirmed that the early response precedes the delayed request and that the outstanding obligation remains true around the violating loop. A named declaration, a steady response and fairness that excludes every infinite run also passed. The existing liveness suite passed 21 cases. FIFO at 10 and 16 transitions remained `BOUNDED_INCOMPLETE` under 192 MiB. Peak resident memory was 20.70 and 23.78 MiB. All 25 input hashes matched.
+
+### Asynchronous abort in Event Mask
+
+`accept_on` and `reject_on` clear active sequence attempts on global steps, including steps without an edge on the property clock. Only rejection can emit an off-edge property failure. At sampling edges the monitor applies asynchronous and synchronous conditions in nesting order. It preserves a scheduled nonoverlapped start until the consequent actually begins. Replay uses a global-step candidate for properties with asynchronous rejection and validates the original physical clock-edge schedule. [IEEE 1800-2017 §16.12.14](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=438)
+
+On Windows, 320 independent comparisons produced 25 hits and 295 misses. Eleven exact traces exercised abort pulses between edges, nesting, reset, pending outcomes and termination before or after the active interval. Canonical and incremental bounded checking both found and revalidated an asynchronous rejection at global step 8 without a property-clock edge. Value Change Dump (VCD) export preserved the failure marker. The standalone checker accepted all three DRAT obligations, and the 240-case synchronous abort regression passed. Unchanged FIFO inputs retained all 25 hashes and produced `BOUNDED_INCOMPLETE` at 10 and 16 transitions under the configured 192 MiB cap. Peak resident memory was 20.43 and 23.73 MiB.
+
+### Synchronous abort in Event Mask
+
+The attempt monitor applies `sync_accept_on` and `sync_reject_on` at sampling edges, before checking whether the sequence closes at the same sample. Nested aborts apply in source order. Only live attempts are affected. Both operators clear the active attempt, and rejection also generates the failure condition for assertions and assumptions. Abort outcomes do not create cover hits. [IEEE 1800-2017 §16.12.14](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=438)
+
+On Windows, the independent oracle matched all 240 cover traces, including 39 hits and 201 misses. Nine exact traces exercised middle-of-window abort, pulses between edges, nested precedence, completion, `disable iff` and the bounded frontier. The rejected assertion trace replayed. The standalone DRAT checker accepted initiation, consecution and safety for the immediate-accept invariant. The existing strength and negation suites passed 320 and 400 comparisons respectively. The unchanged asynchronous FIFO remained `BOUNDED_INCOMPLETE` at 10 and 16 transitions with the configured 192 MiB cap and peak resident memory of 20.55 and 23.45 MiB. All 25 input hashes matched.
+
+### Explicit sequence strength in Event Mask
+
+The finite attempt monitor handles `strong(sequence)`, `weak(sequence)` and `not weak(sequence)` alongside the existing `not strong(sequence)`. Completed finite matches and conclusive misses use the same monitor outcome across strengths. Viable attempts remain pending at the bounded frontier. Clock handoff and occurrence-count or unbounded operands receive source-located diagnostics. [IEEE 1800-2017 §16.12.2](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=425)
+
+The Windows trace oracle compared 320 cases, of which 130 covered and 190 missed. It exercised overlap, nonoverlap, a named sequence in a conditional branch, and disable conditions. Four additional runs checked assumption completion, contradiction, a pending boundary and cancellation between clock edges. The standalone DRAT checker accepted initiation, consecution and safety for a strong-assumption and weak-assertion proof. The counterexample was replayed. The earlier negation suite passed all 400 comparisons. The unchanged asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions with a 192 MiB cap. Peak resident memory was 20.47 and 23.72 MiB. All 25 input hashes matched.
+
+### Bounded assertion activation
+
+Use `prove --engine bmc --frames N --check-activation` for the finite activation query. It reuses the existing PDR activation model and the bounded witness replay path. A replayed hit reports the witness frame and can be stored in a bundle with the original assertion, source snapshot, assumptions, run configuration and regenerated SAT query. A finite miss and an inconsistent assumption set have separate statuses. PDR retains its independent DRAT evidence for activation unreachability.
+
+Windows qualification observed an activation at sample 2 with a two-sample evaluation window, a short-bound miss and a frame-zero activation. It checked the source-backed BMC and PDR activation bundles, the PDR unreachability certificate, waveform export, native GUI loading and the result under a contradictory assumption. The unchanged asynchronous FIFO reached `BOUNDED_INCOMPLETE` at 10 and 16 transitions under the configured 192 MiB limit, with peak resident memory of 20.52 and 23.58 MiB respectively. All 25 original input hashes matched.
+
+### Bounded assertion endpoints
+
+`prove --engine bmc --frames N --check-endpoint` compiles a match query for an existing assertion. For an implication, both sequences contribute to the query. The reported sample is the end of the consequent match, or the end of the sole sequence for a direct assertion. The verifier rebuilds the endpoint query with the original assertion and independently replays the endpoint using the archived witness. The result and bundle retain the source location, assumptions, depth, and source fingerprint. Finite misses and inconsistent assumptions are reported separately.
+
+Windows checks compared the archived traces with a small independent counter oracle. The endpoint was sample 4 for a fixed delay, sample 3 for a delay range and nonoverlapped implication, sample 2 for a direct sequence, and sample 0 for a scalar. A range endpoint could be reached before the full activation window closed. A second assertion activated within the bound but had no matching endpoint. The source-backed verifier accepted the 8-transition endpoint bundle with the regenerated query and Value Change Dump (VCD) export. Native GUI loading and the existing activation regressions passed.
+
+The asynchronous FIFO stayed at `BOUNDED_INCOMPLETE` at 10 and 16 transitions under the configured 192 MiB limit. Peak resident memory was 20.29 and 23.35 MiB. All 25 original input hashes matched.
+
+### Batch assertion reachability
+
+Version 3 plans can attach `goal activation` to BMC or PDR and `goal endpoint` to BMC. The result retains the explicit goal beside the engine and property. Resume binds the goal to the job, rebuilds the source-backed bounded query for a witness, and regenerates the PDR activation model before checking its certificate. A BMC miss stays inconclusive and is run again on resume.
+
+On Windows, a six-job batch produced the same verdicts with one and two workers. Four jobs with validated evidence were reused. A bounded endpoint miss and a bounded safety pass were reevaluated. Six invalid syntax or engine combinations were rejected. The existing suites for checkpoint recovery, parallel proof and parameter overrides passed.
+
+### Simulation waveform coverage scores
+
+`coverage-sim` streams a digital simulation waveform, observes physical rising clock edges and uses stable values from before each edge timestamp. The command reuses static coverage predicates and updates generated transition histories only at sampling edges. It reports hit counts and threshold results per instance, with point and cross weights applied to the instance score. The project report also includes the explicitly named weighted average of those instance scores. The formal reachability report retains its own metric. [IEEE 1800-2017 §19.7 and §19.11](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=587)
+
+- A 12-edge waveform produced by Icarus Verilog matched an independent count and rational-arithmetic oracle across four covergroup instances. The overall weighted simulation score was 71.42857143%. It recorded eight illegal occurrences across two equivalent instances. The oracle covered weight zero, a group with no eligible bins, inherited and overridden thresholds, a gated transition, and a state update at the same timestamp as the clock. The scorer reconstructed a combinational expression absent from the waveform.
+- Five invalid inputs were rejected with specific diagnostics. They covered a missing scope, an unknown sampled input, paused dumping, two clock levels in one timestamp and an undumped state signal. A formal comparison of 29 targets returned the same results with or without the simulation scoring options. The existing digital waveform import continued to read the same simulation VCD.
+- The 61 cross witness checks and 21 liveness and safety-dispatch cases passed again. The asynchronous FIFO retained `BOUNDED_INCOMPLETE` at 10 and 16 transitions with a 192 MiB budget. Peak working sets were 20.32 and 23.30 MiB. All 25 input hashes remained identical.
+
+### Default value bins
+
+A scalar `bins name = default` matches the two-state complement of the declared value bins. The predicate uses the existing range and wildcard masks and does not enumerate the value domain. An explicit bin's `iff` does not affect the complement. The fallback bin has its own reachability result and simulation hit count. It contributes neither to the score nor to cross tuples. `illegal_bins name = default` flags unclassified values through the existing illegal-target path. [IEEE 1800-2017 §19.5](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=562)
+
+On Windows, an independent oracle checked seven hit counts from 64 samples. It exercised signed values, wildcard membership, overlapping qualification through point and bin guards, an all-matching explicit bin and a coverpoint with only a diagnostic fallback. Canonical and shared BMC agreed on 11 scored hits and two illegal targets. Both left the fully covered fallback unreachable within the bound. PDR proved that fallback unreachable and its certificate revalidated. All six witness bundles from the normal and illegal fallback targets revalidated from source. The parser rejected `ignore_bins = default`, `default sequence` and multiple defaults in the same coverpoint. The existing simulation scoring oracle and 61 cross witness checks also passed. The unchanged asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions with peak resident memory of 20.53 MiB and 23.58 MiB under the 192 MiB limit. All 25 original input digests matched.
+
+### Default sequence bins
+
+Default sequences use one-bit, sample-qualified prefix state for each finite transition path. Equivalent prefixes reuse the existing gated-history lowering. A default sequence can match after a prior qualified sample when no explicit transition finishes and no previously active path continues. A newly started attempt does not suppress that sample. Bin `iff` applies at completion and coverpoint `iff` controls history advancement. The formal and waveform commands use the same predicates while preserving the score and cross denominators. [IEEE 1800-2017 §19.5.2](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=567)
+
+On Windows, an independent transition tracker matched ten count comparisons across 1,048 samples. The regular fallback hit 252 times and the illegal fallback hit 274 times. Directed cases covered a failed pending prefix, overlapping repetitions, disabled sampling, completion guards, ignored and illegal transitions, and a coexisting default value bin. A zero-transition query found no default sequence hits. Canonical and shared bounded model checking (BMC) agreed with property-directed reachability (PDR) on six scored targets and two reachable illegal targets. Six source-backed witness bundles revalidated. PDR independently proved that a fallback with all possible transitions covered is unreachable, and its certificate revalidated. The default value regression passed again. Unchanged FIFO inputs retained all 25 hashes. The 10- and 16-transition BMC runs returned BOUNDED_INCOMPLETE under 192 MiB, with peak resident memory of 20.59 and 23.54 MiB.
+
+### Automatic coverpoint bins
+
+Static coverpoints without explicit normal or default bins now generate automatic value bins. Integral domains use symbolic ranges, including the remainder in the last range. The 64-bin default can be changed with `option.auto_bin_max` at group or point scope, up to 4096. Enum bins come from declarations, preserving sparse encodings and package enum names. Ignored and illegal values are subtracted before generating cross tuples. [IEEE 1800-2017 §19.5.3](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=568)
+
+On Windows, an independent oracle matched all 29 count entries over 32 waveform samples. The fixture checks inherited and overridden limits, signed ranges, sparse enums, exclusions, a remainder range, and the boundaries of a 63-bit domain. Canonical and shared bounded model checking agreed on 27 scored hits, one reachable illegal target, and one excluded target. All 56 source-backed bundles revalidated, including their cross tuple witnesses. Formal identifiers retain the range colon. Bundle query and property paths encode it as `%3A`, and qualification confirmed that each manifest entry exists as a file. A separate constrained package-enum case proved an automatic bin unreachable and revalidated the certificate. The prior default-sequence qualification matched all 1,048 waveform samples again. The unchanged FIFO remained `BOUNDED_INCOMPLETE` at 10 and 16 transitions with peak resident memory of 20.50 and 23.48 MiB under 192 MiB. All 25 input digests matched.
+
+### Coverage goals and overlap diagnostics
+
+Source-build qualification `4b63606088b7eb89e99115a88f6049bc9bc4a749be1fbd910db0618bfa5ada5f` on Windows. Instance, point and cross goals are reported alongside the simulation score. The static overlap diagnostic compares declared normal value-bin masks and equal-length finite transition paths. It reports source locations without changing coverage eligibility. The formal coverage report includes the same overlap diagnostics. [IEEE 1800-2017 §19.7](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=580)
+
+An independent rational arithmetic oracle confirmed the weighted 75% score and validated exact attainment, missed and default goals, a cross goal, and a null result for the empty denominator. Formal and simulation reports returned the same two overlap pairs and the point-level override suppressed a third pair. Disabling overlap and changing the group goal preserved formal verdicts and simulation scores. Invalid goal and overlap values produced source-located diagnostics.
+
+The automatic-bin regression matched 29 counts and revalidated 56 source-backed bundles. Asynchronous FIFO BMC returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions. Peak resident memory was 20.47 and 23.52 MiB under 192 MiB. All 25 original input digests matched.
+
+### Crosses with three or more coverpoints
+
+Source build `6a4f448002fe38a1359b0bb0aed309fb2ec135589d960dbc36307be709aa0584` supports 2 to 64 distinct declared coverpoints with a maximum of 4096 eligible tuples per cross. A mixed-radix tuple index tracks selection and witness attribution. The predicate factors common tuple prefixes. The witness stores points in declaration order and retains all selected tuples that match the replayed sample. The application preserves long formal identifiers in JSON and uses a deterministic SHA-256 path component when a name exceeds the portable filename limit. [IEEE 1800-2017 §19.6](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=572)
+
+On Windows, the independent Cartesian-product oracle matched 256 waveform samples for three- and four-axis crosses. The checks exercised intersect, negation, overlapping bins at one sample, cross and bin guards, exclusions, illegal tuples and an empty axis. Canonical and shared bounded model checking and PDR all reported 19 eligible hits and two illegal hits. They produced 30 independently revalidated cross bundles. A 64-axis cross with one tuple reproduced and revalidated the long-identifier evidence. Rejected inputs covered duplicate axes, an out-of-cross selector and a Cartesian product above the tuple limit. The earlier two-axis suite revalidated 61 cross witnesses and a legacy bundle, and rejected three rehashed witness mutations. Unchanged FIFO BMC returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions. Peak resident memory was 20.26 and 23.50 MiB under 192 MiB. All 25 input digests matched.
+
+### Improvement plan acceptance matrix
+
+This snapshot covers the local Windows x86-64 C++17 source build `6a4f448002fe38a1359b0bb0aed309fb2ec135589d960dbc36307be709aa0584` at base commit `011ca5ea65addcc088634ac32bcf952c35437588` with working-tree changes. A checked cell applies to the listed profile, fixture, engine, and bound. Linux and macOS qualification for these changes is pending.
+
+| Milestone and construct | Profile and engine | Runtime and replay evidence | Certificate evidence and disposition |
+| --- | --- | --- | --- |
+| M0–M1. Event Mask incremental windows | Event Mask Synthesis Development, canonical and incremental BMC | 66 paired engine comparisons in the finite-sequence oracle. The unchanged FIFO completed both incremental queries at 10 and 16 transitions with pending boundary obligations. | Witness checks passed where a hit exists. Finite misses and pending results carry no unbounded certificate. |
+| M2. Finite `first_match`, `or`, `and`, `intersect` | Event Mask Synthesis Development, bounded cover | 197 traces, 1,773 endpoint classifications, 179 covered outcomes and 267 replay checks. | Checked for the exercised finite grammar. Unbounded composition and broader profile promotion are outside these results. |
+| M2. Attempt local capture, including tied first matches | Event Mask Synthesis Development, bounded cover | 720 comparisons and 166 replayed witnesses. The oracle includes overlapping attempts, named references, data updates, and positive and negative edges. | Checked for exercised named, local, and finite cases. No proof is claimed for general sequence methods. |
+| M2–M3. Asynchronous accept and reject | Event Mask Synthesis Development, canonical and incremental BMC | 320 oracle cases and 11 directed traces. The off-edge assertion failure replayed at global step 8. | Standalone DRAT checked the directed proof. The result covers the tested finite operands. |
+| M2–M3. `.triggered`, `.matched`, `checker`, and typed property formals | Event Mask Synthesis Development, property inventory | All four fresh source probes rejected. Sequence methods and typed property formals still produce generic diagnostics. | This row records the original probes. Current support and its limits are documented in [Event Mask frontend requalification](#event-mask-frontend-requalification). |
+| M3. Fair-cycle eventually checking | Liveness development, explicit graph and symbolic PDR | Agreement on 48 cases, including 11 violating lassos. The oracle checked loop closure and fairness. | All 37 nonviolating or infeasible cases revalidated. The standalone DRAT checker accepted the three obligations for each. |
+| M3. Original RTL safety cases | Event Mask Synthesis Development, PDR and supplied invariants | Gray encoder, AXI2TLUL `as_tl_a_valid_stable`, and four `mcycle`/`minstret` step and read obligations all returned `PROVEN`. All six proofs were regenerated against their sources. | 18 standalone DRAT checks accepted. These results are limited to the selected properties and existing assumptions. |
+| M3. Startup reset and archived BMC bundle | Product R0.10, BMC at eight transitions | `hold_q` returned `BOUNDED_FAIL` as expected. Both archived and fresh source-backed bundles revalidated. | Witness replay evidence. |
+| M3. Secure Ibex original assertions | Four-State Development with binary asynchronous reset, three-step bounded proof | The unchanged `FPV_ON=1` writeback fixture lowered to 1,091 signals, 103 assertions, six assumptions and four covers. Native `NextStateCheck_A` returned `BOUNDED_PASS` and revalidated. | Standalone DRAT accepted the selected proof. Full-inventory execution on this particular build is pending. |
+| M4. Assertion activation and endpoints | Product R0.10, BMC and PDR activation | Earlier fixtures retain separate activation and endpoint evidence with replay and batch coverage. | Superseded for the listed Windows CLI fixtures by [current M4 qualification](#m4-qualification-on-the-current-windows-product-build). |
+| M4. Static cross coverage and tuple attribution | Product R0.10, canonical and shared BMC, PDR, and waveform scoring | 256 independent waveform samples, 30 source-backed multi-axis bundles, one 64-axis bundle, and 61 earlier two-axis witness checks rerun. | Witness replay and legacy-bundle checks passed in this snapshot. See [current M4 qualification](#m4-qualification-on-the-current-windows-product-build) for type merge, cross filters and Event Mask checks. |
+
+The Windows integration build `79de90d52433fcfea096b8ae70e09b8c975be4306813707373421532b2a7e74b` passed 38 shared command-line regression cases: 27 Four-State and 11 Event Mask, reset or evidence compatibility cases. The two-phase reset pulse control and the DEC-182 single-pin reset scenarios also passed with source replay.
+
+Windows development preview package SHA-256 `3ac47d0ca42f4b292689b7306f33caae234c3541f8459320ccfcb483e19810c5` installed into a separate qualification directory. The installed executables passed all 31 native Four-State suites, the named multi-clock tests, and the six original SRAM elaborations and transition models. The staged standalone checker also accepted all six end-to-end CAN round-trip proof obligations and the installed tool replayed both cover witnesses. The platform-independent qualification runner repeated all eight case groups successfully with those installed Windows executables. The same package revalidated all 143 archived product bundles with source required. A negative control with a cyclic registered reset dependency returned REJECTED and published no evidence. The corresponding cross-platform source handoff SHA-256 is `ddbd6b8079a4a7de5f1d93fdfb62fa6443cdee4792fc4ce9b474f87a709e16dd`.
+
+The source-only patch also built on a clean export of main at `011ca5ea65addcc088634ac32bcf952c35437588`. The Windows build `7f4b6ea0663caa4808e7e4e8908c88e345210450725e23936ae16c31e4165a7b` matched all 11 compiled source-component fingerprints from the qualification build. It passed six issue 0912 elaborations and six transition models, produced a full SRAM bounded proof accepted by the staged standalone DRAT checker, and reopened the counterexample. The cascaded reset test reached `COVERED` at global step 1 and reopened as `REVALIDATED`. The negative control returned `PATTERN_MISS` under the same input schedule.
+
+The current integration build installed on Ubuntu 24.04.5 x86-64 in a QEMU guest outside WSL. The guest verified all 119 audited compiler and build inputs before building `946d1f81414a2488e42ac97610b30768c75b3b23350897ff5caa69869567db91`. The installed Linux archive has SHA-256 `38eac7860670174bffac2487c982574f30f465fc26a713d280299356580098c8`. All eight groups passed on the installed binaries: issue 0912 SRAM, three Four-State named-property groups, the cascaded reset and its negative control, and the tracked and finite CAN round trips. Both CAN proofs returned `PROOF_REVALIDATED`, the standalone checker accepted all six DRAT obligations, and both cover witnesses replayed at global step 33. The recovered archive and its two executables matched the reported SHA-256 digests.
+
+The Windows and Ubuntu acceptance reports matched 308 comparable fields verbatim, including solver outcomes, source model digests and query digests. The other 24 paired fields are Four-State proof model digests. Each incorporates the platform-specific build ID. Independent SHA-256 recomputation from the fixture manifests, model digests, claims and build IDs reproduced all 48 recorded values across the two reports.
+
+The macOS integration review was static. It checked the Darwin branches for memory measurement, hashing and evidence publication, the dependency-free CLI targets, and the installer architecture mapping. The package configuration now takes the requested CMake target architecture into account, including an Intel target built on Apple silicon. Only single-architecture packages are supported. Native execution of this integration revision was skipped.
+
+#### Current acceptance evidence and remaining coverage
+
+| Planned area | Reproducible evidence |
+| --- | --- |
+| M0–M1. Frozen fixtures, unchanged assumptions and model-cone parity | The [CAN baseline and first cone runs](Q3AFORMAL_CAN_OPTIMIZATION_ROADMAP.md#first-candidate-evidence) preserve the frozen sources and compare full and reduced models. The [startup, Ibex and Gray encoder evidence](#windows-integration-rerun-for-the-m0m4-plan) records the specific source digests and proof or witness checks. |
+| M2. Incremental bounded search and finite assertion operators | The [incremental plan](Q3AFORMAL_INCREMENTAL_BMC_PLAN.md) records one-shot comparisons and startup replay. The original FIFO returns `BOUNDED_INCOMPLETE` at 10 and 16 transitions under 192 MiB because the assertion still has pending attempts. Q3A-05 returns `BOUNDED_COMPLETE` at nine transitions. |
+| M3. Clocking, reset and sampled properties | The [CAN clock-domain round trip](Q3AFORMAL_CAN_OPTIMIZATION_ROADMAP.md#canbus-round-trip-through-the-real-clock-domain-crossing-and-memory-arbiter) and [named multi-clock assertions](#named-multi-clock-assertions-in-event-mask) qualify the recorded Event Mask cases. Four-State regression passed on Windows. The installed Windows development build also qualifies Four-State explicit-clock replay and bounded exact-value proofs for all six original SRAM projects, with separate asynchronous-reset evidence. The later Windows replay candidate passed the four named multi-clock stimulus cases and all 27 Four-State cases from the shared command-line suite. Windows build `3028144f90d954e965da5291a6745420a132d4f81025264d01638da6ed735126` also passed the 27 shared Four-State cases with symbolic clock levels and one fixed sampling clock per finite property. The standalone checker accepted three DRAT proofs. Source regeneration reopened two counterexamples and three cover witnesses. The reset case canceled a pending attempt across an interval with no property edge. The control without `disable iff` failed on the second sampling edge. Four additional cases confirmed that a fixed input value assumed on one clock constrains that edge while leaving the other clock unconstrained. Two additional DRAT artifacts passed independent checking, and two additional witnesses reopened. Properties that change clock within one sequence remain scoped to Event Mask. |
+| M4. Engine selection, coverage and memory | The [engine-selection and memory runs](Q3AFORMAL_CAN_OPTIMIZATION_ROADMAP.md#checked-engine-selection-and-can-message-ram) and [coverage qualification](#m4-qualification-on-the-current-windows-product-build) cover the listed cases. The [full-depth SRAM program](#full-depth-event-mask-sram-candidate) proves 32 data bits after a first valid write at every address of the issue 0912 dual-clock macro. The current Windows package reopened all 32 binary full-address SRAM PDR certificates and 143 archived Product R0.10 BMC coverage bundles. The two-record CAN/BUS round trip through the original CDC, receive FIFO, Message RAM arbiter and transmit handshake is proven on tracked and finite memories. All six DRAT obligations and both cover witnesses revalidated. The two-record adapter and its coordinated startup are the boundaries of that proof. |
+| Native platform verification | The Ubuntu release-style build with the lexical liveness changes installed and passed all eight directed liveness cases. The Ubuntu shared CLI suite passed 1/1, and the installed RTL compatibility suite passed all 22 cases. Ubuntu also qualified the binary SRAM/PDR snapshot from source archive SHA-256 `152766c696e85f4844df03ac128da884fd07d03a3878b88c3739092029cd9b78` on the two selected proof targets. The installed Ubuntu 24.04.5 x86-64 package `e350e1c42bf3cde4a17ae6dc1e90b980bc81e1957defc6fa4adcb4c49ef7d491` completed all six original elaboration and transition-model checks, accepted the full-depth SRAM one-step DRAT proof at 192 MiB, and reopened the step-two counterexample. The separate Ubuntu build `27681cddaa337e8855f27e84d8fb930b177a0a92e7bc24cb1a20e4af55b01437` also passed 12 symbolic named-property cases across the independent-clock, asynchronous-reset and cross-clock-assumption groups. It reopened the proofs and witnesses and accepted the standalone DRAT artifacts from its installed binaries. Its package SHA-256 is `8bbe008462cdc88079f7d1bb13df5605f24537e478457de2ffb38db6033d91dd`. The integration build with the later PDR and reset-cascade changes has started in the same Ubuntu environment. Current native macOS evidence remains open. |
+
+The Windows PDR memory-release build passed all 31 Four-State suites, the shared command-line regression and the 36-case Event Mask CLI suite. The Ubuntu 24.04.5 x86-64 guest built the earlier lexical-liveness snapshot under QEMU outside WSL. GNU 13.3.0 build ID `aee3dce52dc7fbf926c316a435a0b14f6965e79ae99162e3d14d54e4b1c4d1b7` produced Linux package SHA-256 `50bbbd11169d515ded951b85c2f1e376c0acc849b5104a2ee3c26495a3f5a2e1`. The installed ELF binaries passed eight liveness cases, including two violations, two evidence formats and 18 standalone DRAT obligations. The shared Unix CLI suite passed with a 300-second subprocess deadline for software emulation. The elapsed 713.61 seconds measures the emulated test suite. The installed RTL compatibility suite reported 16 proven cases, three expected rejections and three expected unsupported cases. It checked all 48 standalone DRAT obligations. The package recovered from the guest matched its recorded SHA-256.
+
+The current Windows development ZIP (5,053,084 bytes, SHA-256 `34e4fe3106615dc1d07853e9911c1885062cceeb4c5cbbb91b5764312f1b20ba`) passed its inventory, hash and runtime audits. The package was installed into a scratch directory with `install.py`. With only the Windows system directories on PATH, the installed binaries proved and reopened the eight-address SRAM case at 192 MiB, reproducing the same three CNFs and DRAT artifacts byte for byte. The installed standalone checker accepted all three. The installed verifier rejected a changed consecution CNF and a DRAT artifact with extra data after the proof terminator. The retained certificate files matched their original hashes. This local qualification applies to the development ZIP.
+
+The handoff audit matched 119 compiled and build inputs between the current Windows worktree and the Ubuntu SRAM/PDR source archive. The earlier Windows development ZIP retains its validated binary identity. Its embedded source fingerprints for SAT and the checker differ from the frozen snapshot after the shared checker-limit refactor. The clean Windows rebuild of the frozen source reports build ID `4cb4e71aba9af66ed44dfec484830ee992f3413d5f2b53622530480f40734a76`. Its 5,053,077-byte development ZIP passed the inventory and runtime audits. The package SHA-256 is `0b1e4d61c04b4816f6795c11392f0017089bd0dad76469a22bb5c8907a12fdbf`. After a scratch install, the tool generated and revalidated a fresh eight-address proof at 192 MiB. It reopened all 32 full-depth SRAM certificates and the installed standalone checker accepted all 96 obligations. The installed executables also passed all 31 Four-State suites, 36 Event Mask CLI checks and the shared CLI regression. The installed Windows package also passed the 22-case RTL compatibility suite. The Windows and earlier Ubuntu liveness packages matched all 22 statuses and input digests, all 16 proven model digests, and the list of 48 accepted standalone DRAT obligations.
+
+On the installed Windows package, the unchanged asynchronous FIFO again returned `BOUNDED_INCOMPLETE` at both 10 and 16 transitions under a 192 MiB limit. The target remained pending. Peak resident memory was 20.58 and 23.75 MiB, respectively. The 25 original RTL, assertion and manifest inputs matched their recorded SHA-256 digests after both runs.
+
+The installed Windows package regenerated the two-cycle startup-reset case. At eight transitions, it returned `BOUNDED_FAIL` for `a_fail` and `COVERED` for `c_reach`. Both bundles passed strict source-model verification and exported an HTML debug view. The original Q3A-05 `a_pwm` case returned `BOUNDED_COMPLETE` at nine transitions. All five original source and manifest digests in these two fixtures matched.
+
+The first Ubuntu SRAM/PDR packaging run reused the preceding build directory. The archive restored old source timestamps, so the incremental build skipped `lowering.cpp` even though the source content changed. The installed test rejected the 1,024-word SRAM at the previous 64-cell limit. That package is ineligible for qualification. The rerun uses a fresh source tree and build directory from the same SHA-256-verified archive.
+
+The completed clean build installed native Ubuntu x86-64 package SHA-256 `50235034e675a64270baac6ce71f8554473279405edd554d61c50120a67de0ee`, build ID `3387286c81819cf607307ee2b1c05e2de30b9976b338301c42b6a401a1364757`. The installed tool reached, reopened and exported the SRAM collision witness. The eight-address PDR case reached `pdr_certificate` and returned `TIMEOUT` at 300 seconds with peak resident memory of 71,958,528 bytes. A separate emulated functional retry uses the same installed binary and 192 MiB cap with a longer deadline. The timing does not qualify native-host performance. The retry completed on the same installed Ubuntu build. The eight-address property and the arbitrary-address fixed-bit property both returned `PROVEN` and `PROOF_REVALIDATED`. The installed standalone checker accepted all six DRAT obligations, and the collision witness reopened. The next Ubuntu job uses an audited eleven-file update to qualify the exact explicit-clock Four-State build separately.
+
+The CAN FD 95-second criterion was removed from the plan. The proof and witness results above identify their exact development profiles and fixtures.
+
+#### M4 qualification on the current Windows product build
+
+The Windows x86-64 C++17 product-only build `bd2ef4d0525db8b7d70292c0ae10ee02e4dad738aeeaeb45d9bd3320c6de7` was built from base commit `011ca5ea65addcc088634ac32bcf952c35437588` with working-tree changes. The following Product R0.10 checks update the M4 evidence in the historical matrix above.
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Assertion activation | PASS | Bounded Model Checking (BMC) hit, bounded misses, frame-zero activation, contradictory assumptions, rejection of a cover target, and source-backed replay. Property Directed Reachability (PDR) checked both reachable and unreachable activation. The standalone DRAT checker accepted all three proof obligations for unreachability: initiation, consecution, and safety. |
+| Assertion match endpoints | PASS | Five assertions returned their expected endpoint samples (4, 3, 3, 2, 0). Short bounds, unreachable endpoints, contradictory assumptions, invalid arguments, source-backed replay, and waveform checks also passed. |
+| Mixed proof batch and resume | PASS | One and two workers returned the same six statuses. Resume reused four verified jobs in both configurations. All six invalid plans were rejected. |
+| Covergroup type merge | PASS | Weighted coverage matched the independent arithmetic result (88.54166667%). All 37 formal target statuses agreed with the fixture expectations, six invalid inputs were rejected, and the historical build comparison passed. |
+| Cross coverage filters | PASS | Scoring matched the independent expectations for nine cross bins over 256 samples and three transition-cross bins over seven samples. Canonical BMC, shared BMC, and PDR agreed on the nine tested formal cross verdicts. All 25 source-backed bundles revalidated. |
+
+These five suites exercised the Windows command line.
+
+The installed Windows Four-State ceiling build `5c717fe111d4531070eeba1f32f1f84a463f2b826b8b2c175cc2f2bc612642bc` also reopened all 143 archived Product R0.10 BMC bundles with `--verify-bundle --require-source-model`. Every bundle regenerated its source model and returned `REVALIDATED`: 126 `COVERED`, seven `ENDPOINT_REACHED`, six `ACTIVATION_REACHED`, and four `BOUNDED_PASS`. The archives include separate runs of the same targets. The JSON verification log (`m4-archive-revalidation.json`) has SHA-256 `3892b06f612006f57857db21efc5fa8204bd392122a0c1f76ad3865b8bf37d84`. This records archived BMC compatibility on the installed build. PDR proof requalification is recorded separately.
+
+The Event Mask Synthesis Development build `9221aa6824c14b3ea856e8128be449d17e1cba2f5e587c7b39dc4a56768fcf6c` also passed three Windows command-line suites.
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Aggregate reachability | PASS | Canonical and incremental BMC and PDR returned the same control counts. AXI2TLUL reached all 11 selected coverage targets, and the suite checked 43 archives across its runs. The forced timeout correctly reported all 11 targets as unknown. |
+| Cross-tuple replay | PASS | Six AXI2TLUL cross archives replayed. The hashes of all 13 fixture inputs were unchanged. |
+| Simulation waveform coverage | PASS | Independent clock and bin counts matched the generated stimulus and the Icarus Verilog Value Change Dump (VCD). The Icarus compiler produced a runnable output before reporting a cleanup fault. Four AXI2TLUL traces each had 16 rising edges and matched the coverage oracle. |
+
+The native Windows GUI rerun is recorded in [Windows native waveform qualification](#windows-native-waveform-qualification). Linux, macOS, and additional semantic profiles have separate qualification scope.
+
+#### Windows native waveform qualification
+
+Product build `5f2215cdc84c719fbb694b2dfe9bc12c90fa8570361bde106ab1a7e62ffacb22` passed the hidden-window checks for both eight-transition startup reset bundles. The checks covered opening from an empty window, the F11 and Escape accelerator round trip, the source preview, project tree, layout resizing, and restoring the viewer session. A separate Event Mask smoke run on the development build above opened a source-replayed coverage witness and restored its native viewer session.
+
+An offscreen Graphics Device Interface (GDI) bitmap test passed exact pixel checks for sampled clock pulses, sparse scheduled edge markers, recorded logic levels, and the zoomed-out clock activity band. The single-clock pulses depict sample positions with an illustrative half-interval fall. The scheduled markers and recorded levels follow their trace lanes.
+
+A negative test supplied an Event Mask witness directory to the product-bundle self-test. The former self-test attributed the retained load error to the fullscreen accelerator. It now stops at the failed load and reports the missing product bundle manifest. The same evidence type opens through the development Event Mask command with its source project and property. These checks are functional and untimed.
+
+#### Event Mask frontend requalification
+
+The same Windows Event Mask Synthesis Development executable used for the M4 rerun above also exercised these supported subsets.
+
+- The independent trace oracle for typed sequence endpoint calls agreed on 448 classifications, including 60 positive witnesses validated from source. The cases exercise same-clock `.triggered`, destination-clock `.matched`, positional and named binding, defaults, nested calls and inferred clock contexts.
+- The static checker regression with inferred disable passed five unbounded proofs with all 15 standalone proof obligations accepted. Four intentionally reachable covers and two intended assertion failures replayed. The frontend rejected both invalid formal and context controls.
+
+- The typed property argument oracle agreed on all 768 classifications, and 274 positive witnesses revalidated from source. The cases include inline and named actuals, omitted defaults, nested conditional actuals, vacuous outcomes, and elaborated generate scope.
+
+The checked subsets are documented in [Sequence-typed formals in Event Mask](#sequence-typed-formals-in-event-mask), [Property-typed formals in Event Mask](#property-typed-formals-in-event-mask), and [Static checkers in Event Mask](#static-checkers-in-event-mask). Qualification remains limited to the checked clock, capture and argument forms.
+
+#### Sampled sequence trigger status in Event Mask
+
+Windows build `6c5652fd0aec9aacfd9c0225f4763d7db832d1c5fcc76163fadbe10c56b83ac9` supports `$sampled`, `$past`, `$rose`, `$fell`, `$changed`, and `$stable` on finite sequence `.triggered` status. The history registers capture the computed endpoint on their sampling edge. An absent preceding sample of a direct endpoint has its IEEE default of zero. The implementation resolves edge aliases and includes source clocks used only through history. Using `.matched` in a sampled-value function is diagnosed as illegal. Direct cross-clock `.matched` remains supported. [IEEE 1800-2017 §§16.5.1, 16.9.3, and 16.13.6](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=453)
+
+The previous executable rejected the sampled-method fixture. The current build matched an independent oracle on 480 classifications across 40 schedules, including an inverted alias, clocks with coincident edges, one- and two-tick history, and gated and explicitly clocked history. All 92 positive witnesses revalidated. Canonical and incremental Bounded Model Checking both reached all 12 unrestricted coverage targets, and all 24 witnesses revalidated. Property Directed Reachability proved the endpoint-history identity against separately sampled RTL inputs. The three independent DRAT checks passed, and an intentionally negated assertion produced a source-replayed counterexample. An archived endpoint proof, a counterexample, and a cross-clock cover witness also reopened. The complete shared CLI regression, including the new first-sample regression, passed on Windows.
+
+Directed rejection tests cover a sampled `.matched`, a mismatched sampling edge for `.triggered`, and sampled history inside the source sequence. The Secure Ibex project with `FPV_ON=1` regenerated its existing full-model digest `ed16451e56cc3c765c597c8f2a814bcaabcfefb2aaba86c9188b08d682b0976b`.
+
+#### Sampled history inside an Event Mask endpoint source sequence
+
+Windows build `ef46a65029a3e64cd9a271847c706a9e701bb568d6bbc1d80266f24285d3df00` binds sampled operands inside a finite source sequence to that sequence's own edge before compiling the endpoint. It uses the existing sampled-history state and readiness checks. Sequence argument binding and inherited clocks retain the call context. A cross-clock `.matched` transfers the completed endpoint to the destination and keeps the sampled history on the source. A history expression that samples the endpoint itself can use its own consuming or explicit sampling event.
+
+The previous build rejected the source history fixture at inventory. The updated build matched all 364 verdicts from an independent oracle across 52 schedules. The cases cover an inverted clock alias, coincident source and destination edges, typed and inferred sequence clocks, gated history, and insufficient initial history. The 39 positive witnesses revalidated from source. Canonical and incremental Bounded Model Checking agreed on all seven unrestricted cover targets, and all 14 resulting witnesses revalidated. An independent reference assertion proved with all three standalone DRAT obligations accepted. A deliberately inverted assertion produced a replay-checked counterexample. A fixture whose source clock appeared only through the endpoint method also covered and replayed. The preceding build's assertion proof, counterexample, and explicitly clocked endpoint witness reopened.
+
+The complete shared CLI suite passed on Windows, and the expanded source-history and startup-sampling case also passed in a focused rerun. Secure Ibex with `FPV_ON=1` retains its full-model SHA-256 `ed16451e56cc3c765c597c8f2a814bcaabcfefb2aaba86c9188b08d682b0976b`. The source sequence still uses the profile's single-clock endpoint subset. [IEEE 1800-2017, §§16.9.3 and 16.13.6](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=453)
+
+#### Explicit sampling clocks in sequence endpoint history
+
+Windows development build `9888380ad2299429c4c77f461476e43b1aa53e7e9a545401a50458aaa2a78eed` accepts the sampling event in `$past(data, n, gate, @(negedge hist_clk))` inside a source sequence used by `.triggered` and `.matched`. The previous build rejected this expression as a second sequence clock. The sampling event selects strictly prior qualifying edges. The sequence advances on its own clock, and an unclocked nested sequence operand inherits the explicit sampling edge of the enclosing history expression. A directed negative test checks that an unsupported sequence clock change still produces a diagnostic.
+
+Validation on Windows recorded 312 of 312 matching classifications against an independent trace evaluator, 47 revalidated directed cover traces, one revalidated mutation counterexample, and 12 revalidated unrestricted cover traces across canonical and incremental bounded model checking. Property-directed reachability returned `PROVEN` for the direct history comparison, and the standalone deletion resolution asymmetric tautology (DRAT) checker accepted the initiation, consecution, and safety obligations. The unchanged Secure Ibex `FPV_ON=1` fixture produced a byte-identical Four-State model.
+
+The same development executable passed all 31 Four-State PowerShell suites. Both standalone C++ oracles passed. The concrete word oracle checked 65,536 operand pairs and 262,144 conditional evaluations. The Boolean satisfiability (SAT) oracle checked all 4,096 input triples, arithmetic and shift cases, and wide rails. The profile-isolation and cross-build witness controls used the previously qualified standard and development reference binaries. The shared command-line regression passed on Windows. A separate focused rerun passed the added proof and replay for the explicit sampling clock.
+
+#### Unsized based literals containing X and Z
+
+The prior Four-State frontend rejected `'hx3` and `'o?1`. Build `f90a5ea3be31b65b7f9a723748bdcb6775b4aa079e8239d4001b858ede40e4fd` accepts them and fills a wider expression context with the leading unknown digit. A leading zero remains significant when choosing the padding. Four-State also accepts a single X or Z digit in a decimal based literal. The Event Mask and Product profiles retain their earlier diagnostics for the same source. [IEEE 1800-2017 §5.7.1](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=74)
+
+The Windows development build matched 480 bit-exact values from Icarus Verilog over 20 expressions, six destination widths, and all four selector values. The Icarus compiler reported a Windows cleanup fault after writing bytecode. The independent simulator executed that bytecode successfully and returned all 480 values. The sampled assertion passed and revalidated, the standalone DRAT checker accepted its certificate, and the targeted cover replayed. The malformed-digit and width-limit controls and all 31 Four-State suites passed. Both standalone C++ word and SAT oracles passed. The shared command-line regression also passed on Windows.
+
+The Secure Ibex model with the original `FPV_ON=1` assertions retained SHA-256 `ed16451e56cc3c765c597c8f2a814bcaabcfefb2aaba86c9188b08d682b0976b`. At two sampled steps, the native `NextStateCheck_A` property returned `BOUNDED_PASS`. The regenerated query and standalone DRAT certificate passed verification.
+
+#### X/Z values in packed parameters
+
+Build `8bf913d404930949ec7f83fad7e1cd27959e973cc77826c91cc1629503b9cce0` resolves packed `parameter` and `localparam` initializers containing X/Z with the existing Four-State expression evaluator. Named overrides, child defaults, dependent constants, and package constants preserve their values through elaboration, lowering and replay. A declaration of type `bit` converts each X/Z bit to zero. Bounds and finite sequence delays require known integers. The ordinary known-integer path retains its earlier representation. [IEEE 1800-2017 §§6.11.2 and 6.20.2](https://fpga.mit.edu/6205/_static/F23/documentation/1800-2017.pdf#page=122)
+
+On Windows, the proof, independent DRAT check, and cover replay passed. A separate Icarus Verilog check matched all 64 outputs across four selector values, including named and default child parameters, part selects and runtime bit selects. Icarus completed the simulation using bytecode the compiler emitted before its Windows cleanup fault. All 31 Four-State suites and the shared command-line regression passed. The control cases checked a Four-State manifest override, rejection of the same override in the product profile, elaboration of known and ambiguous generate conditions, and rejection of an unknown dimension and sequence delay. The original Secure Ibex `FPV_ON=1` model retained its SHA-256 digest `ed16451e56cc3c765c597c8f2a814bcaabcfefb2aaba86c9188b08d682b0976b`.
+
+#### X/Z values in constant assignment patterns
+
+Windows development build `96653398ccdff0596446b09789123313cd32f6095d4ff54dfc7a43a2cb54a661` preserves X and Z in packed struct and vector patterns, nested and same-shape defaults, and inline constant unpacked arrays. The elaborator allocates a second rail only when a pattern carries X or Z. Inline array copies and indexed access preserve both rails. A packed bit-vector destination converts each X or Z to zero. Large constant tables that use separate element storage require known entries. [IEEE 1800-2017 §10.9](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=249)
+
+The previous executable rejected the source when an assignment pattern reached the binary constant evaluator. The candidate matched ten aggregate values from the independent Slang elaborator and 36 output comparisons with selectors 0, 1, X, and Z. The bounded assertion revalidated from source and passed the standalone DRAT checker. The sampled cover replayed, and a deliberately wrong X/Z expectation produced a source-replayed counterexample. Two negative controls rejected an omitted struct field and an oversized constant table carrying X. All 31 Four-State suites and the shared Windows CLI regression passed. The unchanged Secure Ibex model retained its digest, and the original `NextStateCheck_A` returned a verified two-step bounded pass.
+
+#### X/Z matching in static generate case
+
+Windows development build `1a158bb68fca13ffa13fb0565fd6e929f8827f7e5047081dec9c169b99a4a213` compares the data and unknown-value bits of constant selectors and labels in `generate case`. Each operand uses the common comparison width and signedness. Exact X and Z matches remain distinct, the first matching arm is elaborated, and the default applies only if no explicit label matches. A runtime input used as the selector is rejected at its source location. [IEEE 1800-2017, conditional generate constructs](https://fpga.mit.edu/6205/_static/F23/documentation/1800-2017.pdf#page=793)
+
+The previous build rejected the reference probe at the X-bearing selector. The updated build passed the bounded assertion, regenerated its query, and passed standalone DRAT checking. The cover witness and a deliberately wrong branch value replayed from source. The targeted hierarchy regression covers a generated child with native assertions, mixed signedness, a signed Z selector, repeated labels, and 40-bit comparison fill. All 31 Windows Four-State suites passed. Secure Ibex with `FPV_ON=1` regenerated the same 1,091-signal, 113-property model with SHA-256 `ed16451e56cc3c765c597c8f2a814bcaabcfefb2aaba86c9188b08d682b0976b`.
+
+The six-arm-choice probe produced `111111` in Q3AFORMAL, `111101` in Slang, and `101001` in Icarus. Slang and Q3AFORMAL agreed on the mixed signedness and unbased Z cases. They differed for the unsigned literal `'hx3` in a 40-bit context, where Q3AFORMAL extends the leading X as specified for unsized unsigned based literals. Icarus also differed in the mixed signedness and unbased Z cases. The partial simulator agreement and these differences are recorded individually. [IEEE 1800-2023 §5.7.1](https://www.iccircle.com/static/upload/img20240319175450.pdf#page=78)
+
+#### Portable command-line regression and enum array patterns
+
+On Windows, the shared Unix CLI suite found a false assertion failure in the development Event Mask profile for an unpacked enum array initialized by `'{default: choose ? ON : OFF}`. The minimal control observed both elements at `00`; the selected enum element was required to be `01` or `10`. Both Property Directed Reachability and Bounded Model Checking reproduced the failure before the fix. A direct Verilator simulation returned two `01` elements with the selector clear and two `10` elements with it set.
+
+The lowering fix retains the selected enum value and its nominal type at the final packed dimension. Build `80a496cb9e1d2b11b30ebb724f00655b25507c3109461fd4673b06821cfc7602` proved the procedural conditional, procedural constant and continuous default pattern controls. All three bounded checks completed and all nine independent proof obligations passed. A same-width value from a different enum declaration was rejected. The original combined procedural array pattern regression also passed. The unchanged Secure Ibex project with `FPV_ON=1` regenerated the same full model (SHA-256 `ed16451e56cc3c765c597c8f2a814bcaabcfefb2aaba86c9188b08d682b0976b`).
+
+The complete shared CLI runner exited successfully on Windows with the rebuilt development executable and the standalone proof checker. It now checks the hexadecimal startup reset metadata and current source diagnostics. It exercises the supported nonblocking latch and dynamic part-select cases using proof and replay. The 128-element symbolic loop test requests its compact encoding explicitly. On the same RTL, the default encoding still stopped at the solver propagation budget, while both `compact-v6` and `compact-v8` proved the property and revalidated from source.
+
+The CMake test list keeps the checked-in Unix CLI suite mandatory. It registers the local filelist and build-identity tests when their scripts are present and reports when they are absent from a clean checkout. This change preserves the repository's local test ignore rule. The source snapshot subsequently compiled and linked both executables on Ubuntu 24.04.5 x86-64 outside Windows Subsystem for Linux (WSL). The GNU 13.3.0 Release build uses the five development feature flags and has build ID `5f38a22a4321746e5faab6ac6a41bb2f973a4374c529fe1f6737433dfcf665bf`. The source archive SHA-256 is `95be341f2a6a1ffc4bdbbe865b3ff8716a7b773b95d54d89841d5293875b6c39`. The guest and host archive digests matched. The build reports no Git source commit because it was built from an archive. The default CTest run stopped when the 128-bit procedural priority scan reached the harness's 60-second subprocess deadline. The test recorded a timeout before receiving a property verdict. A follow-up on the same executable uses a 300-second harness deadline. CPack generated `q3aformal-linux-x64.tar.gz` with SHA-256 `745fedccf3f2b82e0a7327c0d184e7ec2229ecd3541a65c81288c3ed86c445f7`. The Python installer installed the archive successfully, and both executables were identified as x86-64 ELF. The standard installed RTL compatibility suite also reached its 60-second harness deadline on its equivalent 128-bit scan. The extended CTest run passed the full shared CLI suite (1/1, 565.25 seconds under software emulation). Only the test harness subprocess deadline changed. The full CLI suite also passed against the installed executables with the 300-second harness deadline. The recovered package hash matched on the Windows host. The installed RTL compatibility suite also passed all 22 cases with the extended harness deadline, including 16 proven properties and 48 standalone DRAT obligations. The previously timed-out implicit priority scan returned PROVEN and its certificate was revalidated. The software-emulated run qualifies functional behavior on this Ubuntu guest. Native macOS qualification remains pending.
+
+The installed product PDR example proved and revalidated on the same Linux guest in three cgroup v2 configurations. The measured available memory was 3.43 GiB with host-only reporting, 191.42 MiB in a service limited to 192 MiB, and 127.18 MiB in a service limited to 256 MiB within a slice limited to 128 MiB. Both quota runs reported `linux-host-and-cgroup-v2` and a nonzero measured peak resident memory. This confirms the more restrictive ancestor quota is applied.
+
+#### Event Mask PDR compact retry on propagation exhaustion
+
+The 128-bit priority scan contains two procedural loops with early exit. Under the original implicit encoding, Property Directed Reachability reached the Boolean satisfiability solver propagation limit after two queries. The same model proved with explicitly selected Boolean gate sharing in `compact-v1` and `compact-v2`, in addition to the earlier `compact-v6` and `compact-v8` checks. This isolates the failing path to the search encoding on this fixture.
+
+Build `717eba543d40866482bb415d3a395617fbb130af39c77104ddc1759d8ec122d5` retries implicit Event Mask assertion PDR once with `compact-v1` after that stop reason. It charges both search attempts to the same query budget and uses the original time and memory limits. Explicit encodings and optional state refinement keep their configured flow. The proof verifier retries the alternate implicit encoding only when the certificate header's model or property identity differs. It then regenerates the exact queries and checks the recorded project identity and proof obligations.
+
+| Windows run on the same RTL, assertion and manifest | Result | Wall time | Peak resident memory | Search queries |
+| --- | --- | ---: | ---: | ---: |
+| Original | `RESOURCE_LIMIT` at SAT propagation | 4.08 s | 440.67 MiB | 2 |
+| With retry | `PROVEN` and source revalidated | 8.33 s | 440.76 MiB | 5 |
+
+All three independent proof obligations passed. A two-query cap stopped before retrying. A four-query cap stopped during the retry after four total queries without publishing a proof. A separate late-failure control used the retry and produced a counterexample at global step 2. The original manifest reopened that trace at the same step. Existing assertion certificates and counterexamples, reachable cover witnesses, and unreachable cover certificates revalidated. Controls preserved explicit encoding selection and rejected a different manifest and a modified saved query. The full shared command-line regression also passed on the Windows retry build.
+
+#### Startup reset on the current product build
+
+Incremental `bmc-sweep` and independent one-shot BMC agreed on status and exit code for both properties at every bound from one to eight transitions. The assertion was `BOUNDED_PASS` at bounds one through seven and produced its first `BOUNDED_FAIL` at eight. The cover missed at bounds one through seven and reached its target at eight. Strict source verification accepted both incremental bundles, including their regenerated queries, indexed traces and waveform captures. The sweep also checked frame zero for both properties.
+
+#### FIFO phase measurements
+
+Same Windows build, original inputs and a 240-second deadline with a configured and effective 192 MiB private-memory limit in both runs. The operating system reported a 512 MiB memory reserve. Source-model time includes frontend and lowering. The search columns describe solver wall time, and peak working set is resident memory.
+
+| Transitions | Source model | Encode | Feasibility | Property search | Boundary search | SAT variables / clauses | Available at start | Peak working set |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 30.231 ms | 5.399 ms | 1.508 ms | 543.115 ms | 6.661 ms | 8,559 / 27,800 | 2,656.59 MiB | 20.26 MiB |
+| 16 | 30.230 ms | 8.134 ms | 2.074 ms | 19,060.670 ms | 19.076 ms | 13,312 / 43,516 | 2,682.09 MiB | 23.50 MiB |
+
+Both runs returned `BOUNDED_INCOMPLETE` with all 25 source hashes matching. These logs record the configured and effective private-memory limits and the baseline private bytes. They do not record a private-memory high-water mark or aggregate solver conflicts and propagations. The runs had no replay phase because they produced no conclusive witness. Additional qualification is open for separated projection instrumentation, more profile and engine combinations, named-sequence methods, and the portable build and replay gates.
+
+### Packed integral property arguments in Event Mask
+
+The Windows source build `e6658ebb7f9d55641aa093062c18bd9574089a1c88be9e0436e595b99c7d1517` specializes direct module-scoped property calls with positional packed integral formals. A typed combinational alias applies width and signedness to each actual. The property body reads that alias at each use, including a later sample or a sampled-history operation. An inherited default disable guard retains its module-scope references. Explicit named-property disable guards bind their formal arguments. Nested and generated calls, formal clocks, parameterized declarations with local variables, temporal actuals and defaulted arguments remain outside this qualification. [IEEE 1800-2017 §16.12.18](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=444)
+
+The independent trace oracle agreed on 384 outcomes and revalidated 169 hit witnesses. It exercised a parameterized packed width, truncation, signed comparison, integer sign extension, `disable iff`, `$past`, and a call in a child module. PDR proved the typed equality case and source revalidation and all three standalone DRAT obligations passed. A deliberately false equality produced a source-replayed counterexample. Missing arguments, a mismatched clock, a sampled actual and an argument-count mismatch produced source diagnostics. The finite composition regression passed all 1,773 endpoint comparisons and 267 replays. The asynchronous FIFO retained its 25 input hashes and returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions with peak resident memory of 20.34 MiB and 23.45 MiB under 192 MiB.
+
+### Named and default property arguments in Event Mask
+
+The Windows source build `0c1b605d83ff924f7994ee7f770f12a3cba5d2aeaa355a7488f607321a1f789f` resolves named associations by formal identifier. Leading positional arguments, empty positional slots, omitted trailing arguments, `.formal()`, and all-default calls share the existing typed argument specialization. Defaults are ordinary packed expressions in the module that declares the property. Each child instance resolves its own signals and parameters. [IEEE 1800-2017 §16.8 and §16.12](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=385)
+
+On Windows, an independent oracle agreed on 384 classifications and 153 witnesses revalidated against source, including two differently connected child instances with different parameter settings. The default equality proved and its three DRAT obligations passed the standalone checker. The modified equality failed as expected and its witness replayed. The five directed diagnostics covered missing required arguments, unknown and duplicate associations, an ordered argument after a named association, and a formal referenced by a default. The prior positional-only suite matched all 384 classifications and revalidated 169 witnesses. The unchanged FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions with peak resident memory of 20.47 MiB and 23.64 MiB under 192 MiB. All 25 original input digests matched.
+
+### Parameterized property calls in generate scopes
+
+The Windows source build `61c9185df9bb5de8f2ddaa0de0a27bdf59f22818673b05455ceed9d8ac019700` elaborates a typed argument binding for each active generate instance. Explicit arguments can read the caller's genvar, local signals and constants. Formal type bounds, the property body, the declared clock and default arguments retain their declaration bindings. The property name retains its original generated hierarchy. Clock handoffs inside generated parameterized properties receive specific source diagnostics.
+
+A two-lane fixture shadowed the declaration's width, clock and guard names. An independent oracle checked 256 traces across both lanes with default and explicit named arguments, and 53 hit witnesses replayed on the declaration clock. Both lane width assertions proved and all six standalone DRAT obligations passed. A deliberate failure in one active nested branch revalidated from source. The generated default-clock regression matched 72 cases and replayed 49 witnesses. Four negative scope diagnostics also passed. The same generated property in a child module also proved and source revalidation and all three standalone DRAT obligations passed. The named and default argument suite matched all 384 expected results. FIFO remained `BOUNDED_INCOMPLETE` at 10 and 16 transitions under 192 MiB, with peak resident memory of 20.57 and 23.51 MiB. All 25 original input hashes matched.
+
+### Clock handoffs in generated parameterized properties
+
+Windows source build `54d24453cbfd50ab611f7cd1864d1bf49a55d1d7db7bb03097de6331c667bcba` preserves the declaration origin of clock names during sequence expansion and resolves handoff delays and repetition bounds in that scope. The generated property continues to sample explicit actuals from its own instance. Clock expansion also accepts a leading delay immediately after a destination event. The prior build rejected this form before evaluating any property of the affected project.
+
+The independent oracle matched 384 outcomes across two generated lanes and revalidated 68 hit witnesses. The fixture covers coincident and later edges, rising and falling destinations, a handoff chain with a shadowed delay parameter, and destination-clock sampled history. PDR and all three standalone DRAT checks passed for the directed proof. The deliberately false relation produced a replay-validated failure. A separate archived handoff suite matched 693 classifications and revalidated 112 hit witnesses. The original asynchronous FIFO returned BOUNDED_INCOMPLETE at both 10 and 16 transitions, with peak resident memory of 20.34 and 23.62 MiB against the 192 MiB cap. All 25 original input hashes matched.
+
+### Event Mask sequence endpoint methods
+
+Windows development build `a87872d4cc065a619bffccb868d94a25c085b9af997854968cdd3fd7b90cc3c9` supports `.triggered` and `.matched` on finite, parameterless module-local sequences. The previous build rejected the endpoint-method fixture at the member token. The lowering shares a compiled source monitor per sequence and clock. A source endpoint becomes visible to `.triggered` on its own sample. For `.matched`, a pending bit per source monitor and destination edge delivers the Boolean endpoint at the first strictly later destination sample.
+
+The independent trace oracle agreed on 384 comparisons across 64 traces and six properties. The checks cover coincident edges, a negedge source and inverted clock alias, bounded delays, inherited source clock, nested method use, and disabling the consuming property. All 62 hit witnesses replayed. A directed PDR result revalidated and the standalone DRAT checker accepted its three obligations. A deliberately false relation produced a replay-validated failure. Directed probes rejected a mismatched `.triggered` clock, a sampled-value function around a method, and an unknown sequence.
+
+The archived handoff oracle agreed on 693 classifications and replayed 112 witnesses. The unchanged FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions, with peak resident memory of 20.08 and 23.11 MiB under the 192 MiB configured cap. All 25 original input hashes matched. The evidence covers this Windows development profile. Sequence-local variables and formal arguments, sampled history in the source, multiclock source sequences, procedural/event-control methods, and broader profile qualification remain open.
+
+### Packed integral arguments for sequence endpoint methods
+
+Windows development build `7aeb58f8e2dceb8930914def8b7cb68924fb44c6c4ae02833850615373d518a1` accepts packed integral actuals on named sequences used by `.triggered` and `.matched`. Sequence and property declarations use the same argument binding and conversion. Repeated calls with the same argument token sequence share the frontend instance and source monitor. Before this change, the fixture was rejected at the first typed sequence formal.
+
+The independent trace evaluator agreed on 448 outcomes across 64 traces and seven goals. The cases cover positional and named association, omitted and empty defaults, narrowing, signed conversion, bit selection, nested calls, and evaluation at the source clock. The 64 hit witnesses replayed. The directed proof revalidated and the standalone DRAT checker accepted all three obligations. The intentionally false relation replayed. The tool rejected unknown, duplicate, missing, and misplaced positional actuals.
+
+The same binary matched 384 parameterless endpoint classifications, 256 generated-property scope classifications, and 384 generated-property handoff classifications. The unchanged asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions with peak resident memory of 19.83 and 23.06 MiB under the 192 MiB configured cap. All 25 original input hashes matched. Direct calls to typed sequences as sequence operands, sequence or event formals, capture, and signed or packed actuals in generated endpoint calls need separate qualification. [IEEE 1800-2017 §16.8.1](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=387)
+
+### Direct calls to packed-parameter sequences
+
+Windows Event Mask development build `eb6d4a6bd7486e6e88bc31e49d27c6309c423f7751b13178211b86f2e5a16f0d` accepts module-local typed sequence instances as sequence operands. A complete call can derive its clock from the leading event of the named declaration, including forwarding through another complete call. Unclocked sequence operands inherit the surrounding clock. Expansion preserves grouping around same-clock choices and the distinct handoff timing of cross-clock concatenation and implication. The previous build rejected the fixture before seeing a usable sampling clock.
+
+The independent oracle agreed on 768 classifications across 64 traces and 12 goals. All 141 hit witnesses replayed. Directed cases distinguished coincident and strictly later destination edges, default clock precedence, earliest-match selection, and valid and interrupted repetitions. Controls rejected incompatible leading clocks, differently clocked operands of a branch, and an unknown formal. A directed PDR proof and a deliberately false relation both revalidated. The standalone DRAT checker accepted the three PDR obligations.
+
+The unchanged typed endpoint, generated typed property scope, and generated property clock-handoff suites matched 448, 256, and 384 classifications. The asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions under the 192 MiB configured cap. Peak resident memory was 19.92 and 22.91 MiB, and all 25 original input hashes matched. Typed sequence-local variables, temporal formals, generated calls, and broader profile qualification remain open. [IEEE 1800-2017 §16.13.3](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=450)
+
+### Named sequence calls from generate scopes
+
+Windows development build `a8f79463448914ed6566b89b38e9c19169d53bc8260350d1d1c8fdc0a8fa7eba` supports direct calls and endpoint methods from elaborated generate instances. Packed argument aliases materialize only in the active generate scope. Explicit actuals retain caller bindings and nested expansion preserves the declaration origin of clocks, delay bounds, widths, free signals, and defaults. A complete call without an explicit property clock can infer its edge from the named sequence.
+
+The independent oracle agreed on 640 classifications across 64 traces, two lanes and five goals. All 74 hit witnesses replayed. The fixture shadows the module clock, delay bound, width parameter, default payload, and gate signal in each lane. It also covers forwarding through a typed property and a second named sequence. Both directed PDR results revalidated, and the standalone DRAT checker accepted all six obligations. The deliberately false assertion replayed. Three generated checks in a child module produced replay-validated hits. The property inventory included the active anonymous generate branch and omitted the inactive branch.
+
+The direct-call regression matched 768 classifications and replayed 141 witnesses. The named-capture regression matched 552 classifications and replayed 129 witnesses. The original asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions under the 192 MiB cap, with peak resident memory of 20.15 and 23.28 MiB. All 25 original input hashes matched. Temporal formals, typed sequence-local captures, and cross-profile qualification remain open. [IEEE 1800-2017 §16.8](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=385)
+
+### Sequence-typed formals in Event Mask
+
+Windows Event Mask development build `861a0d89b648bf6d11fb2f067454063ed301dee6ec772c8e6380e9feabbc98f6` accepts finite sequence-typed actuals in module-local sequences and properties. Packed arguments retain their existing type conversion. Sequence arguments are lowered as sequence operands with their own endpoints. Named forwarding preserves the source clock for `.triggered` and `.matched`. The previous build rejected the first sequence-typed formal.
+
+An independent evaluator agreed on 576 classifications across 64 traces and nine goals, including finite repetition passed as an argument, nested forwarding, and inline and named clocked sources. All 136 hit witnesses replayed. Additional directed cases verified declaration-default and caller-actual scope inside generate, and rejected a missing sequence argument, implication in a sequence actual, and a temporal actual passed to a packed formal. A directed PDR proof revalidated, all three standalone DRAT obligations passed, and the intentionally false relation replayed.
+
+The unchanged generated sequence call and packed endpoint regressions matched 640 and 448 classifications. The asynchronous FIFO returned `BOUNDED_INCOMPLETE` at both 10 and 16 transitions under the 192 MiB configured cap, with peak resident memory of 19.96 and 23.25 MiB. All 25 original input hashes matched. Event and property formals, untyped temporal arguments, sequence-local capture transfer, and endpoint methods on multiclock source sequences require separate qualification. [IEEE 1800-2017 §16.8.1](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=387)
+
+### Event-typed formals in Event Mask
+
+Windows Event Mask development build `03134caaa866c983a75b097f0fb7bb3b04f030012ae571ffde738eace75d46bc` binds a single named positive or negative clock edge to an event-typed sequence or property formal. The binding preserves edge polarity and lexical provenance through forwarding, leading-clock resolution, and handoffs. Explicit actuals can select a generated lane clock. Defaults retain declaration-scope bindings. An explicit caller clock with the same spelling as a different declaration clock now reports a conflict after elaboration. The first event-formal candidate produced a witness by selecting the declaration clock in that case.
+
+The independent oracle agreed on 768 classifications across 64 traces and 12 goals, and all 355 hit witnesses replayed. Directed checks separated coincident and strictly later destination edges and verified valid clock agreement under a generate scope. Controls rejected missing edge qualifiers, edge lists, `iff` qualifiers, duplicate edge application, conflicting clocks, and a vector clock. The directed PDR proof revalidated, the standalone DRAT checker accepted all three obligations, and the deliberately false relation replayed.
+
+The sequence-typed and generated-sequence regressions agreed on 576 and 640 classifications. The original asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions under the 192 MiB configured cap with peak resident memory of 20.16 and 23.06 MiB. All 25 original input hashes matched. Property-typed formals, untyped temporal actuals, `$inferred_clock` defaults, and compound event expressions remain open. [IEEE 1800-2017 §16.8.1](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=387)
+
+### Property-typed formals in Event Mask
+
+Windows Event Mask development build `a494c810e572879beb1f563d61a1dfea0a5b922dcf73b13818fad5d34a09df8d` binds finite single-clock property expressions to property-typed formals. An actual can be inline, a finite sequence, or a parameterless named property. The implementation uses the existing conditional monitor to evaluate the supplied branch from the receiver’s start sample. This preserves the nonvacuous cover condition of a nested implication and its pending obligations at a bounded horizon. The previous build rejected the first property-typed formal.
+
+The independent evaluator agreed on 768 classifications across 64 traces and 12 goals. All 274 hit witnesses replayed. Directed proof cases covered a true consequent, a vacuous assertion, and a property evaluated under an assumption expressed as a supplied property. The standalone DRAT checker accepted nine obligations. A deliberately false assertion replayed. A nested implication with no antecedent match produced no cover hit, and an open delayed consequent returned `BOUNDED_INCOMPLETE`. Negative controls rejected a property argument in a sequence antecedent, incompatible clocks, local disable in a named actual, an omitted required argument, and a parameterized named actual.
+
+The event-typed and sequence-typed formal regressions agreed on 768 and 576 classifications. The original asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions, with peak resident memory of 20.04 and 23.33 MiB under the 192 MiB configured cap. All 25 original input hashes matched. Parameterized named actuals, cross-clock supplied properties, and broader property operators remain open. [IEEE 1800-2017 §16.12.18](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=444)
+
+### Parameterized named property actuals in Event Mask
+
+Windows Event Mask development build `1379e5895f93826c4cbd61520b0e4f3d75b5c82c613a2c7ffa7fb132255c29fe` specializes named property calls used inside property-typed actuals. It reuses packed, event, sequence, and property argument binding through nested declarations. The caller supplies explicit actuals, while declared names and defaults retain their own scope. Each supplied property retains its leading clock and checks agreement before the existing conditional monitor evaluates the nested obligation. The prior build rejected parameterized named property actuals.
+
+An independent evaluator agreed on 768 classifications across 64 traces and 12 goals. All 286 hit witnesses replayed. The tests cover property forwarding, nested conditionals, clock inference, generated scope, signed packed narrowing, and event- and sequence-valued actuals. Two directed PDR proofs revalidated, all six standalone DRAT obligations passed, and the intentionally false relation replayed. Controls rejected direct, mutual, and default-argument recursion, incompatible clocks, nested disable, and an omitted required argument.
+
+The property-formal and event-formal regressions agreed on 768 classifications each. The original asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions, with peak resident memory of 19.82 and 23.00 MiB against the 192 MiB configured cap. All 25 original input hashes matched. Recursive semantics, local variables in named property actuals, and cross-clock property actuals remain open. [IEEE 1800-2017 §§16.12.1 and 16.12.18](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=424)
+
+### Untyped sequence and property arguments in Event Mask
+
+Windows Event Mask development build `caad1f58070f1c9c5c072cf435bc95c0ba79624ce33d97423fe34c53ba251c53` accepts explicit and implicit untyped formals. Substitution preserves precedence and lexical bindings, with no packed-type coercion for untyped actuals. Verified contexts include constant delay and repetition bounds, Boolean operands, finite sequence and property forwarding, source-sequence endpoint methods, and named clock events. The previous build rejected the first untyped formal.
+
+The independent evaluator agreed on 896 classifications across 64 traces and 14 goals, and all 328 hit witnesses replayed. Directed cases checked a default sequence expression, `.triggered`, and a constant expression yielding a zero delay. Controls rejected runtime and negative delays, reversed ranges, zero repetitions outside the current profile, missing actuals, and incompatible clock actuals. Both directed PDR proofs revalidated, the standalone DRAT checker accepted all six obligations, and an intentionally false assertion replayed.
+
+Parameterized-property and event-formal regressions each agreed on 768 classifications. The original asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions under the 192 MiB configured cap. Peak resident memory was 20.25 and 23.28 MiB, and all 25 original inputs retained their hashes. The unbounded marker `$` in an actual argument and broader unbounded sequence forms remain open. [IEEE 1800-2017 §16.8](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=386)
+
+### Inferred clock defaults in Event Mask
+
+Windows Event Mask development build `4b0ee79d1f725e981ad3b2a891457feebc3b5f879f7d7b27f3feaf84bbee0ebc` accepts `$inferred_clock` and `$inferred_clock()` as entire defaults of `event` and `untyped` formals. Calls inherit the sampling edge through finite sequence or property wrappers, including wrappers with no formals. The leading assertion clock takes precedence over the scope default. Generated scopes preserve the declaration binding of the default clock when a child declares a signal of the same name. A later operand with an explicit clock establishes its own context for the calls that follow. [IEEE 1800-2017 §16.14.7](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=470)
+
+The independent evaluator agreed on 1,216 classifications from 64 traces and 19 goals, with 500 replayed hits. The cases include opposite edges of one signal, a caller override, a handoff, and generated clocks with distinct physical signals under the same name. Two directed Property-Directed Reachability (PDR) proofs revalidated from source. The standalone Deletion Resolution Asymmetric Tautology (DRAT) checker accepted initiation, consecution, and safety for both. A deliberately false assertion produced a replayable failure. The previous build rejected the default syntax. The qualified build rejected a missing sampling context and conflicting starting edges. Earlier untyped and event-formal suites agreed on 896 and 768 further classifications.
+
+The serial FIFO runs on both builds used the original RTL, assertions and manifest. All 25 input hashes matched. The configured budget was 192 MiB. The table reports status and peak Windows working set.
+
+| Transitions | Previous build | Qualified build |
+| --- | --- | --- |
+| 10 | `BOUNDED_INCOMPLETE`, 20.25 MiB | `BOUNDED_INCOMPLETE`, 19.78 MiB |
+| 16 | `BOUNDED_INCOMPLETE`, 23.28 MiB | `BOUNDED_INCOMPLETE`, 22.84 MiB |
+
+A separate 16-transition run concurrent with the trace tests stopped at the Windows 512 MiB available-physical-memory reserve, with a 23.35 MiB peak working set and a 192 MiB effective private limit. The serial table reports the controlled rerun. Procedural clock inference, compound event expressions, and general branching multi-clock operands remain open.
+
+### Cross-bin `with` and `matches` filters
+
+Windows C++17 source build `09ab2bd9c2393da4ae39d261234b2cb31ec4ecb96ea0878f85dd7d544c36c07e` accepts these filters in the two-state `Q3A-P0-R0.10` static covergroup profile. A filter selects entire bin tuples during elaboration. The default policy requires one qualifying value tuple. A positive constant `matches N` requires at least `N` distinct value tuples, and `matches ($)` tests for the absence of a counterexample over the tuple values. A bin retains its original sampling guards and membership tests after selection. The filter uses the final value domain of an eligible transition bin. [IEEE 1800-2017 §19.6.1.2](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=575)
+
+The implementation compiles each predicate once to Boolean Satisfiability (SAT) and caches the range or mask constraints for encountered bins. Numeric thresholds above one count projected solutions over the cross items, with blockers scoped to each candidate tuple. The parser accepts thresholds from 1 to 4096. Encoding and search limits produce source-located rejection. Division and remainder require a nonzero constant divisor. Queue-valued cross set expressions remain open.
+
+- An independent Cartesian-product oracle agreed with 256 waveform samples across nine cross bins and seven additional samples across three transition cross bins. Cases covered signed arithmetic, overlapping bins, automatic retention, ignore and illegal selection, stacked filters, per-bin guards, positive counts and the universal threshold. The transition fixture counted an endpoint with a value distinct from the value that originally selected its bin.
+- Canonical and shared Bounded Model Checking (BMC) and Property Directed Reachability (PDR) gave the same nine cross statuses. The separate 63-bit case selected subsets of wildcard bins without enumerating their value domains. Across the main, wide and transition fixtures, 25 source-backed cross bundles revalidated. The previous build rejected the `with` suffix. Negative cases for zero and excessive thresholds, an out-of-cross signal, and a runtime divisor were rejected.
+- The earlier 256-sample multi-axis regression revalidated 30 bundles, plus a separate 64-axis bundle. The unchanged asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions with a 192 MiB configured private-memory cap. Peak working-set use was 19.86 and 22.69 MiB. All 25 original input hashes matched.
+
+### Literal cross value sets
+
+Windows C++17 build `0ecad7c5a1fdd976b4e6e7e7c4451e6b78e63f2b07b5602328a7abefc55e82a0` accepts literal queues of constant cross values in the two-state `Q3A-P0-R0.10` static profile. A tuple can use positional fields or name every coverpoint. The matcher converts fields to their coverpoint types, deduplicates the tuples, and indexes compatible bin coordinates by the values that actually occur in the source list. Numeric selectors count distinct values from that index. For `matches ($)`, each symbolic mask must be fully covered in its own column, and the selected rows must cover the exact Cartesian product. This checks large wildcard or range domains without expanding them. Filtered tuples retain their sampling predicates and witness attribution. [IEEE 1800-2017 §19.6.1.4](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=577)
+
+- An independent enumerating oracle matched 15 cross-bin counts over 256 waveform samples. Canonical and shared Bounded Model Checking (BMC) and Property Directed Reachability (PDR) agreed on all 15 cross statuses and replayed source-backed witnesses. Directed cases covered named field reordering, truncation and fill values, duplicates after conversion, exclusion, an illegal bin, combined selectors, and a missing combination despite complete per-axis projections.
+- The transition fixture used only final values when selecting a transition bin. The 63-bit fixture selected a whole range from a single listed value and correctly excluded that range under `matches ($)`. The three fixtures revalidated 36 bundles. Five malformed or unsupported inputs were rejected. The previous build rejected the literal queue.
+- A scale probe used 1024 listed entries and a cross of 4096 candidate bin tuples. The three waveform samples produced the expected two hits. A 1025-entry control hit the existing assignment-pattern limit. The previous `with` regression also replayed all 25 bundles from its signed, wide and transition cases.
+
+Asynchronous FIFO regression under a 192 MiB effective private-memory cap. All 25 original RTL, assertion and manifest digests matched. The table gives status and peak Windows working set.
+
+| Transitions | Previous build | Qualified build |
+| --- | --- | --- |
+| 10 | `BOUNDED_INCOMPLETE`, 19.86 MiB | `BOUNDED_INCOMPLETE`, 19.95 MiB |
+| 16 | `BOUNDED_INCOMPLETE`, 22.69 MiB | `BOUNDED_INCOMPLETE`, 23.06 MiB |
+
+Computed queue expressions, queue-building functions, and type-wide aggregation remain open.
+
+### Covergroup type coverage and static constructor arguments
+
+Windows source build `de713e0e6e5e04e885e4d2ac4d1d5fc16fb95650c66d6042acd498f2093b4764` reports covergroup type scores under `coverage-sim`. With `type_option.merge_instances = 1`, scoped bin names form the union, hit counts are summed, and each item applies the highest instance `at_least` threshold. Point and cross type weights determine merged type coverage. With merging disabled, covergroup type coverage is the weighted average of its instance scores. Type weights aggregate the project-level metric `type_weighted_percent`. Type goals are reported independently of the measured score. [IEEE 1800-2017 §19.7 and §19.11.3](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=590)
+
+Static constructor inputs accept positional integral constants, implicit logic types, signedness and trailing defaults. Instance-local constants feed bin definitions, sample guards and instance options. Type options resolve independently from constructor arguments. Reporting uses the existing per-bin sample counts and adds type aggregation after reading the waveform. Reference constructor arguments, computed runtime arguments and procedural type option assignments remain open.
+
+- An independent rational arithmetic oracle matched a six-instance fixture with 13 sampled edges, different automatic bins, a cross and different instance weights and thresholds. The merged type scored 88.88888889%, and the independently averaged type scored 87.5%. The project type-weighted score was 88.54166667% and its instance-weighted score was 71.875%. A fallback-only type had no eligible denominator. Two illegal events stayed in the instance diagnostics and outside of the merged denominator.
+- Switching the merge policy preserved all instance records and all 37 formal target verdicts. Two instance cross witnesses revalidated from source. The previous build rejected constructor parameters. Six controls rejected invalid merge values, nonconstant type options, missing and excess arguments, runtime actuals and duplicate type options. A separate sizing probe exercised explicit-direction reset, inherited signedness, packed bounds and a default that refers to a preceding formal.
+- The prior score-goal and overlap regression passed. The literal cross-set regression matched its 256-sample oracle and revalidated 36 witness bundles.
+
+Both FIFO comparisons used the original RTL, assertion and manifest inputs. All 25 SHA-256 digests matched. The effective private-memory cap was 192 MiB. The table gives status and peak Windows working set.
+
+| Transitions | Previous build | Qualified build |
+| --- | --- | --- |
+| 10 | `BOUNDED_INCOMPLETE`, 19.95 MiB | `BOUNDED_INCOMPLETE`, 19.84 MiB |
+| 16 | `BOUNDED_INCOMPLETE`, 23.06 MiB | `BOUNDED_INCOMPLETE`, 22.96 MiB |
+
+### Synchronous abort operators in single-clock liveness
+
+Windows C++17 source build `684156eb7b5919454e6afe0386496a3a002ea3c052eef36ab536497d48fcd9e8` accepts `sync_accept_on` and `sync_reject_on` around a complete liveness assertion. Both graph and symbolic Property Directed Reachability (PDR) consume the same sampled monitor. The monitor selects the outermost active guard, clears finite antecedent paths and delayed start stages on abort, and discharges active response obligations on acceptance. Rejection and already completed hold failures set a sticky bit. The verifier reconstructs the reduction from the source, including that bit in loop closure. A rejected attempt requires a fair continuation for the liveness violation verdict. [IEEE 1800-2017 §16.12.14](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=437)
+
+- The independent attempt-by-attempt evaluator, explicit graph and symbolic engine agreed on 23 fixtures with 13 exclusions and 10 violating lassos. The suite covered suppression at launch, cancellation before a finite antecedent endpoint, delay-pipeline clearing, nonoverlap, simultaneous guard and terminal conditions, outermost priority, and a completed hold violation before acceptance.
+- All 23 graph archives and all 23 symbolic witnesses revalidated. The independent Deletion Resolution Asymmetric Tautology (DRAT) checker accepted 42 obligations across the 13 exclusions and the separate no-fair-execution certificate. Value Change Dump (VCD) export showed the rejected sample, a later accepting sample, an acknowledgement that could no longer discharge the sticky failure, and the closing fair sample.
+- The two negative syntax controls rejected asynchronous abort and a wrapper around a finite property in the liveness profile. The prior build rejected the synchronous wrapper. The 13 strong-until and nine delayed-eventual cases also passed on the qualified build.
+
+Both asynchronous FIFO runs stayed within a 192 MiB effective limit. All 25 original RTL, assertion and manifest digests matched. The table shows status and peak Windows working set.
+
+| Transitions | Previous build | Qualified build |
+| --- | --- | --- |
+| 10 | `BOUNDED_INCOMPLETE`, 19.84 MiB | `BOUNDED_INCOMPLETE`, 19.88 MiB |
+| 16 | `BOUNDED_INCOMPLETE`, 22.96 MiB | `BOUNDED_INCOMPLETE`, 22.90 MiB |
+
+Synchronous aborts nested inside a consequent, sampled-history guards, asynchronous abort, and a general multi-clock liveness model need separate qualification.
+
+### Synchronous aborts within liveness consequents
+
+Windows C++17 source build `4c34cf68cac0b9d1065d160e518dab2ada7327d161992ed160e37cface845229` accepts `sync_accept_on` and `sync_reject_on` around an unbounded implication consequent. These guards become eligible when the consequent starts. Finite antecedent paths and the additional launch tick of nonoverlapped implication remain under the outer property's scope. Once a consequent starts, the guard applies during the response delay and to pending responses. A reject affects active consequents, including those waiting for their earliest eligible response. An outer guard takes precedence over an inner guard at the same sample. [IEEE 1800-2017 §16.12.7 and §16.12.14](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=437)
+
+- The explicit graph, Property Directed Reachability (PDR), and the independent attempt-by-attempt evaluator agreed on 28 verdicts. There were 15 exclusions and 13 violating lassos. Cases distinguished an unfinished antecedent, the first nonoverlapped sample, early acknowledgements, pending older requests, newly scheduled requests, nested guard priority, and completed hold failures.
+- All 28 graph archives and 28 symbolic witnesses revalidated. The standalone Deletion Resolution Asymmetric Tautology (DRAT) checker accepted 48 obligations for the 15 exclusions and the separate no-fair-execution certificate. Value Change Dump (VCD) checks confirmed rejection on the first consequent sample and preservation of the failure through later acceptance. The prior build rejected the new syntax. Controls rejected asynchronous abort and a finite consequent with a liveness abort.
+- The previous 23 outer-abort cases and nine delayed-eventual cases passed again. The asynchronous FIFO used its original RTL, assertion, and manifest with all 25 digests unchanged. The table gives the verdict and peak Windows working set with the 192 MiB configured and effective private-memory cap.
+
+| Transitions | Previous build | Qualified build |
+| --- | --- | --- |
+| 10 | `BOUNDED_INCOMPLETE`, 19.88 MiB | `BOUNDED_INCOMPLETE`, 19.91 MiB |
+| 16 | `BOUNDED_INCOMPLETE`, 22.90 MiB | `BOUNDED_INCOMPLETE`, 22.89 MiB |
+
+Asynchronous aborts, sampled history in abort guards, and general multi-clock liveness remain open.
+
+### Standalone strong eventually and response deadlines
+
+Windows C++17 source build `382b14e1b01354ff0895f53c75809056ac14b4fa61fe1bda20f3e2165af15669` supports standalone `s_eventually` and Boolean response windows `s_eventually [m:n]` and `strong(##[m:n] ...)`. The window is inclusive, with constant bounds `0 <= m <= n <= 128`. A standalone assertion starts an obligation at each clock sample. Implication starts an obligation from each finite antecedent endpoint, shifting the start by one sample for `|=>`. The existing synchronous abort priorities apply, including on the deadline sample. [IEEE 1800-2017 §16.12.13](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=436)
+
+The bounded monitor retains the first `m` samples in a delay line. Each matching response discharges all eligible requests, so the monitor tracks the oldest eligible request with a single age counter. An exact window requires no age counter. A constant true response can eliminate the whole window monitor when no consequent rejection depends on its lifetime. For the original `[128:128]` constant-response fixture, the full age-line candidate reached its 10,000-query Property Directed Reachability (PDR) cap. The qualified build completed the same input in 57 queries and revalidated the certificate and fair witness. A dynamic alternating response with a `[0:128]` window used one eight-bit age counter and qualified on both engines.
+
+- The explicit graph engine, PDR and the independent attempt-by-attempt evaluator agreed on 30 fixtures with 17 exclusions and 13 violating lassos. All 30 graph archives and 30 symbolic witnesses revalidated. The standalone Deletion Resolution Asymmetric Tautology (DRAT) checker accepted 63 obligations across the main cases, both long-window cases, the exact original resource comparison, and the no-fair-execution certificate.
+- Value Change Dump (VCD) checks showed the younger request missing its own deadline after the older request received an acknowledgement. A second trace showed a late accept preserving the already recorded failure. Controls rejected reversed or excessive bounds and a temporal response. The previous build rejected standalone strong eventually.
+- All 28 consequent-abort cases, 23 outer-abort cases and nine delayed-eventual cases passed again. The asynchronous FIFO used the original RTL, assertion and manifest with all 25 digests unchanged. The table gives status and peak Windows working set under the configured and effective 192 MiB private-memory cap.
+
+| Transitions | Previous build | Qualified build |
+| --- | --- | --- |
+| 10 | `BOUNDED_INCOMPLETE`, 19.91 MiB | `BOUNDED_INCOMPLETE`, 19.91 MiB |
+| 16 | `BOUNDED_INCOMPLETE`, 22.89 MiB | `BOUNDED_INCOMPLETE`, 22.82 MiB |
+
+This build was qualified for strong eventuality. The following milestone records weak eventuality.
+
+### Boolean always windows and finite weak eventually
+
+Windows C++17 source build `2aca98f4749b873af010a36fe4e9271145d2b45fb02412f61691e97a7b8b83ae` supports `eventually [m:n]`, `always`, `always [m:$]`, `always [m:n]`, and `s_always [m:n]` in `Q3A-LIVENESS-DEVELOPMENT`. The operand is a same-sample Boolean predicate on the assertion clock. Finite bounds are inclusive and limited to `0 <= m <= n <= 128`. The finite strong and weak variants agree under the profile's fair infinite execution semantics. Standalone assertions, finite antecedent endpoints, nonoverlapped starts, and the current synchronous abort rules share the lowering. [IEEE 1800-2017 §16.12](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=422)
+
+The finite always monitor keeps the youngest eligible age in one counter and keeps the first `m` samples in a separate delay line. The unbounded always monitor needs one persistent eligibility bit after the delay. The eventual response monitor continues to keep the oldest unanswered eligible age. An exact window needs no age counter. The waveform distinguishes an always predicate failure from a response deadline miss.
+
+- The explicit graph engine, Property Directed Reachability (PDR), and an independent evaluator of individual attempts agreed on all 30 fixtures, with 19 exclusions and 11 violating lassos. All 30 graph archives and all 30 symbolic witnesses revalidated. The standalone DRAT checker accepted 63 obligations, including the no-fair-execution certificate and the exact 128-sample proof.
+- Directed windows confirmed that offset 128 is checked and offset 129 is outside `[0:128]`. Replay of overlapping requests marked the first failed eligible sample. Controls covered missing or illegal bounds, a temporal operand, and a build predating the new syntax.
+- The previous 30 bounded-eventual and 28 consequent-abort cases passed again. The asynchronous FIFO retained all 25 input hashes. Both BMC bounds used an effective private-memory cap of 192 MiB. Memory below is peak Windows working set.
+
+| Transitions | Previous build | Qualified build |
+| --- | --- | --- |
+| 10 | `BOUNDED_INCOMPLETE`, 19.91 MiB | `BOUNDED_INCOMPLETE`, 19.98 MiB |
+| 16 | `BOUNDED_INCOMPLETE`, 22.82 MiB | `BOUNDED_INCOMPLETE`, 22.91 MiB |
+
+Asynchronous aborts, general temporal response operands and multi-clock liveness remain open.
+
+### Weak until and exact nexttime offsets
+
+Windows C++17 source build `c5a20f1023f3de390661b086f4099442d0529793f99b51cd1f9014e2dd972fcc` extends `Q3A-LIVENESS-DEVELOPMENT` with `until`, `until_with`, `nexttime` and `s_nexttime`. It accepts same-clock Boolean operands in standalone assertions and implication consequents. Weak until shares the hold and termination monitor with strong until. Only the strong forms arm a lasso obligation for missing termination. Both `_with` forms require hold on the terminal sample. Nexttime defaults to one sample and accepts an explicit constant offset from 0 to 128, counted after any nonoverlapped implication shift. It uses the existing exact-window monitor without an age counter. [IEEE 1800-2017 §16.12.10](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=432) · [IEEE 1800-2017 §16.12.12](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=435)
+
+- The independent evaluator, explicit graph engine, and Property Directed Reachability (PDR) agreed across 34 fixtures, with 20 exclusions and 14 violating lassos. The graph archives and PDR witnesses revalidated. The standalone DRAT checker accepted 60 obligations for exclusions, three for the no-fair-execution control and three for the constant-true offset-128 proof. Negative controls rejected invalid offsets and temporal operands.
+- Regressions passed across 30 always/eventually cases, 28 consequent-abort cases, and 13 strong-until cases. The separate Event Mask profile retained both weak-until operators and matched 256 independent trace classifications plus seven directed traces. Its standalone and implication proofs and both bounded model checking replay modes passed.
+- The asynchronous FIFO retained all 25 input hashes and an effective private-memory limit of 192 MiB. Both depths remained bounded incomplete. Memory below is peak Windows working set.
+
+| Transitions | Previous build | Qualified build |
+| --- | --- | --- |
+| 10 | `BOUNDED_INCOMPLETE`, 19.98 MiB | `BOUNDED_INCOMPLETE`, 19.83 MiB |
+| 16 | `BOUNDED_INCOMPLETE`, 22.91 MiB | `BOUNDED_INCOMPLETE`, 23.00 MiB |
+
+The directed dynamic offset-15 case passed and its graph archive revalidated. Two dynamic offset-128 fixtures, one expected to violate and one expected to hold, exceeded the explicit graph's 30-bit packed-state cap. PDR reached the 10,000-query limit in both cases. A second run with 120,000 queries allowed, 25 seconds and 192 MiB timed out on both. The offset-128 result is qualified for the constant-true control only. Removing the packed-state limit and improving PDR on long delay lines remain open.
+
+### Multiword explicit liveness state
+
+Windows C++17 source build `c108e7a0a147f62f47dcb4b35c9666a35ec0185dd3d4339a23d31fd676f6cd3e` replaces the 30-bit explicit state key with packed words stored once per distinct design state. Each sample refers to that state by index, plus its packed input and obligation bit. The graph enumerates uninitialized register bits at frame zero and free inputs at each sampled state. The vertex, edge, candidate, memory, and deadline limits still apply. Short JSON lasso states remain numbers. State layouts over 53 bits use hexadecimal strings to preserve all bits in binary64-based readers.
+
+| Original dynamic fixture | Previous graph | Qualified graph | Checked evidence |
+| --- | --- | --- | --- |
+| `nexttime [128] (phase == 127)` | `RESOURCE_LIMIT` | `VIOLATION`, 772 vertices | Reopened archive and waveform with failure at sample 128 |
+| `s_nexttime [128] (phase == 128)` | `RESOURCE_LIMIT` | `NO_VIOLATION`, 768 vertices | Reopened exclusion and fair-run witness |
+
+The two original fixtures have 137 registered bits after monitoring. Both remain at the 10,000-query limit with the symbolic PDR engine. An independent waveform and state check also verified a three-bit age counter starting at bit 63, and exact JSON round trips at 53 and 54 bits. Seven directed graph cases reopened, the legacy short lasso matched sample for sample, and vertex, edge, input, and initial enumeration limits were exercised. The existing 11 source-liveness and 34 nexttime/until cases passed on the final build. The latter also reran the independent DRAT checks.
+
+All 25 input digests matched on the asynchronous FIFO. Peak Windows working set was 19.88 MiB at 10 transitions and 22.97 MiB at 16 transitions, with an effective private-memory limit of 192 MiB. Both returned `BOUNDED_INCOMPLETE`.
+
+### Graph-guided symbolic liveness
+
+Windows C++17 source build `3d53d5ed5da6468f87aa551eb15e5e6c9cff19abae5409ea94036d17f754ba4e` uses a capped explicit graph for selected long failure monitors. A violating lasso is replayed on the original transition model. When no failure request is reachable in the graph, constant state bits and implications from monitor stages to design state bits propose an invariant with the symbolic obligation and save registers clear. The canonical Property Directed Reachability (PDR) model accepts it only after all three independent proof checks. The graph bound does not establish safety. Setting `--bounded-probe-frames 0` runs without the graph and bounded SAT probes.
+
+| Unchanged fixture | Previous symbolic run | Qualified symbolic run |
+| --- | --- | --- |
+| `nexttime [128] (phase == 127)` | `RESOURCE_LIMIT`, 10,000 PDR search queries | `VIOLATION`, 772 graph vertices, 132-sample witness, zero PDR search queries |
+| `s_nexttime [128] (phase == 128)` | `RESOURCE_LIMIT`, 10,000 PDR search queries | `NO_VIOLATION`, 768 graph vertices, 1,027 candidate clauses certified, zero PDR search queries |
+
+The first case's replay identified sample 128 as the failing sample. The archived witness reopened and exported a waveform. The second case's certificate independently passed the initiation, consecution and safety Deletion Resolution Asymmetric Tautology (DRAT) checks and reopened with the fair-run witness. On this run, the old PDR search spent 1.44 s and 1.36 s before its query limits. The new measured graph and replay phases took about 23 ms for the violating case. The new graph, replay, reduction and certification phases took about 148 ms for the nonviolating case. These phase timings exclude process startup and archive export.
+
+Controls verified fallback when the optimization is disabled, the graph exhausts its allowance, or an environment-assumption-dependent candidate is not inductive on the canonical model. The rejected candidate published no certificate. Eleven direct source cases and 34 nexttime/until cases passed again. The asynchronous FIFO kept all 25 input hashes and returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions with peak working sets of 19.82 and 23.05 MiB under the effective 192 MiB cap.
+
+### Nexttime with temporal operands and scoped synchronous aborts
+
+Windows C++17 source build `3fcd14bd03ea666de1030c3df6b12bd5b771b07aa027118dc975166a63265d52` supports `nexttime` and `s_nexttime` over another nexttime, supported always or eventual operators, parenthesized Boolean until properties, and supported strong sequence forms. Synchronous aborts may appear before or after a delay, including around a single Boolean sample inside a shifted operand. The total consequent offset is capped at 128 samples. Nonoverlapped implication's separate sample is preserved. [IEEE 1800-2017 §§16.12.10 and 16.12.14](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=432)
+
+The monitor retains one shared delay pipeline, with each stage cleared only by guards already in scope. Inner guards join the active set when their own operand begins. If guards fire together, the enclosing guard decides the outcome. A rejected stage contributes a latched failure without changing the scope of other launches. A constant true finite window with no effective rejecting consequent guard omits the whole delay pipeline.
+
+- The independent attempt evaluator and both engines agreed on 41 cases, with 25 exclusions and 16 violations. All graph archives and symbolic witnesses revalidated. Controls rejected excessive combined offsets and unsupported sampled sequences.
+- Four additional cases exercised total offset 128. Of the 137-bit dynamic cases, the required sample passed, a rejection in scope caused a replayed violation at sample 128, and a rejection before scope entry was ignored. These three cases completed through the graph-guided symbolic path with zero PDR search queries. The constant-true case retained only eight RTL state bits and certified via PDR.
+- The standalone DRAT checker accepted 87 obligations across the main cases, the no-fair-execution control, and the long-window proofs. The earlier 34 nexttime/until cases passed again on both engines.
+- The original asynchronous FIFO retained all 25 input hashes and the effective 192 MiB private-memory cap. Both 10 and 16 transitions returned `BOUNDED_INCOMPLETE`. Peak Windows working set was 19.83 and 22.90 MiB respectively.
+
+General temporal Boolean composition, asynchronous aborts, and multiclock liveness remain open.
+
+### Named properties inside liveness operands
+
+Windows C++17 source build `7c0b0e792bf41cfadde8e33edac14dcb5ff50c1d267c956d7ef450ee0cbed26e` resolves parameterless module-local property references in standalone assertions, inside nexttime, and as implication consequents. Both the bare name and empty call work. Unclocked declarations inherit the caller's event. Explicit events must resolve to the same signal and edge. Child input aliases are checked against the physical top clock, and child properties resolve against their own module declarations. Caller-level and referenced synchronous aborts retain their respective priorities. [IEEE 1800-2017 §16.12.1](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=423)
+
+- The explicit graph, Property Directed Reachability (PDR), and an independent evaluator agreed on all 29 named-operand cases, with 18 exclusions and 11 violations. The graph archives and symbolic witnesses reopened. Three hierarchy cases also passed, including child clock ports tied to the same top input and a differently defined property with the same name in the top module. Changing the second child clock to a different input was rejected.
+- The standalone DRAT checker accepted 60 obligations across the named cases, the no-fair-execution control and the hierarchy proof. Negative controls included recursive aliases, a conflicting clock, a sampled shift exceeding 128, a nested implication, a nonempty argument list, a missing root clock and a declaration containing `disable iff`.
+- All 41 inline temporal composition cases passed again. The repository's named SVA regression had an obsolete expectation that bounded `s_eventually` should be rejected. The fixture now expects `NO_VIOLATION` and all 21 cases passed.
+- The unchanged asynchronous FIFO matched all 25 input hashes. At 10 and 16 transitions it returned `BOUNDED_INCOMPLETE`, with peak working sets of 20.03 and 23.04 MiB under the effective 192 MiB private-memory cap.
+
+This evidence covers parameterless declarations in module scope and child-module port aliases. Typed property formals, generated liveness assertions, general Boolean temporal composition and multiclock liveness remain open.
+
+### Generated single-clock liveness assertions
+
+Windows C++17 source build `baee2a702e16798d8035520997fea229fa42ef3daeea8461a9a454a71e0cdf` accepts liveness assertions inside active generate-for, generate-if and generate-case branches in the top and child modules. The elaborated assertion retains its hierarchical label. Inline expressions use the active block's genvar, constants and signals. A named module property or sequence retains the declaration's bindings. A direct named assertion can use the clock at the declaration even when the generate block shadows its name. Generated children reuse recursive module lowering, with their local sampling clock mapped directly to the top clock. [IEEE 1800-2017 §27](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=787)
+
+- Both engines matched the expected results for 22 elaborated assertions, with 18 exclusions and four violations. All graph archives and symbolic witnesses revalidated, and the standalone DRAT checker accepted 54 obligations. A replayed counterexample shows the failure in lane 3 using the module's offset and predicate despite same-named local declarations.
+- Controls confirmed that inactive if- and case-generate branches could not be selected, and that a conflicting clock, an unresolved named property and an unclocked direct call were rejected. The preceding build rejected the generated fixture.
+- The repository's 21 named SVA and safety-dispatch checks and the previous 29 named-operand cases passed. One witness reopen was initially stopped by the host physical-memory reserve and passed on retry against the same executable and artifact.
+
+The unchanged asynchronous FIFO matched all 25 input hashes and returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions. Peak working set was 19.54 and 22.48 MiB under the effective 192 MiB private-memory cap. Named declarations local to a generate block, typed liveness property formals, and multiclock liveness remain open.
+
+### Liveness declarations local to generate blocks
+
+Windows C++17 source build `605615a8ef23a38d6a303087b7ae14c42cc25f982a7a8603f78ccab22d4cd723` supports parameterless property and sequence declarations in elaborated generate blocks. Each declaration is bound to the symbol environment of its generate instance. Lookup follows the active lexical ancestry. A caller in a descendant scope can shadow a signal, local parameter, property, sequence or clock name while the referenced declaration retains its bindings. Recursive calls use declaration identity so distinct declarations sharing a spelling are allowed. [IEEE 1800-2017 §§23.9 and 27](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=730)
+
+- Both engines agreed with expected outcomes for 31 assertions in nested top and child generate blocks. There were 21 exclusions and 10 violations. Graph archives and PDR witnesses reopened, and the standalone DRAT checker accepted 63 obligations. The fixtures cover local declarations, module aliases, genvar and clock shadowing, and different bindings in parameterized child instances.
+- Negative controls cover inactive and invisible declarations, recursive property and sequence aliases, duplicate names, a conflicting clock and a nested `disable iff`. The preceding build rejected the same generated declarations.
+- The prior 22 generated-assertion cases and the four-state named-sequence regression passed. The four-state regression fixture now expects the parameter diagnostic emitted by both the baseline and the qualified build.
+
+The unchanged asynchronous FIFO matched all 25 input hashes and returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions. Peak working set was 19.71 and 22.55 MiB with an effective private-memory cap of 192 MiB. Typed liveness formals, hierarchical references to declarations across sibling generate blocks, general Boolean temporal composition, and multiclock liveness remain open.
+
+### Packed data formals in liveness properties
+
+Windows development build `476f5c9a0eb285dcf03c9e8f0391576767efd64a279d4fbb613fa9faf5bfed57` specializes complete module-scope liveness property calls using the existing packed argument binder. Positional and named associations, omitted arguments with defaults, truncation, and signed extension retain the declared formal type. The call uses the declaration's clock or the assertion's explicit clock. A conflicting sampling clock is rejected. [IEEE 1800-2017 §§16.8 and 16.12.18](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=444)
+
+The symbolic liveness reduction also preserves the signed type of references to source registers when saving and comparing a loop-closing state. The earlier Windows executable rejected the signed inline reference in its transition encoder. The rebuilt engine accepts both inline and specialized forms.
+
+Six packed-formal cases matched their inline models and the expected graph and Property Directed Reachability verdicts. Five exclusions and one source-grounded counterexample revalidated. The standalone DRAT checker accepted all 15 exclusion obligations. An independent check decoded the violating trace and verified the pending request without a response along the loop. Slang accepted the syntax of all six cases. Five negative controls checked invalid actual associations, conflicting clocks and unsupported event formals. All 26 named-liveness and safety-dispatch checks, 31 Four-State suites, and the shared Windows CLI regression passed. Secure Ibex with `FPV_ON=1` regenerated the same model digest.
+
+Parameterized calls nested inside a temporal operand and temporal or event formals remain open. The following Windows build extends complete calls to generate scopes.
+
+### Packed liveness property calls in generate blocks
+
+Windows development build `d1d123012012e5a675b5f8cdd3df5c8e0149ed0716b0dde2f1f0c50ba596469a` binds complete calls to module-declared packed liveness properties from generated assertions. Actual expressions are evaluated per elaborated instance, with genvar values and local signals in the caller scope. Default expressions and the declaration clock retain module scope, including when the caller uses the same names. A generate-local property can shadow the module declaration. Specialization defers alias elaboration to the selected generate branch.
+
+Ten assertions in top-level and child generate blocks matched the equivalent inline properties. The explicit graph and symbolic Property Directed Reachability engines agreed on six exclusions and four violations. The graph evidence and symbolic witnesses reopened, and the standalone checker accepted 18 DRAT obligations. An independent inspection of the first pending sample confirmed the module default in two counterexamples and the locally declared property's separate trigger in two others. The three negative controls checked a conflicting shadowed clock, an unresolved actual in an active branch, and arguments supplied to a shadowing parameterless property. All 28 named-liveness and safety-dispatch checks, all 31 Four-State suites, and the shared Windows CLI regression passed. Secure Ibex with `FPV_ON=1` retained its serialized model digest.
+
+See the following build for declarations and complete calls within the same generate block. Packed calls nested within temporal expressions remain open. This build has been qualified on Windows.
+
+### Packed liveness declarations local to generate blocks
+
+Windows development build `2c5bc4842a23eaa7e4db4da5bbc9525658c48820756cefa39d8f476779e343d0` specializes complete calls to packed liveness properties declared in the same generate scope as the assertion. Formal widths and defaults elaborate per active instance. The local type-width query and its packed alias are instantiated together, so the width uses the declaration's local parameters and genvar values. Module-scoped property calls retain their existing scope rules.
+
+Ten checks in top-level and child generate blocks matched inline reference properties. The explicit graph and symbolic Property Directed Reachability engines agreed on six exclusions and four violations. Source-backed evidence reopened for each result, and the standalone checker accepted 18 DRAT obligations. The directed tests exercise different widths and defaults in two elaborated instances, and an unrelated property with the same name in a sibling block. Inspection of the failing trace confirmed that the local default value started the pending obligation. Slang accepted both source configurations. Negative cases checked an unknown named actual, duplicate assignment and a parameterized call from a descendant scope. All 31 liveness checks, 31 Four-State suites, and the shared CLI regression passed on Windows. Secure Ibex with `FPV_ON=1` regenerated its previous model digest.
+
+The following build covers complete calls to properties in an enclosing generate block. Typed calls within temporal operands and native Linux/macOS qualification remain open.
+
+### Packed liveness calls to enclosing generate declarations
+
+Windows development build `7237e8383de4e960a17334a6981ebd772d9e0d2bfa1b2c4dd8f083e6006754ab` specializes a complete call from a nested generate block to a packed liveness declaration in its lexical ancestors. Width bounds, defaults, clock and free values in the property body retain the declaration's scope. Actual expressions retain the caller's scope. Local declarations with the same name resolve before inherited declarations.
+
+Ten checks in top-level and child instances matched inline reference properties. The explicit graph and symbolic Property Directed Reachability engines agreed on four exclusions and six violations. The evidence reopened, and the standalone DRAT checker accepted all 12 exclusion obligations. Witness inspection showed that the outer default triggered on value 2 and the explicit inner actual triggered on value 1. The fixtures exercise width, default, clock and signal shadowing. Negative controls rejected an invalid formal name, a conflicting shadowed clock and an invisible sibling declaration. Slang elaborated both fixtures. All 34 liveness checks, 31 Four-State suites, and the shared CLI regression passed on Windows. Secure Ibex with `FPV_ON=1` retained its previous model digest.
+
+Packed calls nested in temporal operands, and cross-scope specializations whose body refers to a generate-local named assertion declaration, remain open. The build has Windows evidence.
+
+### Packed property calls within liveness operands
+
+Windows development build `c4aa2cf6cacc0c12bed76fcc5daabe78d9173b6374146736722c797b38af9971` binds packed arguments in nested liveness property calls in module-scope assertions and module property declarations. The compiler specializes each occurrence into a declaration without formals and uses the existing temporal lowering to check its clock, sampling offset and response. Nested calls retain the argument position, association name and formal default. Cyclic specialization is rejected.
+
+The explicit graph and symbolic Property Directed Reachability engines agreed with inline references on six cases: four exclusions and two violations. Both engines' artifacts reopened, and the standalone DRAT checker accepted all 12 exclusion obligations. Independent checks of the register updates and mismatch sample confirmed that the early and inverted expectations fail at their intended sample. Controls rejected an unknown named actual, a conflicting clock and a recursive property call. Slang accepted the fixture. All 37 named-liveness checks, 31 Four-State suites, and the shared Windows CLI regression passed. Secure Ibex with `FPV_ON=1` retained its model digest.
+
+The following build extends nested packed calls to generated assertions and generate-local property bodies. Native Linux and macOS results for this build remain open.
+
+### Nested packed liveness calls in generate blocks
+
+Windows development build `8abcbff9c9387e546df44ba8fe11db8558d86c260c4b6839af62959de3c73678` elaborates nested packed calls in generated assertions and generate-local property bodies. The compiler materializes each nested operand in its call scope and preserves the clock and values of module-local, generate-local and lexically enclosing declarations. Actuals use the call scope. The explicit clock is checked against the clock resolved at the declaration.
+
+Eighteen cases in top-level and child instances matched their inline references. The explicit graph and symbolic Property Directed Reachability engines agreed on 14 exclusions and four violations. All evidence reopened, and the standalone checker accepted 42 DRAT obligations. The directed traces independently confirmed the failing sample in both an early check and a mismatched captured default. A module-level call chain retained its own declaration despite a same-named generate-local property. Slang elaborated both source configurations. Negative controls rejected a conflicting clock, a recursive call and an unknown named actual. All 40 named-liveness checks, 31 Four-State suites, and the shared Windows CLI regression passed. Secure Ibex with `FPV_ON=1` retained its model digest.
+
+The following build adds lexical binding for cross-scope bodies that refer to generate-local assertion declarations. Single-clock restrictions still apply. Native Linux and macOS qualification of this build remain open.
+
+### Lexical assertion references from packed liveness properties
+
+Windows development build `a136be0873ab38ccfbd1328f98fa8de2cda4db524e4547cb37c00d8c50a7d194` retains the declaration's lexical anchor when a packed liveness call is specialized from a descendant generate block. A sequence or property referenced by the body resolves at that anchor before searching enclosing scopes. Nested packed calls retain the same binding. This prevents names in the caller from replacing an unrelated source declaration.
+
+Eight top-level and child checks matched inline references. The explicit graph and symbolic Property Directed Reachability engines agreed on six exclusions and two violations. Source-backed evidence reopened, and the standalone checker accepted 18 DRAT obligations. The tests cover a parameterless sequence, a parameterless property, a nested packed property, and an assertion two scopes below its declaration. The counterexample trace matched the expected register updates and response sample. An additional control confirmed that a local sequence can shadow a value in an ancestor. Recursive parameterless and parameterized declarations and a reference visible only from the caller were rejected.
+
+All 43 named-liveness checks, 31 Four-State suites and the shared Windows CLI regression passed. Secure Ibex with `FPV_ON=1` retained its model digest. This qualification uses single-clock liveness. Native Linux and macOS qualification of this build remain open.
+
+### Guarded exclusions in static functional coverage
+
+Windows C++17 source build `802f7bdf6b99e870e9f00c5be47ce43ce391ebd900096cd556dcc03c5d3549ad` evaluates `iff` on `ignore_bins` and `illegal_bins` when sampling a value, transition endpoint or cross tuple. Unguarded exclusions still remove their matching values or tuples during elaboration. Guarded exclusions keep ordinary bins in the scoring denominator and suppress the matching sample or tuple only when enabled. An enabled illegal bin reports its hit even when an ignore bin also matches. A grouped cross can still hit through another eligible tuple. [IEEE 1800-2017 §§19.5–19.6](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=559)
+
+- An independent waveform oracle agreed on 573 samples, 33 per-bin hit counters and six scoring denominators. The fixtures exercised value bins, automatic bins, overlapping transition segments and grouped crosses.
+- Canonical and shared bounded model checking matched expected results in four directed cases. Source-backed replay validated the hit bundles and rejected an altered cross witness that included a suppressed tuple even after its hashes were recalculated.
+- Property Directed Reachability reported `UNREACHABLE_PROVEN` for an ordinary bin whose exclusion is always enabled under the fixture assumptions. The certificate verifier accepted the proof.
+- The earlier cross regression agreed across canonical BMC, shared BMC and PDR, matched nine cross-bin counts across 256 waveform samples and three transition-cross counts across seven samples, and revalidated 25 source-backed bundles.
+
+All 25 original asynchronous FIFO inputs matched their SHA-256 hashes. The 10- and 16-transition runs returned `BOUNDED_INCOMPLETE` with peak working sets of 19.51 and 22.68 MiB under the effective 192 MiB private-memory cap. The preceding build measured 19.71 and 22.55 MiB with the same verdicts.
+
+### Windows integration rerun for the M0–M4 plan
+
+The same Windows development executable as the guarded-coverage qualification (SHA-256 `802f7bdf6b99e870e9f00c5be47ce43ce391ebd900096cd556dcc03c5d3549ad`) exercised four existing integration fixtures. The RTL, assertion sources and manifests were read in place.
+
+| Fixture | New evidence |
+| --- | --- |
+| Secure Ibex with `FPV_ON=1`, `SecureIbex=1`, `WritebackStage=1`, `ResetAll=0` | The full model contains 1,091 signals, 944 combinational equations, 122 next-state equations, 103 assertions, six assumptions and four covers. The original `NextStateCheck_A` returned `BOUNDED_PASS` at two sampled steps under the binary asynchronous reset input policy. Source revalidation and the standalone DRAT checker accepted its obligation. At five steps, the fetch cover and the CSR write-data counterexample both replayed from source. The manifest digest matched the archived 107-property audit. |
+| AXI2TLUL original Event Mask manifest | Canonical and incremental Bounded Model Checking reached `u_sva.c_tl_a_stall` at domain sample 8. Both witnesses replayed with no open assumption and had identical SHA-256 `724b9a44490e519114d6b624ee0f7fb0ee8f9a1ba87c67323b0b0892731a256a`. |
+| 32-bit Gray encoder, original P2 reproducer | Property Directed Reachability returned `PROVEN`. The source-derived certificate revalidated, and the standalone checker accepted initiation, consecution and safety, with 1, 299 and 127 proof records respectively. Manifest and source-set identities matched the archived proof. |
+| Two-cycle startup reset | At eight transitions, `a_fail` returned `BOUNDED_FAIL` and `c_reach` returned `COVERED`. Both bundles regenerated their queries, validated their nine-frame traces and reopened in strict source verification. |
+
+The Secure Ibex CSR counterexample reproduces a previously recorded failure of `IbexCsrWdataIntKnown` at `ibex_core.sv:1170`. At sample 4, instruction `0xB0203873` reads the retirement counter `MINSTRET` while `wb_count_q` is X. At sample 5, `0xB0081FF3` writes the cycle counter `MCYCLE` from the preceding destination register. The trace shows an unknown low bit on `rf_wdata_fwd_wb` and on `csr_wdata_int` with `csr_we_int=1`. Inspect the writeback branch enabled by `ResetAll=0` at `ibex_wb_stage.sv:123–132`, and the CSR operation mux at `ibex_cs_registers.sv:830–834`. The trace establishes the RTL behavior under the existing four-state harness. Its relevance to the integrated core depends on the reset and environment contract. The VCD and independently reopened witness are preserved in the run evidence.
+
+These targeted checks extend the Windows evidence. The follow-up Ibex sweep is recorded below. The full AXI2TLUL verification matrix and non-Windows qualification remain open.
+
+### Five-step Secure Ibex assertion and cover sweep
+
+The Windows integration executable ran all 107 targets from the current full-core model with `FPV_ON=1`, `WritebackStage=1`, `ResetAll=0` and the existing binary asynchronous reset input policy. Inventory matched the archived 107 targets by name and kind. Every verdict matched the archived five-step sweep. The result was 98 bounded passes, five source-replayed counterexamples and four reached, source-replayed covers. The application revalidated all 98 sampled proof queries from source. The standalone checker (SHA-256 `a1043730cc089d358579ea5b8a0e7643c50c5f8f6fd9491175295e7ecbc711e9`) accepted all 98 certificates under the current sampled four-state limits. The previous checker stopped at its smaller CNF clause ceiling. All nine witnesses passed source replay, and all 107 targets satisfied their verification checks. The checked per-target record SHA-256 is `9e876806846225544fc5698540e7f3350623aade8765a31a13138320beba6068`.
+
+#### Focused rerun on the current Four-State build
+
+Windows build `9221aa6824c14b3ea856e8128be449d17e1cba2f5e587c7b39dc4a56768fcf6c` regenerated the full `FPV_ON=1` model from the pinned writeback manifest. The model JSON matched the previously qualified model, with SHA-256 `ed16451e56cc3c765c597c8f2a814bcaabcfefb2aaba86c9188b08d682b0976b`. It contains 1,091 signals, 103 assertions, six assumptions, and four covers. Ten targets were rerun at five steps. All five earlier counterexamples and all four cover witnesses replayed from source. The native `NextStateCheck_A` again returned `BOUNDED_PASS`; its regenerated query matched and the standalone checker accepted its proof. All ten verdicts agreed with the previous sweep. The other 97 previously passing assertions retain the broader sweep evidence above. The earlier design and environment triage for the five counterexamples is recorded in [Secure Ibex writeback-state triage](#writeback-stage-counterexample-triage).
+
+### CSR counter proof rerun
+
+The Windows integration executable reran the existing extracted CSR harness with identical manifest and source-set identities. The `cycle_step`, `cycle_read`, `retire_step` and `retire_read` assertions each returned `PROVEN` and `PROOF_REVALIDATED`. The standalone checker accepted all 12 Property Directed Reachability obligations. The step proofs use the existing `cycle_ok` and `retire_ok` invariant signals. The read proofs check the corresponding visible CSR readback. These results apply to the extracted harness and its staged assumptions.
+
+### AXI2TLUL archived Event Mask witness compatibility
+
+The Windows development executable with SHA-256 `802f7bdf6b99e870e9f00c5be47ce43ce391ebd900096cd556dcc03c5d3549ad` proved `u_sva.as_tl_a_valid_stable` on the live AXI2TLUL manifest. Source revalidation accepted the proof. The standalone DRAT checker accepted initiation, consecution and safety, with one, two and one records respectively.
+
+The same executable rejected the archived Event Mask witness for `RESET-SPEC-001` with `indexed trace: witness and model identities differ`. The archive and current lowering use identical manifest and source-set digests. The archived trace has 655 signals. Current lowering has 691, retaining all 655 names and widths and adding 36 combinational function-local signals materialized by the read and write request modules. Indexed replay checks the full dictionary and the schedule binds the exact transition model. This is a forward-compatibility issue for the old evidence format. The preserved event-hierarchical-read build (SHA-256 `195977cde9c09871ac15bdccdf2e23b53000c420a2b79738c521fe9f08741557`) revalidated the unchanged archive at global step 14.
+
+A fresh 14-transition run of `as_literal_reset_clears_written_storage` on the frozen case returned `FAIL` and revalidated from source with closed assumptions. The new trace asserts reset at global step 7 and releases it at step 9. At step 9, the monitored outputs are zero, both queues are empty, and entry 0 still contains `0xffffffff`. The array is written in `m_vlsit_axi2tlul_store.sv:51–54` under `i_wr_en`. The assertion samples the first released clock edge in `axi2tlul_formal_wrapper.sv:409–418`. The result conflicts with an interpretation of REQ-RESET-001 that requires storage erasure. It does not establish protocol-visible leakage. The RTL and the archived witness were preserved.
+
+A scratch build with function-local sharing disabled produced the archived signal dictionary. The archived values passed transition and property replay against that reconstructed model, then failed the exact schedule model hash check. The local-sharing change explains the dictionary rejection, and reproducing the old dictionary alone does not reconstruct the signed-off model.
+
+The follow-up diagnostic distinguishes a wrong property, wrong frame bound and signal-count mismatch. On the Windows diagnostic build, archived replay reported 655 witness signals versus 691 model signals. A wrong-property control reported a property mismatch. A current trace with a deliberately replaced schedule model digest passed the dictionary check and was rejected at exact source-model verification. The current AXI2TLUL witness and both strict eight-transition startup-reset bundle checks still revalidated.
+
+Future Event Mask evidence should record enough versioned lowering information to reconstruct the exact witness model across compiler changes. Keep exact schedule and dictionary checks for archived evidence. The original build and a fresh replay on the current build supply separate, verified paths for this case.
+
+### Module-level let expressions in Event Mask
+
+Windows development executable SHA-256 `c8104e92564d55e986d4fa67e6bc2b2c34fc9aec76daddfdb99c61a4590dd980` expands module-level `let` expressions in concurrent assertions, named property and sequence bodies, and continuous assignment expressions. The supported calls include uses from generate blocks, positional and named actuals, defaults, untyped and packed integral formals, and nested calls. Typed actuals use the existing packed cast path. Free names bind at the declaration and actuals bind in the caller. The assertion supplies the sampling clock to sampled functions inside the expression. [IEEE 1800-2017 §11.12](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=294)
+
+- Twelve independently expressed assertion checks returned `PROVEN`. Source revalidation accepted all proofs and the standalone checker accepted all 36 obligations. Cases distinguish signedness, truncation, context sizing, lexical shadowing and inferred sampled history.
+- The finite sequence cover and a deliberately false assertion revalidated as closed witnesses. Ten negative controls checked recursion, forward use, missing and malformed actuals, a conflicting name, unsupported declaration scope and two invalid temporal argument forms. The preceding build rejected the positive fixture.
+- The Secure Ibex `FPV_ON=1` model was byte-identical to the model of the full 107-target audit. The existing AXI2TLUL backpressure witness reopened from source at sample 8.
+- The unchanged asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions, using 19.65 and 22.86 MiB peak working set under the effective 192 MiB private-memory cap. All 25 original file hashes matched.
+
+Procedural calls, declarations outside module scope, and event-typed or aggregate formals remain open.
+
+### Procedural calls to module-level let expressions
+
+Windows development executable SHA-256 `bdc73bd44bb68e6511be234575e3d607c697e2ce68aa5c1eac54ef5107968025` expands module-level `let` calls in supported procedural value expressions. These include ordinary assignments, conditions, case items, loop control and packed destination indices, as well as function and task bodies. Named actuals, typed formals and defaults use the same rules as concurrent assertions. Sampled-value functions in procedural or continuous assignment calls, and calls within assignment patterns, return an unsupported diagnostic.
+
+The new generated-process control exposed a lexical binding defect. A blocking write to a generate-local `shared` caused the previous candidate to replay a false failure at global step 0 when a template's default argument referred to the separate module signal of the same name. Lowering now keeps the declaration-bound value separate from the generated process's blocking-write environment, then selects the declaring module signal when qualifying its name. The corrected combinational, clocked and latch cases all returned `PROVEN`.
+
+- Eleven directed assertions returned `PROVEN`, and the standalone checker accepted all 33 obligations. A reached cover and a deliberate assertion failure replayed with closed assumptions. Negative controls rejected a sampled-value function in an ordinary value context, a call in an assignment pattern and a temporal actual.
+- The preceding module-level `let` suite revalidated 12 proofs, 36 standalone obligations and two witnesses. The full-core Secure Ibex `FPV_ON=1` model is byte-identical to the model from the 107-target sweep. The AXI2TLUL backpressure witness, both eight-transition startup-reset bundles and the 32-bit Gray encoder proof all revalidated.
+- With unchanged RTL, assertions and manifest, the asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions. Peak working sets were 20.11 and 23.00 MiB with an effective 192 MiB limit. All 25 original input hashes matched.
+
+### Let expressions in assignment patterns
+
+Windows development executable SHA-256 `efe21c0960dc353fe06cb25f1065e0a1725bcd800166c873083a2e16767c7ff8` expands `let` in runtime assignment patterns already supported by Event Mask. The rewrite preserves field names while rebasing the stored spans of positional, default, named, nested and expression-keyed entries. A template can return a pattern for a typed destination or receive a pattern as an untyped actual. The same expansion updates a size cast's width span when a template changes its token count.
+
+A packed-struct-array test exposed a false failure in the first candidate. A generated local parameter shadowed the module constant referenced by `let` inside an index key. The key evaluator now uses the declaring scope for the marked tokens and keeps caller scope for actuals. The original property failed at sample 1 on the first candidate and returned `PROVEN` on the corrected build. Duplicate and out-of-range keys and sampled expressions in a procedural pattern are rejected.
+
+- Ten directed assertions returned `PROVEN`. All 30 proof obligations passed the standalone checker. One cover and one deliberate failure replayed from source with closed assumptions.
+- The preceding 23 module and procedural `let` assertions revalidated with 69 standalone obligations and four witnesses. The Secure Ibex `FPV_ON=1` model remains byte-identical to the model from the 107-target sweep. The AXI2TLUL backpressure witness revalidated at sample 8.
+- The asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions with 20.25 and 23.21 MiB peak working set under an effective 192 MiB cap. All 25 input hashes matched.
+
+### Let declarations local to generate blocks
+
+Windows development executable SHA-256 `7013b6def4d27053aba0481dad9bce4d55b187dc6153b1d2f3587bfa79e680d2` accepts Event Mask `let` declarations scoped to a generate block. The frontend resolves the nearest declaration and keeps actual arguments in their calling scope. Elaboration binds template captures to the active declaring block for each instance, including signals, local parameters and genvars. When a captured signal and a caller name resolve to the same physical variable, a prior blocking write is visible through both. When they resolve to separate variables, the declaration's binding is retained. Package, checker and subroutine declarations and captures of generate-local subprograms remain open.
+
+- Twelve assertions returned `PROVEN` and the standalone checker accepted all 36 obligations, with a reached cover and a deliberate failure replayed under closed assumptions. The cases include two generate loop iterations, nested templates with shadowed names and two child instances with different parameter values. Five invalid cases checked scope, duplicate names, recursion, declaration conflicts and forward use. The preceding build rejected the generated declarations.
+- All 33 prior module, procedural and assignment-pattern assertions, 99 standalone obligations and six witnesses revalidated. The Secure Ibex model with `FPV_ON=1` remains byte-identical to the 107-target audit model. The AXI2TLUL backpressure witness revalidated at sample 8.
+- The original asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions, using 20.19 and 23.31 MiB peak working set under the effective 192 MiB limit. All 25 original input hashes matched.
+
+### Package let declarations and imports
+
+Windows development executable SHA-256 `c084ba998cc2d1ba9e72ce7e0d9e493b0ad5d4d6e6155a6f450acd4eb18d2919` accepts package `let` declarations in Event Mask. The parser restores package templates across source files and reuses a stable packed-cast type identity. The consuming module can call a package template by qualification or import. Free names bind in the declaring package and actuals bind in the caller. Unqualified references can use an explicit import or an unambiguous wildcard import. A local name takes precedence over wildcard candidates. [IEEE 1800-2017 §11.12](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=294)
+
+- Thirteen directed assertions returned `PROVEN` and the standalone checker accepted all 39 obligations. Tests covered multiple source files, cross-package forwarding, signed packed formals, package functions called from a template, defaults, source clock inference, and module and generate scopes with a shadowing name. The positive wildcard-shadow control used a local wire that matched two wildcard candidates. A reached cover and a deliberate failure replayed with closed assumptions.
+- Negative controls rejected ambiguous wildcard use, a local declaration conflicting with an explicit import, a missing package member that was present only in the caller, a package namespace collision, and recursive template expansion. The preceding build rejected the package declarations.
+- Forty-two prior module, procedural, pattern and generated `let` assertions revalidated with 126 standalone obligations and eight replayed witnesses. The Secure Ibex `FPV_ON=1` model remained byte-identical to the 107-target audit model. The AXI2TLUL backpressure witness and both eight-transition startup-reset bundles revalidated.
+- The original asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions, with peak working sets of 20.25 and 23.48 MiB under the effective 192 MiB cap. All 25 original input hashes matched.
+
+Calls inside package function bodies and declarations in checker or subroutine scopes remain open.
+
+### Procedural let declarations and package function calls
+
+Windows development executable SHA-256 `42cbd0a1f637bbde71da40ad31b9ef88da934382e42c63f6c5439e0246e7ffd1` accepts `let` declarations in automatic functions, automatic tasks and procedural blocks. The parser resolves uses through the lexical block, substitutes the template at the call site and removes the declaration marker before lowering. Substitution preserves the current value of a captured variable after a blocking assignment. Package function bodies can use package and local templates. The packed-cast identities of package templates use declaration order, so two included files with the same local template name and byte offset retain different types when restored into another source unit. The include-width test returned a false failure on the source-offset implementation and `PROVEN` with the corrected identities.
+
+- Eleven directed assertions returned `PROVEN`. The standalone checker accepted 33 obligations. A reached cover and a deliberate failure replayed from source. Six invalid cases checked recursion, duplicate declarations, name conflicts, use before declaration, sibling-scope visibility and sampled use in a procedural expression.
+- All 54 earlier module, procedural-call, pattern, generate and package tests returned `PROVEN`, with 162 checked obligations and ten replayed witnesses. Four additional archived generated-child and wildcard-shadow proofs revalidated. Secure Ibex with `FPV_ON=1` lowered to the identical model from the 107-property sweep, and the AXI2TLUL witness revalidated at sample 8.
+- The original asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions, with peak working sets of 20.25 and 23.41 MiB under the effective 192 MiB cap. All 25 input hashes matched.
+
+Checker declarations and captures of generate-local subprograms remain open.
+
+### Static checkers in Event Mask
+
+Windows development executable SHA-256 `08699cb3af11d467307354640d900548642ddf88529e8d2aaf5a437828538057` parses compilation-unit `checker/endchecker` declarations with packed logic inputs. Each static instance resolves connections and assertion scope independently. An assertion can declare its own edge or inherit the checker's default clocking. The frontend preserves source locations and checker labels in elaborated property names. The elaborator rejects a checker as project top or as an active bind target. The currently qualified profile covers direct instantiation and hierarchical bind with explicit clock signals. Event-typed and untyped formals, inferred checker context, nested checker declarations and procedural checker support remain open. [IEEE 1800-2017 §17](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=487)
+
+- The separate-source fixture reported seven named checks. Direct, bound and falling-edge assertions returned `PROVEN`, including a reset-only mismatch masked by the checker's default disable condition. Independent DRAT validation accepted all nine obligations. One cover and one intentional failure replayed with closed assumptions. Five controls rejected an event formal, an output formal, a procedural body item, a checker top and checker syntax in the four-state profile.
+- Eleven preceding let assertions and 33 independent proof obligations revalidated, along with two witnesses. The full Secure Ibex model from the five-step sweep retained the same SHA-256. The existing AXI2TLUL cover witness revalidated at domain sample 8.
+- The original asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions. Peak working sets were 20.46 and 23.89 MiB under the effective 192 MiB cap. All 25 original input hashes matched.
+
+### Explicit event inputs on static checkers
+
+Windows development executable SHA-256 `2f132057745464ed849aad088b966f94a396268d85ac95f6263fdba5f5f8929d` binds checker `event` formals to explicit `posedge` or `negedge` events on visible single-bit signals. An event formal provides the leading sampling event of an assertion, named property or default clocking block. A falling binding uses a one-bit inverted clock proxy, which Event Mask canonicalizes to the original clock and falling domain. The event formal is unavailable as a packed data value. Direct instances and hierarchical binds use caller scope for the clock actual. Lists, qualified events, inferred defaults, and use as nested sequence handoff events remain open. [IEEE 1800-2017 §§17.2–17.3](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=487)
+
+- Nine assertions returned `PROVEN`, with all 27 obligations independently checked. Coverage includes distinct rising and falling instances, two events on one checker, a named property, and a checker bound to a child instance. Two assertions checked the sampled clock level immediately before the selected edge. Both covers and one deliberate mismatch replayed from source with the expected domain. Six controls rejected a raw signal without an edge, a wide clock, an extra edge operator on an event, an event actual for a logic input, an inferred default and a data read of the event.
+- Three preceding static-checker proofs and all nine obligations revalidated. Both preceding witnesses revalidated, and the User Guide example registered `monitor.a_payload` on the rising domain. The Secure Ibex model with `FPV_ON=1` retained the identical digest. The original AXI2TLUL stall cover witness revalidated at domain sample 8.
+- The unchanged asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions. Peak working sets were 20.63 and 23.68 MiB under an effective 192 MiB limit. All 25 input hashes matched.
+
+### Inferred sampling clocks on static checkers
+
+Windows development executable SHA-256 `92830226e107a6262206784cf58c36cd6ef62fe8177e431c41dae648f91c4066` supports `event sample = $inferred_clock` on static Event Mask checkers. Omitted and empty actuals use the effective default clocking of the instantiating scope. A bind uses the target module's default clocking. An explicit edge actual takes precedence. Clock identity is resolved at the default declaration, preserving an outer clock when an inner generate block shadows its name. If the instance context lacks a scalar default clocking, elaboration reports an error. The profile still excludes checker `$inferred_disable`, procedural checker instances and event lists. [IEEE 1800-2017 §17.4](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=491)
+
+- Eight directed assertions returned `PROVEN`, with 24 independently checked obligations. Cases cover direct instantiation, both forms of omission, explicit override, defaults declared after their instances, generate shadowing with distinct clocks, and separate-source binds to the top and a child. One cover and one deliberate failure replayed on the inferred falling domain. Four invalid configurations were rejected.
+- All nine explicit-event checker proofs with 27 independent obligations and three witnesses revalidated. The executable also reopened both startup-reset bundles at eight transitions with strict source checks, preserved the Secure Ibex full model digest with `FPV_ON=1`, and revalidated the AXI2TLUL stall cover at sample 8. The bilingual User Guide's example registered `monitor.a_payload` on the intended rising edge.
+- The unchanged asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions with peak working sets of 20.88 and 24.12 MiB under the 192 MiB cap. All 25 original input hashes matched.
+
+### Inferred disable expressions on static checkers
+
+Windows development executable SHA-256 `646b41ed3fcca0eacffde7e5fcd94d14b32c246177465bdbaf0d56ec135e43b0` supports `$inferred_disable` as a packed logic input default on Event Mask checkers. An omitted actual uses the effective default disable expression in the static instance's context. The parent expression binds in its declaration scope, including a `let` defined in a generate block. The checker uses zero when the context has no default disable. An explicit actual overrides the context, and an inferred expression must match the input width. The expression retains sampled-value operators and uses the existing asynchronous cancellation monitor when substituted into `disable iff`. [IEEE 1800-2017 §16.14.7](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=470) · [IEEE 1800-2017 §17.4](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=491)
+
+- Five assertions returned `PROVEN` and the independent checker accepted 15 obligations. They cover a disable pulse between rising edges, an explicit `$sampled` guard, an empty named actual, generate-local shadowing and a bound child instance. Four covers and two expected counterexamples replayed with closed assumptions. The cover with two reachable rising edges and the explicit override failure also replayed with incremental search. An invalid width and the wrong event default kind were rejected.
+- The preceding eight clock-inference proofs and their 24 obligations revalidated, together with both witnesses. Both startup-reset bundles reopened with strict source checks. Secure Ibex with `FPV_ON=1` retained its full-model digest, and the original AXI2TLUL stall cover replayed at domain sample 8.
+- The unchanged asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions. Peak working sets were 20.61 and 23.73 MiB under the 192 MiB cap. All 25 input hashes matched.
+
+### AXI2TLUL integrated matrix and closed Event Mask witnesses
+
+The unchanged `example/axi2tlul-eventmask.q3a` inventory has 36 assertions, 15 covers and 3 assumptions. The Windows audit retained the original 12 source files and manifest (13 matching SHA-256 digests), including 10 RTL implementation files. The source-set digest was `aefb5d642047174e1e207ee37b93784b98912019b65a62cba8420b52603e3e1d`.
+
+| Run on the original Event Mask manifest | Assertions | Covers |
+| --- | --- | --- |
+| Baseline incremental BMC, 8 transitions | 1 source-replayed failure, 33 bounded incomplete, 2 timeouts | 9 closed witnesses and 6 pending-assumption witnesses |
+| Closed-witness incremental BMC, 8 transitions | 1 source-replayed failure, 32 bounded incomplete, 3 timeouts | All 15 covers reached with closed assumptions and replayed |
+| Baseline Property Directed Reachability (PDR) | 13 independently verified unbounded proofs (39 DRAT obligations), 23 search timeouts | — |
+
+Each matrix query used a 12-second deadline and a 192 MiB private-memory ceiling. Peak working set was 39.45 MiB for baseline bounded search and 38.16 MiB after the fix. These are measurements from separate runs. The timer-limited rows do not establish relative speed. The three assumptions constrain the environment and are excluded from the 51 targets. The test plan's focused harnesses, configuration sweeps and other known unresolved requirements are outside this integrated-manifest matrix.
+
+The baseline picked an arbitrary satisfying witness and returned it even when an assumption was pending at the final encoded frame. The new search retries only when the first witness has an open assumption. It asks the same bounded formula for a hit or violation with all assumption-boundary flags clear, using a temporary query selector. It falls back to the original open witness if the closure query returns unsatisfiable or unknown. On Windows build SHA-256 `a0bc5bdd6ffae631e33f18ffb5afeeb67b3394b4f20e93c00ad5e1cc09a2f14`, canonical search also closed and replayed all six former pending covers at 16 transitions without stimulus constraints. An independent fixture forced its request at the last frame and retained the legitimately open verdict. The fixture's assertion counterexample replayed closed through both canonical and incremental search.
+
+The unchanged asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions in isolated runs under the effective 192 MiB cap. Peak working sets were 20.64 and 23.71 MiB and all 25 input digests matched. A concurrent first attempt at 16 transitions reported `RESOURCE_LIMIT` when host-available physical memory crossed the reserve, despite peak working set of 23.75 MiB. The serial qualification retained that interruption record separately.
+
+#### AXI2TLUL-GET-MASK-001 — unaligned read maps to a partial Get
+
+`example/verification/axi2tlul_sva_eventmask.sv:395` reported a source-replayed counterexample on the unchanged bridge. Both canonical and incremental BMC reproduced it. A separate constrained fixture preserved byte-identical copies of the RTL and original assertion sources, adding only a stimulus restriction and a scratch manifest. On that trace, the Advanced eXtensible Interface (AXI) read-address handshake at global step 3 accepts `ARADDR=0x00000001`, `ARLEN=0` (one beat), `ARSIZE=2` (four bytes), and `ARBURST=INCR`. Global step 4 (clock sample 3) handshakes a TileLink Uncached Lightweight (TL-UL) Get with `a_opcode=4`, `a_address=0x00000000`, `a_size=2` and `a_mask=4'b1110`. For this aligned four-byte Get, the all-active-lanes rule expects `4'b1111`. No response-side failure was measured. The retained witness includes `trace.vcd` with SHA-256 `fa5dea801f2c3bfbe3868e13682d655862ba0227ac1167d0b8b4a94357b2e350`. [TileLink 1.8.1 §4.5](https://starfivetech.com/uploads/tilelink_spec_1.8.1.pdf#page=26)
+
+The suspected RTL is `example/design/rtl/m_vlsit_axi2tlul_rd_req.sv:183–189` and `:293–295`. The block aligns `o_req_addr` and keeps `o_req_size`, but `lo = first ? off : aoff` starts the first-beat mask at the unaligned address. The arbiter forwards the mask through `m_vlsit_axi2tlul_arb.sv:218` and `:141`. The mask therefore follows the bridge's stated partial-mask mapping in `REQ-FUNC-004` and the unaligned-INCR row of its specification. This is a conformance conflict between that mapping and the TileLink 1.8.1 active-lane rule. Device behavior depends on the integrated endpoint's policy. A change should first settle whether to reject such reads, split them into legal Get operations and assemble the result, or allow an aligned full-region read where the target explicitly permits the extra byte access. The original RTL, assertion and manifest were preserved.
+
+### Automatic source invariants for Event Mask PDR
+
+Windows build SHA-256 `9be2f6b86df8792d141fb732c32c981369791bd238dcba41bd77f75a7e0c0d1b` can try the named one-bit predicate of a direct Event Mask assertion as a source invariant. It recognizes the predicate behind the generated edge and disable guards. Before publishing a proof, it checks environment feasibility, initiation, preservation and safety. An insufficient candidate falls back to general Property Directed Reachability (PDR). Automatic selection can be regenerated from the original source at revalidation, while the existing explicit `--invariant-signal` route remains available.
+
+| Integrated AXI2TLUL property | Baseline | Automatic source invariant |
+| --- | --- | --- |
+| `u_sva.as_axi_r_hold_reference` | `TIMEOUT` after 12.032 s in PDR search | `PROVEN` in 0.782 s, 31.32 MiB peak working set |
+| `u_sva.as_tl_a_hold_reference` | `TIMEOUT` after 12.047 s in PDR search | `PROVEN` in 1.406 s, 31.30 MiB peak working set |
+
+The serial runs used the original manifest, a 12-second deadline, a 192 MiB private-memory ceiling and the same source-set digest. Both proofs reopened without an invariant flag and all six obligations passed the standalone DRAT checker. Three additional directed proofs exercised automatic success, fallback on a non-inductive predicate, and the explicit feasibility path. Their nine obligations passed the standalone checker. A deliberately false property still returned a source-revalidated counterexample, a tampered invariant identity was rejected, and the archived 32-bit Gray proof revalidated. This qualification covers two reference assertions. Related temporal assertions and other previously timed-out properties need their own results.
+
+The original FIFO inputs retained all 25 hashes. Incremental BMC returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions with an effective 192 MiB cap and peak working sets of 20.61 and 23.73 MiB.
+
+### Automatic induction for sampled history predicates
+
+The source-defined AXI R and TileLink A hold invariants proved previously do not by themselves imply the original temporal assertions. Explicit guided runs returned `INCONCLUSIVE` at the safety obligation because the source hold monitor and the `$past` monitor have distinct state. An experimental four-bit partition of the original property also timed out on both integrated targets at the same 12-second deadline. The partition was removed from the implementation.
+
+Windows executable SHA-256 `095d3b50f9377aacbca6dab7f0b394cf0d07a60f56a0e2e40c0c5ce4d8704397` reconstructs a stronger candidate from the history assertion body behind the generated Event Mask sampling and disable guards. It checks induction on that candidate and checks safety against the unchanged original assertion. All obligations use the original transition relation and source manifest. The verifier reconstructs the candidate and its queries from the source. Candidate failure falls back to general PDR.
+
+| Original integrated AXI2TLUL assertion | Baseline, 12 s limit | History candidate, 12 s limit |
+| --- | --- | --- |
+| `u_sva.as_axi_r_stable` | `TIMEOUT` | `PROVEN` in 1.328 s, 31.62 MiB |
+| `u_sva.as_tl_a_data_stable` | `TIMEOUT` | `PROVEN` in 1.297 s, 30.82 MiB |
+| `u_sva.as_tl_a_addr_stable` | `TIMEOUT` | `PROVEN` in 2.000 s, 31.59 MiB |
+| `u_sva.as_axi_b_stable` | `PROVEN` | `PROVEN` in 2.016 s, 31.46 MiB |
+| `u_sva.as_tl_a_user_stable` | `PROVEN` | `PROVEN` in 1.766 s, 31.56 MiB |
+
+All five new certificates reopened against source without a manual invariant flag. The standalone DRAT checker accepted all 15 obligations. Peak working set is shown for the new runs, with a 192 MiB private-memory cap. A 21-bit fixture proved two assertions, including a general PDR fallback, and replayed a deliberate high-bit counterexample. All six fixture proof obligations passed the standalone checker. The archived 32-bit Gray proof reopened successfully. Each byte of the original AXI2TLUL RTL, assertions and manifest was preserved.
+
+The unchanged asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions under the effective 192 MiB private-memory cap, with peak working sets of 20.81 and 23.80 MiB. All 25 original input digests matched.
+
+### Multi-clock direct liveness in Event Mask
+
+Windows development executable SHA-256 `37d985a759a134b763b6a2370c42c6f39dc8fe8f95467de36e93e40cd68db3b5` samples direct request and response signals on independently selected clock domains. It reuses the existing global-step Event Mask lowering and applies the corresponding event masks to each predicate. The liveness monitor permits a response on the same global step as a newly sampled request. The user may require a domain edge to recur infinitely often using `--fair-clock`. No clock-fairness condition is added implicitly. Evidence binds the clocked predicates to the regenerated transition model and the selected fairness conditions.
+
+| Case | Exact graph, symbolic engine and independent oracle |
+| --- | --- |
+| Destination clock fair, both clocks fair, or destination falling edge fair | `NO_VIOLATION` in all three cases |
+| No clock fairness, fairness on the request clock only, or a starved falling-edge destination | `VIOLATION` in all three cases |
+| Required destination edge prohibited by an assumption | `NO_FAIR_EXECUTION` |
+
+All seven graph archives reopened. The symbolic verifier replayed three source-grounded loops and exported three VCD files. The standalone DRAT checker accepted all 12 obligations for the four symbolic exclusion certificates. A witness reopened with the wrong response domain was rejected. Invalid domains, missing domains and repeated justice conditions were also rejected. The existing source-liveness suite, 21 named single-clock cases, evidence-tamper checks, and VCD round trips passed. This qualification uses direct-signal queries. Named multi-clock SVA and full procedural checker semantics remain open.
+
+A syntax-only compile also passed with Liveness enabled and Event Mask disabled. The original asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions. Peak working sets were 20.80 and 23.82 MiB under the effective 192 MiB cap, with all 25 original input digests unchanged.
+
+### Named multi-clock assertions in Event Mask
+
+Windows development build SHA-256 `16c0f3c2b8119490ba7f8b3810ff005b3cfe5d5c0467a48bd8b38e5c222bde15` accepts a finite single-clock antecedent and an explicitly clocked Boolean `s_eventually` response in a named assertion. An overlapped handoff can use a simultaneous destination edge. A nonoverlapped handoff requires a strictly later destination edge. The outer `disable iff` clears active antecedent matches and discharges response obligations, including between clock edges. Clock fairness is supplied explicitly. [IEEE 1800-2017 §16.13](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=449)
+
+Seven directed cases agreed between the graph and symbolic engines. The verifier reopened seven graph archives and three symbolic counterexamples and exported all three VCDs. The standalone checker accepted 12 DRAT obligations across the four exclusion proofs. Scenarios exercised falling-edge response sampling, starvation, finite multi-sample activation, asynchronous cancellation, and both implication forms with coincident alias clocks. The User Guide example produced `NO_VIOLATION` with destination clock fairness. The AXI2TLUL stall cover replayed at domain sample 8 with closed assumptions. Secure Ibex with `FPV_ON=1` retained the existing lowered model SHA-256.
+
+The original asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions with peak working sets of 20.76 and 23.75 MiB under the effective 192 MiB cap. All 25 original input digests matched.
+
+### Destination-clock response delays in Event Mask
+
+Windows development build SHA-256 `804f18b05c8e6666bdc06640e29ee22adf73ed153bb8d9c3ae8a0d87322183f4` accepts an explicitly clocked Boolean `s_eventually[minimum:$]` consequent in a named assertion. The lower bound is measured in destination samples from the clock handoff. `|->` can start on a coincident edge, while `|=>` starts on a strictly later edge. The obligation is tracked from the source match so a clock that stops before the minimum delay can still produce a counterexample. No clock fairness is implicit. [IEEE 1800-2017 §16.13](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=449)
+
+A free selector observes one arbitrary attempt. For a positive minimum, the reduction stores one selection bit and a saturating age counter requiring at most eight bits. Any failing attempt can be selected, including when requests overlap. The liveness query materializes the delay monitor only for the selected assertion. Other source assumptions, clock domains and the RTL transition relation retain their semantics.
+
+The explicit graph and symbolic engines agreed on 10 directed cases. The verifier reopened all 10 graph archives and all four violating loops and exported a VCD for each loop. The standalone checker accepted 18 DRAT obligations for six exclusion certificates. Separate graph tests accepted offsets 0 and 128 and rejected offset 129 and finite upper bounds with targeted diagnostics. The seven prior named multi-clock cases, 11 single-clock RTL cases, 21 named single-clock and dispatch cases, archived evidence checks and three VCD round trips passed.
+
+The asynchronous FIFO again returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions. Its peak working sets were 20.83 and 24.08 MiB under the configured 192 MiB cap. All 25 original input digests matched.
+
+### Finite destination-clock response windows in Event Mask
+
+Windows development build SHA-256 `1e3bcd3ac9914e8b8136d9ed2c73cb5136b488c3c8199df9fca32338dccfc625` accepts an explicitly clocked Boolean `s_eventually[m:n]` consequent in Event Mask liveness, with constant inclusive bounds `0 <= m <= n <= 128`. The existing single-attempt observer counts eligible destination edges and saturates at `n+1`. A response is eligible through offset `n`. A completed miss remains a violation after a later response or abort. An outer asynchronous `disable iff` can still cancel the open obligation. When the destination stops before a qualifying response, a fair infinite execution may still violate the strong property. The query retains the existing Event Mask rules for dependencies in async guards. [IEEE 1800-2017 §§16.12.7, 16.12.13](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=437)
+
+The explicit graph and symbolic engines agreed on 13 directed cases. Eight no-violation results yielded 24 independently accepted DRAT obligations. The five violating loops replayed and exported to VCD. Cases included response at both endpoints, early and late response, strict and overlapping zero windows, an abort on the deadline and an abort after the miss. An independent sampled-time oracle agreed with 100 graph queries across both implication operators and small finite windows. Three additional boundary probes accepted the upper limit and checked the diagnostics for reversed or out-of-range bounds.
+
+The 10 previous unbounded multi-clock cases, 21 named liveness cases, 11 RTL liveness cases, archived evidence validation and three Value Change Dump (VCD) round trips passed. The asynchronous FIFO again returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions, with peak working sets of 20.75 and 24.18 MiB under the effective 192 MiB cap. All 25 original input digests matched.
+
+### Implicit coverpoints in static crosses
+
+Windows source build SHA-256 `06ead347f51d570aaecc86d93e6da672fcaac179f553181fc1b91e95b14082b2` accepts bare packed integral signals as cross axes in the two-state `Q3A-P0-R0.10` static coverage profile. Unresolved axis names must identify a signal in the covergroup scope. A declared point takes precedence over implicit creation. An implicit point reuses the existing automatic-bin generator and contributes once per instance even when shared across crosses. It retains the signal's signedness, enum identity and packed metadata. Cross tuple order follows the cross declaration. [IEEE 1800-2017 §19.6](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=570)
+
+The pre-change build rejected a cross with bare signal axes. On the new build, an independent Cartesian-product oracle matched 128 waveform samples and every bin count across eight score items. The counterpart with explicit declarations produced identical counts. The qualification covered signed automatic ranges, sparse enum members, name reuse across crosses, a later explicit declaration, mixed axes, a universal `with` selector, ignored tuples, and a guarded illegal tuple. Canonical and shared Bounded Model Checking (BMC) and Property Directed Reachability (PDR) agreed on 20 eligible hits, one exclusion, one illegal hit and no unknown result. All 36 cross bundles revalidated from source, with bin attribution checked for every witness. Unknown items, constant identifiers, expressions used directly as axes, and duplicate axes were rejected.
+
+The existing explicit multi-axis, automatic-bin and cross-filter suites retained their prior counts and verdicts. They revalidated 30, 56 and 25 bundles respectively. The separate 64-axis cross bundle also revalidated.
+
+### Static coverage in the Event Mask synthesis profile
+
+Windows development build SHA-256 `3b107cb52727ae5d89e34dc81f0d8469cc22c4b96c67d7fc962e3e11122e4ec1` uses the existing static-bin elaboration in Event Mask projects. Each top-level covergroup retains its positive-edge input sampling domain, including a clock used only by a covergroup. Transition histories include the sampling clock in their cache key. Only a qualified sample in that domain updates a history or its valid bits. The property inventory reports generated target names and domain; each target can use the existing event BMC and PDR paths.
+
+A control model used the same sampled value and gate in two clock domains with asynchronous-reset RTL. The left transition cross produced witnesses under both canonical and incremental BMC. The right transition was absent at eight transitions and PDR proved it unreachable under its domain assumption. The verifier regenerated that proof, and the standalone checker accepted its initiation, consecution and safety obligations. A third covergroup on a clock with no RTL process also produced a witness. Independent waveform checks used the event masks and sampled values.
+
+A scratch verification wrapper added coverage to the AXI2TLUL example. Four targets reached with closed assumptions at global step 16 and destination sample 15. The goals covered Get, PutFullData, PutPartialData and a Get whose previous qualified sample was stalled. All four witnesses revalidated from source. Independent waveform checks confirmed the opcodes, handshakes, qualified samples and transition history. Peak working sets ranged from 38.96 to 39.38 MiB with a configured 192 MiB cap. All original project inputs retained their SHA-256 digests. Only the scratch wrapper gained the covergroup.
+
+The two-state product regression matched 128 waveform samples and revalidated 36 cross bundles. The original asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions with peak working sets of 20.82 and 23.85 MiB, respectively. All 25 FIFO input digests matched. Aggregate event coverage and source-backed cross-tuple attribution in event witness files remain open.
+
+### Aggregate Event Mask reachability coverage
+
+Windows development build SHA-256 `b87c0020cf6aac3935b4a33e474deaf4268d3edd374a99dbd1d82e31cb58806a` extends the `coverage` command to Event Mask synthesis with canonical and incremental Bounded Model Checking (BMC), plus Property Directed Reachability (PDR). The command loads and lowers the source project once, then runs each target sequentially with the requested bound, deadline and memory budget. It reuses the individual event proof and witness pathways. The report includes the domain and evidence directory for decisive results. A conclusive BMC miss maps to `UNREACHED_WITHIN_BOUND`. PDR exclusions with certificates map to `UNREACHABLE_PROVEN`. A timeout, incomplete bound or pending assumption yields `UNKNOWN`. Illegal hits and excluded bins stay out of the eligible denominator.
+
+The two-clock control returned 9 of 11 eligible hits, one excluded bin, and a separate illegal hit in all three modes. The two remaining eligible bins were not reached by either bounded search and were proved unreachable by PDR. The aggregate runs produced 41 source-replayed witnesses and two source-revalidated certificates. The standalone checker accepted six DRAT obligations. The AXI2TLUL coverage wrapper contributed 11 of those witnesses. All 11 bins hit by the 16-transition bound under the 192 MiB limit without open assumptions. A one-millisecond per-target run on the same project reported 11 `UNKNOWN` outcomes with an explicit `TIMEOUT` reason.
+
+The two-state product regression again matched 128 waveform samples and revalidated 36 cross bundles across its existing three modes. Event-specific search options are checked against the selected engine and profile. Event witness attribution to individual cross tuples and Event Mask waveform scoring remain open.
+
+### Replay-verified Event Mask cross tuples
+
+Windows development build SHA-256 `1ef517e2f46d53dcc4d3851bc22d5cd90bd4c9434ed3c650c5665ba482a96755` reports `cross_attribution` in Event Mask witness results and aggregate coverage reports. Schedule schema 3 stores the canonical cross record with the candidate frame, declared axis order and every matching source bin tuple. It reuses the existing cross attribution writer. Event Mask redirects clock-dependent tuple vetoes to the same pre-edge signal used by the corresponding cover predicate. Replay regenerates both the event schedule and the attribution from the source and indexed trace. Versions 1 and 2 retain their file layout and are replayed with derived attribution for cross targets.
+
+The control model exercised overlapping bins, a sample-time veto that suppresses one tuple, and a clock-dependent veto that reads the pre-edge clock. Direct BMC witness publication and the PDR command's reachable-cover path produced the same tuples. Both legacy schemas reopened successfully. An ordinary bin and the original AXI2TLUL stall assertion kept their legacy witness interpretation. Modified tuples, missing schema-3 attribution, an unsupported schema and extra trailing data were all rejected.
+
+AXI2TLUL reached all 11 coverage targets at 16 transitions. Each of the six cross witnesses had the expected opcode/handshake tuple and revalidated from unchanged source. The aggregate Event Mask regression revalidated 43 archives, and the two-state product regression revalidated 36 cross bundles. Event Mask simulation scoring from a waveform remains open.
+
+### Event Mask simulation waveform coverage
+
+Windows development build SHA-256 `fac7414bad3adce41b07f2fb6820cdea91059cab91d05841e32233e8fde15235` scores a simulator VCD against Event Mask synthesis covergroups. The scorer uses the original, per-domain coverage predicates before transforming clocks into abstract proof inputs. Each domain maintains its own transition history and derives only its sampled dependencies. Simultaneous domain edges read one pre-timestamp VCD snapshot. The report includes separate source-set, model-input and VCD digests, edge counts by clock, and the sampling domain and count of every group instance. These scores measure observed samples. [IEEE 1800-2017 §19.3](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=556)
+
+An independent oracle matched every bin of the generated test trace and the native Icarus Verilog VCD. The run observed 62 edges on `clk_a`, 69 on `clk_b`, and none on the inactive clock. Thirty-eight coincident edges produced 93 unique sample timestamps. The fixture exercised an empty group, gated history, simultaneous data changes, a domain-inactive unknown value, and six illegal occurrences. The scorer rejected an unknown value on an active dependency and a missing clock signal. Four source-replayed AXI2TLUL witnesses were separately re-timed to simulator-format data and clock levels. The scorer matched every expected bin and cross hit for each 16-edge trace.
+
+The product-profile simulation regression retained its 12 samples, 71.42857143 percent weighted score and eight separately recorded illegal occurrences. All five prior invalid-waveform controls still failed. The Event Mask cross attribution and six AXI2TLUL cross archives revalidated on the same build. A syntax-only C++17 compile of the command source without development feature flags passed. Direct scoring of the abstract event-witness VCD format still requires conversion to sampled data and clock levels.
+
+### Coverage scoring of native Event Mask VCD exports
+
+Windows development build SHA-256 `95f01bee6155cf1c1d0dbdf0f0b28993c33aa178247b0bdf6f2d1b35bfd06859` accepts VCD files produced by `dev-export-event-vcd` through `coverage-sim --event-vcd`. It uses the Event Mask model's lowered predicates and the captured values, including existing transition-history state, at each domain's high event-mask frames. It does not reconstruct a physical clock from the mask. The report gives both the global frame count and each domain's sample count. It labels the metric `EVENT_WITNESS_TRACE_COVERAGE` and sets `formal_evidence` to false.
+
+Four AXI2TLUL native VCDs each scored 16 clock samples in 17 frames. Every item and bin count matched the earlier re-timed waveform analyses. A source-replayed witness with a controlled three-domain schedule matched counts 4, 2 and 3 across four sampled global timestamps. A structurally valid all-zero-mask control returned zero samples and seven frames. The validator rejected missing or malformed global event markers, a missing mask value, duplicate values, frame gaps and a raw simulator VCD supplied in native mode.
+
+The native Icarus Verilog simulation VCD and the independent bin oracle still agreed in simulator mode. The product-profile regression retained its prior score, and the liveness VCD suite passed all three round trips and four rejected exports. The command and importer also passed a syntax-only compile with development feature flags disabled.
+
+### Weak finite response windows in multi-clock Event Mask
+
+Windows development build SHA-256 `20ab04ae8248c3516395465d810b05be05958985e51e9672e3befe7925818a47` accepts an explicitly clocked Boolean `eventually[m:n]` consequent in a named Event Mask property. Both bounds are constant and finite with `0 <= m <= n <= 128`. The selected-attempt monitor shares the existing destination-edge age counter and records whether an eligible response or abort already discharged the attempt. A weak failure is emitted at the last permitted destination edge only when the attempt is still open. If that edge never occurs, the weak attempt contributes no violation. A completed failure cannot be cleared by a later abort. [IEEE 1800-2017 §16.12.13](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=436)
+
+The exact graph and symbolic proof modes agreed on all 17 directed cases. Seven violating loops revalidated and exported to VCD. The remaining ten results produced 30 independently checked DRAT obligations. Tests included a fully stopped domain and a domain with one remaining edge, a full miss, first- and last-eligible hits, early and late responses, strict and overlapped zero windows, abort before and after expiry, a multi-sample antecedent and continuously overlapping attempts. Omitted, reversed and unbounded weak windows were rejected.
+
+All 23 prior finite and unbounded strong multi-clock cases, 21 named single-clock cases, 11 RTL liveness cases and the legacy VCD round-trip suite passed again. Native Event Mask VCD scoring retained its four AXI2TLUL results. The asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions with peak working sets of 20.84 and 24.35 MiB under the 192 MiB limit. All 25 original FIFO input digests matched.
+
+### Destination-clock nexttime and always in Event Mask
+
+Windows development build SHA-256 `e8ae3910db5049ee339966df2f8d3139953dfe5559de1034877bd7b873dd6007` accepts explicitly clocked Boolean `nexttime`, `s_nexttime`, `always` and `s_always` consequents in named Event Mask assertions. The next-time operators use one exact destination sample and default to offset 1. Weak always checks available samples over a finite or unbounded window. Strong always requires the final sample of a finite window and retains any earlier failure. The counter uses constant offsets through 128. An outer `disable iff` cancels open attempts, and a later abort preserves any earlier failure. [IEEE 1800-2017 §§16.12.10–16.12.11](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=432)
+
+The independent sampled-time oracle and both proof modes agreed on 28 directed cases. The verifier reopened all graph archives, replayed 12 violating loops and accepted 16 PDR certificates. The standalone checker accepted all 48 DRAT obligations. Tests exercised exact sample offsets, coincident and later handoffs, a stopped clock and a clock with only one remaining edge, an unbounded weak hold, a failure before the final edge, and abort precedence. The parser rejected an oversized offset, range syntax on nexttime and an unbounded strong always. Two strong-always proofs exceeded the default 10,000-query budget and closed with a 20,000-query limit, using 10,275 and 14,554 queries respectively.
+
+All 17 prior weak-eventually cases and 13 finite strong-eventually cases revalidated on the same build. The original asynchronous FIFO returned `BOUNDED_INCOMPLETE` at 10 and 16 transitions. Peak working sets were 20.70 and 24.14 MiB under the configured 192 MiB limit. Property search at 16 transitions took 26.96 seconds. All 25 original inputs retained their digests.
+
+### FIFO pending boundary and SAT search work
+
+Event Mask bounded checks now include `boundary.global_step`, `boundary.target_pending`, and `boundary.pending_assumptions` on a satisfiable boundary query. These fields describe one satisfying assignment. Other reachable boundary states may leave different assumptions open. The optional `window_sat` object counts returned SAT calls, decisions, propagations, and conflicts for feasibility, property, boundary, and incremental prefix queries. A property retry for a closed witness is counted separately. An interrupted call that throws before returning contributes no counters.
+
+The original asynchronous FIFO assertion `fv_q3a_chk.fv_q3a_rooted` uses two qualified consecutive reset samples and then allows a delay of 0–48 samples on `i_clk_sub` before the valid response endpoint. The 10- and 16-transition runs each found a boundary assignment with the target still pending and no pending assumptions in that assignment. A global transition need not advance the assertion clock. The query found no completed violation in either window. The paired checks used the same 25 RTL, assertion, and manifest digests and the same effective 192 MiB private-memory cap.
+
+| Transitions | Property decisions | Property propagations | Property conflicts | Boundary conflicts | Property phase | Boundary phase | Peak resident memory |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 19,244 | 1,736,333 | 7,555 | 75 | 0.773 s | 0.008 s | 20.62 MiB |
+| 16 | 460,143 | 34,811,142 | 221,078 | 94 | 19.756 s | 0.016 s | 23.81 MiB |
+
+At 16 transitions the six prefix calls recorded 320 conflicts. The final property query dominates the search work. The canonical comparison at the same 16-transition depth and 192 MiB cap reached its 95-second timeout in property search at 38.90 MiB peak resident. The instrumented Windows executable SHA-256 is `e4609c87589faddcbfd0cfdf8f9ad5c552f538c7d3557c7cad0b8df58c2b8a63`. Four small controls distinguished pending assumptions alone from a pending target with an assumption in both bounded modes. Two further controls revalidated the open witness and recorded its second property query. PDR reached its default limit of 10,000 search queries. A separate state-refinement run under the same 192 MiB cap reached the 120-second wall limit before producing a verdict.
+
+**Tiếng Việt.** Hai lượt FIFO vẫn là `BOUNDED_INCOMPLETE`. Mẫu biên tìm được ở mỗi lượt còn nghĩa vụ của assertion và không có giả định đang chờ. Pha tìm vi phạm trong cửa sổ chiếm phần lớn thời gian. Kết quả PDR của thuộc tính gốc vẫn chưa kết luận.
+
+### FIFO SAT query experiments
+
+The same Windows fixture and effective 192 MiB limit were used to compare the retained incremental search against two candidates at 16 transitions. Each candidate returned `BOUNDED_INCOMPLETE` with the target pending. The 25 source, assertion, and manifest digests matched in both candidates. The measurements below are one run per binary. SAT counters are deterministic for a fixed run configuration.
+
+| Final property search strategy | Property phase | Decisions | Propagations | Conflicts | Peak resident memory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Retained, single disjunction | 19.756 s | 460,143 | 34,811,142 | 221,078 | 23.81 MiB |
+| Precheck groups of three endpoints and remove only UNSAT groups | 28.205 s | 482,662 | 46,483,565 | 204,030 | 23.34 MiB |
+| Load prefix SAT state in the temporary property query | 40.065 s | 183,599 | 39,194,112 | 72,493 | 68.39 MiB |
+
+Grouping made five property calls and increased propagation work. Loading retained SAT state takes the non-reduction solver path in the current implementation, so this run measures both phase reuse and bypassing formula reduction. Its lower conflict count accompanied higher time and resident memory. The candidate changes were removed. At 10 transitions, the grouping threshold was not reached, and the reuse variant took 1.191 s in the property phase versus 0.773 s in the retained build.
+
+**Tiếng Việt.** Hai biến thể giữ nguyên kết quả FIFO nhưng làm chậm lượt 16 transition. Bộ mã hiện tại giữ truy vấn hợp các điểm kết thúc và tiếp tục dùng bộ rút gọn công thức trong trường hợp đủ điều kiện.
+
+### FIFO boundary closure and prefix-budget sensitivity
+
+Windows development build `8bf913d404930949ec7f83fad7e1cd27959e973cc77826c91cc1629503b9cce0` reran the original `fv_q3a_chk.fv_q3a_rooted` under its unchanged manifest. All 25 input digests matched before and after both runs. With a 192 MiB configured and effective private-memory cap, incremental Bounded Model Checking (BMC) completed both searches and returned `BOUNDED_INCOMPLETE`.
+
+| Global transitions | End-to-end runtime | Completed-violation search | Peak resident memory |
+| ---: | ---: | ---: | ---: |
+| 10 | 0.953 s | 0.834 s | 20.48 MiB |
+| 16 | 22.234 s | 22.122 s | 23.61 MiB |
+
+At each boundary one satisfying assignment left the assertion pending and had no open assumptions. An additional SAT query held all inputs and disabled both domain events in the suffix through global frame 16. The reachable trace had the target pending throughout frames 10–16 with both resets deasserted. The final transition preserved every next-state equation target, so the steady idle suffix permits a stuttering loop. The event schedule gives no progress guarantee for either clock. Raising the global transition bound alone therefore cannot force every pending attempt to mature.
+
+The three prefix-probe experiments retained the original verdict and cap. Using 8,192 decisions at stride four increased prefix work but left the final search's 221,078 conflicts unchanged. A stride-four budget of 32,768 or a stride-two budget of 8,192 closed nine goals versus five in the retained build. Each raised the final search to 283,822 conflicts and took 28.20 or 27.45 seconds end to end. Probe changes were confined to a scratch executable and the Q3AFORMAL defaults remain as qualified.
+
+A separate audit encoded a disjunction of every completed-violation goal, with no clock or input restrictions, and checked base feasibility independently. At 10 transitions, the base and pending-boundary queries were SAT. The violation query was UNSAT, and the independent checker accepted all 9,592 native DRAT records under the 192 MiB policy. Its query SHA-256 was `f061db7fa9c2f3d3ee6d170cdfdde4af6fef509563eeee8f2ff44b639b3693d2`.
+
+At 16 transitions, Z3 4.15.5 independently returned UNSAT on the compact violation formula with SHA-256 `317770056e88ee024e69a4095d13d3979badcb10b9c28d9765302731772b7e06` and a 192-megabyte virtual-memory limit. Native audit attempts with the original encoding or a proof-producing reduction reached the 192 MiB private-memory cap. The compact native proof generator reached its four-minute deadline. The external solver's exported proof was rejected at line 202. A separate unit-propagation check confirmed that the added clause at that line was neither reverse unit propagation (RUP) nor resolution asymmetric tautology (RAT) under the preceding proof state. The checker now reports the proof line for invalid additions and deletions. Its CLI accepted an existing proof and rejected both malformed controls at the expected line. Those runs established solver agreement at 16 transitions. The native proof follow-up is recorded below.
+
+#### Native bounded proof with recorded formula reduction
+
+The SAT engine now records each unit simplification and resolvent when it reduces a streamed proof query. Learned clauses from the residual solver are translated back to the original variable numbers. Preprocessing and search share one proof-record limit. The verifier reuses the watch lists and the root propagation closure across proof records and clears the cached closure after a deletion. These changes preserve the original CNF and the existing DRAT artifact format.
+
+The Windows native proof generator produced 291,819 records for the unchanged 16-transition compact query in 31.68 seconds. Peak resident memory was 25.39 MiB under the effective 192 MiB private-memory policy. The CNF and proof were byte-identical to the qualification harness outputs. The raw proof SHA-256 is `ad92a284667fa4988337f8d457df4c3667e689d9b68182bb35229dd191727fef`. The base query and the pending-boundary query remained SAT.
+
+The independent checker regression passed all 1,920 four-variable proof prefixes, 3,328 three-variable RUP/RAT comparisons, the exhaustive two-variable controls, and the stale-root deletion control. A native solver control exercised the original-variable proof, shared proof-record limit and reconstructed SAT witness. The Windows command-line regression passed and the unchanged Secure Ibex model retained its digest. Three archived AXI2TLUL PDR obligations reopened with the updated standalone checker. The CDCL differential suite passed 5,400 queries and 1,233 independent proof checks for each of the two storage paths. The final FIFO reruns at 10 and 16 transitions retained all 25 input hashes and the same pending-boundary verdict. At 16 transitions the ordinary BMC search retained 460,143 decisions, 34,811,142 propagations, and 221,078 conflicts.
+
+The final standalone checker accepted all 291,819 records in 316.42 seconds with `Q3A_MEMORY_LIMIT_MIB=192`. The original CNF, model and proof artifact digests were retained. The framed artifact SHA-256 is `85948e343342c61f6b9b3372bc7c36183d63d9d47d8a3d4477ab6693a54ae16c`. The certificate establishes the absence of a completed violation through global transition 16. The satisfiable idle boundary still leaves the original assertion pending, so ordinary BMC retains `BOUNDED_INCOMPLETE`.
+
+## Issue 0912 — Four-state SRAM elaboration
+
+The packed transition-storage limit was also applied during elaboration, so a fixed-size unpacked SRAM failed before the compiler could record its hierarchy and dimensions. Four-state elaboration now records arrays of up to 1,048,576 logical bits each, including declarations under child instances and active generate scopes. Four-state transition lowering retains its 4,096-bit storage limit. Its diagnostic reports the declaration location, name, depth, element width, and total size. No address bits are removed.
+
+| Unchanged ZIP case | Array depth × width | Before | After |
+| --- | --- | --- | --- |
+| A | 128 × 32 | Elaborated | Elaborated |
+| B | 128 × 33 | Rejected | Elaborated |
+| C | 256 × 32 | Rejected | Elaborated |
+| D | 1024 × 32 | Rejected | Elaborated |
+| E, original cell | 8 × 8 | Elaborated | Elaborated |
+| F, original cell | 1024 × 32 | Rejected | Elaborated |
+
+Windows verification checked every reported width, the 1,048,576-bit limit and the next larger shape, and a 1024 × 32 declaration under a nested child generate scope. Case F now reaches transition lowering and reports the array size at `src/orig.sv:52:22`. Proof of full-depth dual-clock SRAM remains open. The exact-memory command supports a separate one-clock model and selects its internal profile directly. The four-cell one-clock fixture returned `PROVEN` and reopened as `REVALIDATED`. The memory-allocation budget regression passed. The hierarchy and sequential regression scripts stopped at the same assertions on the baseline and repaired builds: the child-type diagnostic text and the former 128-step limit, respectively.
+
+**Tiếng Việt.** Đã kiểm tra lại 6 ca nguyên bản trên Windows. Bốn ca trước đây bị từ chối nay đều qua elaboration với đúng kích thước mảng. Bước dựng mô hình chuyển trạng thái vẫn giới hạn 4.096 bit mỗi mảng. Kiểm chứng đầy đủ SRAM hai clock là hạng mục mở.
+
+On the Windows candidate with packed liveness and lexical assertion binding, all six unchanged issue 0912 manifests again elaborated at their exact declared sizes. The four above 4,096 bits still returned the expected, size-specific transition-lowering diagnostic. The candidate executable SHA-256 was `e13773e386f1723e77177a34ea56b4474eda8dadbd6e8c3dc4ce3a3c51de576c`. SHA-256 checks before and after confirmed identical fixture bytes.
+
+Additional controls isolated the remaining transition-model limits. In Four-State, the two original cases at or below 4,096 bits reach the single-clock restriction (case A at `src/sram_4096.sv:14:3` and case E at `src/orig.sv:64:3`). In Event Mask, a separate width-matched bind cover on the original 8 x 8 cell returned `COVERED` and `REVALIDATED`. On that earlier build, the 1024 x 32 variant stopped at the Event Mask limit of 64 cells or 4,096 bits at `src/orig.sv:52:22`. The exact-memory command rejects both sizes at that declaration because two distinct processes access the array. These controls establish separate clock and storage limits. The 8 x 8 cover establishes reachability of a zero read output. A full-depth dual-clock proof must preserve independent read and write events, simultaneous-event old-data semantics, active-low write masks and all address bits.
+
+The installed Windows build `5c717fe111d4531070eeba1f32f1f84a463f2b826b8b2c175cc2f2bc612642bc` reproduced all six original Four-State lowering failures. A and E reach the distinct-clock restriction at the read process. B, C, D and F are rejected at the array declaration by the 4,096-bit Four-State transition-storage ceiling. All 11 input hashes matched before and after the run. Baseline JSON SHA-256: `e7b169494cc926151a496c7e4ee4bacda81edae8c87541528a6370a16255f57`.
+
+Four-State dual-clock acceptance requires an edge owner for each lowered state equation, including hierarchy remapping, and a shared clock schedule for SAT encoding, concrete replay and waveform export. At a coincident read and write edge, both next-state functions consume the same pre-edge state. Evaluate the RTL bitwise mask in four-state logic before committing the write, including any X/Z result specified by the operators. SVA history advances only on its own sampling edge. The existing Event Mask clock ownership is a reference for scheduling; its binary data encoding cannot validate X/Z behavior. First qualify A and E, then qualify B through F after measuring the separate transition-storage change. Directed checks must include idle steps, each isolated edge, coincident same-address and different-address edges, partial writes with X/Z payloads, and replay of the resulting witnesses. Preserve the existing single-clock evidence semantics.
+
+An independent Icarus Verilog simulation passed ten directed checks on the original macro. The testbench sets address width to 3 and data width to 4. An enabled write of `0x1z` with mask zero stores `0x1x` because the RTL bitwise operators turn the Z bit into X. A coincident masked write and read of that address returns `0x1x`; the next read returns `0010`. The controls cover idle, isolated edges, different addresses, disabled read and write, and a Z address returning X. The original source SHA-256 remained `548fd9e5e273c06f11d5b084b65b4badc20a450354705662aefe9bf028a8dcce`. The reference VCD (`collision-four-state.vcd`) has SHA-256 `d251ffcb34e3182eda4985b6100632cabbe6ac6d75f84ae600c70161225cfdf4`.
+
+The experimental replay transition function passed a separate C++ oracle over all 16 pairs of preceding and current two-clock levels and all 64 assignments of `0`, `1`, `X` and `Z` to write data, stored data and held output. The test uses a positive-edge write and negative-edge read, including coincident active edges. All 1,024 results matched. This verifies the concrete state update on a typed model. Source lowering, startup semantics and VCD export are tested separately against the original SRAM.
+
+The first Windows lowering candidate emitted two state equations with distinct clock owners for original cases A and E. In a hierarchical fixture, both SRAM clock inputs mapped to their top-level names, and a generated register retained its negative-edge clock. Existing single-clock T-IR remained byte-identical for the comparison fixture. The initial regression matrix passed 30 of 31 suites. The remaining suite caught a changed diagnostic for a rejected derived clock. The rebuilt Windows candidate `9f8810c382aaae1ea386003b004fd18fb0938541c4e8cefbc5dd2d48f3f25436` restored the original diagnostic and location and passed all 31 suites. Cases B, C, D and F still reach the 4,096-bit storage limit.
+
+The explicit-clock replay build returned `TRACE_REPLAYED` on the original SRAM, configured as 8 words by 4 bits. All 20 frames matched the independent Icarus Verilog levels on both clocks, the six other inputs, and the read output. A supplied X clock level was rejected before publishing a waveform. The replayed waveform SHA-256 is `aaf7ae2dc570ed61ca2af733e4748d0020d4fa5e8cf7353486158a4b77cf41be`. The Windows build with the restored clock diagnostic repeated the same 20-frame match and rejected X on the clock input.
+
+The separate full-depth Icarus Verilog reference for case F uses the original macro at 1,024 words by 32 bits. It passed 12 directed checks and saved 25 complete frames. Those checks distinguish addresses 0, 511, 1022 and 1023, and include a coincident masked collision, an unknown write address and a Z read address. The write address with X does not change the last word. The original source SHA-256 matched the smaller reference. The full-depth waveform (`wide-original.vcd`) has SHA-256 `6899d918a77b919efcf8c69343d62b9782c56457def3ff800245b79a9f7a4274`. Windows development build `23496d8fe7f503752691625ec91153e113a202ebb5c296e42157045b1fef0c6e` lowered all six original cases, including the two 32,768-bit arrays. All 25 complete frames matched the full-depth reference, including clock, data, masks and read output. The replayed waveform SHA-256 is `6640d6f98b6d1ba0512325b7417c6aa5b70b7bb6d9569bfa866af2e9e46037a6`. All 31 Four-State regression suites passed. The packed port boundary remained 8,192 bits, and a port at 8,193 bits was rejected at its declaration.
+
+The explicit-clock exact-value proof candidate proved that the read register remains X after the first transition on a two-clock fixture with positive-edge write and negative-edge read. The checker independently accepted DRAT, and source regeneration reproduced the query. At depth two Q3AFORMAL returned a counterexample, reopened the stored clock levels and data, and regenerated the same VCD. Full-depth array proofs still need qualification. A separate SAT encoder experiment checked 24 full-depth memory reads in ascending and descending layouts, including out-of-range and X/Z indices.
+
+A separate symbolic write transition compared a nested clock gate and write-enable gate with one combined gate. The solver found no difference for four-state data and enable. In the constructed 32,768-bit transition the encoding decreased from 262,151 to 196,616 variables and from 524,295 to 262,154 clauses. These counts measure the isolated selector encoding. The full-depth SRAM query is qualified separately.
+
+The first full-depth Four-State SAT candidate reached independent DRAT checking on the original 1,024-word by 32-bit SRAM and returned `RESOURCE_LIMIT` at 192 MiB. The checker reported 109,727,744 bytes already in use and a pending 100,663,320-byte allocation against 201,326,592 bytes. The next candidate limits the last transition to state needed by the output after the edge, combines the wide write enable with its clock event, and releases saved symbolic rails before checking. The original input identity remains unchanged.
+
+The same baseline also reached a checker resource limit at 256 MiB. A separate 384 MiB comparison returned `BOUNDED_PASS` for the first-step exact-value query, and the standalone checker accepted the one-record DRAT proof. The baseline DIMACS contains 782,706 variables and 2,347,073 clauses. Comparison at the 192 MiB target uses the optimized build.
+
+The optimized Windows build `a6c8ad0113e46f4162c5b1fbf558c03a44409c9a79725809bde42183e9cf8c5c` then proved the same first-step claim at 192 MiB. The source model digest stayed `e1d65fe9beef6feb12fcd1ce803ae6868bea9bfba123d8ecf9c2625e5bb9a9b5`. The optimized query has 364 variables and 47 clauses, and both source revalidation and the standalone DRAT checker accepted it. The large reduction is specific to the first-step claim: the read register can only capture the pre-edge array, which starts X. The coincident writer cannot affect that claim. At step two the same command found a counterexample, independently reopened it and reproduced the VCD. The same optimized executable passed all 31 Four-State regression suites.
+
+Three paired Windows reruns under the same 384 MiB configured private-memory cap reproduced `BOUNDED_PASS` with identical source model digests. The median process peak working set dropped from 198.46 MiB to 19.14 MiB (90.4%). Median elapsed time dropped from 3.009 seconds to 0.074 seconds. The measurements apply to the first-step exact-value query on this host. The hash and model match for all six runs are recorded in `sat-working-set-pairs/summary.json`.
+
+All six original issue 0912 manifests also passed the original `--elaborate-project` command on this Windows build. A separate 2,048 by 32 instance of the identical RTL source elaborated and then was rejected by the Four-State transition builder at `orig.sv:52:22`. The diagnostic gives `2048 x 32 = 65536 bits` and the `32768-bit` transition limit. This establishes the distinction between shape elaboration and the executable model. The reported Darwin arm64 build still needs a current native rerun.
+
+The combined Windows build `5be477c7f9ebbf6a027a096165912d3101ccb802c61d335edbbdc6cc943e01e6` repeated six elaborations and six transition models, then repeated the 192 MiB first-step proof and reopened the step-two counterexample. It also passed all 31 Four-State suites. The independent asynchronous-reset test matched all 16 Icarus Verilog frames, including reset coincident with a read edge. The exact-value checker rejected a missing reset contract, then produced independently accepted DRAT and reopened a counterexample when the binary reset contract was supplied. The reset replay VCD SHA-256 is `5b47f4920c14e2da5f0fdd0ec56377c7de5421127135ad80fd80fd56deeec383`.
+
+The combined Windows executable and a newly built standalone checker were packaged together. The ZIP passed the inventory and runtime audit and installed to a scratch prefix using `install.py`. The installed source checker reported the same build ID. Installed qualification repeated all six elaborations and transition models, the 192 MiB bounded proof with standalone DRAT, and the counterexample replay. The Windows ZIP SHA-256 is `3df01149d0dc0badbcb4ba33178b335b1bb6c504946c4fab3c18995a5b75bb60`.
+
+The installed development tool and installed standalone checker also passed all 31 Four-State suites, all 36 Event Mask CLI checks, and the 22-case RTL compatibility matrix. The Event Mask run validated six witness groups and six standalone proof obligations.
+
+On the same installed Windows binaries, all six original SRAM projects independently reproduced the first-step exact-output proof at 192 MiB, reopened the regenerated source query, and passed standalone DRAT checking. All six also produced and reopened a second-step counterexample with the same exported waveform hash. The 11 original SystemVerilog and manifest inputs matched their initial digests.
+
+The new installed build also revalidated all 32 archived full-address Event Mask PDR certificates at 192 MiB. Its standalone checker accepted 96 initiation, consecution and safety obligations, and all 256 certificate files retained their SHA-256 digests. The same installation freshly regenerated the original two-cycle startup-reset BMC cases at eight transitions, reopened the expected `BOUNDED_FAIL` and `COVERED` bundles with source-model verification, and exported both HTML views.
+
+The same Windows replay build also passed independent Icarus Verilog comparisons for cases A through E at their original widths and depths. The five added comparisons each matched 13 complete frames and six directed RTL checks. Together with F, the six-case replay qualification covers 90 frames and 42 directed reference checks. It includes 33-bit words in B, the highest address in each array, explicit Z data in the unmasked arrays, and simultaneous read and write.
+
+### Full-depth Event Mask SRAM candidate
+
+The candidate separates the 8,192-bit source-vector limit from the 32,768-bit internal memory and witness capacity. The synthesis Event Mask path can represent up to 1,024 words in one inferred memory within that capacity. Wide dynamic reads retain the full address guard and select a lane through the existing packed multiplexer encoding. Each dynamic write shares its source value across address decodes. Older small-memory expressions retain their encoding.
+
+With the original issue 0912 cell at 1,024 x 32, the previous Q3AFORMAL build stops before encoding at the 64-cell limit. Verilator 5.050 simulated the same original cell and produced `0xA5A5A5A5` on simultaneous read and masked write at address 1,023, `0x13579BDF` on the separate read of address 0, and `0xA5A5A55A` on the next enabled read of address 1,023 and after a disabled read. A C++ check with container bounds assertions read all 1,024 independently populated words and rejected a 32,769-bit storage value. An independent indexed-trace writer/reader test seeked and recovered changes at both ends of a 32,768-bit signal. The lane-selection oracle compared concrete replay with an independent reference at all 1,024 addresses. Both SAT encodings separately found a feasible input and refuted the existence of an unequal word over a fully symbolic 10-bit address.
+
+On Windows, build `fb56c29da60c433133f109078347b2ec609e68a95af4737ab56145eb20bc6843` (executable SHA-256 `e5c750ba473716566e0e3a4ac40ff17f621dd4fe0e552b955730f07ce13eb8aa`) ran the original cell in a separate directed wrapper. Full and cone searches under a 192 MiB limit returned `COVERED` at global step 11, read-clock sample 3. Both witnesses revalidated against the rebuilt source model. Peak resident sizes were 124,882,944 and 127,623,168 bytes, respectively. The exported waveform confirmed simultaneous read and write at address 1,023 with mask `0xFFFFFF00` at step 5, old data at step 7, the address-0 value at step 9, and merged data at step 11. The cover waveform SHA-256 is `95f919ae7030653148428db2c461edb7bae81d31a144043fa7e1aa208811945a`. The deliberately incorrect alias assertion returned `FAIL` and replayed. The original SRAM file kept SHA-256 `548fd9e5e273c06f11d5b084b65b4badc20a450354705662aefe9bf028a8dcce`.
+
+Without a fixed clock pattern and with the same 192 MiB cap, canonical and incremental Bounded Model Checking (BMC) both found and independently revalidated covers at the same 11-transition bound. The selected endpoints were global steps 9 and 11, respectively. Peak resident sizes were 125,812,736 and 151,638,016 bytes.
+
+A separate 65-cell signed descending range passed both bounded endpoint checks, including the unchanged result after a write outside the declared address range. Two out-of-range read covers reached zero and all ones and revalidated, preserving the binary profile's unconstrained invalid-read semantics.
+
+The same Windows build returned `PROVEN` on the original 1,024 x 32 cell for read data at addresses 0, 511, 512 and 1,023. A separate wrapper tracks each written bit and the pre-edge read value. An observation-only bind connects the tracked word to the candidate invariant. The invariant is established and preserved with arbitrary initial payloads, masked writes, unrelated addresses and independently scheduled clock events. Each source-backed proof revalidated. The separately built standalone DRAT checker accepted all 12 initiation, consecution and safety obligations. Checker SHA-256: `741f72d31623ee58737b09ba25c1964177d696b224a1c1ac91a1713a1d03da47`. The proof for a symbolic address across the entire array and Four-State dual-clock lowering remain open.
+
+The Windows rebuild with the wide witness reader passed all 31 Four-State suites and all 36 Event Mask command-line checks. The startup assertion and cover bundles revalidated with source required. Q3A-05 again returned `BOUNDED_COMPLETE` at nine transitions. The product front end accepted an 8,192-bit RTL port and rejected 8,193 bits with results identical to the preceding build. Executable SHA-256: `bccf05321ef837aeb1d77bc84d850bf462ceed0f8e5380d920bbde04b70968b3`. The unchanged Secure Ibex project with `FPV_ON=1` regenerated the previous Four-State model SHA-256 `ed16451e56cc3c765c597c8f2a814bcaabcfefb2aaba86c9188b08d682b0976b`. The asynchronous FIFO's original incremental checks returned `BOUNDED_INCOMPLETE` at both 10 and 16 transitions with pending target obligations. Peak resident memory was 20.67 and 23.52 MiB under the configured and effective 192 MiB cap. All 25 original RTL, assertion and manifest digests matched after each run. The subsequent change for a hierarchical memory read with a symbolic index was built separately.
+
+Windows build `9dc746158d2de2284d426b06cf697541c931c2e16dffe17b5dea7a5cbc15358f` retains the declared unpacked shape when an ancestor reads a child memory. The arbitrary 10-bit address fixture passes source lowering and reaches PDR certificate generation. The unrestricted certificate attempt timed out at 60 seconds with 77,754,368 resident bytes under the 192 MiB cap. It produced no certificate. All 36 Event Mask command-line checks and the targeted Four-State hierarchy suite passed on this build. Both full-depth SRAM evidence sessions also revalidated in the Windows debug-session test on the preceding wide-trace build.
+
+Two diagnostic partitions located the remaining resource pressure. A 256-address prefix slice timed out after 120 seconds during certificate generation. An eight-address slice generated a proof far enough to invoke the independent checker on consecution, which reached the 192 MiB private-memory cap. The solver's clause arena and transition frame caches were still live while the checker read the staged CNF. The follow-up releases those caches before checking each obligation during certificate creation and verification. Runtime qualification for that change is pending.
+
+The same eight-address control (1,016 through 1,023) returned `PROVEN` and `PROOF_REVALIDATED` with a 256 MiB cap. Its 1,093,061-clause consecution CNF exposed a separate one-million-clause limit in the standalone checker. The standalone and integrated PDR checks now use the same query-kind limits and retain active memory-budget checks. The rebuilt standalone checker accepted all three obligations for this control. After releasing the encoder and solver storage, Windows build `e3b4def04b3703be4408bf0c75392d17ada12ac093d9ee77139d786924810106` returned `PROVEN` and `PROOF_REVALIDATED` for the identical eight-address case at a 192 MiB configured and effective private-memory cap. Peak resident memory on the two recorded runs went from 145.14 MiB to 110.98 MiB (23.5% lower). The three regenerated CNFs and DRAT artifacts were byte-identical and accepted by the standalone checker. All 36 Event Mask command-line checks passed on the same executable. The one-certificate attempt for all addresses and all data bits remains inconclusive.
+
+Checking one fixed data bit with a stable, arbitrary ten-bit address reduces the consecution proof. Bit 0 returned `PROVEN` and `PROOF_REVALIDATED` for all 1,024 addresses under 256 MiB, and the standalone checker accepted all three obligations. The 192 MiB run on the pre-release-cache build reached the checker memory limit during consecution. Making both the address and the bit index symbolic hit the proof-record byte ceiling. The 32 fixed-bit cases cover the word because each is quantified over every stable address, allowed read/write clock schedule and arbitrary legal write mask. The 256 MiB matrix completed all 32 bit positions. Each proof covers all 1,024 addresses, with the 10-bit tracked address arbitrary at startup and held stable. Each bit is checked after its first enabled write. All 32 proofs were regenerated from source, and all 96 standalone DRAT checks passed. The highest peak resident memory was 147.98 MiB. Taken together, the 32 properties cover all 32,768 storage bits of the unchanged DUT. The 192 MiB matrix also completed all 32 proofs, with source revalidation and all 96 standalone DRAT obligations accepted. Every generated CNF and DRAT matched its 256 MiB counterpart byte for byte (192 file pairs). Across 32 paired runs the median peak resident memory reduction was 23.8%; the highest peak was 112.85 MiB under the 192 MiB cap, compared with 147.98 MiB under the 256 MiB cap on the preceding build. A bad model hash was rejected, and a non-PDR control with the same 1,093,061-clause CNF retained the standalone one-million-clause limit.
+
+The local qualification input archive `q3aformal-sram-qualification-inputs.tar.gz`
+contains the original cell, the observation harnesses, 32 fixed-bit manifests and
+a SHA-256 file list. Its archive SHA-256 is
+`61128bba98248ed2e002ce70e6250c8f311b1d170b2bf2197a19ad54bf32c1df`.
+Bit 31 revalidated using the separately extracted inputs. To reproduce one PDR
+case on a development build with Event Mask enabled, run in the extracted directory.
+
+```text
+q3aformal-sourcecheck dev-prove-events proof-fixed-lane-31-cap-192.q3a --property p_read_data --invariant-signal read_invariant --memory-mib 192 --timeout-ms 120000 --output-dir bit31-proof
+q3aformal-sourcecheck dev-verify-event-proof proof-fixed-lane-31-cap-192.q3a --property p_read_data --invariant-signal read_invariant --memory-mib 192 --timeout-ms 120000 --evidence-dir bit31-proof
+```
+
+The stand-alone Four-State word oracle exposed a follow-up regression. Raising the backing packed storage limit to 32,768 bits also allowed `Word::resized` and concatenation to exceed the Four-State word limit of 8,192 bits. The Four-State word now checks its declared limit in construction, parsing, resizing and concatenation. The concrete oracle passed 65,536 operand pairs, 262,144 conditional evaluations and the width and arithmetic boundaries, including direct oversize construction and parsing. The symbolic SAT oracle passed 4,096 input triples, 256 arithmetic pairs, 1,024 shift pairs and the wide rail checks.
+
+The installed Windows package with this fix (build `5c717fe111d4531070eeba1f32f1f84a463f2b826b8b2c175cc2f2bc612642bc`) passed all 31 Four-State suites, 36 Event Mask CLI checks and the shared CLI regression. It also proved and reopened the 192 MiB eight-address SRAM case, verified all 32 full-depth data-bit proofs against source, and accepted all 96 DRAT obligations using the standalone checker. The ZIP SHA-256 is `3823e3d6d316c69cd99b926232bd46a6c48738dd03321aa854ed760ca05d28f4`. The installed package passed all 22 RTL compatibility cases. Every case record, including the input hashes, 16 proven model digests and the 48 checked standalone DRAT obligations, matched the preceding Windows package and the installed Ubuntu lexical-liveness package.
+
+At the Four-State CLI boundary, the installed tool accepted and lowered an 8,192-bit port and rejected an 8,193-bit port with a source-located 8,192-bit profile diagnostic. An 8,192-bit case-equality identity assertion returned `BOUNDED_PASS` with `--steps 1`, revalidated from source and passed standalone DRAT validation. The Event Mask SRAM remained qualified with 32,768 storage bits.
+
+The matching local source archive is `q3aformal-four-state-ceiling-source.tar.gz` with SHA-256 `b999befae4680cb9d6ab47ecc0bfc2439490ef998b6a1f5ee6910b920ccc5f94`. The handoff index records the verified hash of every one of the 119 build inputs and the Windows package identity. Build the extracted source in a new build directory.
+
+The final Windows package regenerated the Secure Ibex model with `FPV_ON=1` at the same SHA-256. Its five-step proof of the original `NextStateCheck_A` produced the same model and CNF hashes as the earlier proof. The certificate binding changed with the build ID. The earlier certificate was rejected by source revalidation on the new build. The fresh certificate returned `REVALIDATED` and passed the installed standalone DRAT check.
+
+The clean Ubuntu build qualifies the frozen SRAM/PDR snapshot preceding this edit. The queued follow-up checks the source hash before applying the one-file patch, forces recompilation of `word.cpp`, and verifies the new build identity on the installed package. Its acceptance runs the two Four-State oracles and regenerates the 192 MiB SRAM proof.
+
+### Four-state hierarchy and sampled proof regressions
+
+Two regression scripts still expected an earlier diagnostic or sample limit. The hierarchy checks now match the diagnostics for unsupported child port types and for a derived clock in a nested connection, while retaining the width-mismatch control. The sampled proof suite checks both sides of the current limit. Sample 512 produced a certificate that regenerated from source and passed the standalone Deletion Resolution Asymmetric Tautology (DRAT) checker. Sample 513 returned a profile-limit diagnostic before any evidence was written.
+
+On the Windows development build, the hierarchy suite passed five proof-certificate checks, the nested X/Z history and waveform checks, and three targeted rejections. The sampled suite passed eight certificate checks, two replayed X/Z counterexamples, and six targeted rejections. The implementation was the same for the failing and passing runs; the regression expectations and documentation changed.
+
+### Full Windows Four-State regression
+
+The final run passed all 31 PowerShell suites and both standalone C++ oracles. The preceding PowerShell run passed 25 suites and failed six. The SAT oracle also initially failed to compile because it copied a noncopyable solver. The final oracle checks every unexpected rail independently under the pinned inputs and retains a feasible-input check before testing for a mismatch.
+
+| Suite | Finding and resolution | Final result |
+| --- | --- | --- |
+| Model export | Used a clean standard executable built with the development profiles disabled to test command isolation. | PASS |
+| Named properties | Corrected the parser's Four-State diagnostic for unsupported typed property parameters. | PASS |
+| Reductions | Matched the current profile-specific reduction diagnostic in the restricted two-state control. | PASS |
+| Source evaluation | Generated a two-state counterexample from the tracked counter fixture for the mislabeled-bundle rejection instead of relying on archived output. | PASS |
+| Sampled assertions | Replaced the outdated rejection of `disable iff` with a guard property whose certificate is checked both from source and by the standalone checker. | PASS |
+| Window pruning | Compared against a previous build with pruning support and checked cross-build witness rejection, a bounded miss, a replayed hit, and resource-limit behavior. | PASS |
+| Remaining 25 PowerShell suites | Ran on the final development executable. | PASS |
+| C++ Word and SAT oracles | Passed concrete expression tests, symbolic bitwise/arithmetic/shift comparisons and wide-rail checks. | PASS |
+
+The development executable SHA-256 was `fb0da34a635e0009b5ea2df2cef05878a1192869c1ceb1bd209a28a556500bbf`. The standard executable SHA-256 was `5eb63d18daa95f7f390e121888bcbe6279a5b37ec78273cb27a29d540ce17b49`. The independent proof checker SHA-256 was `3ccdf8988bd8b77deab2dcb86680f4669807b5443bd6b0761cbf7a7f224ea8be`. These results apply to the Windows executables and their exercised Four-State fixtures.
 
 ## Review chronology
 
@@ -1256,6 +3450,12 @@ The focused regressions were also rerun using the current development binary. Th
 Evidence is saved under `q3aformal/build/full-cli-regression-final/ibex-nextstate-reset0-rerun-20261129/` and `q3aformal/build/full-cli-regression-final/leading-delay-recheck-20261129/`. Full-core model construction is confirmed. The subsequent five-step qualification of all 103 assertions and four covers is recorded below.
 
 
+### Windows installation rerun with explicit-clock Four-State support (2026-12-11)
+
+The Windows package installed into a separate qualification directory reran all 107 assertion and cover properties for Secure Ibex with FPV_ON=1, ResetAll=0, and the same writeback-stage manifest. At five steps with a 120-second deadline and a 1024 MiB limit per property, the run reproduced 98 BOUNDED_PASS, five COUNTEREXAMPLE and four COVERED results. All 107 matched the baseline and passed source revalidation. The standalone DRAT checker accepted the 98 bounded proof artifacts. All 34 source and manifest files retained their original SHA-256 digests. The raw model SHA-256 was ed16451e56cc3c765c597c8f2a814bcaabcfefb2aaba86c9188b08d682b0976b.
+
+The five counterexamples reproduce the existing MINSTRET unknown-value finding for this configuration. See [RTL bug report](Q3AFORMAL_RTL_BUG_REPORT.md). The machine-readable result summary SHA-256 is 3898ba668a4483b2e5bbde71c390619591a9067330c991cf36726bb4a24e3b0a.
+
 ### Current full-core Secure Ibex qualification (2026-11-29)
 
 A fresh five-step qualification used the current `writeback-resetall-reset0.q3a` manifest, the corrected parameter-forwarding wrapper, the unchanged Secure Ibex RTL snapshot, and all original assertions with `FPV_ON=1`. The effective `ResetAll=0` is the core's default. Each property was proved or replayed, revalidated from RTL, and independently checked with the standalone DRAT checker where applicable. The first batch hit the adaptive host-memory reserve on eight properties. Those eight were retried after available physical memory recovered; all eight then completed under the same 300-second, 4-GiB-per-job limits.
@@ -1322,7 +3522,7 @@ The recommended order is to reduce avoidable encoding and storage first, preserv
 4. The SAT solver selects compact watch storage automatically for large CNFs, based on estimated per-variable header savings and clause count, even when a short bounded run did not request the long-window compact mode.
 5. BMC uses paged compact clause storage from eight transitions onward. Bounded queries at that threshold also enable existing frame aliasing for canonical compact encodings, avoiding separate Tseitin variables and equality clauses for combinational values and deterministic successor state. Proof paths and explicit CNF export remain unchanged.
 6. The User Guide now describes the memory run-configuration fields and explains that explicit limits are further constrained by the adaptive host policy.
-7. Linux available-memory estimation now considers finite cgroup v2 quotas at the current cgroup and its ancestors, and JSON records whether the estimate came from host memory, cgroup memory, or both. The latest Windows development build compiles this cross-platform source, but the Linux-only branch still requires a native Linux build and runtime check.
+7. Linux available-memory estimation now considers finite cgroup v2 quotas at the current cgroup and its ancestors, and JSON records whether the estimate came from host memory, cgroup memory, or both. The Ubuntu x86-64 product test now verifies host-only estimation, a finite service quota and a stricter ancestor quota. See [portable command-line regression and enum array patterns](#portable-command-line-regression-and-enum-array-patterns).
 8. The source-manager memory documentation now clarifies that `pending` is a preflight/additional-memory estimate, not necessarily one allocation, and lists the platform-specific process-memory counters. This corrects an overinterpretation in the supplied issue report and defines what the profiling evidence must show.
 9. Transition and property validation now reuse the encoder's stable name index instead of rebuilding a signal-to-pointer map or rescanning all signals per property reference. Initial-value and driver uniqueness use a compact per-signal byte of flags instead of three string-owning hash sets. The translation unit passes C++17 syntax-only compilation; runtime behavior and measured impact remain open.
 10. The 8-transition bounded threshold now enables frame aliasing as well as the compact clause arena for non-canonical profiles, including the supplied event-mask repro. When aliasing is selected, combinational equations are topologically ordered first; induction proofs and explicit CNF export remain on the canonical path. For the supplied 9-frame issue reproducer (8 transitions), this targets both SAT storage overhead and extra variables/equality clauses from frame materialization. The updated encoder passes a C++17 syntax-only check; the >2 GiB reproducer was not run because host RAM is constrained and has not been benchmarked.

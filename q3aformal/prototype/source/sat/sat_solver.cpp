@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <ostream>
@@ -536,7 +537,23 @@ struct Solver::ClauseScratch {
                 ? std::uint64_t{page.disk_slots} * sizeof(std::uint16_t) : 0;
             const auto dictionary_bytes = page.disk_dictionary > cached.dictionary.capacity()
                 ? std::uint64_t{page.disk_dictionary} * sizeof(Literal) : 0;
-            if (slots_bytes || dictionary_bytes) solver.preflight_memory(slots_bytes + dictionary_bytes);
+            if (slots_bytes || dictionary_bytes) {
+                const auto required = slots_bytes + dictionary_bytes;
+                try {
+                    solver.preflight_memory(required);
+                } catch (const MemoryBudgetExceeded&) {
+                    // Clause views expire at the next lookup. Drop decoded
+                    // pages before retrying an allocation under memory pressure.
+                    const auto evict = [&](auto& pages) {
+                        for (auto& page : pages) {
+                            if (&page != &cached) page = {};
+                        }
+                    };
+                    evict(cache);
+                    evict(pinned);
+                    solver.preflight_memory(required);
+                }
+            }
             cached.key = std::numeric_limits<std::uint64_t>::max();
             cached.slots.reserve(page.disk_slots);
             cached.slots.resize(page.disk_slots);
@@ -632,17 +649,41 @@ void Solver::normalize_and_store_clause(Literal* literals, std::size_t count) {
         }
     }
 
-    std::sort(literals, literals + count, [](Literal left, Literal right) {
+    const auto ordered = [](Literal left, Literal right) {
         const auto left_var = std::abs(static_cast<std::int64_t>(left));
         const auto right_var = std::abs(static_cast<std::int64_t>(right));
         return left_var == right_var ? left < right : left_var < right_var;
-    });
-    count = static_cast<std::size_t>(std::unique(literals, literals + count) - literals);
-    for (std::size_t index = 1; index < count; ++index) {
-        if (literals[index - 1] == -literals[index]) {
-            return; // A tautology is always satisfied and need not be stored.
-        }
+    };
+    const auto order_pair = [&](std::size_t first, std::size_t second) {
+        if (ordered(literals[second], literals[first])) std::swap(literals[first], literals[second]);
+    };
+    switch (count) {
+    case 1: break;
+    case 2:
+        order_pair(0, 1);
+        break;
+    case 3:
+        order_pair(0, 1);
+        order_pair(1, 2);
+        order_pair(0, 1);
+        break;
+    case 4:
+        order_pair(0, 1);
+        order_pair(2, 3);
+        order_pair(0, 2);
+        order_pair(1, 3);
+        order_pair(1, 2);
+        break;
+    default:
+        std::sort(literals, literals + count, ordered);
     }
+    std::size_t unique_count = 1;
+    for (std::size_t index = 1; index < count; ++index) {
+        const auto previous = literals[unique_count - 1];
+        if (literals[index] == -previous) return; // Tautology.
+        if (literals[index] != previous) literals[unique_count++] = literals[index];
+    }
+    count = unique_count;
 
     if (compact_storage_) {
         append_compact_clause(literals, count);
@@ -843,55 +884,8 @@ Result Solver::solve_with_temporary_clause(const std::vector<Literal>& literals,
         auto* base_learning = reuse_base_learning && !limits.record_drat_proof
             ? &retained_clauses_ : nullptr;
         auto* preferred_phase = base_learning ? &incremental_phase_ : nullptr;
-        const auto try_reduce = [&]() -> std::optional<Result> {
-            const auto clauses = permanent_clause_count();
-            if (!limits.restart_search || limits.record_drat_proof || reuse_base_learning ||
-                !compact_storage_ || clause_scratch_ || contains_empty_clause_ || literals.size() < 5 ||
-                clauses < 4096 || clauses > 200000 || variable_count_ > 65536) return std::nullopt;
-            try {
-                // Reserve the bounded transient clause/occurrence arena. A
-                // tight memory budget can still use the original CNF.
-                preflight_memory(clauses * 160 + std::uint64_t{variable_count_} * 64);
-            } catch (const MemoryBudgetExceeded&) {
-                return std::nullopt;
-            }
-
-            detail::WitnessReduction reduction(variable_count_, clauses);
-            const auto checkpoint = [&] { poll_memory(); };
-            for (std::size_t index = 0; index < clauses; ++index) {
-                checkpoint();
-                const auto source = permanent_clause(index);
-                std::vector<Literal> terms;
-                terms.reserve(source.size());
-                for (const auto lit : source) terms.push_back(lit);
-                reduction.add(std::move(terms));
-            }
-            if (!reduction.reduce(checkpoint)) {
-                Result inconsistent;
-                inconsistent.status = Status::Unsatisfiable;
-                return inconsistent;
-            }
-
-            Solver reduced(memory_check_);
-            auto answer = reduction.solve(reduced, limits, checkpoint);
-            if (answer.status == Status::Satisfiable) {
-                for (std::size_t index = 0; index < clauses; ++index) {
-                    checkpoint();
-                    bool satisfied = false;
-                    for (const auto lit : permanent_clause(index)) {
-                        const auto var = static_cast<std::uint32_t>(lit < 0 ? -lit : lit);
-                        if ((answer.assignment[var] == 1) == (lit > 0)) {
-                            satisfied = true;
-                            break;
-                        }
-                    }
-                    if (!satisfied) throw std::logic_error("SAT reduction produced an invalid witness");
-                }
-            }
-            return answer;
-        };
-
-        auto reduced = try_reduce();
+        auto reduced = !reuse_base_learning && literals.size() >= 5
+            ? solve_reduced(limits) : std::nullopt;
         auto result = reduced ? std::move(*reduced) :
             solve_internal(limits, {}, base_learning, false, preferred_phase,
                 prioritize_goal ? &literals : nullptr);
@@ -918,8 +912,74 @@ void Solver::release_clause_storage() noexcept {
     watch_scratch_bytes_ = 0;
 }
 
+std::optional<Result> Solver::solve_reduced(const Limits& limits) const {
+    const auto clauses = permanent_clause_count();
+    if (!limits.restart_search || limits.record_drat_proof != static_cast<bool>(limits.proof_sink) ||
+        !compact_storage_ || clause_scratch_ || contains_empty_clause_ ||
+        clauses < 4096 || clauses > 200000 || variable_count_ > 65536) return std::nullopt;
+    try {
+        // Fall back before recording any proof clauses if the workspace cannot fit.
+        preflight_memory(clauses * 160 + std::uint64_t{variable_count_} * 64);
+    } catch (const MemoryBudgetExceeded&) {
+        return std::nullopt;
+    }
+
+    struct ProofRecordLimit {};
+    std::uint64_t records = 0;
+    const auto emit = [&](const std::vector<Literal>& clause) {
+        if (limits.proof_records && records == limits.proof_records) throw ProofRecordLimit{};
+        limits.proof_sink(clause);
+        ++records;
+    };
+    const auto checkpoint = [&] { poll_memory(); };
+    detail::WitnessReduction reduction(variable_count_, clauses, limits.record_drat_proof
+        ? std::function<void(const std::vector<Literal>&)>{emit} : nullptr);
+    for (std::size_t index = 0; index < clauses; ++index) {
+        checkpoint();
+        const auto source = permanent_clause(index);
+        std::vector<Literal> terms;
+        terms.reserve(source.size());
+        for (const auto lit : source) terms.push_back(lit);
+        reduction.add(std::move(terms));
+    }
+
+    Result answer;
+    try {
+        if (!reduction.reduce(checkpoint)) {
+            answer.status = Status::Unsatisfiable;
+            if (limits.record_drat_proof) emit({});
+        } else {
+            Solver reduced(memory_check_);
+            answer = reduction.solve(reduced, limits, checkpoint);
+        }
+    } catch (const ProofRecordLimit&) {
+        answer.status = Status::Unknown;
+        answer.limit_reason = "sat_proof_records";
+        return answer;
+    }
+    answer.proof_record_count = answer.status == Status::Unsatisfiable ? records : 0;
+    if (answer.status == Status::Satisfiable) {
+        for (std::size_t index = 0; index < clauses; ++index) {
+            checkpoint();
+            bool satisfied = false;
+            for (const auto lit : permanent_clause(index)) {
+                const auto var = static_cast<std::uint32_t>(lit < 0 ? -lit : lit);
+                if ((answer.assignment[var] == 1) == (lit > 0)) {
+                    satisfied = true;
+                    break;
+                }
+            }
+            if (!satisfied) throw std::logic_error("SAT reduction produced an invalid witness");
+        }
+    }
+    return answer;
+}
+
 Result Solver::solve(const Limits& limits,
                      const std::vector<Literal>& assumptions) const {
+    if (limits.record_drat_proof && assumptions.empty()) {
+        if (auto reduced = solve_reduced(limits)) return std::move(*reduced);
+    }
     return solve_internal(limits, assumptions, nullptr);
 }
 
@@ -953,7 +1013,7 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
     const bool use_watch_scratch = limits.watch_scratch_minimum_bytes != 0 &&
         base_link_bytes >= limits.watch_scratch_minimum_bytes;
     const bool rank_recent_conflicts = !use_watch_scratch &&
-        !limits.record_drat_proof && limits.restart_search && variable_slots <= 65536;
+        (!limits.record_drat_proof || limits.proof_sink) && limits.restart_search && variable_slots <= 65536;
     // Resident clause pages stay immutable during a solve. A view into a
     // scratch page cannot be cached because its backing slot may be evicted.
     const bool cache_resident_clauses = compact_storage_ && !clause_scratch_ && permanent <= 131072;
@@ -989,6 +1049,16 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
             if (page_storage && limits.watch_scratch_cache_fits &&
                 limits.watch_scratch_cache_fits(other_storage + default_storage + page_storage + search_reserve)) {
                 clause_scratch_->pinned.resize(page_count);
+                // Keep the pinned clauses and reserve search headroom first.
+                // Remaining capacity can keep more mutable watch pages resident.
+                for (auto blocks = expanded; blocks > scratch_blocks; blocks /= 2) {
+                    const auto storage = WatchLinkScratch::resident_bytes(base_links, blocks);
+                    if (storage == WatchLinkScratch::resident_bytes(base_links, scratch_blocks)) break;
+                    if (limits.watch_scratch_cache_fits(other_storage + storage + page_storage + search_reserve)) {
+                        scratch_blocks = blocks;
+                        break;
+                    }
+                }
             } else if ((!clause_scratch_ || clause_scratch_->pinned.empty()) &&
                 limits.watch_scratch_cache_fits &&
                 limits.watch_scratch_cache_fits(other_storage + expanded_storage)) {
@@ -999,6 +1069,16 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
         memory_check_(other_storage + link_storage);
     }
     Result result;
+    struct CaptureInterruptedSearch {
+        InterruptedSearch* output;
+        const Result& source;
+        int exceptions = std::uncaught_exceptions();
+        ~CaptureInterruptedSearch() {
+            if (output && std::uncaught_exceptions() > exceptions) {
+                *output = {true, source.decisions, source.propagations, source.conflicts};
+            }
+        }
+    } capture{limits.interrupted_search, result};
     result.reused_clauses = reused;
     result.assignment.assign(static_cast<std::size_t>(variable_count_) + 1, -1);
     for (const auto literal : assumptions) {
@@ -1134,9 +1214,10 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
         trail.push_back(literal);
         return true;
     };
-    // Propagation allocates no new clauses. Poll its resource checkpoint in
-    // batches on the tuned path, while retaining allocation preflights.
-    const bool tune_propagation = rank_recent_conflicts && !retained && assumptions.empty();
+    // Watch links and the propagation trail already have reserved storage.
+    // Scratch-page growth and wide watch positions retain their own preflights.
+    const bool tune_propagation = (rank_recent_conflicts || use_watch_scratch) &&
+        !retained && assumptions.empty();
     std::uint32_t propagation_poll = 0;
     const auto propagate = [&]() {
         const auto budget = [&] {
@@ -1191,6 +1272,9 @@ Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& 
                 }
                 if (replacement < literals.size()) {
                     const auto slot = watch_a_is_falsified ? 0U : 1U;
+                    if (use_watch_scratch && replacement >= std::numeric_limits<std::uint8_t>::max()) {
+                        preflight_memory(0);
+                    }
                     watch_positions.set(clause_index, slot, static_cast<std::uint32_t>(replacement));
                     watchers.move(watch, literals[replacement], slot);
                     continue;

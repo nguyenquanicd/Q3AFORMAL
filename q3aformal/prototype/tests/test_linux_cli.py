@@ -285,10 +285,11 @@ endmodule
     assert replayed["status"] == "REVALIDATED", replayed
     schedule = (witness / "witness.schedule").read_text(encoding="utf-8")
     assert schedule.startswith("Q3AFORMAL_EVENT_SCHEDULE 2\n")
-    assert 'initial "rst_n" 0' in schedule
-    assert 'initial "__q3a_reset_previous_rst_n" 1' in schedule
-    assert 'initial "rst_high" 1' in schedule
-    assert 'initial "__q3a_reset_previous_rst_high" 0' in schedule
+    entries = schedule.splitlines()
+    assert 'initial "rst_n" 0x0' in entries
+    assert 'initial "__q3a_reset_previous_rst_n" 0x1' in entries
+    assert 'initial "rst_high" 0x1' in entries
+    assert 'initial "__q3a_reset_previous_rst_high" 0x0' in entries
 
     bad_polarity = project.read_text(encoding="utf-8").replace(
         "initial_reset rst_n active_low", "initial_reset rst_n active_high")
@@ -371,14 +372,14 @@ endmodule
     rejected = subprocess.run([SOURCE, "dev-check-events", bad, "--property", "c_left_reset",
                                "--output-dir", root / "bad", "--frames", "1"], cwd=root,
                               capture_output=True, encoding="utf-8", timeout=60)
-    assert rejected.returncode != 0 and "asynchronous reset must resolve to a one-bit input through direct wire aliases" in rejected.stderr
+    assert rejected.returncode != 0 and "asynchronous reset requires a direct alias, input-only Boolean expression or supported register bit" in rejected.stderr
 
     bad = project_from(root, "generated_reset", src.replace("module event_hierarchy(",
         "module generated_reset(").replace("assign reset_pipe = rst_a_n;", "assign reset_pipe = rst_a_n & rst_b_n;"))
     rejected = subprocess.run([SOURCE, "dev-check-events", bad, "--property", "c_left_reset",
                                "--output-dir", root / "generated-reset", "--frames", "1"], cwd=root,
                               capture_output=True, encoding="utf-8", timeout=60)
-    assert rejected.returncode != 0 and "asynchronous reset must resolve to a one-bit input through direct wire aliases" in rejected.stderr
+    assert rejected.returncode != 0 and "asynchronous reset requires a direct alias, input-only Boolean expression or supported register bit" in rejected.stderr
 
 
 
@@ -490,7 +491,7 @@ endmodule
     released = subprocess.run([SOURCE, "prove", project, "--engine", "bmc", "--property", "p_reset",
                                "--frames", "1"], cwd=root,
                               capture_output=True, encoding="utf-8", timeout=60)
-    assert released.returncode == 2 and "cannot run through prove; use one of the supported development commands" in released.stderr
+    assert released.returncode == 2 and "event-mask synthesis profile requires a development event command" in released.stderr
 
     for tag, delay in (("runtime", "d"), ("negative", "(-1)"), ("unresolved", "MISSING")):
         invalid = root / f"{tag}.q3a"
@@ -562,7 +563,7 @@ endmodule
     result = subprocess.run([SOURCE, "dev-check-events", invalid, "--property", "p_check",
                              "--output-dir", root / "invalid", "--frames", "1"], cwd=root,
                             capture_output=True, encoding="utf-8", timeout=60)
-    assert result.returncode == 2 and "continuous assignment cannot drive an unpacked memory" in result.stderr
+    assert result.returncode == 2 and "continuous unpacked memory driver requires a single constant element index" in result.stderr
 
 
 
@@ -2124,17 +2125,44 @@ def four_state_generated_hierarchy_checks(cwd):
     workspace.mkdir()
     source = """
 module gen_leaf(input logic clk, rst_n, input logic [3:0] data, output logic [3:0] result);
-    if (1) begin : check
+    localparam logic [2:0] SELECT = 3'bx01;
+    wire mixed_signed, signed_z, wide_fill;
+    case (3'sbx01)
+        7'sbxxxxx01: assign mixed_signed = 1'b0;
+        7'b0000x01: assign mixed_signed = 1'b1;
+        default: assign mixed_signed = 1'b0;
+    endcase
+    case (3'sbz01)
+        7'sbzzzzz01: assign signed_z = 1'b1;
+        default: assign signed_z = 1'b0;
+    endcase
+    case ('hx3)
+        40'hxxxxxxxxx3: assign wide_fill = 1'b1;
+        default: assign wide_fill = 1'b0;
+    endcase
+    case (SELECT)
+    default: begin : wrong_default
+        absent_type ignored();
+    end
+    3'bz01: begin : wrong_z
+        absent_type ignored();
+    end
+    3'b001, 3'bx01: begin : check
         always_comb begin
             result[1:0] = data[1:0];
             result[3:2] = data[3:2];
         end
-        Match_A: assert property (@(posedge clk) disable iff (!rst_n) result === data);
+        Match_A: assert property (@(posedge clk) disable iff (!rst_n)
+            result === data && mixed_signed && signed_z && wide_fill);
         Delay_A: assert property (@(posedge clk) ##1 result === data && $past(result) === $past(data));
         Lane_C: cover property (@(posedge clk) disable iff (!rst_n)
             result === 4'b1xz0);
         Bad_A: assert property (@(posedge clk) disable iff (!rst_n) result !== 4'b1xz0);
     end
+    3'bx01: begin : wrong_duplicate
+        absent_type ignored();
+    end
+    endcase
 endmodule
 module generated_parent(input logic clk, rst_n, input logic [7:0] data, output logic [7:0] result);
     for (genvar i = 0; i < 2; i++) begin : lanes
@@ -2232,20 +2260,46 @@ def four_state_unsized_based_literals(cwd):
     source = """
 module literals(input logic clk, input logic [7:0] data, output logic [7:0] narrow,
     output logic [63:0] sign_extended, zero_extended, output logic [64:0] wide,
-    output logic [7:0] selected);
+    output logic [7:0] selected,
+    output logic [63:0] leading_x, leading_zero, decimal_x, decimal_z, conditional_z,
+    output logic [95:0] lexical_wide);
     localparam int unsigned OFFSET = 'b1;
     assign narrow = 'b1_0000_0001;
     assign sign_extended = 'sB1111_1111_1111_1111_1111_1111_1111_1111;
     assign zero_extended = 'B1111_1111_1111_1111_1111_1111_1111_1111;
     assign wide = 'h1_0000_0000_0000_0000;
     assign selected = (data === 8'b1010_xz01) ? data : 'b0;
+    localparam logic [63:0] WIDE_X = 'hx3;
+    localparam logic [63:0] MASKED_X = WIDE_X & 64'hf;
+    localparam logic [7:0] UNRESOLVED_X = 'h0x3;
+    localparam bit [7:0] BINARY_X = UNRESOLVED_X;
+    typedef struct packed { logic [3:0] payload; logic flag; } pattern_leaf_t;
+    typedef struct packed { pattern_leaf_t leaf; logic [1:0] tag; } pattern_packet_t;
+    localparam pattern_packet_t PACKET = '{leaf:'{default:'z}, tag:2'bx1};
+    localparam logic [3:0] TABLE [0:1] = '{1:4'b1x0z, default:'z};
+    localparam logic [3:0] COPIED_TABLE [0:1] = TABLE;
+    assign leading_x = WIDE_X;
+    assign leading_zero = 'H0x3;
+    assign decimal_x = 'dX_;
+    assign decimal_z = 8'd?;
+    assign conditional_z = (data[0] === 1'b1) ? 'o?1 : 'b0;
+    assign lexical_wide = 'h0z12345678;
     Width_A: assert property (@(posedge clk)
         ('b1 << 31) != 'b0 && ('b1 << 32) == 'b0 &&
         ('h1_0000_0000_0000_0000 << 1) == 'b0 &&
         narrow === 8'h01 && sign_extended === 64'hffff_ffff_ffff_ffff &&
         zero_extended === 64'h0000_0000_ffff_ffff && wide === 65'h1_0000_0000_0000_0000 &&
-        OFFSET == 1 && selected === (data === 8'b1010_xz01 ? data : 8'b0));
-    Data_C: cover property (@(posedge clk) data === 8'b1010_xz01 && selected === 8'b1010_xz01);
+        OFFSET == 1 && selected === (data === 8'b1010_xz01 ? data : 8'b0) &&
+        leading_x === {{60{1'bx}}, 4'h3} && leading_x === 'hX3 &&
+        MASKED_X === 64'h3 && UNRESOLVED_X[7:4] === 4'hx && BINARY_X === 8'h03 &&
+        PACKET === 7'bzzzzzx1 &&
+        COPIED_TABLE[data[0]] === ($isunknown(data[0]) ? 4'bx : (data[0] ? 4'b1x0z : 4'bz)) &&
+        leading_zero === {56'h0, 4'hx, 4'h3} &&
+        decimal_x === {64{1'bx}} && decimal_z === {56'h0, {8{1'bz}}} &&
+        conditional_z === (data[0] === 1'b1 ? {{61{1'bz}}, 3'b001} : 64'b0) &&
+        lexical_wide === {60'h0, 4'hz, 32'h12345678});
+    Data_C: cover property (@(posedge clk)
+        data === 8'b1010_xz01 && selected === 8'b1010_xz01 && conditional_z === 'oZ1);
 endmodule
 """
     project = project_from(workspace, "literals", source)
@@ -2264,8 +2318,10 @@ endmodule
     assert claim("dev-prove-four-state", *args, cwd=workspace)["status"] == "COVERED"
     checked = claim("dev-verify-four-state", *args, cwd=workspace)
     assert checked["status"] == "COVERED" and checked["source_replayed"], checked
-    for literal, diagnostic in (("'bx", "require known digits"), ("'b2", "invalid for the literal base"),
-                                ("'h1" + "0" * 2048, "out-of-range numeric literal")):
+    for literal, diagnostic in (("'dX0", "decimal X/Z literal requires one X or Z digit"),
+                                ("'b2", "invalid for the literal base"),
+                                ("'h1" + "0" * 2048, "out-of-range numeric literal"),
+                                ("'hz" + "0" * 2048, "literal width is outside")):
         project.with_suffix(".sv").write_text(source.replace(
             "assign narrow = 'b1_0000_0001;", f"assign narrow = {literal};"), encoding="utf-8")
         rejected = subprocess.run([SOURCE, "dev-prove-four-state", project, "--property", "Width_A",
@@ -5408,13 +5464,16 @@ endmodule
                  "--frames", "2", cwd=workspace)["status"] == "COVERED"
     assert claim("dev-verify-events", project, "--property", "c_pattern", "--evidence-dir", witness,
                  cwd=workspace)["status"] == "REVALIDATED"
-    for pattern in ("'{First, 4'h2, 4'h8}", "'{first: First, default: 4'h0}"):
+    for pattern, diagnostic in (
+        ("'{First, 4'h2, 4'h8}", "array pattern requires one positional value per element"),
+        ("'{first: First, default: 4'h0}", "constant expression references unresolved name 'first'"),
+    ):
         (workspace / "packed_pattern_probe.sv").write_text(
             source.replace("'{First, 4'h2, 4'h8, 4'h3}", pattern), encoding="utf-8")
         rejected = subprocess.run([SOURCE, "dev-prove-events", project, "--property", "p_pattern",
                                    "--output-dir", workspace / "invalid"], cwd=workspace,
                                   capture_output=True, encoding="utf-8", timeout=60)
-        assert rejected.returncode == 2 and "pattern requires one positional value" in rejected.stderr, rejected.stderr
+        assert rejected.returncode == 2 and diagnostic in rejected.stderr, rejected.stderr
 
 
 def large_constant_array_lookup(cwd):
@@ -5465,7 +5524,7 @@ endmodule
         assert claim("dev-verify-events", project, "--property", name, "--evidence-dir", witness,
                      cwd=workspace)["status"] == "REVALIDATED"
     for original, replacement, diagnostic in (
-        ("Default [0:39]", "Default [0:1024]", "storage limit"),
+        ("Default [0:39]", "Default [0:1024]", "exceeds 1024 elements"),
         ("assign fixed = Default[39][7:0]", "assign fixed = Default[7:0]", "requires a single element index"),
     ):
         (workspace / "large_lookup_probe.sv").write_text(
@@ -5520,8 +5579,19 @@ endmodule
                  cwd=workspace)["status"] == "REVALIDATED"
     assert claim("dev-check-events", project, "--property", "c_wrong_hold", "--output-dir",
                  workspace / "wrong", "--frames", "1", cwd=workspace, code=1)["status"] == "BOUNDED_INCOMPLETE"
+    rtl = workspace / "latch_probe.sv"
+    rtl.write_text(source.replace("if (gate) q = d;", "if (gate) q <= d;"), encoding="utf-8")
+    nba_proof = workspace / "nba-proof"
+    assert claim("dev-prove-events", project, "--property", "p_open", "--output-dir", nba_proof,
+                 cwd=workspace)["status"] == "PROVEN"
+    assert claim("dev-verify-event-proof", project, "--property", "p_open", "--evidence-dir", nba_proof,
+                 cwd=workspace)["status"] == "PROOF_REVALIDATED"
+    nba_witness = workspace / "nba-witness"
+    assert claim("dev-check-events", project, "--property", "c_hold", "--output-dir", nba_witness,
+                 "--frames", "1", cwd=workspace)["status"] == "COVERED"
+    assert claim("dev-verify-events", project, "--property", "c_hold", "--evidence-dir", nba_witness,
+                 cwd=workspace)["status"] == "REVALIDATED"
     for original, replacement, diagnostic in (
-        ("if (gate) q = d;", "if (gate) q <= d;", "blocking write to a fixed destination"),
         ("if (gate) q = d;", "if (gate) q = ~q;", "combinational dependency cycle"),
         (".gate(gate)", ".gate(clk)", "delta-cycle model"),
     ):
@@ -5907,7 +5977,7 @@ endmodule
         [SOURCE, "dev-prove-events", project, "--property", "dut.g_inactive.p_bit",
          "--output-dir", workspace / "invalid"], cwd=workspace, capture_output=True,
         encoding="utf-8", timeout=60)
-    assert rejected.returncode == 2 and "event check requires a named assertion or cover" in rejected.stderr, rejected.stderr
+    assert rejected.returncode == 2 and "unknown event assertion or cover 'dut.g_inactive.p_bit'" in rejected.stderr, rejected.stderr
 
 
 def static_startup_assertions(cwd):
@@ -7416,7 +7486,7 @@ endmodule
     rtl = workspace / "type_width.sv"
     source = rtl.read_text(encoding="utf-8")
     for replacement, diagnostic in (
-        ("$bits(missing_signal)", "$bits expression must name a supported packed module signal or port"),
+        ("$bits(missing_signal)", "$bits expression must name a supported packed value or selected fixed-array element"),
         ("$bits(mode_t)", "enum assignment requires a value of the same enum type"),
     ):
         injected = source.replace("    logic captured;", "    logic captured;\n"
@@ -7810,8 +7880,15 @@ endmodule
     assert claim("dev-verify-events", project, "--property", "p_injected", "--evidence-dir", witness,
                  cwd=workspace)["status"] == "REVALIDATED"
     rtl = workspace / "indexed_parts.sv"
+    dynamic = source.replace("BASE + 1 +: 3", "runtime_index +: 3").replace(
+        "from_up == up[3:5]", "(runtime_index > 13 || from_up == 3'(up >> (13 - runtime_index)))")
+    rtl.write_text(dynamic, encoding="utf-8")
+    dynamic_proof = workspace / "dynamic-proof"
+    assert claim("dev-prove-events", project, "--property", "p_layout", "--output-dir", dynamic_proof,
+                 cwd=workspace)["status"] == "PROVEN"
+    assert claim("dev-verify-event-proof", project, "--property", "p_layout", "--evidence-dir", dynamic_proof,
+                 cwd=workspace)["status"] == "PROOF_REVALIDATED"
     for index, diagnostic in (
-        ("runtime_index +: 3", "bounds must be supported constant expressions"),
         ("1 +: 0", "indexed part-select width must be 1.."),
         ("15 +: 3", "index is outside the declared packed range"),
         ("64'sh7fffffffffffffff +: 3", "exceeds the signed 64-bit index range"),
@@ -8462,6 +8539,43 @@ endmodule
         assert result.returncode == 2 and diagnostic in result.stderr, result.stderr
 
 
+def sampled_sequence_trigger(cwd):
+    root = cwd / "sampled-sequence-trigger"
+    root.mkdir()
+    project = project_from(root, "sampled_sequence_trigger", '''
+module sampled_sequence_trigger(input logic clk, aux_clk, a, b, output logic anchor);
+    always_ff @(posedge clk) anchor <= a;
+    sequence m; @(posedge clk) a ##1 b; endsequence
+    sequence m_history; @(posedge clk) $past(a) && b; endsequence
+    p_source_history: assert property (@(posedge clk) m_history.triggered == ($past(a) && b));
+    sequence m_explicit; @(posedge clk) $past(a, 1,, @(negedge aux_clk)) && b; endsequence
+    p_explicit: assert property (@(posedge clk)
+        m_explicit.triggered == ($past(a, 1,, @(negedge aux_clk)) && b));
+    stable_first: cover property (@(posedge clk) $stable(m.triggered));
+    p_history: assert property (@(posedge clk) $past(m.triggered) == ($past(b) && $past(a, 2)));
+endmodule
+''')
+    with project.open("a", encoding="utf-8") as manifest:
+        manifest.write("option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT\n")
+    for name in ("p_history", "p_source_history", "p_explicit"):
+        proof = root / name
+        assert claim("dev-prove-events", project, "--property", name, "--output-dir", proof,
+                     cwd=root)["status"] == "PROVEN"
+        assert claim("dev-verify-event-proof", project, "--property", name, "--evidence-dir", proof,
+                     cwd=root)["status"] == "PROOF_REVALIDATED"
+    evidence = root / "initial"
+    assert claim("dev-check-events", project, "--property", "stable_first", "--output-dir", evidence,
+                 "--frames", "0", cwd=root)["status"] == "COVERED"
+    assert claim("dev-verify-events", project, "--property", "stable_first", "--evidence-dir", evidence,
+                 cwd=root)["status"] == "REVALIDATED"
+    rtl = project.with_suffix(".sv")
+    source = rtl.read_text(encoding="utf-8")
+    rtl.write_text(source.replace("$stable(m.triggered)", "$stable(m.matched)"), encoding="utf-8")
+    diagnostic = subprocess.run([SOURCE, "properties", project, "--json"], cwd=root, capture_output=True,
+                                encoding="utf-8", timeout=60)
+    assert diagnostic.returncode == 2 and ".matched is illegal in sampled-value functions" in diagnostic.stderr
+
+
 with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     root = Path(scratch)
     assert len(claim("--version", cwd=root)["build_id"]) == 64
@@ -8572,6 +8686,7 @@ with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     conditional_macro_replacement(root)
     asynchronous_sva_disable(root)
     generated_sva_checks(root)
+    sampled_sequence_trigger(root)
     static_startup_assertions(root)
     named_startup_programs(root)
     fixed_array_queries(root)

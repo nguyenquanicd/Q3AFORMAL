@@ -47,6 +47,9 @@ struct Result {
     bool boundary_incomplete = false;
 };
 
+// Replay full decoded frames from frame zero, including assumptions.
+Result validate_trace(const lowering::TIRModule& module, const FrameView& trace);
+
 struct ActivationReplay {
     Result result;
     std::optional<std::size_t> frame;
@@ -79,6 +82,9 @@ Result validate_bounded_cover(
 
 Result validate_bounded_counterexample_view(
     const lowering::TIRModule& module, const FrameView& trace,
+    const std::string& property_name, std::size_t candidate_frame);
+
+Result validate_bounded_endpoint_view(const lowering::TIRModule& module, const FrameView& trace,
     const std::string& property_name, std::size_t candidate_frame);
 
 Result validate_bounded_cover_view(

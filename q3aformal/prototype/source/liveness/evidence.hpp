@@ -26,6 +26,23 @@ std::string save_evidence(const std::filesystem::path& path, const EvidenceIdent
 SavedEvidence reopen_evidence(const std::filesystem::path& path, const EvidenceIdentity& identity,
     const Query& query, const Graph& graph, const MemoryBudget& budget);
 
+struct SymbolicLasso;
+
+struct SavedSymbolicWitness {
+    std::string sha256;
+    std::string vcd_sha256;
+    std::size_t frames;
+    std::size_t loop_start;
+};
+
+std::string save_symbolic_witness(const std::filesystem::path& path, const EvidenceIdentity& identity,
+    const lowering::TIRModule& source, const Query& query, const SymbolicLasso& witness,
+    bool unsafe_loop, const MemoryBudget& budget);
+
+SavedSymbolicWitness reopen_symbolic_witness(const std::filesystem::path& path, const EvidenceIdentity& identity,
+    const lowering::TIRModule& source, const Query& query, bool unsafe_loop,
+    const std::filesystem::path& vcd, const MemoryBudget& budget);
+
 // Export the prefix and exactly one loop traversal from revalidated evidence.
 std::string save_lasso_vcd(const std::filesystem::path& path, const lowering::TIRModule& model,
     const SourceGraph& graph, const Lasso& lasso, const MemoryBudget& budget);

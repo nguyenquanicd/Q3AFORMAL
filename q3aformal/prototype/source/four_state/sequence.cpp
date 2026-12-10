@@ -7,6 +7,18 @@
 
 namespace q3a::four_state {
 
+SampledTrace::SampledTrace(const std::vector<Frame>& pre_edge_frames,
+                           const std::vector<Frame>& post_edge_frames, const std::string& clock, bool falling)
+    : frames_(pre_edge_frames), edge_indices_(std::in_place), post_edge_frames_(&post_edge_frames) {
+    // The first row defines initial levels. Each later row a property sees still
+    // holds pre-update RTL state, even if several clocks change in that row.
+    for (std::size_t index = 1; index < frames_.size(); ++index) {
+        if (clock_edge(frames_[index - 1], frames_[index], clock, falling)) {
+            edge_indices_->push_back(index);
+        }
+    }
+}
+
 SequenceExpansion expand_sequence(const lowering::TIRSequence& sequence,
                                   std::size_t last_sample, const MemoryBudget& budget) {
     const auto horizon = lowering::sequence_maximum_offset(sequence, std::nullopt);

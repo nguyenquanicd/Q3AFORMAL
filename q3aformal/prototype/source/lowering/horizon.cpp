@@ -34,6 +34,42 @@ std::string expression_semantic_key(const TypedExpression& expression) {
     return key;
 }
 
+void build_sva_sequence_automaton(TIRSequence& sequence) {
+    if (sequence.terms.empty()) {
+        throw LoweringError(frontend::SourceLocation{"<sva-automaton>", 1, 1, 0},
+            "cannot build a sequence automaton without sequence terms");
+    }
+    if (sequence.terms.size() >=
+        static_cast<std::size_t>(std::numeric_limits<std::uint64_t>::max())) {
+        throw LoweringError(sequence.terms.front().location,
+            "SVA sequence has too many terms for automaton state identifiers");
+    }
+    sequence.automaton.start_state = 0;
+    const auto lengths = sequence.path_lengths.empty()
+        ? std::vector<std::size_t>{sequence.terms.size()} : sequence.path_lengths;
+    sequence.automaton.accepting_state = sequence.terms.size() - lengths.size() + 1;
+    sequence.automaton.state_count = sequence.automaton.accepting_state + 1;
+    sequence.automaton.transitions.clear();
+    sequence.automaton.transitions.reserve(sequence.terms.size());
+    std::size_t index = 0;
+    std::uint64_t next_internal = 1;
+    for (const auto length : lengths) {
+        std::uint64_t from = 0;
+        for (std::size_t edge = 0; edge < length; ++edge) {
+            const auto& term = sequence.terms[index++];
+            if (term.repeat_min == 0 || term.repeat_max < term.repeat_min) {
+                throw LoweringError(term.location,
+                    "SVA automaton requires positive ordered repetition bounds");
+            }
+            const auto to = edge + 1 == length ? sequence.automaton.accepting_state : next_internal++;
+            sequence.automaton.transitions.push_back(TIRSequenceTransition{
+                from, to, term.delay_from_previous, term.repeat_min, term.repeat_max,
+                term.predicate, term.location});
+            from = to;
+        }
+    }
+}
+
 std::vector<TIRSequencePath> sequence_paths(const TIRSequence& sequence) {
     const auto& automaton = sequence.automaton;
     if (sequence.terms.empty() || sequence.terms.size() != automaton.transitions.size() ||

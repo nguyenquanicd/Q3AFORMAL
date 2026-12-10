@@ -3,6 +3,7 @@
 #include "unsized_based_literal.hpp"
 #include "event_mask_source.hpp"
 #include "../frontend/decimal_literal.hpp"
+#include "../sat/tir_bit_blaster.hpp"
 #include "json_string.hpp"
 
 #include <algorithm>
@@ -64,6 +65,9 @@ std::uint64_t literal_width(const frontend::Token& token) {
     if (is_fill_literal(token.text)) return 1;
     const auto quote = token.text.find('\'');
     if (quote == 0) {
+        if (const auto width = unsized_based_unknown_width(token.text)) {
+            return width <= PackedValue::max_width ? width : 0;
+        }
         try {
             return decode_unsized_based_literal(token.text).bits.width();
         } catch (const std::invalid_argument& error) {
@@ -132,8 +136,18 @@ bool has_context_operands(const TypedExpression& expression) {
 }
 
 void resolve_fill_width(TypedExpression& expression, std::uint64_t width) {
-    if (expression.kind == "literal" && is_fill_literal(expression.value)) {
+    if (expression.kind != "literal") return;
+    if (is_fill_literal(expression.value)) {
         expression.width = width;
+        return;
+    }
+    if (width > expression.width) {
+        const auto digits = unsized_based_digits(expression.value);
+        const auto first = digits.find_first_not_of('_');
+        if (first != std::string_view::npos && std::string_view("xXzZ?").find(digits[first]) !=
+                std::string_view::npos) {
+            expression.width = width;
+        }
     }
 }
 
@@ -272,7 +286,7 @@ struct SubprogramExpansion {
     bool share_local_values = false;
     std::vector<TypedExpression> local_values;
 
-    TypedExpression share(TypedExpression expression) {
+    TypedExpression share(TypedExpression expression, bool capture_binding = false) {
         auto remaining = 48U;
         const auto small = [&](const auto& self, const TypedExpression& node) -> bool {
             if (remaining == 0) return false;
@@ -285,7 +299,8 @@ struct SubprogramExpansion {
                 node.kind == "memory_invalid" || std::any_of(node.operands.begin(), node.operands.end(),
                     [&](const auto& operand) { return self(self, operand); });
         };
-        if (small(small, expression) || !runtime(runtime, expression)) return expression;
+        if (expression.kind == "local_ref" || (!capture_binding && small(small, expression)) ||
+            !runtime(runtime, expression)) return expression;
         TypedExpression reference{"local_ref", std::to_string(local_values.size()), expression.width,
             expression.is_signed, expression.location, {}, expression.enum_type};
         local_values.push_back(std::move(expression));
@@ -313,6 +328,11 @@ TypedExpression lower_function_body(
 TypedExpression process_slice(const TypedExpression& value, std::uint64_t offset,
                               std::uint64_t width, const frontend::SourceLocation& location);
 bool same_loop_value(const TypedExpression& a, const TypedExpression& b);
+
+bool large_event_memory(const UnpackedMemoryShape& shape, std::uint64_t storage_width) {
+    const auto distance = static_cast<std::uint64_t>(shape.last) - static_cast<std::uint64_t>(shape.first);
+    return distance >= 64 || storage_width > 4096;
+}
 
 TypedExpression memory_index_matches(const TypedExpression& address, std::int64_t element,
                                      const frontend::SourceLocation& location) {
@@ -354,6 +374,12 @@ public:
           dynamic_packed_reads_(dynamic_packed_reads || (functions && functions->dynamic_packed_reads)),
           compact_loop_reads_(compact_loop_reads),
           packed_reads_(functions ? functions->packed_reads : packed_reads) {}
+
+    using SequenceMethod = std::function<TypedExpression(const frontend::Token&, std::string_view)>;
+
+    void bind_sequence_methods(const SequenceMethod& method) noexcept {
+        sequence_method_ = &method;
+    }
 
     void capture_nested_arguments_from(const CombinationalEnvironment& environment) noexcept {
         argument_environment_ = &environment;
@@ -715,7 +741,8 @@ private:
             lookup = std::string(subprograms_->package_name) + "::" + name;
         }
         const GeneratedFunction* generated = nullptr;
-        if (subprograms_ && subprograms_->generated_functions && lookup.find("::") == std::string::npos) {
+        if (!token.property_declaration_scope && subprograms_ && subprograms_->generated_functions &&
+            lookup.find("::") == std::string::npos) {
             auto path = subprograms_->generate_path;
             while (!path.empty()) {
                 const auto found = subprograms_->generated_functions->find(std::string(path) + "." + lookup);
@@ -728,7 +755,7 @@ private:
                 path = path.substr(0, separator == std::string_view::npos ? 0 : separator);
             }
         }
-        if (subprograms_ && !subprograms_->generate_path.empty() &&
+        if (!token.property_declaration_scope && subprograms_ && !subprograms_->generate_path.empty() &&
             name.find("::") == std::string::npos && (signals_.count(name) || constants_.count(name)) &&
             !(subprogram_expansion_ && subprogram_expansion_->active.count(lookup))) {
             throw LoweringError(token.location, "generate-scope function call conflicts with a value named '" +
@@ -783,14 +810,15 @@ private:
             apply_assignment_context(argument, type.width);
             argument = subprogram_boundary(std::move(argument), type);
             if (argument_environment_ && subprogram_expansion_ && expansion.share_local_values) {
-                // Capture the caller's current value before the callee can
-                // duplicate it in both its select predicate and result arms.
+                auto bound = substitute_process_values(argument, *argument_environment_);
+                // Nested shared expressions outlive the caller's lexical scope.
+                // Snapshot a changed binding even when the substituted value is small.
+                const bool capture_binding = subprograms_->function_body && !same_loop_value(argument, bound);
                 const auto before = expansion.local_values.size();
-                auto captured = expansion.share(substitute_process_values(argument, *argument_environment_));
-                if (expansion.local_values.size() != before) {
-                    expansion.charge(expansion.local_values.back(), token.location);
-                    argument = std::move(captured);
-                }
+                auto captured = expansion.share(std::move(bound), capture_binding);
+                const bool shared = expansion.local_values.size() != before;
+                if (shared) expansion.charge(expansion.local_values.back(), token.location);
+                if (shared || capture_binding) argument = std::move(captured);
             }
             arguments.emplace(type.name, std::move(argument));
             formals.emplace(type.name, type);
@@ -951,6 +979,12 @@ private:
                     frontend::InputDiagnosticKind::Unsupported);
                 return {"constant", std::to_string(*value), 32, true, token.location, {}};
             }
+            if (token.text == "$sampled") {
+                if (!accept("(")) fail("expected '(' after $sampled");
+                auto value = parse_expression();
+                if (!accept(")")) fail("expected ')' after $sampled operand");
+                return {"sampled", "", value.width, value.is_signed, token.location, {std::move(value)}};
+            }
             if (token.text == "$past") {
                 if (!accept("(")) {
                     throw LoweringError(token.location,
@@ -958,9 +992,24 @@ private:
                 }
                 auto operand = parse_expression();
                 std::int64_t delay = 1;
+                std::optional<TypedExpression> enable;
+                std::optional<TypedExpression> sampled_clock;
                 if (accept(",")) {
-                    auto delay_expression = parse_expression();
-                    delay = constant_integer(delay_expression);
+                    if (!at(",")) delay = constant_integer(parse_expression());
+                    if (accept(",")) {
+                        if (!at(",")) enable = lower_boolean_condition(parse_expression());
+                        if (accept(",")) {
+                            if (!accept("@") || !accept("("))
+                                fail("expected '@(' for the $past sampling event");
+                            const bool falling = accept("negedge");
+                            if (!falling && !accept("posedge"))
+                                fail("$past sampling event requires posedge or negedge");
+                            auto clock = parse_expression();
+                            if (!accept(")")) fail("expected ')' after the $past sampling event");
+                            sampled_clock = TypedExpression{"sampled_clock", falling ? "negedge" : "posedge",
+                                1, false, clock.location, {std::move(clock)}};
+                        }
+                    }
                 }
                 if (!accept(")")) {
                     throw LoweringError(token.location,
@@ -970,9 +1019,14 @@ private:
                     throw LoweringError(token.location,
                         "$past delay must be a positive compile-time constant");
                 }
-                return TypedExpression{"past", std::to_string(delay),
-                    operand.width, operand.is_signed, token.location,
-                    {std::move(operand)}};
+                TypedExpression result{enable || sampled_clock ? "gated_past" : "past", std::to_string(delay),
+                    operand.width, operand.is_signed, token.location, {std::move(operand)}};
+                if (enable || sampled_clock) {
+                    result.operands.push_back(enable ? std::move(*enable) :
+                        TypedExpression{"literal", "1'b1", 1, false, token.location, {}});
+                }
+                if (sampled_clock) result.operands.push_back(std::move(*sampled_clock));
+                return result;
             }
             const bool bit_vector_function = frontend::is_bit_vector_assertion_function(token.text);
             if (token.text == "$isunknown") {
@@ -1042,12 +1096,26 @@ private:
                 return {"assignment_resize", "assignment", width, cast->is_signed, token.location,
                     {std::move(operand)}, descriptor->second.enum_type ? descriptor->second.enum_type : cast->enum_type};
             }
+            if (sequence_method_) {
+                auto member = index_;
+                if (member + 1 < end_ && tokens_[member].text == "(" &&
+                    tokens_[member + 1].text == ")") member += 2;
+                if (member + 1 < end_ && tokens_[member].text == "." &&
+                    (tokens_[member + 1].text == "triggered" || tokens_[member + 1].text == "matched") &&
+                    !signals_.count(name) && !constants_.count(name)) {
+                    index_ = member + 2;
+                    return (*sequence_method_)(token, tokens_[member + 1].text);
+                }
+            }
             if (accept("(")) return parse_function_call(token, name, start);
-            auto signal = signals_.find(name);
-            const auto constant = constants_.find(name);
+            const bool declaration_scope = token.property_declaration_scope && subprograms_ && subprograms_->module_signals;
+            const auto& operand_signals = declaration_scope ? *subprograms_->module_signals : signals_;
+            const auto& operand_constants = declaration_scope ? subprograms_->constants : constants_;
+            auto signal = operand_signals.find(name);
+            const auto constant = operand_constants.find(name);
             const bool hierarchical_read = four_state_ || (dynamic_packed_reads_ && at("."));
-            if (hierarchical_read && !resolving_destination_ && signal == signals_.end() &&
-                constant == constants_.end() && (at(".") || at("["))) {
+            if (hierarchical_read && !resolving_destination_ && signal == operand_signals.end() &&
+                constant == operand_constants.end() && (at(".") || at("["))) {
                 auto path = name;
                 for (;;) {
                     if (accept("[")) {
@@ -1059,8 +1127,8 @@ private:
                         tokens_[index_ + 1].kind != frontend::TokenKind::Identifier) break;
                     path += "." + tokens_[index_ + 1].text;
                     index_ += 2;
-                    const auto found = signals_.find(path);
-                    if (found != signals_.end()) {
+                    const auto found = operand_signals.find(path);
+                    if (found != operand_signals.end()) {
                         signal = found;
                         name = path;
                         break;
@@ -1068,14 +1136,15 @@ private:
                 }
             }
             TypedExpression expression;
-            if (signal != signals_.end() && (constant == constants_.end() || constant->second.kind != "loop")) {
+            if (signal != operand_signals.end() && (constant == operand_constants.end() || constant->second.kind != "loop")) {
                 expression = TypedExpression{"signal", name,
                     signal->second.width, signal->second.is_signed,
                     token.location, {}, signal->second.enum_type,
-                    signal->second.role == "function_capture"};
-            } else if (constant != constants_.end()) {
+                    declaration_scope || signal->second.role == "function_capture"};
+            } else if (constant != operand_constants.end()) {
                 expression = TypedExpression{"constant",
-                    constant->second.wide_value ?
+                    !constant->second.four_state_literal.empty() ? constant->second.four_state_literal :
+                        constant->second.wide_value ?
                         elaboration::packed_literal_text(*constant->second.wide_value, constant->second.is_signed) :
                         elaboration::integral_value_text(constant->second.value, constant->second.is_signed),
                     constant->second.width,
@@ -1084,7 +1153,7 @@ private:
                 throw LoweringError(token.location,
                     "unresolved expression name '" + name + "'");
             }
-            if (expression.kind == "signal" && signal != signals_.end() && signal->second.unpacked_memory) {
+            if (expression.kind == "signal" && signal != operand_signals.end() && signal->second.unpacked_memory) {
                 return parse_memory_read(expression, *signal->second.unpacked_memory);
             }
             std::optional<elaboration::PackedMember> member;
@@ -1125,7 +1194,7 @@ private:
                     (member ? member->enum_type.has_value() : root_enum.has_value());
                 auto selected = lower_packed_dimensions(std::move(expression), dimensions,
                     member ? member->offset : 0, storage_width, unpacked_array,
-                    constant != constants_.end() && !member && signal == signals_.end()
+                    constant != operand_constants.end() && !member && signal == operand_signals.end()
                         ? constant->second.array_elements.get() : nullptr, member.has_value());
                 if (enum_storage && !(unpacked_array && !member && selected.single_index)) {
                     throw LoweringError(token.location, enum_selection_diagnostic_);
@@ -1144,7 +1213,7 @@ private:
                     (member ? member->enum_type : expression.enum_type)) {
                     throw LoweringError(select_location, enum_selection_diagnostic_);
                 }
-                const bool constant_vector = expression.kind == "constant" && constant != constants_.end();
+                const bool constant_vector = expression.kind == "constant" && constant != operand_constants.end();
                 if (expression.kind != "signal" && !constant_vector) {
                     throw LoweringError(select_location,
                         "nested or constant-expression selects are outside the Phase 0 subset");
@@ -1217,7 +1286,7 @@ private:
                         return lower_variable_packed_bit(select_storage(), std::move(index), *bounds, select_location);
                     throw LoweringError(select_location, error.what());
                 }
-                if (constant_vector) {
+                if (constant_vector && constant->second.four_state_literal.empty()) {
                     const auto packed = constant->second.wide_value ? *constant->second.wide_value :
                         PackedValue(constant->second.width, static_cast<std::uint64_t>(constant->second.value));
                     const auto bits = packed.slice(selected.offset + (member ? member->offset : 0), selected.width);
@@ -1606,7 +1675,8 @@ private:
 
     TypedExpression lower_known_packed_index(const TypedExpression& storage, TypedExpression index,
             const frontend::PackedBounds& bounds, const frontend::SourceLocation& location,
-            std::uint64_t element_width, const std::vector<PackedValue>* table) const {
+            std::uint64_t element_width, const std::vector<PackedValue>* table,
+            const TypedExpression* memory_invalid = nullptr) const {
         normalize_expression_context(index);
         const auto [lower, upper] = std::minmax(bounds.first, bounds.second);
         // An exact unsigned selector covers every element in this range.
@@ -1615,7 +1685,7 @@ private:
         const bool complete_domain = !table && !index.is_signed && index.width != 0 && index.width <= 12 && lower == 0 &&
             static_cast<std::uint64_t>(upper) + 1 == (std::uint64_t{1} << index.width) &&
             storage.width == (static_cast<std::uint64_t>(upper) + 1) * element_width;
-        if (packed_reads_ != PackedReadEncoding::Legacy && complete_domain) {
+        if ((packed_reads_ != PackedReadEncoding::Legacy || memory_invalid) && complete_domain) {
             return {"packed_element", bounds.first < bounds.second ? "ascending" : "descending",
                 element_width, false, location, {storage, std::move(index)}};
         }
@@ -1649,6 +1719,7 @@ private:
         const auto first = index_min ? std::max(lower, *index_min) : lower;
         const auto last = index_max ? std::min(upper, *index_max) : upper;
         const auto invalid = [&] {
+            if (memory_invalid) return *memory_invalid;
             std::vector<TypedExpression> identity{index};
             if (!table) identity.push_back(storage);
             return TypedExpression{"packed_invalid",
@@ -1678,7 +1749,8 @@ private:
         };
         auto value = [&] {
             const auto count = frontend::packed_extent(bounds);
-            if (table || packed_reads_ != PackedReadEncoding::Checked || count != storage.width / element_width ||
+            if (table || (!memory_invalid && packed_reads_ != PackedReadEncoding::Checked) ||
+                count != storage.width / element_width ||
                 storage.width % element_width != 0 || count <= 1) {
                 return select(select, first, last);
             }
@@ -1759,13 +1831,20 @@ private:
         auto fallback = TypedExpression{"memory_invalid", storage.value + "." + std::to_string(source_index),
             shape.element_width, shape.element_signed, location, {address}};
         if (!try_memory_constant(address, shape, fallback, read)) {
-            for (auto element = shape.first;; ++element) {
-                const auto enable = memory_index_matches(address, element, location);
-                if (enable.kind != "literal") {
-                    fallback = {"conditional", "?:", shape.element_width, shape.element_signed, location,
-                        {enable, read(element), std::move(fallback)}};
+            if (large_event_memory(shape, storage.width)) {
+                // Event memory is flattened with the lowest numeric address at bit zero.
+                fallback = lower_known_packed_index(storage, std::move(address),
+                    {shape.last, shape.first}, location, shape.element_width, nullptr, &fallback);
+                fallback.is_signed = shape.element_signed;
+            } else {
+                for (auto element = shape.first;; ++element) {
+                    const auto enable = memory_index_matches(address, element, location);
+                    if (enable.kind != "literal") {
+                        fallback = {"conditional", "?:", shape.element_width, shape.element_signed, location,
+                            {enable, read(element), std::move(fallback)}};
+                    }
+                    if (element == shape.last) break;
                 }
-                if (element == shape.last) break;
             }
         }
         if (accept("[")) {
@@ -2021,6 +2100,7 @@ private:
     bool resolving_destination_ = false;
     const char* enum_selection_diagnostic_ = nullptr;
     AggregateExpressionTypes* aggregate_types_ = nullptr;
+    const SequenceMethod* sequence_method_ = nullptr;
 };
 
 bool task_supplies_argument(const frontend::TaskCallSyntax& call, std::size_t index) {
@@ -2609,6 +2689,7 @@ struct CombinationalEnvironment {
     std::optional<TypedExpression> loop_skip;
     bool compact_loop_reads = false;
     const LoopValueWriter* loop_value_writer = nullptr;
+    const std::map<std::string, TIRSignal>* generated_process_signals = nullptr;
 
     void record_write(const std::string& name, frontend::PackedSelection selection, std::uint64_t width) {
         if (touched && !locals.count(name)) (*touched)[name].write(selection, width);
@@ -2845,6 +2926,17 @@ TypedExpression substitute_process_values(
     const TypedExpression& expression,
     const CombinationalEnvironment& environment) {
     const bool in_function = environment.subprograms && environment.subprograms->function_body;
+    const auto captured_outside_process = [&](const TypedExpression& read) {
+        if (!read.module_capture) return false;
+        if (in_function) return true;
+        const auto* local = environment.generated_process_signals;
+        const auto* module = environment.subprograms ? environment.subprograms->module_signals : nullptr;
+        if (!local || !module) return false;
+        const auto caller_read = local->find(read.value);
+        const auto declaring_read = module->find(read.value);
+        return caller_read != local->end() && declaring_read != module->end() &&
+               caller_read->second.name != declaring_read->second.name;
+    };
     if (expression.kind == "select" && expression.operands[0].kind == "signal" &&
         !expression.operands[0].module_capture) {
         const auto& name = expression.operands[0].value;
@@ -2863,8 +2955,21 @@ TypedExpression substitute_process_values(
         }
     }
     if (expression.kind == "signal") {
+        if (environment.generated_process_signals &&
+            expression.value.compare(0, frontend::let_capture_prefix.size(), frontend::let_capture_prefix) == 0) {
+            // A capture and a caller name can denote the same physical variable.
+            // In that case a prior blocking write is visible through both spellings.
+            const auto& lexical = *environment.generated_process_signals;
+            const auto capture = lexical.find(expression.value);
+            const auto caller = lexical.find(expression.value.substr(expression.value.rfind('/') + 1));
+            if (capture != lexical.end() && caller != lexical.end() && capture->second.name == caller->second.name) {
+                auto value = expression;
+                value.value = caller->first;
+                return substitute_process_values(value, environment);
+            }
+        }
         if (expression.module_capture) {
-            if (in_function) return expression;
+            if (captured_outside_process(expression)) return expression;
             if (environment.locals.count(expression.value))
                 throw LoweringError(expression.location, "function module read is shadowed in the calling process: '" +
                     expression.value + "'", frontend::InputDiagnosticKind::Unsupported);
@@ -2891,7 +2996,7 @@ TypedExpression substitute_process_values(
         operand = substitute_process_values(operand, environment);
     }
     if (result.kind == "select" && expression.operands[0].kind == "signal" &&
-        !(in_function && expression.operands[0].module_capture)) {
+        !captured_outside_process(expression.operands[0])) {
         const auto written = environment.assigned.find(expression.operands[0].value);
         if (written != environment.assigned.end() && written->second.partial_write) {
             auto selected = process_slice(result.operands[0], std::stoull(result.operands[1].value),
@@ -3289,14 +3394,14 @@ TypedExpression lower_dimension_pattern(const std::vector<frontend::Token>& toke
     const TIRSignal& signal, bool whole_destination, frontend::ExpressionSpan expression,
     const std::vector<frontend::AssignmentPatternEntry>& entries, const frontend::SourceLocation& location,
     const std::map<std::string, TIRSignal>& signals, const std::map<std::string, TIRConstant>& constants,
-    const LowerValue& lower, bool allow_root_index_keys = true);
+    const LowerValue& lower, bool allow_root_index_keys = true, const SubprogramScope* functions = nullptr);
 
 template <typename LowerValue>
 TypedExpression lower_struct_assignment(const std::vector<frontend::Token>& tokens, frontend::ExpressionSpan span,
     const elaboration::PackedMembers& members, std::uint64_t width, bool is_signed,
     const std::vector<frontend::AssignmentPatternEntry>* direct_pattern,
     const std::map<std::string, TIRSignal>& signals, const std::map<std::string, TIRConstant>& constants,
-    const LowerValue& lower);
+    const LowerValue& lower, const SubprogramScope* functions = nullptr);
 
 bool compatible_struct_expression(const std::vector<frontend::Token>& tokens, frontend::ExpressionSpan span,
     const std::map<std::string, TIRSignal>& signals, const std::map<std::string, TIRConstant>& constants,
@@ -3308,7 +3413,7 @@ TypedExpression lower_struct_pattern(const std::vector<frontend::Token>& tokens,
     const elaboration::PackedMembers& members, std::uint64_t width, bool is_signed,
     const std::vector<frontend::AssignmentPatternEntry>& entries,
     const std::map<std::string, TIRSignal>& signals, const std::map<std::string, TIRConstant>& constants,
-    const LowerValue& lower) {
+    const LowerValue& lower, const SubprogramScope* functions) {
     const auto& location = tokens[start].location;
     if (members.empty()) {
         throw LoweringError(location, "nested assignment pattern requires a packed struct field",
@@ -3349,10 +3454,10 @@ TypedExpression lower_struct_pattern(const std::vector<frontend::Token>& tokens,
                     const TIRSignal layout{name, field.width, field.is_signed, "", entry->location,
                         std::nullopt, std::nullopt, std::move(descendants), field.dimensions, false, field.enum_type};
                     return lower_dimension_pattern(tokens, layout, true, {start, start}, {*entry},
-                        entry->location, signals, constants, lower);
+                        entry->location, signals, constants, lower, true, functions);
                 }
                 return lower_struct_pattern(tokens, start, descendants, field.width, field.is_signed,
-                    {*entry}, signals, constants, lower);
+                    {*entry}, signals, constants, lower, functions);
             }
             if (!field.dimensions.empty() || (field.bounds && descendants.empty() && !field.enum_type)) {
                 const TIRSignal layout{name, field.width, field.is_signed, "", entry->location,
@@ -3363,11 +3468,11 @@ TypedExpression lower_struct_pattern(const std::vector<frontend::Token>& tokens,
                     entry->value ? nullptr : &entry->nested, lower,
                     [&](frontend::ExpressionSpan pattern_span, const auto& entries) {
                         return lower_dimension_pattern(tokens, layout, true, pattern_span, entries,
-                            entry->location, signals, constants, lower);
+                            entry->location, signals, constants, lower, true, functions);
                     });
             }
             return lower_struct_assignment(tokens, expression, descendants, field.width, field.is_signed,
-                entry->value ? nullptr : &entry->nested, signals, constants, lower);
+                entry->value ? nullptr : &entry->nested, signals, constants, lower, functions);
         }();
         if (field.enum_type && field.dimensions.empty() && value.enum_type != field.enum_type) {
             throw LoweringError(entry->location, "struct pattern field requires a value of the same enum type");
@@ -3386,11 +3491,11 @@ TypedExpression lower_struct_assignment(const std::vector<frontend::Token>& toke
     const elaboration::PackedMembers& members, std::uint64_t width, bool is_signed,
     const std::vector<frontend::AssignmentPatternEntry>* direct_pattern,
     const std::map<std::string, TIRSignal>& signals, const std::map<std::string, TIRConstant>& constants,
-    const LowerValue& lower) {
+    const LowerValue& lower, const SubprogramScope* functions) {
     return lower_packed_pattern_value(tokens, span, width, is_signed, direct_pattern, lower,
         [&](frontend::ExpressionSpan pattern_span, const auto& entries) {
             return lower_struct_pattern(tokens, pattern_span.first_token, members, width, is_signed,
-                entries, signals, constants, lower);
+                entries, signals, constants, lower, functions);
         });
 }
 
@@ -3684,7 +3789,8 @@ TypedExpression lower_whole_array_value(const TIRSignal& destination,
             (constant_layout ? &*constant_layout : nullptr);
         const auto storage_value = [&] {
             if (!constant) return TypedExpression{"signal", name, source->width, false, location, {}, source->enum_type};
-            const auto value = constant->wide_value ? elaboration::packed_literal_text(*constant->wide_value) :
+            const auto value = !constant->four_state_literal.empty() ? constant->four_state_literal :
+                constant->wide_value ? elaboration::packed_literal_text(*constant->wide_value) :
                 elaboration::integral_value_text(constant->value, false);
             return TypedExpression{"constant", value, source->width, false, location, {}, source->enum_type};
         };
@@ -3843,7 +3949,8 @@ TypedExpression lower_dimension_pattern(const std::vector<frontend::Token>& toke
     const TIRSignal& signal, bool whole_destination,
     frontend::ExpressionSpan expression, const std::vector<frontend::AssignmentPatternEntry>& entries,
     const frontend::SourceLocation& location, const std::map<std::string, TIRSignal>& signals,
-    const std::map<std::string, TIRConstant>& constants, const LowerValue& lower, bool allow_root_index_keys) {
+    const std::map<std::string, TIRConstant>& constants, const LowerValue& lower, bool allow_root_index_keys,
+    const SubprogramScope* functions) {
     const bool packed_vector = signal.packed_left_index && signal.packed_right_index &&
         signal.packed_members.empty();
     if (!whole_destination || (signal.packed_dimensions.empty() && !packed_vector)) {
@@ -3869,7 +3976,7 @@ TypedExpression lower_dimension_pattern(const std::vector<frontend::Token>& toke
                         return self(self, level + 1, width, entry.nested, entry.location);
                     }
                     return lower_struct_pattern(tokens, start, signal.packed_members, width,
-                        dimension.signed_element, entry.nested, signals, constants, lower);
+                        dimension.signed_element, entry.nested, signals, constants, lower, functions);
                 }
                 const frontend::ExpressionSpan source{start + entry.value->first_token,
                     start + entry.value->after_last_token};
@@ -3881,6 +3988,15 @@ TypedExpression lower_dimension_pattern(const std::vector<frontend::Token>& toke
                 AggregateExpressionTypes aggregate_types;
                 auto expression = lower(source, width, true, &aggregate_types);
                 if (aggregate_default) {
+                    // The last packed dimension is the enum's encoding. A
+                    // matching scalar enum fills the element as a single value.
+                    if (remaining == 1 && signal.enum_type && signal.packed_members.empty()) {
+                        if (expression.enum_type != signal.enum_type) {
+                            throw LoweringError(entry.location,
+                                "array pattern element requires a value of the same enum type");
+                        }
+                        return expression;
+                    }
                     const auto end = signal.packed_dimensions.end();
                     const std::vector<frontend::PackedDimension> element_dimensions(end - remaining, end);
                     if ((!signal.enum_type || expression.enum_type == signal.enum_type) &&
@@ -3888,7 +4004,7 @@ TypedExpression lower_dimension_pattern(const std::vector<frontend::Token>& toke
                                                      width, aggregate_types, element_dimensions)) return expression;
                     if (remaining) return self(self, level + 1, width, {entry}, entry.location);
                     return lower_struct_pattern(tokens, start, signal.packed_members, width,
-                            dimension.signed_element, {entry}, signals, constants, lower);
+                            dimension.signed_element, {entry}, signals, constants, lower, functions);
                 }
                 if (remaining || !compatible_struct_expression(tokens, source, signals, constants,
                                                                 signal.packed_members, width, aggregate_types)) {
@@ -3920,7 +4036,11 @@ TypedExpression lower_dimension_pattern(const std::vector<frontend::Token>& toke
                             "index-keyed patterns require a selected array range with representable bounds",
                             frontend::InputDiagnosticKind::Unsupported);
                     }
-                    ExpressionParser parser(tokens, span, signals, constants, 0);
+                    const bool declaration_bound = std::any_of(tokens.begin() + span.first_token,
+                        tokens.begin() + span.after_last_token,
+                        [](const auto& token) { return token.property_declaration_scope; });
+                    ExpressionParser parser(tokens, span, signals, constants, 0, false,
+                        declaration_bound ? functions : nullptr);
                     const auto index = parser.parse();
                     try {
                         return parser.evaluate_constant_integer(index);
@@ -3942,12 +4062,12 @@ TypedExpression lower_array_pattern_assignment(const std::vector<frontend::Token
     const TIRSignal& target, bool whole_destination, frontend::ExpressionSpan expression,
     const std::vector<frontend::AssignmentPatternEntry>& entries, const frontend::SourceLocation& location,
     const std::map<std::string, TIRSignal>& signals, const std::map<std::string, TIRConstant>& constants,
-    const LowerValue& lower, bool allow_root_index_keys = true) {
+    const LowerValue& lower, bool allow_root_index_keys = true, const SubprogramScope* functions = nullptr) {
     return lower_packed_pattern_value(tokens, expression, target.width, target.is_signed,
         entries.empty() ? nullptr : &entries, lower,
         [&](frontend::ExpressionSpan pattern_span, const auto& pattern) {
             return lower_dimension_pattern(tokens, target, whole_destination, pattern_span, pattern,
-                location, signals, constants, lower, allow_root_index_keys);
+                location, signals, constants, lower, allow_root_index_keys, functions);
         });
 }
 
@@ -3967,7 +4087,7 @@ TypedExpression lower_unpacked_struct_array_assignment(const TIRSignal& target,
         [&](frontend::ExpressionSpan condition) { return lower_boolean_condition(lower(condition, 0, false)); },
         [&](frontend::ExpressionSpan pattern_span, const auto& pattern) {
             return lower_dimension_pattern(tokens, target, true, pattern_span, pattern,
-                location, signals, constants, lower, allow_root_index_keys);
+                location, signals, constants, lower, allow_root_index_keys, functions);
         },
         [&](TypedExpression condition, TypedExpression when_true, TypedExpression when_false,
             const frontend::SourceLocation& at) -> TypedExpression {
@@ -4011,7 +4131,7 @@ TypedExpression lower_selected_struct_assignment(const SelectedStructPattern& ta
         throw LoweringError(location, "selected struct pattern does not match the destination width");
     if (target.dimensions.empty()) {
         return lower_struct_assignment(tokens, expression, target.members, width, target.is_signed,
-            entries.empty() ? nullptr : &entries, signals, constants, lower);
+            entries.empty() ? nullptr : &entries, signals, constants, lower, functions);
     }
     const TIRSignal layout{"", width, target.is_signed, "", location, std::nullopt, std::nullopt,
         target.members, target.dimensions, target.unpacked_slice};
@@ -4022,7 +4142,7 @@ TypedExpression lower_selected_struct_assignment(const SelectedStructPattern& ta
             target.slice_key_bounds_available);
     }
     return lower_array_pattern_assignment(tokens, layout, true, expression, entries, location, signals, constants,
-        lower, target.slice_key_bounds_available);
+        lower, target.slice_key_bounds_available, functions);
 }
 
 // The packed read lowerer already resolves each index direction, size, and
@@ -4052,7 +4172,7 @@ TypedExpression lower_packed_process_write(const frontend::StatementSyntax& stat
         };
         const auto* pattern = statement.assignment_pattern.empty() ? nullptr : &statement.assignment_pattern;
         auto value = lower_struct_assignment(tokens, *statement.assignment, signal.packed_members,
-            signal.width, signal.is_signed, pattern, signals, constants, lower);
+            signal.width, signal.is_signed, pattern, signals, constants, lower, environment.subprograms);
         environment.record_write(name, {0, signal.width}, signal.width);
         if (directly_assigned) directly_assigned->write({0, signal.width}, signal.width);
         return value;
@@ -4081,7 +4201,7 @@ TypedExpression lower_packed_process_write(const frontend::StatementSyntax& stat
             }
             if (has_pattern && (!signal.unpacked_array || !statement.assignment_pattern.empty())) {
                 return lower_array_pattern_assignment(tokens, signal, whole_destination, *statement.assignment,
-                    statement.assignment_pattern, location, signals, constants, lower_element);
+                    statement.assignment_pattern, location, signals, constants, lower_element, true, environment.subprograms);
             }
             return substitute_process_values(lower_whole_array_value(signal, tokens, *statement.assignment,
                 signals, constants, location, four_state, environment.subprograms, environment.subprogram_expansion), environment);
@@ -4917,7 +5037,10 @@ TypedExpression lower_process_statement(
                     fallback, statement.location);
             }
             environment.record_write(target, {0, target_signal.width}, target_signal.width);
+            if (environment.loop_value_writer && large_event_memory(shape, target_signal.width))
+                value = (*environment.loop_value_writer)(std::move(value));
             std::vector<TypedExpression> cells;
+            cells.reserve(target_signal.width / shape.element_width);
             for (auto element = shape.last;; --element) {
                 auto old_value = process_slice(fallback, (element - shape.first) * shape.element_width,
                                                shape.element_width, statement.location);
@@ -5861,7 +5984,7 @@ std::uint64_t parse_sva_constant_bound(
     const frontend::ExpressionSpan& span,
     const std::vector<frontend::Token>& tokens,
     const std::map<std::string, TIRConstant>& constants,
-    const std::string& description) {
+    const std::string& description, const SubprogramScope* scope = nullptr) {
     if (span.first_token >= span.after_last_token || span.after_last_token > tokens.size()) {
         throw LoweringError(span.first_token < tokens.size()
             ? tokens[span.first_token].location
@@ -5870,23 +5993,30 @@ std::uint64_t parse_sva_constant_bound(
     }
     if (span.after_last_token != span.first_token + 1) {
         const std::map<std::string, TIRSignal> no_signals;
-        ExpressionParser parser(tokens, span, no_signals, constants, 0);
+        const auto* declaration = scope && std::any_of(tokens.begin() + span.first_token,
+            tokens.begin() + span.after_last_token,
+            [](const auto& token) { return token.property_declaration_scope; }) ? scope : nullptr;
+        ExpressionParser parser(tokens, span, no_signals, constants, 0, false, declaration);
         return parser.evaluate_nonnegative_constant(parser.parse(), description);
     }
     const auto& token = tokens[span.first_token];
     if (token.kind == frontend::TokenKind::Identifier) {
-        const auto constant = constants.find(token.text);
-        if (constant != constants.end() && constant->second.unpacked_array) {
+        const auto& lookup = token.property_declaration_scope && scope ? scope->constants : constants;
+        const auto constant = lookup.find(token.text);
+        if (constant != lookup.end() && constant->second.unpacked_array) {
             throw LoweringError(token.location, description + " requires a scalar constant or an array element");
         }
-        if (constant != constants.end() && constant->second.wide_value) {
+        if (constant != lookup.end() && !constant->second.four_state_literal.empty()) {
+            throw LoweringError(token.location, description + " requires a known nonnegative constant");
+        }
+        if (constant != lookup.end() && constant->second.wide_value) {
             const auto& value = *constant->second.wide_value;
             if (value.fits(64) && (!constant->second.is_signed || !value.bit(value.width() - 1))) {
                 return value.to_uint64();
             }
             throw LoweringError(token.location, description + " exceeds the nonnegative constant bound");
         }
-        if (constant == constants.end() ||
+        if (constant == lookup.end() ||
             (constant->second.is_signed && constant->second.value < 0)) {
             throw LoweringError(token.location,
                 description + " does not resolve to a nonnegative constant");
@@ -5903,7 +6033,10 @@ std::uint64_t parse_sva_constant_bound(
     }
     if (quote != std::string::npos) {
         const std::map<std::string, TIRSignal> no_signals;
-        ExpressionParser parser(tokens, span, no_signals, constants, 0);
+        const auto* declaration = scope && std::any_of(tokens.begin() + span.first_token,
+            tokens.begin() + span.after_last_token,
+            [](const auto& token) { return token.property_declaration_scope; }) ? scope : nullptr;
+        ExpressionParser parser(tokens, span, no_signals, constants, 0, false, declaration);
         return parser.evaluate_nonnegative_constant(parser.parse(), description);
     }
 
@@ -5982,6 +6115,11 @@ struct SvaMatchTerm {
 
 using SvaMatchesByEnd = std::map<std::uint64_t, std::vector<std::vector<SvaMatchTerm>>>;
 
+bool is_occurrence_repetition(const TIRSequenceTerm& term) {
+    return term.predicate.kind == "event_occurrence_repetition" ||
+        term.predicate.kind == "event_counted_group";
+}
+
 SvaMatchesByEnd expand_sequence_operand(const TIRSequence& sequence, const std::string& operation,
                                        const frontend::SourceLocation& location) {
     SvaMatchesByEnd matches;
@@ -5991,6 +6129,11 @@ SvaMatchesByEnd expand_sequence_operand(const TIRSequence& sequence, const std::
         std::vector<std::vector<SvaMatchTerm>> paths(1);
         for (auto index = first; index < first + length; ++index) {
             const auto& term = sequence.terms[index];
+            if (is_occurrence_repetition(term)) {
+                throw LoweringError(term.location,
+                    operation + " with occurrence repetition requires a common-start monitor",
+                    frontend::InputDiagnosticKind::Unsupported);
+            }
             std::vector<std::vector<SvaMatchTerm>> next;
             std::size_t expanded = 0;
             for (const auto& path : paths) {
@@ -6091,13 +6234,170 @@ LoweredSvaSequence combine_sva_matches(const LoweredSvaSequence& left, const Low
     return result;
 }
 
+void reject_unlowered_sva_match_items(frontend::ExpressionSpan span,
+                                     const std::vector<frontend::Token>& tokens) {
+    for (auto index = span.first_token; index + 2 < span.after_last_token; ++index) {
+        if (tokens[index].text == "," && tokens[index + 1].kind == frontend::TokenKind::Identifier &&
+            tokens[index + 2].text == "=") {
+            throw LoweringError(tokens[index + 1].location,
+                "SVA match item assignments require attempt-local state lowering",
+                frontend::InputDiagnosticKind::Unsupported);
+        }
+    }
+}
+
+using SvaPropertyDeclarations = std::map<std::string, const frontend::PropertyDeclarationSyntax*>;
+using SvaSequenceDeclarations = std::map<std::string, const frontend::SequenceDeclarationSyntax*>;
+
+struct GeneratedLivenessScope {
+    const elaboration::GenerateResolution* site = nullptr;
+    const GeneratedLivenessScope* parent = nullptr;
+    SvaPropertyDeclarations properties;
+    SvaSequenceDeclarations sequences;
+    std::set<std::size_t> declaration_tokens;
+    std::set<std::string> value_names;
+};
+
+using GeneratedLivenessScopes = std::map<std::string, GeneratedLivenessScope, std::less<>>;
+using LivenessSymbols = std::pair<std::map<std::string, TIRSignal>, std::map<std::string, TIRConstant>>;
+using LivenessSymbolLookup = std::function<LivenessSymbols(const elaboration::GenerateResolution&)>;
+
+template<typename Declaration>
+struct BoundLivenessDeclaration {
+    const Declaration* syntax = nullptr;
+    const GeneratedLivenessScope* owner = nullptr;
+    explicit operator bool() const { return syntax != nullptr; }
+};
+
+template<typename DeclarationMap>
+auto resolve_liveness_declaration(const std::string& spelling, const DeclarationMap& module,
+    const GeneratedLivenessScope* lexical,
+    DeclarationMap GeneratedLivenessScope::*member) {
+    using Declaration = std::remove_cv_t<std::remove_pointer_t<typename DeclarationMap::mapped_type>>;
+    using Type = BoundLivenessDeclaration<Declaration>;
+    const auto anchored = frontend::liveness_lexical_name(spelling);
+    if (anchored) {
+        while (lexical && !lexical->declaration_tokens.count(anchored->first)) lexical = lexical->parent;
+        if (!lexical) return Type{};
+    }
+    const auto& name = anchored ? std::string(anchored->second) : spelling;
+    for (auto binding = lexical; binding; binding = binding->parent) {
+        const auto& declarations = binding->*member;
+        if (const auto found = declarations.find(name); found != declarations.end())
+            return Type{found->second, binding};
+        if (binding->value_names.count(name) || binding->properties.count(name) || binding->sequences.count(name))
+            return Type{};
+    }
+    const auto found = module.find(name);
+    return found == module.end() ? Type{} : Type{found->second, nullptr};
+}
+
+const GeneratedLivenessScope* find_liveness_scope(const GeneratedLivenessScopes& scopes, std::string_view path) {
+    while (!path.empty()) {
+        const auto found = scopes.find(path);
+        if (found != scopes.end()) return &found->second;
+        const auto parent = path.rfind('.');
+        if (parent == std::string_view::npos) break;
+        path = path.substr(0, parent);
+    }
+    return nullptr;
+}
+
 struct SvaSequenceScope {
-    std::map<std::string, frontend::ExpressionSpan> declarations;
+    SvaSequenceDeclarations declarations;
+    const SvaPropertyDeclarations* liveness_properties = nullptr;
+    const GeneratedLivenessScope* liveness_lexical = nullptr;
+    const LivenessSymbolLookup* liveness_symbols = nullptr;
+    const std::vector<frontend::Token>* declaration_tokens = nullptr;
+    const std::map<std::string, TypedExpression>* liveness_clock_aliases = nullptr;
+    std::set<const frontend::PropertyDeclarationSyntax*> active_properties;
+    std::set<const frontend::SequenceDeclarationSyntax*> active_liveness_sequences;
     std::set<std::string> active;
     std::size_t expansions = 0;
     const SubprogramScope* subprograms = nullptr;
     bool event_mask = false;
+    bool liveness = false;
+    bool handoff_history = false;
+    bool handoff_chain = false;
+    std::optional<std::pair<std::string, bool>> property_clock;
+    const frontend::SequenceDeclarationSyntax* call(frontend::ExpressionSpan span,
+                                                     const std::vector<frontend::Token>& tokens) const {
+        const auto size = span.after_last_token - span.first_token;
+        if (size != 1 && (size != 3 || tokens[span.first_token + 1].text != "(" ||
+            tokens[span.first_token + 2].text != ")")) return nullptr;
+        const auto found = declarations.find(tokens[span.first_token].text);
+        return found == declarations.end() ? nullptr : found->second;
+    }
+
+    BoundLivenessDeclaration<frontend::PropertyDeclarationSyntax> property_call(
+            frontend::ExpressionSpan span, const std::vector<frontend::Token>& tokens) const {
+        if (!liveness_properties || span.first_token >= span.after_last_token) return {};
+        const auto& name = tokens[span.first_token];
+        if (name.kind != frontend::TokenKind::Identifier) return {};
+        const auto found = resolve_liveness_declaration(name.text, *liveness_properties,
+            name.property_declaration_scope ? nullptr : liveness_lexical, &GeneratedLivenessScope::properties);
+        if (!found) return {};
+        const auto count = span.after_last_token - span.first_token;
+        if (count == 1 || (count == 3 && tokens[span.first_token + 1].text == "(" &&
+                          tokens[span.first_token + 2].text == ")")) return found;
+        if (tokens[span.first_token + 1].text == "(")
+            throw LoweringError(name.location, "named liveness property '" + name.text + "' takes no arguments",
+                                frontend::InputDiagnosticKind::Unsupported);
+        return {};
+    }
+
+    bool has_capturing_call(frontend::ExpressionSpan span, const std::vector<frontend::Token>& tokens) const {
+        if (declarations.empty()) return false;
+        std::set<std::string> visited;
+        std::vector<frontend::ExpressionSpan> pending{span};
+        while (!pending.empty()) {
+            const auto body = pending.back();
+            pending.pop_back();
+            for (auto i = body.first_token; i < body.after_last_token; ++i) {
+                if (tokens[i].kind != frontend::TokenKind::Identifier) continue;
+                const auto found = declarations.find(tokens[i].text);
+                if (found == declarations.end() || !visited.insert(found->first).second) continue;
+                if (!found->second->locals.empty()) return true;
+                pending.push_back(found->second->body);
+            }
+        }
+        return false;
+    }
 };
+
+template<typename Lower>
+auto in_liveness_scope(SvaSequenceScope& scope, const GeneratedLivenessScope& owner, Lower lower) {
+    const auto [signals, constants] = (*scope.liveness_symbols)(*owner.site);
+    const auto* saved_scope = scope.liveness_lexical;
+    const auto* saved_subprograms = scope.subprograms;
+    auto functions = *saved_subprograms;
+    functions.generate_path = owner.site->scope_path;
+    scope.liveness_lexical = &owner;
+    scope.subprograms = &functions;
+
+    // Nested declarations can return signals already captured in an outer
+    // lexical scope. Qualify only names still local to this declaration.
+    const auto qualify = [&](const auto& self, TypedExpression& expression) -> void {
+        if (expression.kind == "signal" && !expression.module_capture) {
+            expression.value = signals.at(expression.value).name;
+            expression.module_capture = true;
+        }
+        for (auto& operand : expression.operands) self(self, operand);
+    };
+    const auto qualify_sequence = [&](LoweredSvaSequence& sequence) {
+        for (auto& term : sequence.sequence.terms) qualify(qualify, term.predicate);
+    };
+    auto result = lower(signals, constants);
+    if constexpr (std::is_same_v<decltype(result), LoweredSvaSequence>) {
+        qualify_sequence(result);
+    } else {
+        qualify_sequence(result.antecedent);
+        if (result.consequent) qualify_sequence(*result.consequent);
+    }
+    scope.liveness_lexical = saved_scope;
+    scope.subprograms = saved_subprograms;
+    return result;
+}
 
 TypedExpression at_earlier_sample(TypedExpression predicate, std::uint64_t delay,
                                  const frontend::SourceLocation& location) {
@@ -6120,14 +6420,75 @@ TypedExpression join_sva_predicates(std::vector<TypedExpression> values, std::st
     return std::move(values.front());
 }
 
+bool has_false_sequence_sample(const TypedExpression& value) {
+    if (value.kind == "sampled") return has_false_sequence_sample(value.operands.front());
+    return value.kind == "event_sequence_triggered";
+}
+
+bool has_runtime_history(const TypedExpression& value, bool include_ungated = false) {
+    if (is_event_sequence_method(value)) return false;
+    return value.kind == "gated_past" || (include_ungated && value.kind == "past") ||
+        std::any_of(value.operands.begin(), value.operands.end(), [&](const auto& operand) {
+            return has_runtime_history(operand, include_ungated);
+        });
+}
+
+bool needs_sample_monitor(const LoweredSvaSequence& sequence, const SvaSequenceScope* scope) {
+    const bool include_ungated = scope && scope->handoff_history;
+    return std::any_of(sequence.sequence.terms.begin(), sequence.sequence.terms.end(), [&](const auto& term) {
+        return is_occurrence_repetition(term) || has_runtime_history(term.predicate, include_ungated);
+    });
+}
+
+TypedExpression pack_event_sequence(TIRSequence& sequence, const frontend::SourceLocation& location) {
+    TypedExpression operand{"event_match_sequence", "", 1, false, location, {}};
+    std::size_t first = 0;
+    for (const auto length : lowered_path_lengths(sequence)) {
+        TypedExpression path{"event_match_path", "", 1, false, location, {}};
+        for (auto i = first; i < first + length; ++i) {
+            auto& term = sequence.terms[i];
+            path.operands.push_back({"event_match_term", std::to_string(term.delay_from_previous),
+                1, false, term.location, {std::move(term.predicate),
+                    {"constant", std::to_string(term.repeat_min), 64, false, term.location, {}},
+                    {"constant", std::to_string(term.repeat_max), 64, false, term.location, {}}}});
+        }
+        operand.operands.push_back(std::move(path));
+        first += length;
+    }
+    return operand;
+}
+
+LoweredSvaSequence lower_counted_group(std::string operation, LoweredSvaSequence left,
+    std::optional<LoweredSvaSequence> right, std::uint64_t delay, const frontend::SourceLocation& location) {
+    // Retain separate operands so the event monitor can relate endpoints to a common start.
+    TypedExpression group{"event_counted_group", std::move(operation), 1, false, location, {}};
+    group.operands.push_back(pack_event_sequence(left.sequence, location));
+    auto warmup = left.required_history_warmup;
+    auto depth = left.maximum_past_delay;
+    if (right) {
+        group.operands.push_back(pack_event_sequence(right->sequence, location));
+        warmup = std::max(warmup, right->required_history_warmup);
+        depth = std::max(depth, right->maximum_past_delay);
+    }
+    LoweredSvaSequence result;
+    result.sequence.terms.push_back({delay, 1, 1, std::move(group), location});
+    result.maximum_past_delay = depth;
+    result.required_history_warmup = warmup > delay ? warmup - delay : 0;
+    result.term_past_delays.push_back(warmup);
+    return result;
+}
+
 LoweredSvaSequence lower_first_match(LoweredSvaSequence body, std::uint64_t delay,
-                                    const frontend::SourceLocation& location, bool four_state) {
+                                    const frontend::SourceLocation& location, bool four_state,
+                                    const SvaSequenceScope* scope) {
     const std::string operation = "first_match";
-    const auto alternatives = expand_sequence_operand(body.sequence, operation, location);
     if (delay > 128) {
         throw LoweringError(location, "first_match delay exceeds the finite 128-sample profile",
                             frontend::InputDiagnosticKind::Unsupported);
     }
+    if (!four_state && (needs_sample_monitor(body, scope) || (scope && scope->handoff_chain)))
+        return lower_counted_group("first_match", std::move(body), std::nullopt, delay, location);
+    const auto alternatives = expand_sequence_operand(body.sequence, operation, location);
     const auto nodes = [](const auto& self, const TypedExpression& value) -> std::size_t {
         std::size_t count = 1;
         for (const auto& operand : value.operands) count += self(self, operand);
@@ -6197,6 +6558,22 @@ LoweredSvaSequence lower_sva_sequence(
     const std::map<std::string, TIRSignal>& signals,
     const std::map<std::string, TIRConstant>& constants, bool four_state, SvaSequenceScope* scope);
 
+std::optional<std::size_t> occurrence_suffix(
+    frontend::ExpressionSpan span, const std::vector<frontend::Token>& tokens) {
+    if (span.after_last_token - span.first_token < 4 ||
+        tokens[span.after_last_token - 1].text != "]") return std::nullopt;
+    std::size_t depth = 1;
+    for (auto index = span.after_last_token - 1; index-- > span.first_token;) {
+        const auto& text = tokens[index].text;
+        if (text == "]") ++depth;
+        if ((text == "[" || text == "[*") && --depth == 0) {
+            if (text == "[" && (tokens[index + 1].text == "->" || tokens[index + 1].text == "=")) return index;
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
 LoweredSvaSequence lower_sva_term(
     frontend::ExpressionSpan span,
     std::uint64_t delay_from_previous,
@@ -6209,28 +6586,35 @@ LoweredSvaSequence lower_sva_term(
             : frontend::SourceLocation{"<sva>", 1, 1, 0},
             "empty SVA sequence term");
     }
+    if (const auto forbidden = std::find_if(tokens.begin() + span.first_token,
+            tokens.begin() + span.after_last_token, [](const auto& token) {
+                return token.kind == frontend::TokenKind::Symbol && token.text == "$q3a_property_actual";
+            }); forbidden != tokens.begin() + span.after_last_token)
+        throw LoweringError(forbidden->location, "a property actual must appear in a property expression",
+                            frontend::InputDiagnosticKind::Unsupported);
     std::uint64_t repeat_min = 1;
     std::uint64_t repeat_max = 1;
-    auto suffix = find_top_level_token(span, tokens, {"[*"});
+    const auto counted = scope && scope->event_mask ? occurrence_suffix(span, tokens) : std::nullopt;
+    const auto suffix = counted ? counted : find_top_level_token(span, tokens, {"[*"});
     if (suffix) {
         const auto suffix_index = *suffix;
         if (tokens[span.after_last_token - 1].text != "]") {
             throw LoweringError(tokens[suffix_index].location,
                 "bounded repetition must end the sequence term");
         }
-        const auto bounds_begin = suffix_index + 1;
+        const auto bounds_begin = suffix_index + (counted ? 2 : 1);
         const auto close = span.after_last_token - 1;
         const auto colon = find_top_level_token(
             frontend::ExpressionSpan{bounds_begin, close}, tokens, {":"});
         const auto lower_span = frontend::ExpressionSpan{bounds_begin,
             colon.value_or(close)};
         repeat_min = parse_sva_constant_bound(lower_span, tokens, constants,
-            "repetition lower bound");
+            "repetition lower bound", scope ? scope->subprograms : nullptr);
         repeat_max = repeat_min;
         if (colon) {
             const frontend::ExpressionSpan upper_span{*colon + 1, close};
             repeat_max = parse_sva_constant_bound(upper_span, tokens, constants,
-                "repetition upper bound");
+                "repetition upper bound", scope ? scope->subprograms : nullptr);
         }
         if (repeat_min == 0 || repeat_max == 0) {
             throw LoweringError(tokens[suffix_index].location,
@@ -6241,13 +6625,22 @@ LoweredSvaSequence lower_sva_term(
             throw LoweringError(tokens[suffix_index].location,
                 "bounded repetition requires minimum <= maximum");
         }
+        if (counted && repeat_max > 128) {
+            throw LoweringError(tokens[suffix_index].location, "occurrence repetition supports up to 128 occurrences",
+                                frontend::InputDiagnosticKind::Unsupported);
+        }
         span.after_last_token = suffix_index;
     }
     const auto unwrapped = strip_outer_parentheses(span, tokens);
-    std::optional<frontend::ExpressionSpan> reference;
+    if (unwrapped.first_token < unwrapped.after_last_token && tokens[unwrapped.first_token].text == "@")
+        throw LoweringError(tokens[unwrapped.first_token].location,
+            "a sequence clock change requires a supported clock handoff",
+            frontend::InputDiagnosticKind::Unsupported);
+    const frontend::SequenceDeclarationSyntax* reference = nullptr;
+    const GeneratedLivenessScope* reference_owner = nullptr;
     const auto term_length = unwrapped.after_last_token - unwrapped.first_token;
     std::optional<frontend::ExpressionSpan> first_match;
-    const bool finite_composition = four_state || (scope && scope->event_mask);
+    const bool finite_composition = four_state || (scope && (scope->event_mask || scope->liveness));
     if (finite_composition && term_length >= 4 &&
         tokens[unwrapped.first_token].text == "first_match" &&
         tokens[unwrapped.first_token + 1].text == "(") {
@@ -6262,9 +6655,19 @@ LoweredSvaSequence lower_sva_term(
         const bool call = term_length == 3 && tokens[unwrapped.first_token + 1].text == "(" &&
             tokens[unwrapped.first_token + 2].text == ")";
         if (name.kind == frontend::TokenKind::Identifier && (term_length == 1 || call)) {
-            const auto declaration = scope->declarations.find(name.text);
-            if (declaration != scope->declarations.end()) {
-                reference = declaration->second;
+            const auto declaration = resolve_liveness_declaration(name.text, scope->declarations,
+                name.property_declaration_scope ? nullptr : scope->liveness_lexical, &GeneratedLivenessScope::sequences);
+            if (declaration) {
+                reference = declaration.syntax;
+                reference_owner = declaration.owner;
+                if (!reference->formals.empty())
+                    throw LoweringError(name.location, "typed sequence call was not bound in its module scope",
+                                        frontend::InputDiagnosticKind::Unsupported);
+                if (!reference->locals.empty()) {
+                    throw LoweringError(name.location, "SVA sequence capture requires a single-clock Event Mask property",
+                                        frontend::InputDiagnosticKind::Unsupported);
+                }
+                if (scope->event_mask) reject_unlowered_sva_match_items(reference->body, tokens);
             } else if (call && four_state &&
                 (!scope->subprograms || !scope->subprograms->functions.count(name.text))) {
                 throw LoweringError(name.location, "unresolved named sequence '" + name.text + "'");
@@ -6272,22 +6675,42 @@ LoweredSvaSequence lower_sva_term(
         }
     }
     if (first_match || reference || find_top_level_token(unwrapped, tokens, {"##", "[*"}) ||
-        (finite_composition && find_top_level_token(unwrapped, tokens, {"or", "and", "intersect"})) ||
-        (four_state && find_top_level_token(unwrapped, tokens, {"within", "throughout"}))) {
+        (finite_composition &&
+         find_top_level_token(unwrapped, tokens, {"or", "and", "intersect", "within", "throughout"})) ||
+        (scope && scope->event_mask && unwrapped.first_token != span.first_token &&
+         occurrence_suffix(unwrapped, tokens))) {
         const auto& name = tokens[unwrapped.first_token];
-        if (reference && (scope->active.size() >= 128 || !scope->active.insert(name.text).second)) {
-            throw LoweringError(name.location, "recursive or excessively nested named sequence '" + name.text + "'");
+        if (counted) {
+            throw LoweringError(name.location, "occurrence repetition requires a one-bit expression operand",
+                                frontend::InputDiagnosticKind::Unsupported);
         }
-        if (reference && ++scope->expansions > kMaximumLoweredSvaTerms) {
-            throw LoweringError(name.location, "named sequences exceed the expansion limit of 10000");
+        if (reference) {
+            const bool recursive = scope->liveness ?
+                scope->active_liveness_sequences.size() >= 128 ||
+                    !scope->active_liveness_sequences.insert(reference).second :
+                scope->active.size() >= 128 || !scope->active.insert(name.text).second;
+            if (recursive)
+                throw LoweringError(name.location, "recursive or excessively nested named sequence '" + name.text + "'");
+            if (++scope->expansions > kMaximumLoweredSvaTerms)
+                throw LoweringError(name.location, "named sequences exceed the expansion limit of 10000");
         }
+        const auto lower_body = [&](const auto& local_signals, const auto& local_constants) {
+            const auto body = reference ? reference->body : unwrapped;
+            return lower_sva_sequence(body, delay_from_previous, tokens, local_signals, local_constants, four_state, scope);
+        };
         auto repeated = first_match
             ? lower_first_match(lower_sva_sequence(*first_match, 0, tokens, signals, constants, four_state, scope),
-                                delay_from_previous, name.location, four_state)
-            : lower_sva_sequence(reference.value_or(unwrapped), delay_from_previous, tokens,
-                                 signals, constants, four_state, scope);
-        if (reference) scope->active.erase(name.text);
+                                delay_from_previous, name.location, four_state, scope)
+            : reference_owner ? in_liveness_scope(*scope, *reference_owner, lower_body) : lower_body(signals, constants);
+        if (reference) {
+            if (scope->liveness) scope->active_liveness_sequences.erase(reference);
+            else scope->active.erase(name.text);
+        }
         if (repeat_max == 1) return repeated;
+        if (std::any_of(repeated.sequence.terms.begin(), repeated.sequence.terms.end(), is_occurrence_repetition)) {
+            throw LoweringError(name.location, "consecutive repetition of an occurrence sequence is outside this profile",
+                                frontend::InputDiagnosticKind::Unsupported);
+        }
         const auto term_count = repeated.sequence.terms.size();
         if (repeat_max > kMaximumLoweredSvaTerms / term_count) {
             throw LoweringError(tokens[*suffix].location,
@@ -6332,15 +6755,97 @@ LoweredSvaSequence lower_sva_term(
         // list of terms and their earliest sample offsets.
         return repeated;
     }
-    auto predicate = ExpressionParser(tokens, unwrapped, signals, constants, 1, four_state,
-                                      scope ? scope->subprograms : nullptr).parse();
+    ExpressionParser parser(tokens, unwrapped, signals, constants, 1, four_state,
+                            scope ? scope->subprograms : nullptr);
+    const ExpressionParser::SequenceMethod sequence_method =
+        [&](const frontend::Token& token, std::string_view method) {
+            const auto reject = [&](const std::string& reason) -> TypedExpression {
+                throw LoweringError(token.location, "sequence ." + std::string(method) + ": " + reason,
+                                    frontend::InputDiagnosticKind::Unsupported);
+            };
+            if (!scope || !scope->event_mask) return reject("requires the Event Mask development profile");
+            const auto found = scope->declarations.find(token.text);
+            if (found == scope->declarations.end()) return reject("expected a module-local named sequence");
+            if (!found->second->formals.empty()) return reject("typed sequence call was not bound");
+            if (!found->second->locals.empty() || scope->has_capturing_call(found->second->body, tokens))
+                return reject("sequence-local variables are outside the endpoint-method subset");
+            if (scope->active.size() >= 128 || !scope->active.insert(token.text).second)
+                return reject("recursive or excessively nested sequence '" + token.text + "'");
+            if (++scope->expansions > kMaximumLoweredSvaTerms)
+                return reject("named sequences exceed the expansion limit of 10000");
+            auto body = found->second->body;
+            TypedExpression marker{method == "triggered" ? "event_sequence_triggered" :
+                "event_sequence_matched", "", 1, false, token.location, {}};
+            std::optional<TypedExpression> clock;
+            std::vector<std::string> entered;
+            for (;;) {
+                body = strip_outer_parentheses(body, tokens);
+                if (body.first_token == body.after_last_token) return reject("empty source sequence");
+                if (tokens[body.first_token].text == "@") {
+                    const auto first = body.first_token;
+                    if (body.after_last_token - first < 6 || tokens[first + 1].text != "(" ||
+                        (tokens[first + 2].text != "posedge" && tokens[first + 2].text != "negedge") ||
+                        tokens[first + 4].text != ")")
+                        return reject("expected a one-bit edge clock");
+                    const auto& name = tokens[first + 3];
+                    const auto* module = scope->subprograms ? scope->subprograms->module_signals : nullptr;
+                    const bool declared = name.property_declaration_scope && module;
+                    const auto& bindings = declared ? *module : signals;
+                    const auto signal = bindings.find(name.text);
+                    if (signal == bindings.end() || signal->second.width != 1)
+                        return reject("clock must resolve to a declared one-bit signal");
+                    const auto& edge = tokens[first + 2].text;
+                    if (clock && (clock->value != name.text || clock->module_capture != declared ||
+                                  marker.value != edge))
+                        return reject("the source sequence must use one clock");
+                    marker.value = edge;
+                    clock = TypedExpression{"signal", name.text, 1, false, name.location, {}, std::nullopt, declared};
+                    body = strip_outer_parentheses({first + 5, body.after_last_token}, tokens);
+                }
+                const auto* forwarded = scope->call(body, tokens);
+                if (!forwarded) break;
+                if (!forwarded->formals.empty()) return reject("typed sequence call was not bound");
+                if (scope->active.size() >= 128 || !scope->active.insert(forwarded->name).second)
+                    return reject("recursive or excessively nested sequence '" + forwarded->name + "'");
+                if (++scope->expansions > kMaximumLoweredSvaTerms)
+                    return reject("named sequences exceed the expansion limit of 10000");
+                entered.push_back(forwarded->name);
+                body = forwarded->body;
+            }
+            reject_unlowered_sva_match_items(body, tokens);
+            auto lowered = lower_sva_sequence(body, 0, tokens, signals, constants, four_state, scope);
+            for (const auto& alias : entered) scope->active.erase(alias);
+            scope->active.erase(token.text);
+            marker.operands.push_back(pack_event_sequence(lowered.sequence, token.location));
+            if (clock) marker.operands.push_back(std::move(*clock));
+            return marker;
+        };
+    if (scope) parser.bind_sequence_methods(sequence_method);
+    auto predicate = parser.parse();
+    const auto check_method_sampling = [&](const auto& self, const TypedExpression& expression,
+                                           bool sampled_operand) -> void {
+        if (is_event_sequence_method(expression)) {
+            if (sampled_operand && expression.kind == "event_sequence_matched")
+                throw LoweringError(expression.location, "sequence .matched is illegal in sampled-value functions",
+                                    frontend::InputDiagnosticKind::Unsupported);
+            return;
+        }
+        sampled_operand |= expression.kind == "past" || expression.kind == "gated_past" ||
+                           expression.kind == "sampled" || expression.kind == "first_match_past";
+        for (const auto& operand : expression.operands) self(self, operand, sampled_operand);
+    };
+    if (scope && scope->event_mask) check_method_sampling(check_method_sampling, predicate, false);
     if (predicate.width != 1) {
         throw LoweringError(predicate.location,
             "SVA sequence terms must be one-bit predicates in this T016 slice");
     }
-    const auto history_depth = [&](const auto& self,
-                                   const TypedExpression& expression)
-        -> std::uint64_t {
+    struct HistoryDepth {
+        std::uint64_t unconditional = 0;
+        bool qualified = false;
+    };
+    const auto history_depth = [&](const auto& self, const TypedExpression& expression) -> HistoryDepth {
+        if (is_event_sequence_method(expression)) return {};
+        if (expression.kind == "gated_past") return {0, true};
         if (expression.kind == "past") {
             std::uint64_t delay = 0;
             const auto parsed = std::from_chars(expression.value.data(),
@@ -6351,21 +6856,30 @@ LoweredSvaSequence lower_sva_term(
                 throw LoweringError(expression.location,
                     "malformed lowered $past expression");
             }
+            if (has_false_sequence_sample(expression.operands.front())) return {};
             const auto nested = self(self, expression.operands.front());
-            if (nested > std::numeric_limits<std::uint64_t>::max() - delay) {
+            if (nested.qualified) return {0, true};
+            if (nested.unconditional > std::numeric_limits<std::uint64_t>::max() - delay) {
                 throw LoweringError(expression.location,
                     "nested $past history depth overflows the supported range");
             }
-            return delay + nested;
+            return {delay + nested.unconditional, false};
         }
-        std::uint64_t maximum = 0;
+        HistoryDepth result;
         for (const auto& operand : expression.operands) {
-            maximum = std::max(maximum, self(self, operand));
+            const auto child = self(self, operand);
+            result.unconditional = std::max(result.unconditional, child.unconditional);
+            result.qualified |= child.qualified;
         }
-        return maximum;
+        return result;
     };
     LoweredSvaSequence result;
-    result.maximum_past_delay = history_depth(history_depth, predicate);
+    result.maximum_past_delay = history_depth(history_depth, predicate).unconditional;
+    if (counted) {
+        const auto location = predicate.location;
+        predicate = {"event_occurrence_repetition", tokens[*counted + 1].text, 1, false, location,
+            {std::move(predicate)}};
+    }
     result.sequence.terms.push_back(TIRSequenceTerm{delay_from_previous,
         repeat_min, repeat_max, std::move(predicate),
         tokens[unwrapped.first_token].location});
@@ -6394,7 +6908,7 @@ LoweredSvaSequence lower_sva_sequence(
             "nested SVA implication is outside the sequence grammar");
     }
     LoweredSvaSequence result;
-    const bool finite_composition = four_state || (scope && scope->event_mask);
+    const bool finite_composition = four_state || (scope && (scope->event_mask || scope->liveness));
     auto alternative = finite_composition ? find_top_level_token(span, tokens, {"or"}) : std::nullopt;
     if (alternative) {
         // Every operand starts at the same sample. Preserve its match endpoints
@@ -6424,7 +6938,6 @@ LoweredSvaSequence lower_sva_sequence(
     if (finite_composition) {
         // Check the lowest-precedence pairing operator first.
         for (const auto* candidate : {"and", "intersect", "within"}) {
-            if (!four_state && std::string_view(candidate) == "within") continue;
             combination = find_top_level_token(span, tokens, {candidate});
             if (combination) {
                 op = candidate;
@@ -6442,14 +6955,20 @@ LoweredSvaSequence lower_sva_sequence(
             const auto separator = *combination;
             const auto begin = separator + 1;
             combination = find_top_level_token({begin, span.after_last_token}, tokens, {op});
-            const auto right = lower_sva_sequence({begin, combination.value_or(span.after_last_token)}, 0,
-                                                   tokens, signals, constants, four_state, scope);
-            combined = combine_sva_matches(combined, right, combination ? 0 : delay_from_previous,
-                                           operation, tokens[separator].location);
+            auto right = lower_sva_sequence({begin, combination.value_or(span.after_last_token)}, 0,
+                                             tokens, signals, constants, four_state, scope);
+            const auto delay = combination ? 0 : delay_from_previous;
+            const auto& location = tokens[separator].location;
+            if (!four_state && (needs_sample_monitor(combined, scope) || needs_sample_monitor(right, scope))) {
+                combined = lower_counted_group(op, std::move(combined), std::move(right), delay, location);
+            } else {
+                combined = combine_sva_matches(combined, right, delay, operation, location);
+            }
         }
         return combined;
     }
-    const auto throughout = four_state ? find_top_level_token(span, tokens, {"throughout"}) : std::nullopt;
+    const auto throughout = finite_composition
+        ? find_top_level_token(span, tokens, {"throughout"}) : std::nullopt;
     if (throughout) {
         const auto& location = tokens[*throughout].location;
         const auto condition = strip_outer_parentheses({span.first_token, *throughout}, tokens);
@@ -6463,9 +6982,11 @@ LoweredSvaSequence lower_sva_sequence(
         }
         SvaSequenceScope guard_scope;
         guard_scope.subprograms = scope ? scope->subprograms : nullptr;
-        const auto guard = lower_sva_term(condition, 0, tokens, signals, constants, four_state, &guard_scope);
-        const auto body = lower_sva_sequence({*throughout + 1, span.after_last_token}, 0,
-                                              tokens, signals, constants, four_state, scope);
+        auto guard = lower_sva_term(condition, 0, tokens, signals, constants, four_state, &guard_scope);
+        auto body = lower_sva_sequence({*throughout + 1, span.after_last_token}, 0,
+                                       tokens, signals, constants, four_state, scope);
+        if (!four_state && (needs_sample_monitor(guard, scope) || needs_sample_monitor(body, scope)))
+            return lower_counted_group("throughout", std::move(guard), std::move(body), delay_from_previous, location);
         result.maximum_past_delay = std::max(guard.maximum_past_delay, body.maximum_past_delay);
         const std::string operation = "throughout";
         for (const auto& [end, paths] : expand_sequence_operand(body.sequence, operation, location)) {
@@ -6525,10 +7046,10 @@ LoweredSvaSequence lower_sva_sequence(
             }
             const auto minimum = parse_sva_constant_bound(
                 frontend::ExpressionSpan{bounds_begin, *colon}, tokens,
-                constants, "sequence delay lower bound");
+                constants, "sequence delay lower bound", scope ? scope->subprograms : nullptr);
             const auto maximum = parse_sva_constant_bound(
                 frontend::ExpressionSpan{*colon + 1, close}, tokens,
-                constants, "sequence delay upper bound");
+                constants, "sequence delay upper bound", scope ? scope->subprograms : nullptr);
             if (maximum < minimum) {
                 throw LoweringError(tokens[delay_index].location,
                     "sequence delay range requires minimum <= maximum");
@@ -6571,7 +7092,7 @@ LoweredSvaSequence lower_sva_sequence(
             } else {
                 term_begin = delay_span.after_last_token;
             }
-            next_delay = parse_sva_constant_bound(delay_span, tokens, constants, "sequence delay");
+            next_delay = parse_sva_constant_bound(delay_span, tokens, constants, "sequence delay", scope ? scope->subprograms : nullptr);
         }
     }
     if (result.sequence.terms.empty()) {
@@ -6617,7 +7138,7 @@ LoweredSvaSequence lower_sva_sequence(
 
 void append_named_property(TIRModule& module, TIRProperty property) {
     if (is_eventual_response(property) && property.kind != "assert") {
-        throw LoweringError(property.location, "s_eventually is supported only for assertions",
+        throw LoweringError(property.location, "liveness operators are supported only for assertions",
                             frontend::InputDiagnosticKind::Unsupported);
     }
     const auto duplicate = std::find_if(module.properties.begin(), module.properties.end(),
@@ -6634,10 +7155,318 @@ void append_named_property(TIRModule& module, TIRProperty property) {
     module.properties.push_back(std::move(property));
 }
 
+struct LoweredHandoffStage {
+    TypedExpression clock;
+    bool falling;
+    bool strict;
+    LoweredSvaSequence sequence;
+};
+
 struct LoweredSvaProperty {
     std::string implication = "sequence";
     LoweredSvaSequence antecedent;
     std::optional<LoweredSvaSequence> consequent;
+    std::optional<std::pair<TypedExpression, bool>> destination;
+    std::vector<LoweredHandoffStage> source_stages;
+    std::vector<LoweredHandoffStage> later_stages;
+    bool destination_inherits_source = false;
+};
+
+struct HandoffSeparator {
+    std::size_t delay_token;
+    std::size_t clock_token;
+    bool strict;
+};
+
+std::optional<HandoffSeparator> next_handoff(frontend::ExpressionSpan span,
+    const std::vector<frontend::Token>& tokens, const std::map<std::string, TIRConstant>& constants,
+    const SubprogramScope* lexical_scope = nullptr) {
+    const auto event = find_top_level_token(span, tokens, {"@"});
+    if (!event) return std::nullopt;
+    if (find_top_level_token(span, tokens, {"or", "and", "intersect", "within", "throughout"})) {
+        throw LoweringError(tokens[*event].location, "parenthesize composed operands of cross-clock concatenation",
+                            frontend::InputDiagnosticKind::Unsupported);
+    }
+    auto scan = frontend::ExpressionSpan{span.first_token, *event};
+    std::optional<std::size_t> separator;
+    while (const auto concat = find_top_level_token(scan, tokens, {"##"})) {
+        separator = concat;
+        scan.first_token = *concat + 1;
+    }
+    if (!separator || *separator == span.first_token || *separator + 1 == *event ||
+        tokens[*separator + 1].text == "[") {
+        throw LoweringError(tokens[*event].location,
+            "cross-clock sequence concatenation requires ##0 or ##1 between operands",
+            frontend::InputDiagnosticKind::Unsupported);
+    }
+    const auto distance = parse_sva_constant_bound(
+        strip_outer_parentheses({*separator + 1, *event}, tokens), tokens, constants, "cross-clock sequence delay", lexical_scope);
+    if (distance > 1) {
+        throw LoweringError(tokens[*separator + 1].location,
+            "cross-clock sequence concatenation requires ##0 or ##1", frontend::InputDiagnosticKind::Unsupported);
+    }
+    return HandoffSeparator{*separator, *event, distance == 1};
+}
+
+using SequenceClock = std::pair<std::string, bool>;
+
+struct LexicalSequenceClock {
+    std::string name;
+    bool falling;
+    bool declaration_scope = false;
+};
+
+struct ExpandedClockSequence {
+    std::vector<frontend::Token> tokens;
+    LexicalSequenceClock leading;
+    LexicalSequenceClock end;
+    LexicalSequenceClock lexical;
+    bool clocked = false;
+    bool expanded = false;
+    bool changes_clock = false;
+};
+
+class ScopedSequenceClocks {
+public:
+    ScopedSequenceClocks(const std::vector<frontend::Token>& tokens, const SvaSequenceScope& scope,
+                         const std::map<std::string, TIRSignal>& signals)
+        : tokens_(tokens), scope_(scope), signals_(signals) {}
+
+    std::optional<std::vector<frontend::Token>> expand(frontend::ExpressionSpan span, const LexicalSequenceClock& clock) {
+        span = strip_outer_parentheses(span, tokens_);
+        if (scope_.declarations.empty() && std::none_of(
+                tokens_.begin() + span.first_token, tokens_.begin() + span.after_last_token,
+                [](const auto& token) { return token.text == "@"; })) return std::nullopt;
+        const auto operand = [&](frontend::ExpressionSpan range, const LexicalSequenceClock& inherited) {
+            const auto body = strip_outer_parentheses(range, tokens_);
+            auto expanded = sequence(body, inherited, 0);
+            if (body.first_token != range.first_token) expanded.lexical = inherited;
+            return expanded;
+        };
+        const auto implication = find_top_level_token(span, tokens_, {"|->", "|=>"});
+        auto source = operand({span.first_token, implication.value_or(span.after_last_token)}, clock);
+        std::optional<ExpandedClockSequence> destination;
+        if (implication) destination = operand({*implication + 1, span.after_last_token}, source.lexical);
+        if (!source.expanded && (!destination || !destination->expanded)) return std::nullopt;
+        if (!same_clock(source.leading, clock)) {
+            throw LoweringError(tokens_[span.first_token].location,
+                "the named sequence leading event must agree with the property event",
+                frontend::InputDiagnosticKind::Unsupported);
+        }
+        auto result = std::move(source.tokens);
+        if (destination) {
+            const auto& op = tokens_[*implication];
+            result.push_back(op);
+            // Flattening the source must not turn its actual final event into
+            // the lexically inherited event of an unclocked consequent.
+            append_clock(result, destination->leading, op.location);
+            if (!destination->tokens.empty() && destination->tokens.front().text == "@") {
+                destination->tokens.erase(destination->tokens.begin(), destination->tokens.begin() + 5);
+            }
+            result.insert(result.end(), std::make_move_iterator(destination->tokens.begin()),
+                          std::make_move_iterator(destination->tokens.end()));
+        }
+        return result;
+    }
+
+private:
+    static void append_clock(std::vector<frontend::Token>& result, const LexicalSequenceClock& clock,
+                             const frontend::SourceLocation& location) {
+        using Kind = frontend::TokenKind;
+        result.push_back({Kind::Symbol, "@", location});
+        result.push_back({Kind::Symbol, "(", location});
+        result.push_back({Kind::Identifier, clock.falling ? "negedge" : "posedge", location});
+        frontend::Token signal{Kind::Identifier, clock.name, location};
+        signal.property_declaration_scope = clock.declaration_scope;
+        result.push_back(std::move(signal));
+        result.push_back({Kind::Symbol, ")", location});
+    }
+
+    bool same_clock(const LexicalSequenceClock& a, const LexicalSequenceClock& b) const {
+        const auto name = [&](const LexicalSequenceClock& clock) -> std::string_view {
+            const auto* module = scope_.subprograms ? scope_.subprograms->module_signals : nullptr;
+            const auto& bindings = clock.declaration_scope && module ? *module : signals_;
+            const auto found = bindings.find(clock.name);
+            return found == bindings.end() ? std::string_view{clock.name} : std::string_view{found->second.name};
+        };
+        return a.falling == b.falling && name(a) == name(b);
+    }
+
+    ExpandedClockSequence plain(frontend::ExpressionSpan span, const LexicalSequenceClock& clock) const {
+        return {{tokens_.begin() + span.first_token, tokens_.begin() + span.after_last_token}, clock, clock, clock};
+    }
+
+    static void strip_leading_event(std::vector<frontend::Token>& tokens) {
+        if (!tokens.empty() && tokens.front().text == "@")
+            tokens.erase(tokens.begin(), tokens.begin() + 5);
+    }
+
+    static void preserve_group(std::vector<frontend::Token>& tokens, const frontend::SourceLocation& location) {
+        strip_leading_event(tokens);
+        tokens.insert(tokens.begin(), {frontend::TokenKind::Symbol, "(", location});
+        tokens.push_back({frontend::TokenKind::Symbol, ")", location});
+    }
+
+    ExpandedClockSequence term(frontend::ExpressionSpan span, LexicalSequenceClock clock, std::size_t depth) {
+        const auto extent = span;
+        const auto explicit_edge = span.first_token < span.after_last_token && tokens_[span.first_token].text == "@";
+        if (explicit_edge) {
+            const auto first = span.first_token;
+            if (span.after_last_token - first < 5 || tokens_[first + 4].text != ")") {
+                throw LoweringError(tokens_[first].location, "scoped sequence requires a static named clock",
+                                    frontend::InputDiagnosticKind::Unsupported);
+            }
+            clock = {tokens_[first + 3].text, tokens_[first + 2].text == "negedge",
+                     tokens_[first + 3].property_declaration_scope};
+            span.first_token += 5;
+        }
+        const auto body = strip_outer_parentheses(span, tokens_);
+        auto child = plain(span, clock);
+        if (const auto* named = scope_.call(body, tokens_)) {
+            if (!named->formals.empty())
+                throw LoweringError(tokens_[body.first_token].location,
+                                    "typed sequence call was not bound in its module scope",
+                                    frontend::InputDiagnosticKind::Unsupported);
+            if (!named->locals.empty()) {
+                throw LoweringError(tokens_[body.first_token].location,
+                                    "SVA sequence capture requires a single-clock Event Mask property",
+                                    frontend::InputDiagnosticKind::Unsupported);
+            }
+            reject_unlowered_sva_match_items(named->body, tokens_);
+            const auto& name = tokens_[body.first_token];
+            if (!active_.insert(name.text).second) {
+                throw LoweringError(name.location, "recursive or excessively nested named sequence '" + name.text + "'");
+            }
+            child = sequence(named->body, clock, depth + 1);
+            active_.erase(name.text);
+            if (child.clocked && !child.changes_clock) preserve_group(child.tokens, name.location);
+        } else if (body.first_token != span.first_token) {
+            child = sequence(body, clock, depth + 1);
+            if (child.expanded && !child.changes_clock)
+                preserve_group(child.tokens, tokens_[span.first_token].location);
+        } else if (const auto repetition = find_top_level_token(body, tokens_, {"[*"});
+                   repetition && *repetition != body.first_token &&
+                   tokens_[body.after_last_token - 1].text == "]") {
+            child = sequence({body.first_token, *repetition}, clock, depth + 1);
+            if (child.expanded) {
+                if (child.changes_clock)
+                    throw LoweringError(tokens_[*repetition].location,
+                        "repeated sequence operand must use one sampling clock",
+                        frontend::InputDiagnosticKind::Unsupported);
+                preserve_group(child.tokens, tokens_[*repetition].location);
+                child.tokens.insert(child.tokens.end(), tokens_.begin() + *repetition,
+                                    tokens_.begin() + body.after_last_token);
+            }
+        } else if (body.after_last_token - body.first_token >= 4 &&
+                   tokens_[body.first_token].text == "first_match" &&
+                   tokens_[body.first_token + 1].text == "(" &&
+                   tokens_[body.after_last_token - 1].text == ")") {
+            const auto begin = body.first_token + 2;
+            const auto end = body.after_last_token - 1;
+            if (!find_top_level_token({begin, end}, tokens_, {","})) {
+                child = sequence({begin, end}, clock, depth + 1);
+                if (child.expanded) {
+                    if (child.changes_clock)
+                        throw LoweringError(tokens_[body.first_token].location,
+                            "first_match operand must use one sampling clock",
+                            frontend::InputDiagnosticKind::Unsupported);
+                    strip_leading_event(child.tokens);
+                    child.tokens.insert(child.tokens.begin(), tokens_.begin() + body.first_token,
+                                        tokens_.begin() + begin);
+                    child.tokens.push_back(tokens_[end]);
+                }
+            }
+        }
+        if (!child.clocked) {
+            auto result = plain(extent, clock);
+            result.clocked = explicit_edge;
+            return result;
+        }
+        if (explicit_edge && !same_clock(child.leading, clock)) {
+            throw LoweringError(tokens_[extent.first_token].location, "conflicting leading events in scoped sequence",
+                                frontend::InputDiagnosticKind::Unsupported);
+        }
+        child.expanded = true;
+        child.lexical = clock;
+        return child;
+    }
+
+    std::size_t delay_end(std::size_t begin, std::size_t end) const {
+        std::string_view close;
+        if (tokens_[begin].text == "(") close = ")";
+        if (tokens_[begin].text == "[") close = "]";
+        if (close.empty()) return begin + 1;
+        const auto finish = find_top_level_token({begin + 1, end}, tokens_, {std::string(close)});
+        if (!finish) throw LoweringError(tokens_[begin].location, "unterminated sequence delay");
+        return *finish + 1;
+    }
+
+    ExpandedClockSequence sequence(frontend::ExpressionSpan span, const LexicalSequenceClock& inherited, std::size_t depth) {
+        if (span.first_token >= span.after_last_token) return plain(span, inherited);
+        if (depth >= 128) throw LoweringError(tokens_[span.first_token].location, "scoped sequence nesting exceeds 128");
+        if (const auto branch = find_top_level_token(span, tokens_, {"or", "and", "intersect", "within", "throughout"})) {
+            const auto left = sequence({span.first_token, *branch}, inherited, depth + 1);
+            const auto right = sequence({*branch + 1, span.after_last_token}, inherited, depth + 1);
+            if (left.expanded || right.expanded) {
+                if (left.changes_clock || right.changes_clock || !same_clock(left.leading, right.leading))
+                    throw LoweringError(tokens_[*branch].location,
+                        "branched sequence operands must share one sampling clock",
+                        frontend::InputDiagnosticKind::Unsupported);
+                ExpandedClockSequence result{{}, left.leading, left.leading, inherited, true, true};
+                const auto append = [&](const ExpandedClockSequence& operand) {
+                    const auto begin = !operand.tokens.empty() && operand.tokens.front().text == "@" ? 5 : 0;
+                    const auto& location = tokens_[*branch].location;
+                    result.tokens.push_back({frontend::TokenKind::Symbol, "(", location});
+                    result.tokens.insert(result.tokens.end(), operand.tokens.begin() + begin, operand.tokens.end());
+                    result.tokens.push_back({frontend::TokenKind::Symbol, ")", location});
+                };
+                append(left);
+                result.tokens.push_back(tokens_[*branch]);
+                append(right);
+                return result;
+            }
+            const bool starts_clock = tokens_[span.first_token].text == "@";
+            auto result = plain(span, starts_clock ? left.leading : inherited);
+            result.clocked = starts_clock;
+            return result;
+        }
+
+        ExpandedClockSequence result{{}, inherited, inherited, inherited};
+        auto term_begin = span.first_token;
+        while (term_begin < span.after_last_token) {
+            const auto concat = find_top_level_token({term_begin, span.after_last_token}, tokens_, {"##"});
+            const auto end = concat.value_or(span.after_last_token);
+            auto piece = term({term_begin, end}, result.lexical, depth);
+            if (term_begin == span.first_token) result.leading = piece.leading;
+            const bool initial = term_begin == span.first_token;
+            const auto before = initial ? inherited : result.end;
+            if (!same_clock(piece.leading, before)) {
+                append_clock(result.tokens, piece.leading, tokens_[term_begin].location);
+            }
+            strip_leading_event(piece.tokens);
+            if (piece.tokens.empty()) {
+                result.tokens.push_back({frontend::TokenKind::Number, "1'b1", tokens_[end].location});
+            }
+            result.tokens.insert(result.tokens.end(), std::make_move_iterator(piece.tokens.begin()),
+                                 std::make_move_iterator(piece.tokens.end()));
+            result.changes_clock |= piece.changes_clock || (!initial && !same_clock(piece.leading, before));
+            result.end = piece.end;
+            result.lexical = piece.lexical;
+            result.clocked |= piece.clocked;
+            result.expanded |= piece.expanded;
+            if (result.tokens.size() > kMaximumLoweredSvaTerms)
+                throw LoweringError(tokens_[term_begin].location, "scoped sequence expansion exceeds 10000 tokens");
+            if (!concat) break;
+            term_begin = delay_end(*concat + 1, span.after_last_token);
+            result.tokens.insert(result.tokens.end(), tokens_.begin() + *concat, tokens_.begin() + term_begin);
+        }
+        return result;
+    }
+
+    const std::vector<frontend::Token>& tokens_;
+    const SvaSequenceScope& scope_;
+    const std::map<std::string, TIRSignal>& signals_;
+    std::set<std::string> active_;
 };
 
 LoweredSvaProperty lower_sva_property(
@@ -6645,18 +7474,131 @@ LoweredSvaProperty lower_sva_property(
     const std::vector<frontend::Token>& tokens,
     const std::map<std::string, TIRSignal>& signals,
     const std::map<std::string, TIRConstant>& constants, bool four_state = false,
-    SvaSequenceScope* scope = nullptr) {
+    SvaSequenceScope* scope = nullptr, bool sequence_obligation = false, bool liveness_operand = false) {
+    const bool event_mask = scope && scope->event_mask;
+    if (event_mask) reject_unlowered_sva_match_items(span, tokens);
     span = strip_outer_parentheses(span, tokens);
+    const auto property_call = [&](frontend::ExpressionSpan body) {
+        return scope ? scope->property_call(body, tokens) : BoundLivenessDeclaration<frontend::PropertyDeclarationSyntax>{};
+    };
+    const auto lower_reference = [&](const auto& reference, const frontend::SourceLocation& location, bool operand) {
+        const auto& declaration = *reference.syntax;
+        if (!declaration.formals.empty())
+            throw LoweringError(location, "parameterized liveness property requires a complete call in its supported lexical scope",
+                frontend::InputDiagnosticKind::Unsupported);
+        if (declaration.disable_iff)
+            throw LoweringError(location, "named liveness property '" + declaration.name +
+                "' has a disable iff clause", frontend::InputDiagnosticKind::Unsupported);
+        const auto lower_body = [&](const auto& local_signals, const auto& local_constants) {
+            if (!declaration.clock.empty()) {
+                std::string resolved_clock;
+                constexpr std::string_view module_clock_prefix = "@q3a.module-clock/";
+                const bool module_clock = declaration.clock.rfind(module_clock_prefix, 0) == 0;
+                const auto clock_name = module_clock ? declaration.clock.substr(module_clock_prefix.size()) :
+                    declaration.clock;
+                if (scope->liveness_clock_aliases) {
+                    const auto alias = scope->liveness_clock_aliases->find(clock_name);
+                    if (alias != scope->liveness_clock_aliases->end() && alias->second.kind == "signal" &&
+                        alias->second.width == 1) resolved_clock = alias->second.value;
+                } else {
+                    const auto* module = scope->subprograms ? scope->subprograms->module_signals : nullptr;
+                    const auto& clock_symbols = (!reference.owner || module_clock) && module ? *module : local_signals;
+                    const auto signal = clock_symbols.find(clock_name);
+                    if (signal != clock_symbols.end() && signal->second.width == 1) resolved_clock = signal->second.name;
+                }
+                if (resolved_clock.empty() || !scope->property_clock || scope->property_clock->first != resolved_clock ||
+                    scope->property_clock->second != declaration.falling_edge)
+                    throw LoweringError(location, "named liveness property '" + declaration.name +
+                        "' has a conflicting sampling clock", frontend::InputDiagnosticKind::Unsupported);
+            }
+            auto& active = scope->active_properties;
+            if (active.size() >= 32 || !active.insert(&declaration).second)
+                throw LoweringError(location, "recursive or excessively nested named liveness property '" +
+                    declaration.name + "'", frontend::InputDiagnosticKind::Unsupported);
+            auto result = lower_sva_property(declaration.sequence, *scope->declaration_tokens, local_signals, local_constants,
+                                             four_state, scope, sequence_obligation, operand);
+            active.erase(&declaration);
+            return result;
+        };
+        return reference.owner ? in_liveness_scope(*scope, *reference.owner, lower_body)
+                               : lower_body(signals, constants);
+    };
+    if (const auto declaration = property_call(span))
+        return lower_reference(declaration, tokens[span.first_token].location, liveness_operand);
+    const auto sampled_abort = [&](frontend::ExpressionSpan body) {
+        if (body.first_token >= body.after_last_token) return false;
+        const auto& name = tokens[body.first_token].text;
+        return name == "sync_accept_on" || name == "sync_reject_on";
+    };
+    const auto read_sampled_abort = [&](frontend::ExpressionSpan& body, const char* kind)
+            -> std::optional<TypedExpression> {
+        if (event_mask || !sampled_abort(body)) return std::nullopt;
+        const auto location = tokens[body.first_token].location;
+        std::vector<std::pair<TypedExpression, bool>> guards;
+        while (sampled_abort(body)) {
+            const auto& keyword = tokens[body.first_token];
+            const auto begin = body.first_token + 2;
+            const auto close = find_top_level_token({begin, body.after_last_token}, tokens, {")"});
+            if (!close || *close + 1 >= body.after_last_token)
+                throw LoweringError(keyword.location, "synchronous abort requires a guard and a liveness property");
+            auto guard = ExpressionParser(tokens, {begin, *close}, signals, constants, 0, four_state,
+                                          scope ? scope->subprograms : nullptr).parse();
+            if (has_runtime_history(guard, true))
+                throw LoweringError(guard.location, "liveness abort guards require current-sample Boolean expressions",
+                                    frontend::InputDiagnosticKind::Unsupported);
+            guards.emplace_back(lower_boolean_condition(std::move(guard)), keyword.text == "sync_reject_on");
+            body = strip_outer_parentheses({*close + 1, body.after_last_token}, tokens);
+        }
+        const auto binary = [&](const char* symbol, TypedExpression a, TypedExpression b) {
+            return TypedExpression{"binary", symbol, 1, false, location, {std::move(a), std::move(b)}};
+        };
+        TypedExpression stop{"literal", "1'b0", 1, false, location, {}};
+        auto reject = stop;
+        bool rejecting = false;
+        for (auto item = guards.rbegin(); item != guards.rend(); ++item) {
+            const auto& [guard, rejects] = *item;
+            stop = binary("||", guard, std::move(stop));
+            if (rejects) {
+                rejecting = true;
+                reject = binary("||", guard, std::move(reject));
+            } else if (rejecting) {
+                TypedExpression inactive{"unary", "!", 1, false, location, {guard}};
+                reject = binary("&&", std::move(inactive), std::move(reject));
+            }
+        }
+        return TypedExpression{kind, rejecting ? "reject" : "accept", 1, false, location,
+            {std::move(stop), std::move(reject)}};
+    };
+    const auto attach_abort = [](LoweredSvaProperty& property, TypedExpression abort) {
+        if (!property.consequent || (property.implication != "overlapped-eventual" &&
+                                     property.implication != "nonoverlapped-eventual"))
+            throw LoweringError(abort.location, "synchronous liveness abort must wrap an unbounded liveness property",
+                                frontend::InputDiagnosticKind::Unsupported);
+        auto& predicate = property.consequent->sequence.terms.front().predicate;
+        abort.operands.push_back(std::move(predicate));
+        predicate = std::move(abort);
+    };
+    if (auto abort = read_sampled_abort(span, "liveness_sampled_abort")) {
+        auto nested = lower_sva_property(span, tokens, signals, constants, four_state, scope, sequence_obligation,
+                                         liveness_operand);
+        attach_abort(nested, std::move(*abort));
+        return nested;
+    }
     const auto implication = find_top_level_token(span, tokens, {"|->", "|=>"});
+    if (liveness_operand && implication)
+        throw LoweringError(tokens[*implication].location, "a nested liveness operand cannot contain an implication",
+                            frontend::InputDiagnosticKind::Unsupported);
     LoweredSvaProperty result;
     const auto lower_operand = [&](frontend::ExpressionSpan operand) {
         auto value = lower_sva_sequence(operand, 0, tokens, signals, constants, four_state, scope);
         if (scope && scope->event_mask &&
-            std::any_of(tokens.begin() + operand.first_token, tokens.begin() + operand.after_last_token,
+            (std::any_of(value.sequence.terms.begin(), value.sequence.terms.end(), is_occurrence_repetition) ||
+             std::any_of(tokens.begin() + operand.first_token, tokens.begin() + operand.after_last_token,
                 [](const auto& token) {
                     return token.text == "or" || token.text == "and" ||
-                        token.text == "intersect" || token.text == "first_match";
-                })) {
+                        token.text == "intersect" || token.text == "first_match" ||
+                        token.text == "within" || token.text == "throughout";
+                }))) {
             // Keep the monitor layout stable for previously supported source and its witnesses.
             auto& predicate = value.sequence.terms.front().predicate;
             const auto location = predicate.location;
@@ -6664,82 +7606,1265 @@ LoweredSvaProperty lower_sva_property(
         }
         return value;
     };
-    if (!implication) {
-        result.antecedent = lower_operand(span);
+    const auto scalar = [](const LoweredSvaSequence& sequence) {
+        const auto& terms = sequence.sequence.terms;
+        return sequence.maximum_past_delay == 0 && terms.size() == 1 &&
+            terms.front().delay_from_previous == 0 &&
+            terms.front().repeat_min == 1 && terms.front().repeat_max == 1;
+    };
+    const auto property_actual = [&](frontend::ExpressionSpan expression) {
+        return expression.first_token < expression.after_last_token &&
+            tokens[expression.first_token].kind == frontend::TokenKind::Symbol &&
+            tokens[expression.first_token].text == "$q3a_property_actual";
+    };
+    const auto pack_branch = [&](frontend::ExpressionSpan body, const frontend::SourceLocation& location) {
+        auto nested = lower_sva_property(body, tokens, signals, constants, four_state, scope, true);
+        if (nested.destination || nested.destination_inherits_source || !nested.source_stages.empty() ||
+            !nested.later_stages.empty() ||
+            (nested.consequent && nested.implication != "overlapped" && nested.implication != "nonoverlapped")) {
+            throw LoweringError(location, "conditional and supplied properties require single-clock finite operators",
+                                frontend::InputDiagnosticKind::Unsupported);
+        }
+        TypedExpression packed{"event_property_branch", std::move(nested.implication), 1, false, location,
+            {pack_event_sequence(nested.antecedent.sequence, location)}};
+        if (nested.consequent)
+            packed.operands.push_back(pack_event_sequence(nested.consequent->sequence, location));
+        return packed;
+    };
+    const auto lower_supplied_property = [&](frontend::ExpressionSpan expression) {
+        const auto& location = tokens[expression.first_token].location;
+        const auto begin = expression.first_token + 2;
+        const auto close = find_top_level_token({begin, expression.after_last_token}, tokens, {")"});
+        if (!close || *close + 1 != expression.after_last_token)
+            throw LoweringError(location, "a property actual must be a complete property operand",
+                                frontend::InputDiagnosticKind::Unsupported);
+        auto body = strip_outer_parentheses({begin, *close}, tokens);
+        if (body.first_token < body.after_last_token && tokens[body.first_token].text == "@") {
+            const auto first = body.first_token;
+            if (body.after_last_token - first < 6 || tokens[first + 1].text != "(" ||
+                tokens[first + 4].text != ")" ||
+                (tokens[first + 2].text != "posedge" && tokens[first + 2].text != "negedge"))
+                throw LoweringError(location, "a property actual requires a single named sampling edge",
+                                    frontend::InputDiagnosticKind::Unsupported);
+            const auto& name = tokens[first + 3];
+            const auto* module = scope->subprograms ? scope->subprograms->module_signals : nullptr;
+            const auto& bindings = name.property_declaration_scope && module ? *module : signals;
+            const auto found = bindings.find(name.text);
+            if (found == bindings.end() || !scope->property_clock ||
+                found->second.name != scope->property_clock->first ||
+                (tokens[first + 2].text == "negedge") != scope->property_clock->second)
+                throw LoweringError(name.location, "property actual specifies a different sampling clock",
+                                    frontend::InputDiagnosticKind::Unsupported);
+            body.first_token += 5;
+        }
+        if (body.first_token == body.after_last_token)
+            throw LoweringError(location, "property actual requires a property expression");
+        for (auto i = body.first_token; i < body.after_last_token; ++i) {
+            if (property_actual({i, body.after_last_token})) {
+                // Each supplied operand checks its own leading clock below.
+                if (const auto end = find_top_level_token({i + 2, body.after_last_token}, tokens, {")"})) {
+                    i = *end;
+                    continue;
+                }
+                throw LoweringError(tokens[i].location, "malformed supplied property");
+            }
+            if (tokens[i].text == "@" || tokens[i].text == "disable")
+                throw LoweringError(tokens[i].location,
+                    "a nested property actual requires one sampling clock and no local disable iff",
+                    frontend::InputDiagnosticKind::Unsupported);
+        }
+        // The existing conditional monitor preserves the nested attempt result
+        // and the distinction between a vacuous assertion and a cover hit.
+        LoweredSvaSequence value;
+        TypedExpression guarded{"event_property_if", "", 1, false, location,
+            {{"literal", "1'b1", 1, false, location, {}}, pack_branch(body, location)}};
+        value.sequence.terms.push_back({0, 1, 1, std::move(guarded), location});
+        value.term_past_delays.push_back(0);
+        return value;
+    };
+    if (scope && scope->event_mask && property_actual(span) && !implication) {
+        result.antecedent = lower_supplied_property(span);
         return result;
     }
-    const auto op = tokens[*implication].text;
-    result.implication = op == "|->" ? "overlapped" : "nonoverlapped";
-    result.antecedent = lower_operand({span.first_token, *implication});
-    auto consequent_start = *implication + 1;
-    const bool eventual = tokens[consequent_start].text == "s_eventually";
-    if (eventual) ++consequent_start;
-    result.consequent = lower_operand({consequent_start, span.after_last_token});
-    if (eventual) {
-        const auto scalar = [](const LoweredSvaSequence& sequence) {
-            const auto& terms = sequence.sequence.terms;
-            return sequence.maximum_past_delay == 0 && terms.size() == 1 &&
-                terms.front().delay_from_previous == 0 &&
-                terms.front().repeat_min == 1 && terms.front().repeat_max == 1;
+    const auto lower_conditional = [&](frontend::ExpressionSpan expression) {
+        const auto& location = tokens[expression.first_token].location;
+        const auto condition_begin = expression.first_token + 2;
+        const auto close = find_top_level_token({condition_begin, expression.after_last_token}, tokens, {")"});
+        if (!close) throw LoweringError(location, "conditional property requires a parenthesized condition");
+        auto condition = ExpressionParser(tokens, {condition_begin, *close}, signals, constants, 0, four_state,
+                                          scope->subprograms).parse();
+        auto false_value = TypedExpression{"unary", "!", 1, false, location, {std::move(condition)}};
+        auto true_value = TypedExpression{"unary", "!", 1, false, location, {std::move(false_value)}};
+        TypedExpression selector{"binary", "===", 1, false, location,
+            {std::move(true_value), {"literal", "1'b1", 1, false, location, {}}}};
+        TypedExpression conditional{"event_property_if", "", 1, false, location, {std::move(selector)}};
+        const auto first = *close + 1;
+        auto next = first;
+        std::size_t open = 0;
+        std::optional<std::size_t> alternative;
+        while (const auto keyword = find_top_level_token({next, expression.after_last_token}, tokens, {"if", "else"})) {
+            if (tokens[*keyword].text == "if") ++open;
+            else if (open != 0) --open;
+            else {
+                alternative = keyword;
+                break;
+            }
+            next = *keyword + 1;
+        }
+        conditional.operands.push_back(pack_branch({first, alternative.value_or(expression.after_last_token)}, location));
+        if (alternative)
+            conditional.operands.push_back(pack_branch({*alternative + 1, expression.after_last_token}, location));
+        LoweredSvaSequence value;
+        value.sequence.terms.push_back({0, 1, 1, std::move(conditional), location});
+        value.term_past_delays.push_back(0);
+        return value;
+    };
+    if (scope && scope->event_mask && tokens[span.first_token].text == "if") {
+        result.antecedent = lower_conditional(span);
+        return result;
+    }
+    const auto lower_logical_implication = [&](frontend::ExpressionSpan body, std::size_t logical, bool handoff) {
+        const auto& location = tokens[logical].location;
+        if (handoff || std::any_of(tokens.begin() + body.first_token, tokens.begin() + body.after_last_token,
+                [](const auto& token) { return token.text == "@"; }))
+            throw LoweringError(location, "implies requires two single-clock sequence operands",
+                                frontend::InputDiagnosticKind::Unsupported);
+        auto left = lower_operand({body.first_token, logical});
+        auto right = lower_operand({logical + 1, body.after_last_token});
+        TypedExpression predicate{"event_property_implies", "", 1, false, location,
+            {pack_event_sequence(left.sequence, location), pack_event_sequence(right.sequence, location)}};
+        LoweredSvaSequence value;
+        value.sequence.terms.push_back({0, 1, 1, std::move(predicate), location});
+        value.term_past_delays.push_back(0);
+        return value;
+    };
+    const auto lower_temporal_boolean = [&](frontend::ExpressionSpan operand, const frontend::Token& keyword) {
+        auto lowered = lower_operand(operand);
+        auto& sequence = lowered.sequence;
+        if (sequence.terms.size() != 1 || sequence.terms.front().delay_from_previous != 0 ||
+            sequence.terms.front().repeat_min != 1 || sequence.terms.front().repeat_max != 1 ||
+            has_runtime_history(sequence.terms.front().predicate, true) ||
+            sequence.terms.front().predicate.kind.rfind("event_", 0) == 0)
+            throw LoweringError(keyword.location, keyword.text + " requires two single-clock Boolean operands",
+                                frontend::InputDiagnosticKind::Unsupported);
+        auto predicate = std::move(sequence.terms.front().predicate);
+        auto truth = TypedExpression{"unary", "!", 1, false, keyword.location, {std::move(predicate)}};
+        return TypedExpression{"unary", "!", 1, false, keyword.location, {std::move(truth)}};
+    };
+    const auto lower_property_operator = [&](frontend::ExpressionSpan body, std::size_t position, bool handoff) {
+        const auto& keyword = tokens[position];
+        if (keyword.text == "implies") return lower_logical_implication(body, position, handoff);
+        const auto invalid = [&] {
+            throw LoweringError(keyword.location, keyword.text + " requires two single-clock Boolean operands",
+                                frontend::InputDiagnosticKind::Unsupported);
         };
-        if (!scalar(result.antecedent) || !scalar(*result.consequent)) {
-            throw LoweringError(tokens[*implication].location,
-                "s_eventually requires one same-sample Boolean expression on each side",
+        if (handoff || std::any_of(tokens.begin() + body.first_token, tokens.begin() + body.after_last_token,
+                [](const auto& token) { return token.text == "@"; })) invalid();
+        TypedExpression predicate{event_mask ? "event_property_until" : "liveness_until",
+            keyword.text, 1, false, keyword.location,
+            {lower_temporal_boolean({body.first_token, position}, keyword),
+             lower_temporal_boolean({position + 1, body.after_last_token}, keyword)}};
+        LoweredSvaSequence value;
+        value.sequence.terms.push_back({0, 1, 1, std::move(predicate), keyword.location});
+        value.term_past_delays.push_back(0);
+        return value;
+    };
+    if (!implication && scope && scope->event_mask) {
+        if (const auto logical = find_top_level_token(span, tokens, {"implies", "until", "until_with"})) {
+            result.antecedent = lower_property_operator(span, *logical, false);
+            return result;
+        }
+    }
+    const auto explicit_strength = [&](frontend::ExpressionSpan expression) {
+        const auto& token = tokens[expression.first_token].text;
+        return token == "strong" || token == "weak" || token == "not";
+    };
+    const auto lower_strength = [&](frontend::ExpressionSpan expression, bool handoff) {
+        const bool negated = tokens[expression.first_token].text == "not";
+        const auto keyword = expression.first_token + (negated ? 1 : 0);
+        const auto operand = strip_outer_parentheses({keyword + 1, expression.after_last_token}, tokens);
+        const auto& location = tokens[expression.first_token].location;
+        if (handoff || std::any_of(tokens.begin() + operand.first_token, tokens.begin() + operand.after_last_token,
+                [](const auto& token) { return token.text == "@"; })) {
+            throw LoweringError(location, "explicit sequence strength requires a single-clock property",
+                                frontend::InputDiagnosticKind::Unsupported);
+        }
+        auto value = lower_operand(operand);
+        auto& first = value.sequence.terms.front().predicate;
+        const auto& strength = tokens[keyword].text;
+        // Retain the representation used by previously archived not-strong checks.
+        if (negated && strength == "strong") {
+            first = {"event_negated_strong", "", 1, false, location, {std::move(first)}};
+        } else {
+            first = {"event_sequence_strength", negated ? "not weak" : strength, 1, false,
+                location, {std::move(first)}};
+        }
+        return value;
+    };
+    if (!implication && !event_mask) {
+        if (const auto until = find_top_level_token(span, tokens, {"until", "until_with", "s_until", "s_until_with"})) {
+            const auto& location = tokens[*until].location;
+            result.antecedent.sequence.terms.push_back({0, 1, 1,
+                {"literal", "1'b1", 1, false, location, {}}, location});
+            result.antecedent.term_past_delays.push_back(0);
+            result.consequent = lower_property_operator(span, *until, false);
+            result.implication = "overlapped-eventual";
+            return result;
+        }
+    }
+    const auto is_abort = [&](frontend::ExpressionSpan expression) {
+        if (expression.first_token >= expression.after_last_token) return false;
+        const auto& keyword = tokens[expression.first_token].text;
+        return keyword == "sync_accept_on" || keyword == "sync_reject_on" ||
+            keyword == "accept_on" || keyword == "reject_on";
+    };
+    const auto lower_abort = [&](frontend::ExpressionSpan expression, bool handoff) {
+        const auto& location = tokens[expression.first_token].location;
+        const auto unsupported = [&](const char* message) {
+            throw LoweringError(location, message, frontend::InputDiagnosticKind::Unsupported);
+        };
+        std::vector<TypedExpression> conditions;
+        bool asynchronous = false;
+        auto body = expression;
+        while (is_abort(body)) {
+            const auto& keyword = tokens[body.first_token];
+            asynchronous |= keyword.text == "accept_on" || keyword.text == "reject_on";
+            const auto begin = body.first_token + 2;
+            const auto close = find_top_level_token({begin, body.after_last_token}, tokens, {")"});
+            if (!close) throw LoweringError(keyword.location, "property abort requires a condition");
+            if (std::any_of(tokens.begin() + begin, tokens.begin() + *close, [](const auto& token) {
+                    return token.text == "$past" || token.text == "$sampled" ||
+                        frontend::is_sampled_value_function(token.text);
+                }))
+                unsupported("sampled functions in abort conditions are outside this profile");
+            auto predicate = ExpressionParser(tokens, {begin, *close}, signals, constants, 0,
+                four_state, scope->subprograms).parse();
+            const auto predicate_location = predicate.location;
+            auto false_value = TypedExpression{"unary", "!", 1, false, predicate_location, {std::move(predicate)}};
+            TypedExpression truth{"unary", "!", 1, false, predicate_location, {std::move(false_value)}};
+            conditions.push_back({"event_abort_condition", keyword.text, 1, false, keyword.location,
+                                  {std::move(truth)}});
+            body = strip_outer_parentheses({*close + 1, body.after_last_token}, tokens);
+        }
+        if (body.first_token >= body.after_last_token || handoff ||
+            tokens[body.first_token].text == "if" ||
+            find_top_level_token(body, tokens, {"|->", "|=>", "implies", "until", "until_with"}) ||
+            std::any_of(tokens.begin() + body.first_token, tokens.begin() + body.after_last_token,
+                [](const auto& token) { return token.text == "@"; }))
+            unsupported("property abort requires a finite single-clock sequence operand");
+        auto value = explicit_strength(body) ? lower_strength(body, false) : lower_operand(body);
+        auto& first = value.sequence.terms.front().predicate;
+        conditions.insert(conditions.begin(), std::move(first));
+        first = {asynchronous ? "event_asynchronous_abort" : "event_synchronous_abort",
+                 "", 1, false, location, std::move(conditions)};
+        return value;
+    };
+    if (scope && scope->event_mask && is_abort(span)) {
+        result.antecedent = lower_abort(span, false);
+        return result;
+    }
+    if (scope && scope->event_mask && explicit_strength(span)) {
+        result.antecedent = lower_strength(span, false);
+        return result;
+    }
+    const auto read_clock = [&](frontend::ExpressionSpan& operand) {
+        const auto first = operand.first_token;
+        if (operand.after_last_token - first <= 5 || tokens[first + 4].text != ")") {
+            throw LoweringError(tokens[first].location, "handoff requires a static named destination clock",
+                                frontend::InputDiagnosticKind::Unsupported);
+        }
+        const auto& name = tokens[first + 3];
+        const auto* module = scope && scope->subprograms ? scope->subprograms->module_signals : nullptr;
+        const bool declared = name.property_declaration_scope && module;
+        const auto& bindings = declared ? *module : signals;
+        const auto signal = bindings.find(name.text);
+        if (signal == bindings.end() || signal->second.width != 1) {
+            throw LoweringError(name.location, "handoff clock must name a declared one-bit signal",
+                                frontend::InputDiagnosticKind::Unsupported);
+        }
+        operand.first_token += 5;
+        return std::make_pair(TypedExpression{"signal", name.text, 1, false, name.location, {}, std::nullopt, declared},
+                              tokens[first + 2].text == "negedge");
+    };
+    const auto lower_chain = [&](frontend::ExpressionSpan operand,
+                                 std::vector<LoweredHandoffStage>& stages, bool destination) {
+        const auto* functions = scope ? scope->subprograms : nullptr;
+        auto next = scope && scope->event_mask ? next_handoff(operand, tokens, constants, functions) : std::nullopt;
+        if (scope) {
+            scope->handoff_history = destination || next.has_value();
+            scope->handoff_chain = next.has_value();
+        }
+        auto first = lower_operand({operand.first_token, next ? next->delay_token : operand.after_last_token});
+        while (next) {
+            const auto strict = next->strict;
+            operand.first_token = next->clock_token;
+            auto [clock, falling] = read_clock(operand);
+            next = next_handoff(operand, tokens, constants, functions);
+            stages.push_back({std::move(clock), falling, strict,
+                lower_operand({operand.first_token, next ? next->delay_token : operand.after_last_token})});
+        }
+        if (scope) {
+            scope->handoff_history = false;
+            scope->handoff_chain = false;
+        }
+        return first;
+    };
+    auto separator = implication;
+    std::optional<HandoffSeparator> first_handoff;
+    if (!separator && !sequence_obligation && scope && scope->event_mask) {
+        first_handoff = next_handoff(span, tokens, constants, scope->subprograms);
+        if (first_handoff) separator = first_handoff->delay_token;
+    }
+    const auto& head = tokens[span.first_token];
+    const bool standalone = !separator && !event_mask &&
+        (head.text == "s_eventually" || head.text == "eventually" ||
+         head.text == "always" || head.text == "s_always" || head.text == "strong" ||
+         head.text == "nexttime" || head.text == "s_nexttime");
+    if (!separator && !standalone) {
+        result.antecedent = lower_chain(span, result.source_stages, false);
+        if (liveness_operand && scalar(result.antecedent)) {
+            result.consequent = std::move(result.antecedent);
+            result.antecedent = {};
+            const auto& location = head.location;
+            auto& predicate = result.consequent->sequence.terms.front().predicate;
+            auto value = std::move(predicate);
+            const TypedExpression zero{"constant", "0", 8, false, location, {}};
+            predicate = {"liveness_bounded_eventual", "", 1, false, location, {std::move(value), zero, zero}};
+            result.antecedent.sequence.terms.push_back({0, 1, 1,
+                {"literal", "1'b1", 1, false, location, {}}, location});
+            result.antecedent.term_past_delays.push_back(0);
+            result.implication = "overlapped-eventual";
+        }
+        return result;
+    }
+    const bool overlaps = standalone || (first_handoff ? !first_handoff->strict : tokens[*separator].text == "|->");
+    result.implication = overlaps ? "overlapped" : "nonoverlapped";
+    auto source = span;
+    auto consequent = span;
+    if (standalone) {
+        result.antecedent.sequence.terms.push_back({0, 1, 1,
+            {"literal", "1'b1", 1, false, head.location, {}}, head.location});
+        result.antecedent.term_past_delays.push_back(0);
+    } else {
+        source = strip_outer_parentheses({span.first_token, *separator}, tokens);
+        result.antecedent = lower_chain(source, result.source_stages, false);
+        consequent = strip_outer_parentheses(
+            {first_handoff ? first_handoff->clock_token : *separator + 1, span.after_last_token}, tokens);
+    }
+    const auto* bound_scope = scope ? scope->subprograms : nullptr;
+    const auto clocked_body = event_mask && implication && consequent.after_last_token - consequent.first_token > 5 &&
+        tokens[consequent.first_token].text == "@"
+        ? strip_outer_parentheses({consequent.first_token + 5, consequent.after_last_token}, tokens)
+        : frontend::ExpressionSpan{};
+    const auto clocked_operator = clocked_body.first_token < clocked_body.after_last_token
+        ? std::string_view(tokens[clocked_body.first_token].text) : std::string_view{};
+    const bool clocked_nexttime = clocked_operator == "nexttime" || clocked_operator == "s_nexttime";
+    const bool clocked_always = clocked_operator == "always" || clocked_operator == "s_always";
+    if (clocked_nexttime || clocked_always || clocked_operator == "eventually" || clocked_operator == "s_eventually") {
+        const auto& keyword = tokens[clocked_body.first_token];
+        const bool weak = clocked_operator == "eventually" || clocked_operator == "nexttime" ||
+            clocked_operator == "always";
+        if (!result.source_stages.empty() || result.antecedent.maximum_past_delay != 0)
+            throw LoweringError(keyword.location, "Event Mask liveness requires a finite single-clock antecedent without sampled history",
+                                frontend::InputDiagnosticKind::Unsupported);
+        result.destination = read_clock(consequent);
+        consequent = {clocked_body.first_token + 1, clocked_body.after_last_token};
+        std::uint64_t delay = 0;
+        std::optional<std::uint64_t> deadline;
+        if (clocked_nexttime) {
+            delay = 1;
+            if (tokens[consequent.first_token].text == "[") {
+                const auto begin = consequent.first_token + 1;
+                const auto close = find_top_level_token({begin, consequent.after_last_token}, tokens, {"]"});
+                if (!close || *close + 1 >= consequent.after_last_token)
+                    throw LoweringError(keyword.location, "expected a nexttime offset and a Boolean operand");
+                delay = parse_sva_constant_bound({begin, *close}, tokens, constants, "nexttime offset", bound_scope);
+                consequent.first_token = *close + 1;
+            }
+            deadline = delay;
+        } else if (tokens[consequent.first_token].text == "[") {
+            const auto begin = consequent.first_token + 1;
+            const decltype(consequent) bounds{begin, consequent.after_last_token};
+            const auto colon = find_top_level_token(bounds, tokens, {":"});
+            const auto close = find_top_level_token(bounds, tokens, {"]"});
+            if (!colon || !close || *colon >= *close || *close + 1 >= consequent.after_last_token)
+                throw LoweringError(keyword.location, "expected a liveness response range and a Boolean response");
+            delay = parse_sva_constant_bound({begin, *colon}, tokens, constants, "liveness response delay", bound_scope);
+            if (*close != *colon + 2 || tokens[*colon + 1].text != "$")
+                deadline = parse_sva_constant_bound({*colon + 1, *close}, tokens, constants,
+                    "liveness response deadline", bound_scope);
+            if (deadline && *deadline < delay)
+                throw LoweringError(keyword.location, "liveness response range requires minimum <= maximum");
+            consequent.first_token = *close + 1;
+        }
+        if (deadline.value_or(delay) > 128)
+            throw LoweringError(keyword.location, "liveness response window exceeds 128 samples",
+                                frontend::InputDiagnosticKind::Unsupported);
+        if ((clocked_operator == "eventually" || clocked_operator == "s_always") && !deadline)
+            throw LoweringError(keyword.location, keyword.text + " requires a finite clock window");
+        auto predicate = lower_temporal_boolean(consequent, keyword);
+        if (delay != 0 || deadline || clocked_always) {
+            const auto* kind = clocked_always ? (weak ? "event_liveness_always" : "event_liveness_s_always")
+                                            : (weak ? "event_liveness_weak" : "event_liveness_delay");
+            predicate = {kind, std::to_string(delay), 1, false, keyword.location, {std::move(predicate)}};
+            if (deadline)
+                predicate.operands.push_back({"constant", std::to_string(*deadline), 8, false, keyword.location, {}});
+        }
+        LoweredSvaSequence sequence;
+        sequence.sequence.terms.push_back({0, 1, 1, std::move(predicate), keyword.location});
+        sequence.term_past_delays.push_back(0);
+        result.consequent = std::move(sequence);
+        result.implication += "-eventual";
+        return result;
+    }
+    if (scope && scope->event_mask && property_actual(consequent)) {
+        if (!result.source_stages.empty() || first_handoff)
+            throw LoweringError(tokens[consequent.first_token].location,
+                "a supplied property requires a single-clock receiver", frontend::InputDiagnosticKind::Unsupported);
+        result.consequent = lower_supplied_property(consequent);
+        return result;
+    }
+    if (scope && scope->event_mask && tokens[consequent.first_token].text == "if") {
+        if (!result.source_stages.empty())
+            throw LoweringError(tokens[consequent.first_token].location,
+                "conditional consequent requires a single-clock property", frontend::InputDiagnosticKind::Unsupported);
+        result.consequent = lower_conditional(consequent);
+        return result;
+    }
+    if (scope && scope->event_mask && is_abort(consequent)) {
+        result.consequent = lower_abort(consequent, !result.source_stages.empty() || first_handoff.has_value());
+        return result;
+    }
+    if (scope && scope->event_mask && explicit_strength(consequent)) {
+        result.consequent = lower_strength(consequent, !result.source_stages.empty() || first_handoff.has_value());
+        return result;
+    }
+    if (scope && scope->event_mask) {
+        if (const auto logical = find_top_level_token(consequent, tokens, {"implies", "until", "until_with"})) {
+            result.consequent = lower_property_operator(consequent, *logical, !result.source_stages.empty());
+            return result;
+        }
+    }
+    auto inner_abort = read_sampled_abort(consequent, "liveness_consequent_abort");
+    const auto attach_consequent_abort = [&] {
+        if (inner_abort) attach_abort(result, std::move(*inner_abort));
+    };
+    if (const auto declaration = property_call(consequent)) {
+        if (result.antecedent.maximum_past_delay != 0)
+            throw LoweringError(tokens[consequent.first_token].location,
+                "named liveness consequent requires a finite antecedent without sampled history",
                 frontend::InputDiagnosticKind::Unsupported);
+        auto nested = lower_reference(declaration, tokens[consequent.first_token].location, true);
+        if (!nested.consequent || nested.implication != "overlapped-eventual")
+            throw LoweringError(tokens[consequent.first_token].location,
+                "named liveness consequent requires a standalone liveness property or Boolean operand",
+                frontend::InputDiagnosticKind::Unsupported);
+        result.consequent = std::move(nested.consequent);
+        result.implication += "-eventual";
+        if (inner_abort) {
+            // Wrap together with any guard already present at the start of
+            // the named property, preserving the caller's outer priority.
+            auto& predicate = result.consequent->sequence.terms.front().predicate;
+            auto body = std::move(predicate);
+            const auto& location = tokens[consequent.first_token].location;
+            predicate = {"liveness_shift", "", 1, false, location,
+                {{"constant", "0", 8, false, location, {}}, std::move(body)}};
+        } else {
+            auto& predicate = result.consequent->sequence.terms.front().predicate;
+            if (predicate.kind == "liveness_sampled_abort") predicate.kind = "liveness_consequent_abort";
+        }
+        attach_consequent_abort();
+        return result;
+    }
+    if (const auto until = find_top_level_token(consequent, tokens, {"until", "until_with", "s_until", "s_until_with"})) {
+        if (result.antecedent.maximum_past_delay != 0)
+            throw LoweringError(tokens[*until].location, "until requires a finite antecedent without sampled history",
+                                frontend::InputDiagnosticKind::Unsupported);
+        result.consequent = lower_property_operator(consequent, *until, first_handoff.has_value() ||
+            !result.source_stages.empty());
+        result.implication += "-eventual";
+        attach_consequent_abort();
+        return result;
+    }
+    const auto& consequent_keyword = tokens[consequent.first_token];
+    // Event Mask sequence-strength operators were handled above. In the
+    // liveness profile, strong(##[m:$] p) and s_eventually[m:$] p share a monitor.
+    const bool strong_delay = consequent_keyword.text == "strong";
+    if (strong_delay && tokens[consequent.first_token + 2].text != "##") {
+        const auto& location = consequent_keyword.location;
+        const frontend::ExpressionSpan operand{consequent.first_token + 2, consequent.after_last_token - 1};
+        const auto concat = find_top_level_token(operand, tokens, {"##"});
+        if (!concat || *concat < operand.first_token + 3 || *concat + 2 >= operand.after_last_token ||
+            result.antecedent.maximum_past_delay != 0)
+            throw LoweringError(location, "unbounded repetition requires a finite antecedent without sampled history",
+                                frontend::InputDiagnosticKind::Unsupported);
+        auto marker = *concat - 3;
+        std::uint64_t minimum = 1;
+        if (tokens[marker].text != "[" || tokens[marker + 1].text != "+" ||
+            tokens[marker + 2].text != "]") {
+            const auto repetition = find_top_level_token({operand.first_token, *concat}, tokens, {"[*"});
+            if (!repetition || *repetition + 1 >= *concat - 3)
+                throw LoweringError(location, "expected a positive lower bound in unbounded repetition");
+            marker = *repetition;
+            minimum = parse_sva_constant_bound({marker + 1, *concat - 3}, tokens, constants,
+                "liveness repetition lower bound", bound_scope);
+        }
+        const auto join = parse_sva_constant_bound({*concat + 1, *concat + 2}, tokens, constants,
+            "liveness repetition join", bound_scope);
+        if (minimum == 0 || minimum > 128 || join > 1)
+            throw LoweringError(location, "unbounded liveness repetition requires 1..128 and ##0 or ##1",
+                                frontend::InputDiagnosticKind::Unsupported);
+        const auto delay = minimum - 1 + join;
+        TypedExpression predicate{"liveness_until", join == 0 ? "s_until_with" : "s_until",
+            1, false, location,
+            {lower_temporal_boolean({operand.first_token, marker}, consequent_keyword),
+             lower_temporal_boolean({*concat + 2, operand.after_last_token}, consequent_keyword)}};
+        if (delay != 0) predicate.operands.push_back({"constant", std::to_string(delay), 8, false, location, {}});
+        LoweredSvaSequence sequence;
+        sequence.sequence.terms.push_back({0, 1, 1, std::move(predicate), location});
+        sequence.term_past_delays.push_back(0);
+        result.consequent = std::move(sequence);
+        result.implication += "-eventual";
+        attach_consequent_abort();
+        return result;
+    }
+    const bool always = consequent_keyword.text == "always" || consequent_keyword.text == "s_always";
+    const bool nexttime = consequent_keyword.text == "nexttime" || consequent_keyword.text == "s_nexttime";
+    const bool temporal_window = always || nexttime || strong_delay || consequent_keyword.text == "s_eventually" ||
+        consequent_keyword.text == "eventually";
+    std::uint64_t response_delay = 0;
+    std::optional<std::uint64_t> response_deadline;
+    if (temporal_window) {
+        consequent.first_token += strong_delay ? 3 : 1;
+        if (strong_delay) --consequent.after_last_token;
+        if (nexttime) {
+            response_delay = 1;
+            if (tokens[consequent.first_token].text == "[") {
+                const auto begin = consequent.first_token + 1;
+                const auto close = find_top_level_token({begin, consequent.after_last_token}, tokens, {"]"});
+                if (!close || *close + 1 >= consequent.after_last_token)
+                    throw LoweringError(consequent_keyword.location, "expected a nexttime offset and a Boolean operand");
+                response_delay = parse_sva_constant_bound({begin, *close}, tokens, constants, "nexttime offset", bound_scope);
+                consequent.first_token = *close + 1;
+            }
+            if (response_delay > 128)
+                throw LoweringError(consequent_keyword.location, "nexttime offset exceeds 128 samples",
+                                    frontend::InputDiagnosticKind::Unsupported);
+            const auto operand = strip_outer_parentheses(consequent, tokens);
+            const auto& head = tokens[operand.first_token].text;
+            if (head == "nexttime" || head == "s_nexttime" || head == "always" || head == "s_always" ||
+                head == "eventually" || head == "s_eventually" || head == "strong" || sampled_abort(operand) ||
+                property_call(operand) ||
+                find_top_level_token(operand, tokens, {"until", "until_with", "s_until", "s_until_with"})) {
+                auto nested = lower_sva_property(operand, tokens, signals, constants, four_state, scope, false, true);
+                if (!nested.consequent || nested.implication != "overlapped-eventual" ||
+                    nested.antecedent.sequence.terms.size() != 1 ||
+                    find_top_level_token(operand, tokens, {"|->", "|=>"}) || result.antecedent.maximum_past_delay != 0)
+                    throw LoweringError(consequent_keyword.location,
+                        "nexttime requires a same-clock standalone temporal operand without sampled history",
+                        frontend::InputDiagnosticKind::Unsupported);
+                auto& predicate = nested.consequent->sequence.terms.front().predicate;
+                auto offset = response_delay;
+                const auto* leaf = &predicate;
+                while (leaf->kind == "liveness_shift" || leaf->kind == "liveness_sampled_abort") {
+                    if (leaf->kind == "liveness_shift") offset += std::stoull(leaf->operands.front().value);
+                    leaf = &leaf->operands.back();
+                }
+                if ((leaf->kind == "liveness_always" || leaf->kind == "liveness_bounded_eventual" ||
+                     leaf->kind == "liveness_until") && leaf->operands.back().kind == "constant" &&
+                    (leaf->kind != "liveness_until" || leaf->operands.size() == 3))
+                    offset += std::stoull(leaf->operands.back().value);
+                if (offset > 128)
+                    throw LoweringError(consequent_keyword.location, "composed nexttime offset exceeds 128 samples",
+                                        frontend::InputDiagnosticKind::Unsupported);
+                const auto& location = consequent_keyword.location;
+                auto body = std::move(predicate);
+                predicate = {"liveness_shift", "", 1, false, location,
+                    {{"constant", std::to_string(response_delay), 8, false, location, {}}, std::move(body)}};
+                result.consequent = std::move(nested.consequent);
+                result.implication += "-eventual";
+                attach_consequent_abort();
+                return result;
+            }
+            response_deadline = response_delay;
+        } else if (tokens[consequent.first_token].text == "[") {
+            const auto begin = consequent.first_token + 1;
+            const auto colon = find_top_level_token({begin, consequent.after_last_token}, tokens, {":"});
+            const auto close = find_top_level_token({begin, consequent.after_last_token}, tokens, {"]"});
+            if (!colon || !close || *colon >= *close || *close + 1 >= consequent.after_last_token)
+                throw LoweringError(consequent_keyword.location, "expected a liveness response range and a Boolean response");
+            response_delay = parse_sva_constant_bound({begin, *colon}, tokens, constants,
+                "liveness response delay", bound_scope);
+            if (*close != *colon + 2 || tokens[*colon + 1].text != "$")
+                response_deadline = parse_sva_constant_bound({*colon + 1, *close}, tokens, constants,
+                    "liveness response deadline", bound_scope);
+            if (response_deadline && *response_deadline < response_delay)
+                throw LoweringError(consequent_keyword.location, "liveness response range requires minimum <= maximum");
+            if (response_deadline.value_or(response_delay) > 128)
+                throw LoweringError(consequent_keyword.location, "liveness response window exceeds 128 samples",
+                                    frontend::InputDiagnosticKind::Unsupported);
+            consequent.first_token = *close + 1;
+        }
+    }
+    if (scope && scope->event_mask) {
+        if (tokens[consequent.first_token].text == "@") {
+            result.destination = read_clock(consequent);
+        } else if (!result.source_stages.empty() || next_handoff(consequent, tokens, constants, scope->subprograms)) {
+            if (!result.source_stages.empty() && source.first_token == span.first_token) {
+                const auto& last = result.source_stages.back();
+                result.destination.emplace(last.clock, last.falling);
+            } else {
+                result.destination_inherits_source = true;
+            }
+        }
+    }
+    result.consequent = lower_chain(consequent, result.later_stages,
+        result.destination.has_value() || result.destination_inherits_source);
+    if (temporal_window) {
+        if (result.antecedent.maximum_past_delay != 0 || !scalar(*result.consequent)) {
+            throw LoweringError(consequent_keyword.location,
+                "liveness requires a finite antecedent without sampled history and a same-sample Boolean response",
+                frontend::InputDiagnosticKind::Unsupported);
+        }
+        if (always || response_deadline) {
+            auto& response = result.consequent->sequence.terms.front().predicate;
+            const auto& location = consequent_keyword.location;
+            auto value = std::move(response);
+            response = {always ? "liveness_always" : "liveness_bounded_eventual", "", 1, false, location,
+                {std::move(value), {"constant", std::to_string(response_delay), 8, false, location, {}}}};
+            if (response_deadline)
+                response.operands.push_back({"constant", std::to_string(*response_deadline), 8, false, location, {}});
+        } else if (inner_abort || liveness_operand) {
+            // The consequent may start after a shift. Keep its delay and
+            // optional abort inside that scope instead of shifting the antecedent.
+            // An abort is already active while a ranged eventual response is
+            // waiting for its earliest eligible sample.
+            auto& response = result.consequent->sequence.terms.front().predicate;
+            const auto& location = consequent_keyword.location;
+            TypedExpression timed{"liveness_until", "s_until", 1, false, location,
+                {{"literal", "1'b1", 1, false, location, {}}, std::move(response)}};
+            if (response_delay != 0)
+                timed.operands.push_back({"constant", std::to_string(response_delay), 8, false, location, {}});
+            response = std::move(timed);
+        } else if (response_delay != 0) {
+            // Delay every antecedent endpoint before arming its response obligation.
+            // This leaves the nonoverlapped implication's additional tick intact.
+            LoweredSvaSequence shift;
+            const auto& location = consequent_keyword.location;
+            shift.sequence.terms.push_back({response_delay, 1, 1,
+                {"literal", "1'b1", 1, false, location, {}}, location});
+            shift.term_past_delays.push_back(0);
+            concatenate_lowered(result.antecedent, std::move(shift), location);
         }
         result.implication += "-eventual";
     }
+    attach_consequent_abort();
     return result;
 }
 
-void build_sva_sequence_automaton(TIRSequence& sequence) {
-    if (sequence.terms.empty()) {
-        throw LoweringError(frontend::SourceLocation{"<sva-automaton>", 1, 1, 0},
-            "cannot build a sequence automaton without sequence terms");
-    }
-    if (sequence.terms.size() >=
-        static_cast<std::size_t>(std::numeric_limits<std::uint64_t>::max())) {
-        throw LoweringError(sequence.terms.front().location,
-            "SVA sequence has too many terms for automaton state identifiers");
-    }
-    sequence.automaton.start_state = 0;
-    const auto lengths = lowered_path_lengths(sequence);
-    sequence.automaton.accepting_state = sequence.terms.size() - lengths.size() + 1;
-    sequence.automaton.state_count = sequence.automaton.accepting_state + 1;
-    sequence.automaton.transitions.clear();
-    sequence.automaton.transitions.reserve(sequence.terms.size());
-    std::size_t index = 0;
-    std::uint64_t next_internal = 1;
-    for (const auto length : lengths) {
-        std::uint64_t from = 0;
-        for (std::size_t edge = 0; edge < length; ++edge) {
-            const auto& term = sequence.terms[index++];
-            if (term.repeat_min == 0 || term.repeat_max < term.repeat_min) {
-                throw LoweringError(term.location,
-                    "SVA automaton requires positive ordered repetition bounds");
+class CapturedSvaProperty {
+public:
+    CapturedSvaProperty(const std::vector<frontend::Token>& tokens, const std::map<std::string, TIRSignal>& signals,
+                        const std::map<std::string, TIRConstant>& constants, const SvaSequenceScope& scope,
+                        SequenceClock clock)
+        : tokens_(tokens), module_signals_(signals), signals_(signals), constants_(constants), scope_(scope),
+          clock_(std::move(clock)) {}
+
+    LoweredSvaProperty lower(frontend::ExpressionSpan span,
+                             const std::vector<frontend::SvaLocalVariableSyntax>* locals) {
+        Path initial;
+        if (locals) initialize(initial, *locals);
+        span = strip_outer_parentheses(span, tokens_);
+        LoweredSvaProperty result;
+        const auto implication = find_top_level_token(span, tokens_, {"|->", "|=>"});
+        Expansion expansion;
+        auto antecedents = sequence({span.first_token, implication.value_or(span.after_last_token)}, initial, expansion);
+        if (implication) {
+            const auto& separator = tokens_[*implication];
+            const bool nonoverlap = separator.text == "|=>";
+            const auto right = strip_outer_parentheses({*implication + 1, span.after_last_token}, tokens_);
+            if (const auto target = leading_clock(right); target && *target != clock_) {
+                return handoff(std::move(antecedents), right, *target, nonoverlap, expansion);
             }
-            const auto to = edge + 1 == length ? sequence.automaton.accepting_state : next_internal++;
-            sequence.automaton.transitions.push_back(TIRSequenceTransition{
-                from, to, term.delay_from_previous, term.repeat_min, term.repeat_max,
-                term.predicate, term.location});
-            from = to;
+            const auto implication_kind = nonoverlap ? "nonoverlapped" : "overlapped";
+            const auto consequent = [&](Path& source) {
+                Path next;
+                next.sample = source.sample + (nonoverlap ? 1U : 0U);
+                next.values = std::move(source.values);
+                return emit(sequence({*implication + 1, span.after_last_token}, next, expansion));
+            };
+            if (antecedents.size() > 1) {
+                TypedExpression lanes{"event_capture_implication", implication_kind, 1, false, separator.location, {}};
+                std::size_t terms = 0;
+                for (auto& source : antecedents) {
+                    auto destination = consequent(source);
+                    validate_size(source.terms.size() + destination.sequence.terms.size(), terms, separator.location);
+                    auto lane = emit({std::move(source)});
+                    lanes.operands.push_back(pack_event_sequence(lane.sequence, separator.location));
+                    lanes.operands.push_back(pack_event_sequence(destination.sequence, separator.location));
+                }
+                result.antecedent.sequence.terms.push_back({0, 1, 1, std::move(lanes), separator.location});
+                result.antecedent.term_past_delays.push_back(0);
+                return result;
+            }
+            result.implication = implication_kind;
+            result.consequent = consequent(antecedents.front());
+        }
+        result.antecedent = emit(std::move(antecedents));
+        return result;
+    }
+
+private:
+    struct Capture {
+        TypedExpression value;
+        std::uint64_t sample;
+        std::size_t nodes;
+        bool stable = false;
+    };
+    struct Path {
+        std::uint64_t sample = 0;
+        std::map<std::string, Capture> values;
+        std::vector<TIRSequenceTerm> terms;
+    };
+
+    std::optional<SequenceClock> leading_clock(frontend::ExpressionSpan span) const {
+        const auto i = span.first_token;
+        if (i == span.after_last_token || tokens_[i].text != "@") return std::nullopt;
+        if (span.after_last_token - i <= 5 || tokens_[i + 1].text != "(" || tokens_[i + 4].text != ")" ||
+            (tokens_[i + 2].text != "posedge" && tokens_[i + 2].text != "negedge"))
+            unsupported(tokens_[i].location, "SVA capture requires a named edge event");
+        return SequenceClock{tokens_[i + 3].text, tokens_[i + 2].text == "negedge"};
+    }
+
+    struct Expansion {
+        std::set<std::string> active;
+        std::size_t calls = 0;
+    };
+
+    std::optional<HandoffSeparator> next_capture_handoff(frontend::ExpressionSpan span) const {
+        auto scan = span;
+        while (const auto event = find_top_level_token(scan, tokens_, {"@"})) {
+            const auto edge = leading_clock({*event, span.after_last_token});
+            if (*edge != clock_) {
+                if (find_top_level_token(span, tokens_, {"or", "and", "intersect", "within", "throughout"}))
+                    unsupported(tokens_[*event].location, "parenthesize composed operands of cross-clock concatenation");
+                return next_handoff(scan, tokens_, constants_);
+            }
+            scan.first_token = *event + 5;
+        }
+        return std::nullopt;
+    }
+
+    LoweredSvaProperty handoff(std::vector<Path> sources, frontend::ExpressionSpan right,
+                               const SequenceClock& target, bool nonoverlap, Expansion& expansion) {
+        const auto clock_expression = [&](const SequenceClock& edge, const frontend::SourceLocation& location) {
+            const auto clock = module_signals_.find(edge.first);
+            if (clock == module_signals_.end() || clock->second.width != 1)
+                throw LoweringError(location, "SVA capture handoff requires a declared one-bit destination clock");
+            return TypedExpression{"signal", edge.first, 1, false, location, {}};
+        };
+        const auto& location = tokens_[right.first_token].location;
+        const bool multiple = sources.size() > 1;
+        std::vector<TypedExpression> fields;
+        Path start;
+        for (const auto& [name, captured] : sources.front().values) {
+            if (std::any_of(sources.begin(), sources.end(),
+                    [&](const auto& source) { return source.values.count(name) == 0; })) continue;
+            const auto width = captured.value.width;
+            const auto sign = captured.value.is_signed;
+            const auto enum_type = captured.value.enum_type;
+            TypedExpression field{"sva_handoff_field", "", width, sign, location, {}, enum_type};
+            for (auto& source : sources) {
+                auto& at_match = source.values.at(name);
+                auto value = std::move(at_match.value);
+                if (source.sample != at_match.sample) {
+                    value = {"sva_capture_past", std::to_string(source.sample - at_match.sample),
+                        width, sign, location, {std::move(value)}, enum_type};
+                }
+                field.operands.push_back(std::move(value));
+            }
+            const auto index = std::to_string(fields.size());
+            fields.push_back(multiple ? std::move(field) : std::move(field.operands.front()));
+            start.values.emplace(name, Capture{
+                {"sva_handoff_capture", index, width, sign, location, {}, enum_type}, 0, 1, true});
+        }
+
+        if (multiple) {
+            for (std::size_t lane = 0; lane < sources.size(); ++lane) {
+                auto& predicate = sources[lane].terms.back().predicate;
+                auto sampled = std::move(predicate);
+                predicate = {"binary", "&&", 1, false, sampled.location, {std::move(sampled),
+                    {"sva_handoff_lane", std::to_string(lane), 1, false, location, {}}}};
+            }
+        }
+        TypedExpression payload{"event_capture_handoff", multiple ? std::to_string(sources.size()) : "",
+                                1, false, location, {}};
+        LoweredSvaProperty result;
+        result.implication = nonoverlap ? "nonoverlapped" : "overlapped";
+        result.destination.emplace(clock_expression(target, location), target.second);
+        result.antecedent = emit(std::move(sources));
+        auto& first = result.antecedent.sequence.terms.front().predicate;
+        payload.operands.push_back(std::move(first));
+        payload.operands.insert(payload.operands.end(), std::make_move_iterator(fields.begin()),
+                                std::make_move_iterator(fields.end()));
+        first = std::move(payload);
+
+        const auto source_clock = std::exchange(clock_, target);
+        in_destination_ = true;
+        right.first_token += 5;
+        auto following = next_capture_handoff(right);
+        bool branched = false;
+        std::uint64_t next_transfer = 0;
+        const auto stage = [&](frontend::ExpressionSpan span, bool continues) {
+            auto paths = sequence(span, start, expansion);
+            if (continues) {
+                branched = branched || paths.size() != 1;
+                const bool changed = std::any_of(paths.begin(), paths.end(), [](const auto& path) {
+                    return std::any_of(path.values.begin(), path.values.end(),
+                        [](const auto& item) { return !item.second.stable; });
+                });
+                if (branched && (changed || next_transfer != 0))
+                    unsupported(tokens_[span.first_token].location,
+                                "SVA inter-stage capture requires one fixed path in each intermediate destination stage");
+                if (changed) {
+                    auto& path = paths.front();
+                    auto& first = path.terms.front().predicate;
+                    TypedExpression transfer{"event_stage_capture", "", 1, false, first.location, {std::move(first)}};
+                    for (auto& [name, capture] : path.values) {
+                        if (capture.stable) continue;
+                        const auto width = capture.value.width;
+                        const auto sign = capture.value.is_signed;
+                        const auto enum_type = capture.value.enum_type;
+                        const auto at = capture.value.location;
+                        auto value = std::move(capture.value);
+                        if (path.sample != capture.sample) {
+                            value = {"sva_destination_past", std::to_string(path.sample - capture.sample),
+                                width, sign, at, {std::move(value)}, enum_type};
+                        }
+                        const auto id = std::to_string(next_transfer++);
+                        transfer.operands.push_back(
+                            {"sva_stage_field", id, width, sign, at, {std::move(value)}, enum_type});
+                        start.values.insert_or_assign(name, Capture{
+                            {"sva_stage_capture", id, width, sign, at, {}, enum_type}, 0, 1, true});
+                    }
+                    first = std::move(transfer);
+                }
+            }
+            return emit(std::move(paths));
+        };
+        result.consequent = stage({right.first_token, following ? following->delay_token : right.after_last_token},
+                                   following.has_value());
+        while (following) {
+            const bool strict = following->strict;
+            right.first_token = following->clock_token;
+            const auto edge = leading_clock(right);
+            if (!edge) unsupported(tokens_[right.first_token].location, "SVA capture requires a named edge event");
+            auto event = clock_expression(*edge, tokens_[right.first_token].location);
+            clock_ = *edge;
+            right.first_token += 5;
+            following = next_capture_handoff(right);
+            const auto stop = following ? following->delay_token : right.after_last_token;
+            result.later_stages.push_back({std::move(event), edge->second, strict,
+                                           stage({right.first_token, stop}, following.has_value())});
+        }
+        in_destination_ = false;
+        clock_ = source_clock;
+        return result;
+    }
+
+    void initialize(Path& initial, const std::vector<frontend::SvaLocalVariableSyntax>& locals) {
+        for (const auto& local : locals) {
+            auto type = ExpressionParser::subprogram_value_type(local.type, tokens_, constants_, false);
+            if (std::any_of(type.packed_members.begin(), type.packed_members.end(),
+                    [](const auto& member) { return member.second.enum_type.has_value(); })) {
+                unsupported(local.type.location, "SVA capture of aggregates with enum members is outside this profile");
+            }
+            signals_.insert_or_assign(type.name, type);
+            bindings_.emplace(local.type.name, std::move(type));
+        }
+        for (const auto& local : locals) {
+            if (local.initializer) assign(initial, local.type.name, *local.initializer);
         }
     }
-}
+
+    std::vector<Path> call(const frontend::SequenceDeclarationSyntax& declaration, std::uint64_t sample,
+                           const frontend::SourceLocation& location, Expansion& expansion) const {
+        if (expansion.active.size() >= 128 || !expansion.active.insert(declaration.name).second)
+            throw LoweringError(location, "recursive or excessively nested named sequence '" + declaration.name + "'");
+        if (++expansion.calls > kMaximumLoweredSvaTerms)
+            unsupported(location, "named sequence capture exceeds the expansion limit of 10000");
+        Path start;
+        start.sample = sample;
+        // Each declaration is evaluated in its module scope. No caller
+        // locals flow in or out through this parameterless call.
+        CapturedSvaProperty child(tokens_, module_signals_, constants_, scope_, clock_);
+        child.initialize(start, declaration.locals);
+        auto paths = child.sequence(declaration.body, start, expansion);
+        expansion.active.erase(declaration.name);
+        return paths;
+    }
+
+    [[noreturn]] static void unsupported(const frontend::SourceLocation& where, const std::string& what) {
+        throw LoweringError(where, what, frontend::InputDiagnosticKind::Unsupported);
+    }
+
+    TypedExpression expression(const Path& path, frontend::ExpressionSpan span, std::uint64_t width,
+                               bool assignment) const {
+        const auto forbidden = std::find_if(tokens_.begin() + span.first_token, tokens_.begin() + span.after_last_token,
+            [](const auto& token) {
+                return token.text == "$past" || token.text == "$sampled" ||
+                    frontend::is_sampled_value_function(token.text);
+            });
+        if (forbidden != tokens_.begin() + span.after_last_token)
+            unsupported(forbidden->location, "sampled-value calls in SVA capture expressions require dedicated lowering");
+        auto value = ExpressionParser(tokens_, span, signals_, constants_, width, false, scope_.subprograms).parse(assignment);
+        auto budget = ProcessExpansion::node_limit;
+        const auto charge = [&](std::size_t nodes, const frontend::SourceLocation& where) {
+            if (nodes > budget) unsupported(where, "SVA capture exceeds the expression size limit");
+            budget -= nodes;
+        };
+        const auto replace = [&](const auto& self, TypedExpression& node, std::size_t depth) -> void {
+            if (depth > 256) unsupported(node.location, "SVA capture exceeds the expression depth limit");
+            if (node.kind == "signal" && !node.module_capture && bindings_.count(node.value)) {
+                const auto found = path.values.find(node.value);
+                if (found == path.values.end())
+                    throw LoweringError(node.location, "read of SVA local variable '" + node.value + "' before assignment");
+                const auto& capture = found->second;
+                const auto age = capture.stable ? 0 : path.sample - capture.sample;
+                charge(capture.nodes + (age ? 1 : 0), node.location);
+                if (age == 0) node = capture.value;
+                else node = {in_destination_ ? "sva_destination_past" : "sva_capture_past",
+                    std::to_string(age), capture.value.width, capture.value.is_signed,
+                    node.location, {capture.value}, capture.value.enum_type};
+                return;
+            }
+            charge(1, node.location);
+            for (auto& operand : node.operands) self(self, operand, depth + 1);
+        };
+        replace(replace, value, 0);
+        return value;
+    }
+
+    void assign(Path& path, const std::string& name, frontend::ExpressionSpan rhs) const {
+        const auto binding = bindings_.find(name);
+        if (binding == bindings_.end())
+            throw LoweringError(tokens_[rhs.first_token - 2].location,
+                "SVA match item target '" + name + "' is not a local variable of this declaration");
+        const auto& type = binding->second;
+        auto value = expression(path, rhs, type.width, true);
+        if (type.enum_type && value.enum_type != type.enum_type)
+            throw LoweringError(value.location, "SVA local enum assignment requires a value of the same enum type");
+        value = ExpressionParser::subprogram_boundary(std::move(value), type);
+        std::size_t nodes = 0;
+        const auto measure = [&](const auto& self, const TypedExpression& node, std::size_t depth) -> void {
+            if (depth > 256 || ++nodes > ProcessExpansion::node_limit)
+                unsupported(node.location, "SVA capture exceeds the expression size or depth limit");
+            for (const auto& operand : node.operands) self(self, operand, depth + 1);
+        };
+        measure(measure, value, 0);
+        path.values.insert_or_assign(name, Capture{std::move(value), path.sample, nodes});
+    }
+
+    void match_items(Path& path, std::optional<std::size_t> comma, std::size_t upper) const {
+        while (comma) {
+            const auto target = *comma + 1;
+            const auto rhs = target + 2;
+            if (rhs >= upper || tokens_[target + 1].text != "=")
+                throw LoweringError(tokens_[target].location, "malformed SVA match item assignment");
+            comma = find_top_level_token({rhs, upper}, tokens_, {","});
+            assign(path, tokens_[target].text, {rhs, comma.value_or(upper)});
+        }
+    }
+
+    frontend::ExpressionSpan same_clock_body(frontend::ExpressionSpan span) const {
+        span = strip_outer_parentheses(span, tokens_);
+        const auto start = span.first_token;
+        if (start == span.after_last_token || tokens_[start].text != "@") return span;
+        if (span.after_last_token - start <= 5 || tokens_[start + 4].text != ")" ||
+            tokens_[start + 3].text != clock_.first ||
+            tokens_[start + 2].text != (clock_.second ? "negedge" : "posedge"))
+            unsupported(tokens_[start].location, "SVA capture across a clock handoff requires a multi-clock monitor");
+        return {start + 5, span.after_last_token};
+    }
+
+    std::vector<Path> extend(Path path, frontend::ExpressionSpan span, std::uint64_t delay,
+                             Expansion& expansion) const {
+        span = same_clock_body(span);
+        const auto& location = tokens_[span.first_token].location;
+        const bool earliest = tokens_[span.first_token].text == "first_match";
+        if (earliest) {
+            const auto begin = span.first_token + 2;
+            const auto close = find_top_level_token({begin, span.after_last_token}, tokens_, {")"});
+            if (!close || *close + 1 != span.after_last_token)
+                unsupported(location, "SVA capture requires a complete first_match operand");
+            span = {begin, *close};
+        }
+        const auto comma = find_top_level_token(span, tokens_, {","});
+        const auto body = strip_outer_parentheses({span.first_token, comma.value_or(span.after_last_token)}, tokens_);
+        const auto* named = scope_.call(body, tokens_);
+        if (named && body.after_last_token == body.first_token + 1 && bindings_.count(named->name))
+            named = nullptr;
+        if (named || earliest || find_top_level_token(body, tokens_, {"##", "or"}) ||
+            tokens_[body.first_token].text == "first_match") {
+            std::vector<Path> paths;
+            if (named) {
+                paths = call(*named, path.sample, location, expansion);
+                for (auto& branch : paths) branch.values = path.values;
+            } else {
+                Path start;
+                start.sample = path.sample;
+                start.values = std::move(path.values);
+                paths = sequence(body, start, expansion);
+            }
+            if (earliest && paths.size() > 1) {
+                // The existing finite first_match compiler orders paths by
+                // endpoint and preserves the insertion order within a tie.
+                std::stable_sort(paths.begin(), paths.end(),
+                    [](const auto& a, const auto& b) { return a.sample < b.sample; });
+                auto matches = lower_first_match(emit(paths, false), 0, location, false, nullptr);
+                auto begin = matches.sequence.terms.begin();
+                for (auto index = std::size_t{0}; index < paths.size(); ++index) {
+                    const auto end = begin + matches.sequence.path_lengths.at(index);
+                    paths[index].terms.assign(std::make_move_iterator(begin), std::make_move_iterator(end));
+                    begin = end;
+                }
+            }
+            std::size_t terms = 0;
+            for (auto& branch : paths) {
+                validate_size(path.terms.size() + branch.terms.size(), terms, location);
+                branch.terms.front().delay_from_previous += delay;
+                branch.terms.insert(branch.terms.begin(), path.terms.begin(), path.terms.end());
+                match_items(branch, comma, span.after_last_token);
+            }
+            return paths;
+        }
+
+        if (find_top_level_token(body, tokens_, {"@", "[*", "and", "intersect", "throughout", "within"}) ||
+            occurrence_suffix(body, tokens_))
+            unsupported(location, "SVA capture requires single-clock finite terms");
+        auto predicate = expression(path, body, 1, false);
+        if (predicate.width != 1)
+            throw LoweringError(location, "SVA capture predicates must be one bit");
+        path.terms.push_back({delay, 1, 1, std::move(predicate), location});
+        match_items(path, comma, span.after_last_token);
+        std::vector<Path> result;
+        result.push_back(std::move(path));
+        return result;
+    }
+
+    std::vector<Path> sequence(frontend::ExpressionSpan span, const Path& initial, Expansion& expansion) const {
+        span = strip_outer_parentheses(span, tokens_);
+        std::vector<Path> paths;
+        std::size_t emitted_terms = 0;
+        auto first = span.first_token;
+        while (first < span.after_last_token) {
+            const auto branch = find_top_level_token({first, span.after_last_token}, tokens_, {"or"});
+            const auto end = branch.value_or(span.after_last_token);
+            auto alternatives = linear({first, end}, initial, expansion);
+            for (auto& path : alternatives) {
+                validate_size(path.terms.size(), emitted_terms, tokens_[first].location);
+                paths.push_back(std::move(path));
+            }
+            if (!branch) break;
+            first = *branch + 1;
+        }
+        return paths;
+    }
+
+    std::vector<Path> linear(frontend::ExpressionSpan span, const Path& initial, Expansion& expansion) const {
+        span = strip_outer_parentheses(span, tokens_);
+        std::vector<Path> paths{initial};
+        auto first = span.first_token;
+        std::uint64_t minimum = 0;
+        std::uint64_t maximum = 0;
+        while (first < span.after_last_token) {
+            const auto separator = find_top_level_token({first, span.after_last_token}, tokens_, {"##"});
+            const auto stop = separator.value_or(span.after_last_token);
+            if (first < stop) {
+                std::vector<Path> extended;
+                std::size_t term_count = 0;
+                for (const auto& path : paths) {
+                    if (maximum > 128 || path.sample > 128 - maximum)
+                        unsupported(tokens_[first].location, "SVA capture sample offset exceeds 128");
+                    for (auto delay = minimum; delay <= maximum; ++delay) {
+                        auto updated = path;
+                        updated.sample += delay;
+                        auto alternatives = extend(std::move(updated), {first, stop}, delay, expansion);
+                        for (auto& alternative : alternatives) {
+                            validate_size(alternative.terms.size(), term_count, tokens_[first].location);
+                            extended.push_back(std::move(alternative));
+                        }
+                    }
+                }
+                paths = std::move(extended);
+            }
+            if (!separator) break;
+            first = *separator + 1;
+            const bool range = tokens_[first].text == "[";
+            const bool grouped = range || tokens_[first].text == "(";
+            const auto lower = first + (grouped ? 1 : 0);
+            const auto upper = grouped
+                ? find_top_level_token({lower, span.after_last_token}, tokens_, {range ? "]" : ")"})
+                : std::optional<std::size_t>{lower + 1};
+            if (!upper)
+                throw LoweringError(tokens_[first].location, "unterminated SVA capture delay");
+            const auto colon = range ? find_top_level_token({lower, *upper}, tokens_, {":"}) : std::nullopt;
+            minimum = parse_sva_constant_bound({lower, colon.value_or(*upper)}, tokens_, constants_, "SVA capture delay");
+            maximum = colon ? parse_sva_constant_bound({*colon + 1, *upper}, tokens_, constants_, "SVA capture delay")
+                            : minimum;
+            if (minimum > maximum)
+                throw LoweringError(tokens_[first].location, "SVA capture delay requires minimum <= maximum");
+            first = *upper + (grouped ? 1 : 0);
+        }
+        return paths;
+    }
+
+    static void validate_size(std::size_t terms, std::size_t& total, const frontend::SourceLocation& where) {
+        if (terms > kMaximumLoweredSvaTerms - total)
+            unsupported(where, "SVA capture exceeds the lowered SVA term limit of 10000");
+        total += terms;
+    }
+
+    static LoweredSvaSequence emit(std::vector<Path> paths, bool composition = true) {
+        LoweredSvaSequence result;
+        for (auto& path : paths) {
+            if (paths.size() > 1) result.sequence.path_lengths.push_back(path.terms.size());
+            for (auto& term : path.terms) result.sequence.terms.push_back(std::move(term));
+        }
+        result.term_past_delays.resize(result.sequence.terms.size(), 0);
+        if (paths.size() > 1 && composition) {
+            auto& first = result.sequence.terms.front().predicate;
+            first = {"event_sequence_composition", "", 1, false, first.location, {first}};
+        }
+        return result;
+    }
+
+    const std::vector<frontend::Token>& tokens_;
+    const std::map<std::string, TIRSignal>& module_signals_;
+    std::map<std::string, TIRSignal> signals_;
+    const std::map<std::string, TIRConstant>& constants_;
+    const SvaSequenceScope& scope_;
+    SequenceClock clock_;
+    bool in_destination_ = false;
+    std::map<std::string, TIRSignal> bindings_;
+};
 
 class HistoryStateLowerer {
 public:
-    explicit HistoryStateLowerer(TIRModule& module) : module_(module) {
+    explicit HistoryStateLowerer(TIRModule& module, EventStateBindings* event_bindings = nullptr)
+        : module_(module), event_bindings_(event_bindings) {
         for (const auto& signal : module_.signals) used_names_.insert(signal.name);
         for (const auto& parameter : module_.parameters) {
             used_names_.insert(parameter.name);
         }
     }
 
-    TypedExpression lower_past_nodes(const TypedExpression& expression, bool falling_edge = false) {
+    void set_coverpoint_clock(std::string_view clock) {
+        coverage_clock_ = event_bindings_ ? clock : std::string_view{};
+    }
+
+    TypedExpression coverpoint_history(const TypedExpression& sampled_value, const TypedExpression& enable,
+                                       std::size_t delay, std::vector<TypedExpression>& readiness) {
+        return history_reference(sampled_value, delay, sampled_value.location, false, &enable, &readiness,
+                                 coverage_clock_);
+    }
+
+    TypedExpression lower_handoff_predicate(const TypedExpression& expression,
+                                            const TypedExpression& clock, bool falling) {
+        sample_clock_override_ = &clock;
+        auto result = lower_temporal_predicate(expression, falling);
+        sample_clock_override_ = nullptr;
+        return result;
+    }
+
+    TypedExpression lower_temporal_predicate(const TypedExpression& expression, bool falling_edge) {
+        if (expression.kind == "event_property_if") {
+            auto value = expression;
+            value.operands.front() = lower_temporal_predicate(expression.operands.front(), falling_edge);
+            for (std::size_t i = 1; i < value.operands.size(); ++i)
+                value.operands[i] = lower_past_nodes(expression.operands[i], falling_edge);
+            return value;
+        }
+        if (expression.kind == "event_sequence_composition" || expression.kind == "event_occurrence_repetition" ||
+            expression.kind == "event_negated_strong" || expression.kind == "event_sequence_strength" ||
+            expression.kind == "event_synchronous_abort" || expression.kind == "event_asynchronous_abort") {
+            auto value = expression;
+            value.operands.front() = lower_temporal_predicate(expression.operands.front(), falling_edge);
+            return value;
+        }
+        std::vector<TypedExpression> readiness;
+        auto value = lower_past_nodes(expression, falling_edge, &readiness);
+        if (readiness.empty()) return value;
+        return {"event_history_ready", "", 1, false, expression.location,
+            {join_sva_predicates(std::move(readiness), "&&", expression.location), std::move(value)}};
+    }
+
+    TypedExpression lower_past_nodes(const TypedExpression& expression, bool falling_edge = false,
+                                     std::vector<TypedExpression>* readiness = nullptr,
+                                     bool track_sampled_value = false) {
+        // An endpoint's body samples on the source clock, which is bound separately.
+        if (is_event_sequence_method(expression)) return expression;
+        if (expression.kind == "sampled")
+            return lower_past_nodes(expression.operands.front(), falling_edge, readiness, track_sampled_value);
+        if (expression.kind == "event_match_term") {
+            auto term = expression;
+            term.operands.front() = lower_temporal_predicate(expression.operands.front(), falling_edge);
+            return term;
+        }
+        const bool has_gate = expression.kind == "gated_past";
+        const bool qualified = has_gate || (expression.kind == "past" &&
+            (track_sampled_value || sample_clock_override_ || has_runtime_history(expression.operands.front())));
+        if (qualified) {
+            if (!readiness || module_.semantic_profile != frontend::kEventMaskSynthesisProfile) {
+                throw LoweringError(expression.location,
+                    "qualified $past history requires an Event Mask sequence predicate",
+                    frontend::InputDiagnosticKind::Unsupported);
+            }
+            std::string_view sample_clock = sample_clock_override_
+                ? std::string_view(sample_clock_override_->value) : std::string_view{};
+            auto sample_falling = falling_edge;
+            if (has_gate && expression.operands.size() == 3) {
+                const auto& event = expression.operands[2];
+                const auto& clock = event.operands.front();
+                if (!event_bindings_ || clock.kind != "signal" || clock.width != 1) {
+                    throw LoweringError(clock.location, "$past sampling clock must be a named one-bit signal",
+                                        frontend::InputDiagnosticKind::Unsupported);
+                }
+                sample_clock = clock.value;
+                sample_falling = event.value == "negedge";
+            }
+            // An explicit event selects this call's capture edge. Nested
+            // calls retain their own explicit or property-inferred event.
+            std::vector<TypedExpression> value_ready;
+            auto sampled_value = lower_past_nodes(expression.operands.front(), falling_edge, &value_ready, true);
+            std::vector<TypedExpression> enable_ready;
+            auto sampled_enable = has_gate
+                ? lower_past_nodes(expression.operands[1], falling_edge, &enable_ready, true)
+                : TypedExpression{"literal", "1'b1", 1, false, expression.location, {}};
+            const auto combine_ready = [&](std::vector<TypedExpression> predicates) -> std::optional<TypedExpression> {
+                if (predicates.empty()) return std::nullopt;
+                return join_sva_predicates(std::move(predicates), "&&", expression.location);
+            };
+            const auto valid_value = combine_ready(std::move(value_ready));
+            const auto valid_enable = combine_ready(std::move(enable_ready));
+            return history_reference(sampled_value, history_delay(expression, 128), expression.location,
+                sample_falling, &sampled_enable, readiness, sample_clock,
+                valid_value ? &*valid_value : nullptr, valid_enable ? &*valid_enable : nullptr);
+        }
+        if (expression.kind == "sva_capture_past") {
+            const auto& operand = expression.operands.front();
+            const auto clock = sample_clock_override_ ? std::string_view(sample_clock_override_->value)
+                                                     : std::string_view{};
+            // The sequence's live attempt proves that the referenced sample exists.
+            auto value = history_reference(lower_past_nodes(operand, falling_edge),
+                history_delay(expression, 128), expression.location, falling_edge, nullptr, nullptr, clock);
+            value.enum_type = expression.enum_type;
+            return value;
+        }
         if (expression.kind == "first_match_past" &&
-            module_.semantic_profile == frontend::kEventMaskSynthesisProfile) {
-            // The event monitor supplies the property's actual sample enable.
+            (module_.semantic_profile == frontend::kEventMaskSynthesisProfile ||
+             module_.semantic_profile == frontend::kLivenessProfile)) {
+            // The sequence monitor supplies the property's sampling schedule.
             auto result = expression;
             result.operands.front() = lower_past_nodes(result.operands.front(), falling_edge);
             return result;
@@ -6762,23 +8887,17 @@ public:
             }
             auto sampled_value = lower_past_nodes(operand, falling_edge);
             const auto maximum_delay = four_state ? 128U : maximum_history_delay_;
-            std::uint64_t delay = 0;
-            const auto parsed = std::from_chars(expression.value.data(),
-                expression.value.data() + expression.value.size(), delay);
-            if (parsed.ec != std::errc{} ||
-                parsed.ptr != expression.value.data() + expression.value.size() ||
-                delay == 0 || delay > maximum_delay) {
-                throw LoweringError(expression.location,
-                    "$past delay is outside the current T016 history-state limit");
-            }
-            return history_reference(sampled_value, delay, expression.location, falling_edge);
+            return history_reference(sampled_value, history_delay(expression, maximum_delay),
+                                     expression.location, falling_edge);
         }
         auto result = expression;
         for (auto& operand : result.operands) {
-            operand = lower_past_nodes(operand, falling_edge);
+            operand = lower_past_nodes(operand, falling_edge, readiness, track_sampled_value);
         }
         return result;
     }
+
+    void set_four_state_clock(const std::string& clock) { four_state_clock_ = clock; }
 
     void finalize() {
         std::uint64_t maximum_guard_delay = 0;
@@ -6859,7 +8978,20 @@ private:
         TypedExpression sampled_value;
         frontend::SourceLocation location;
         std::vector<std::string> stages;
+        std::vector<std::string> validity;
     };
+
+    static std::uint64_t history_delay(const TypedExpression& expression, std::uint64_t limit) {
+        std::uint64_t delay = 0;
+        const auto end = expression.value.data() + expression.value.size();
+        const auto parsed = std::from_chars(expression.value.data(), end, delay);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || delay == 0 || delay > limit) {
+            throw LoweringError(expression.location,
+                "$past delay is outside the history-state limit of " + std::to_string(limit),
+                frontend::InputDiagnosticKind::Unsupported);
+        }
+        return delay;
+    }
 
     std::string unique_name(const std::string& base) {
         std::string name = base;
@@ -6873,34 +9005,94 @@ private:
 
     TypedExpression history_reference(const TypedExpression& sampled_value,
                                       std::uint64_t delay,
-                                      const frontend::SourceLocation& location, bool falling_edge) {
-        const auto key = std::make_pair(falling_edge, expression_semantic_key(sampled_value));
+                                      const frontend::SourceLocation& location, bool falling_edge,
+                                      const TypedExpression* enable = nullptr,
+                                      std::vector<TypedExpression>* readiness = nullptr,
+                                      std::string_view sample_clock = {},
+                                      const TypedExpression* valid_value = nullptr,
+                                      const TypedExpression* valid_enable = nullptr) {
+        const auto bind_clock = [&](const std::string& state) {
+            if (sample_clock.empty()) return;
+            event_bindings_->state_domains.emplace(state, sample_clock);
+            if (falling_edge) event_bindings_->falling_edge_states.insert(state);
+        };
+        auto identity = expression_semantic_key(sampled_value);
+        if (enable) identity += "\n" + expression_semantic_key(*enable);
+        if (!sample_clock.empty() || !four_state_clock_.empty()) {
+            identity += "\n";
+            identity += sample_clock.empty() ? std::string_view(four_state_clock_) : sample_clock;
+        }
+        if (valid_value) identity += "\nvalue-ready\n" + expression_semantic_key(*valid_value);
+        if (valid_enable) identity += "\ngate-ready\n" + expression_semantic_key(*valid_enable);
+        const auto key = std::make_pair(falling_edge, std::move(identity));
         auto chain = history_chains_.find(key);
         if (chain == history_chains_.end()) {
             const auto chain_number = next_chain_number_++;
             chain = history_chains_.emplace(key, HistoryChain{
-                sampled_value, location, {}}).first;
+                sampled_value, location, {}, {}}).first;
             chain_numbers_.emplace(key, chain_number);
         }
         auto& history = chain->second;
         const auto chain_number = chain_numbers_.at(key);
+        std::optional<TypedExpression> capture_enable;
+        if (enable) {
+            capture_enable = valid_enable
+                ? TypedExpression{"binary", "&&", 1, false, location, {*valid_enable, *enable}}
+                : *enable;
+        }
+        // The sampled default of a direct .triggered query is false.
+        const bool known_initial_sample = has_false_sequence_sample(sampled_value) &&
+            !valid_value && !valid_enable;
         while (history.stages.size() < delay) {
             const auto stage = history.stages.size();
             const auto name = unique_name("__q3a_history_data_" +
                 std::to_string(chain_number) + "_stage_" +
                 std::to_string(stage));
             history.stages.push_back(name);
+            bind_clock(name);
             module_.signals.push_back(TIRSignal{name,
                 history.sampled_value.width, history.sampled_value.is_signed,
                 "history_data", history.location});
+            if (known_initial_sample) module_.initial_values.emplace_back(name, 0, history.location);
             auto next_value = stage == 0
                 ? history.sampled_value
                 : TypedExpression{"signal", history.stages[stage - 1],
                     history.sampled_value.width,
                     history.sampled_value.is_signed, history.location, {}};
+            if (enable) {
+                const auto width = history.sampled_value.width;
+                const auto sign = history.sampled_value.is_signed;
+                next_value = {"conditional", "?:", width, sign, history.location,
+                    {*capture_enable, std::move(next_value), {"signal", name, width, sign, history.location, {}}}};
+                const auto valid = unique_name("__q3a_gated_history_valid_" +
+                    std::to_string(chain_number) + "_stage_" + std::to_string(stage));
+                auto previous = stage == 0
+                    ? (valid_value ? *valid_value : TypedExpression{"literal", "1'b1", 1, false, history.location, {}})
+                    : TypedExpression{"signal", history.validity.back(), 1, false, history.location, {}};
+                history.validity.push_back(valid);
+                bind_clock(valid);
+                // Validity and data must sample the same preponed gate.
+                module_.signals.emplace_back(valid, 1, false, "history_data", history.location);
+                module_.initial_values.emplace_back(valid, 0, history.location);
+                TypedExpression next_valid{"conditional", "?:", 1, false, history.location,
+                    {*enable, std::move(previous), {"signal", valid, 1, false, history.location, {}}}};
+                if (valid_enable) {
+                    // An unknown gate may have inserted a sample at an unknown
+                    // index. Re-establish the positions with known captures.
+                    next_valid = {"conditional", "?:", 1, false, history.location,
+                        {*valid_enable, std::move(next_valid),
+                         {"literal", "1'b0", 1, false, history.location, {}}}};
+                }
+                module_.next_state_equations.push_back({valid, 1, std::move(next_valid),
+                    history.location, falling_edge, std::nullopt, four_state_clock_});
+            }
             module_.next_state_equations.push_back(TIREquation{name,
                 history.sampled_value.width, std::move(next_value),
-                history.location, falling_edge});
+                history.location, falling_edge, std::nullopt, four_state_clock_});
+        }
+        if (readiness && !known_initial_sample) {
+            readiness->push_back({"signal", history.validity.at(static_cast<std::size_t>(delay - 1)),
+                                  1, false, location, {}});
         }
         return TypedExpression{"history_ref",
             history.stages[static_cast<std::size_t>(delay - 1)],
@@ -6909,6 +9101,10 @@ private:
 
     static constexpr std::uint64_t maximum_history_delay_ = 65536;
     TIRModule& module_;
+    EventStateBindings* event_bindings_;
+    const TypedExpression* sample_clock_override_ = nullptr;
+    std::string_view coverage_clock_;
+    std::string four_state_clock_;
     std::set<std::string> used_names_;
     std::map<std::pair<bool, std::string>, HistoryChain> history_chains_;
     std::map<std::pair<bool, std::string>, std::size_t> chain_numbers_;
@@ -6924,13 +9120,14 @@ bool same_location(const frontend::SourceLocation& left,
 bool supported_generate_tree(
     const std::vector<frontend::GenerateSyntax>& nodes) {
     for (const auto& node : nodes) {
+        if (node.kind == frontend::GenerateKind::Let) continue;
         if (node.kind == frontend::GenerateKind::Instance) {
             if (!node.instance) return false;
             continue;
         }
         if (node.kind == frontend::GenerateKind::Other &&
-            (node.assignment || node.process || node.function || node.property_check ||
-             node.startup_assertion || node.elaboration_fatal || !node.declarations.empty() ||
+            (node.assignment || node.process || node.function || node.property_check || node.property_declaration ||
+             node.sequence_declaration || node.assertion_default || node.startup_assertion || node.elaboration_fatal || !node.declarations.empty() ||
              !node.constants.empty())) {
             continue;
         }
@@ -6951,9 +9148,11 @@ bool supported_generate_tree(
 const frontend::GenerateSyntax* find_unsupported_generate_node(
     const std::vector<frontend::GenerateSyntax>& nodes) {
     for (const auto& node : nodes) {
+        if (node.kind == frontend::GenerateKind::Let) continue;
         if ((node.kind == frontend::GenerateKind::Instance && !node.instance) ||
             (node.kind == frontend::GenerateKind::Other && !node.assignment && !node.process && !node.function &&
-             !node.property_check && !node.startup_assertion && !node.elaboration_fatal &&
+             !node.property_check && !node.property_declaration && !node.sequence_declaration &&
+             !node.assertion_default && !node.startup_assertion && !node.elaboration_fatal &&
              node.declarations.empty() && node.constants.empty()) ||
             (node.kind != frontend::GenerateKind::Instance &&
              node.kind != frontend::GenerateKind::Other &&
@@ -6999,12 +9198,14 @@ void index_generate_function_syntax(const std::vector<frontend::GenerateSyntax>&
     }
 }
 
-void index_generate_property_syntax(const std::vector<frontend::GenerateSyntax>& nodes,
-    std::map<std::size_t, const frontend::PropertyCheckSyntax*>& properties) {
+void index_generate_assertion_syntax(const std::vector<frontend::GenerateSyntax>& nodes,
+    std::map<std::size_t, const frontend::PropertyCheckSyntax*>& properties,
+    std::map<std::size_t, const frontend::GenerateSyntax*>& declarations) {
     for (const auto& node : nodes) {
         if (node.property_check) properties.emplace(node.first_token, &*node.property_check);
-        index_generate_property_syntax(node.body, properties);
-        index_generate_property_syntax(node.else_body, properties);
+        if (node.property_declaration || node.sequence_declaration) declarations.emplace(node.first_token, &node);
+        index_generate_assertion_syntax(node.body, properties, declarations);
+        index_generate_assertion_syntax(node.else_body, properties, declarations);
     }
 }
 
@@ -7060,6 +9261,7 @@ using HierarchyReferences = std::map<std::string, HierarchyReference>;
 
 static void add_hierarchy_port(HierarchyReferences& references, const std::string& instance,
                                const elaboration::TypedSignal& formal, TypedExpression expression) {
+    if (formal.type == frontend::ScalarType::CheckerEvent) return;
     const auto name = instance + "." + formal.name;
     expression.is_signed = formal.is_signed;
     references.emplace(name, HierarchyReference{
@@ -7093,6 +9295,15 @@ static std::string resolve_standalone_clock(const std::string& name, const std::
     return clock;
 }
 
+#include "static_coverage.inc"
+
+struct GeneratedCheckDefaults {
+    const TIRSignal* clock = nullptr;
+    const TypedExpression* disable = nullptr;
+    const GeneratedLivenessScope* liveness_scope = nullptr;
+    const LivenessSymbolLookup* liveness_symbols = nullptr;
+};
+
 static void lower_top_checks(
     TIRModule& result, const frontend::ParsedModule& selected, const frontend::SyntaxUnit& selected_unit,
     const std::map<std::string, TIRSignal>& signals,
@@ -7100,8 +9311,10 @@ static void lower_top_checks(
     const std::vector<frontend::SyntaxUnit>& source_units,
     const HierarchyReferences* references, bool dynamic_packed_reads = false,
     PackedReadEncoding packed_reads = PackedReadEncoding::Legacy,
-    const SubprogramScope* generated_scope = nullptr, std::string_view standalone_clock = {}, std::optional<bool> standalone_falling = std::nullopt) {
-    HistoryStateLowerer history_state_lowerer(result);
+    const SubprogramScope* generated_scope = nullptr, std::string_view standalone_clock = {},
+    std::optional<bool> standalone_falling = std::nullopt, GeneratedCheckDefaults generated_defaults = {},
+    EventStateBindings* event_bindings = nullptr) {
+    HistoryStateLowerer history_state_lowerer(result, event_bindings);
     for (auto& property : result.properties) {
         for (auto& term : property.antecedent.terms) {
             term.predicate = history_state_lowerer.lower_past_nodes(
@@ -7139,16 +9352,25 @@ static void lower_top_checks(
         for (auto& operand : expression.operands) self(self, operand);
     };
     const auto qualify_generated = [&](const auto& self, TypedExpression& expression) -> void {
-        if (expression.kind == "signal") expression.value = signals.at(expression.value).name;
+        if (expression.kind == "signal") {
+            const auto& bindings = expression.module_capture && generated_scope && generated_scope->module_signals
+                ? *generated_scope->module_signals : signals;
+            expression.value = bindings.at(expression.value).name;
+        }
         for (auto& operand : expression.operands) self(self, operand);
     };
     const auto lower_checks = [&](const auto& declarations, const auto& checks,
                                   const frontend::SyntaxUnit& unit, bool standalone) {
         const bool four_state = result.semantic_profile == frontend::kFourStateProfile;
         const bool reusable = four_state && !standalone;
-        std::map<std::string, const frontend::PropertyDeclarationSyntax*> property_declarations;
+        const bool liveness = result.semantic_profile == frontend::kLivenessProfile;
+        SvaPropertyDeclarations property_declarations;
+        const auto& module_signals = generated_scope && generated_scope->module_signals
+            ? *generated_scope->module_signals : signals;
+        const auto& module_constants = generated_scope ? generated_scope->constants : constants;
         for (const auto& declaration : declarations) {
-            if (reusable && (signals.count(declaration.name) || constants.count(declaration.name))) {
+            if ((reusable || liveness) &&
+                (module_signals.count(declaration.name) || module_constants.count(declaration.name))) {
                 throw LoweringError(declaration.location,
                     "conflicting named property declaration '" + declaration.name + "'");
             }
@@ -7161,14 +9383,22 @@ static void lower_top_checks(
             dynamic_packed_reads, dynamic_packed_reads ? &signals : nullptr, packed_reads};
         SvaSequenceScope sequence_scope;
         sequence_scope.event_mask = result.semantic_profile == frontend::kEventMaskSynthesisProfile;
+        sequence_scope.liveness = liveness;
         sequence_scope.subprograms = generated_scope ? generated_scope : &property_subprograms;
+        if (liveness && !standalone) {
+            sequence_scope.liveness_properties = &property_declarations;
+            sequence_scope.declaration_tokens = &unit.tokens;
+            sequence_scope.liveness_lexical = generated_defaults.liveness_scope;
+            sequence_scope.liveness_symbols = generated_defaults.liveness_symbols;
+        }
         SvaSequenceScope standalone_sequence_scope;
         standalone_sequence_scope.event_mask = sequence_scope.event_mask;
-        if (reusable) {
+        standalone_sequence_scope.liveness = sequence_scope.liveness;
+        if (!standalone && (reusable || sequence_scope.event_mask || sequence_scope.liveness)) {
             for (const auto& declaration : selected.sequence_declarations) {
-                if (signals.count(declaration.name) || constants.count(declaration.name) ||
+                if (module_signals.count(declaration.name) || module_constants.count(declaration.name) ||
                     property_declarations.count(declaration.name) ||
-                    !sequence_scope.declarations.emplace(declaration.name, declaration.body).second) {
+                    !sequence_scope.declarations.emplace(declaration.name, &declaration).second) {
                     throw LoweringError(declaration.location,
                         "conflicting named sequence declaration '" + declaration.name + "'");
                 }
@@ -7181,6 +9411,7 @@ static void lower_top_checks(
             frontend::ExpressionSpan sequence_span;
             auto disable_span = check.disable_iff;
             auto falling = check.falling_edge;
+            const std::vector<frontend::SvaLocalVariableSyntax>* locals = nullptr;
             if (check.sequence) {
                 if (standalone && !check.label) {
                     throw LoweringError(check.location, "standalone inline property checks require a label");
@@ -7202,6 +9433,7 @@ static void lower_top_checks(
                 clock = declaration->second->clock;
                 disable_span = declaration->second->disable_iff;
                 falling = declaration->second->falling_edge;
+                if (!declaration->second->locals.empty()) locals = &declaration->second->locals;
             } else {
                 throw LoweringError(check.location,
                     "property check has neither an inline sequence nor a property reference");
@@ -7249,28 +9481,41 @@ static void lower_top_checks(
                         frontend::InputDiagnosticKind::Unsupported);
                 }
             }
+            if (liveness && (clock.empty() || disable_span))
+                throw LoweringError(check.location, clock.empty() ?
+                    "named liveness check requires an explicit sampling clock" :
+                    "liveness check has a disable iff clause", frontend::InputDiagnosticKind::Unsupported);
             if (check.label) property_name = *check.label;
             if (standalone) {
                 clock = resolve_standalone_clock(clock, selected.name, check.location, *references);
                 if (!standalone_clock.empty() && clock != standalone_clock) continue;
                 if (standalone_falling && falling != *standalone_falling) continue;
             }
-            const auto clock_signal = signals.find(clock);
+            const auto found_clock = signals.find(clock);
+            const auto* clock_signal = generated_defaults.clock ? generated_defaults.clock :
+                (found_clock == signals.end() ? nullptr : &found_clock->second);
             const bool event_sampling = result.semantic_profile == frontend::kEventMaskSynthesisProfile;
-            if (clock_signal == signals.end() || (!event_sampling && clock_signal->second.role != "input") ||
-                clock_signal->second.width != 1) {
+            if (!clock_signal || (!event_sampling && clock_signal->role != "input") ||
+                clock_signal->width != 1) {
                 throw LoweringError(check.location,
                     "SVA clock must resolve to a declared one-bit input port");
             }
-            if (generated_scope) clock = clock_signal->second.name;
+            if (generated_scope) clock = clock_signal->name;
             record_four_state_edge(result, falling);
             if (std::find(result.clocks.begin(), result.clocks.end(), clock) ==
                 result.clocks.end()) {
                 result.clocks.push_back(clock);
             }
-            if (result.clocks.size() > 1) {
+            if (result.clocks.size() > 1 && !four_state) {
+                throw LoweringError(check.location, "multi-clock lowering is outside the Phase 0 profile",
+                    frontend::InputDiagnosticKind::Unsupported);
+            }
+            if (four_state) history_state_lowerer.set_four_state_clock(clock);
+            const bool capture = locals || (event_sampling &&
+                sequence_scope.has_capturing_call(sequence_span, unit.tokens));
+            if (capture && (!event_sampling || resolve_hierarchical_names || generated_scope)) {
                 throw LoweringError(check.location,
-                    "multi-clock lowering is outside the Phase 0 profile",
+                    "SVA local variables require a module-local Event Mask property",
                     frontend::InputDiagnosticKind::Unsupported);
             }
             std::vector<frontend::Token> scoped_tokens;
@@ -7289,29 +9534,113 @@ static void lower_top_checks(
                 sequence_span = {0, scoped_tokens.size()};
             }
             sequence_scope.expansions = 0;
-            auto lowered = lower_sva_property(sequence_span, resolve_hierarchical_names ? scoped_tokens : unit.tokens,
+            sequence_scope.property_clock.emplace(clock, falling);
+            if (event_sampling && !resolve_hierarchical_names && !capture) {
+                ScopedSequenceClocks expansion(unit.tokens, sequence_scope, signals);
+                const auto* module = generated_scope ? generated_scope->module_signals : nullptr;
+                const bool declaration_scope = module && module->count(clock);
+                if (auto expanded = expansion.expand(sequence_span, {clock, falling, declaration_scope})) {
+                    scoped_tokens = unit.tokens;
+                    sequence_span = {scoped_tokens.size(), scoped_tokens.size() + expanded->size()};
+                    scoped_tokens.insert(scoped_tokens.end(), std::make_move_iterator(expanded->begin()),
+                                         std::make_move_iterator(expanded->end()));
+                }
+            }
+            auto lowered = capture
+                ? CapturedSvaProperty(unit.tokens, signals, constants, sequence_scope, {clock, falling})
+                    .lower(sequence_span, locals)
+                : lower_sva_property(sequence_span, scoped_tokens.empty() ? unit.tokens : scoped_tokens,
                 resolve_hierarchical_names ? standalone_signals : signals, constants, four_state,
                 standalone ? (sequence_scope.event_mask ? &standalone_sequence_scope : nullptr)
-                           : &sequence_scope);
+                           : &sequence_scope, check.kind != frontend::PropertyCheckKind::Cover);
+            const auto source_clock = TypedExpression{"signal", clock, 1, false, check.location, {}};
+            if (lowered.destination_inherits_source) lowered.destination.emplace(source_clock, falling);
+            const auto& terms = lowered.antecedent.sequence.terms;
+            const bool scalar_history = !lowered.consequent && lowered.source_stages.empty() && terms.size() == 1 &&
+                terms.front().delay_from_previous == 0 && terms.front().repeat_min == 1 &&
+                terms.front().repeat_max == 1 && terms.front().predicate.kind != "event_sequence_composition" &&
+                terms.front().predicate.kind != "event_negated_strong" &&
+                terms.front().predicate.kind != "event_sequence_strength" &&
+                terms.front().predicate.kind != "event_synchronous_abort" &&
+                terms.front().predicate.kind != "event_asynchronous_abort" &&
+                terms.front().predicate.kind != "event_property_if" &&
+                terms.front().predicate.kind != "event_property_implies" &&
+                terms.front().predicate.kind != "event_property_until" &&
+                !is_occurrence_repetition(terms.front());
+            std::vector<TypedExpression> readiness;
             for (auto& term : lowered.antecedent.sequence.terms) {
                 if (resolve_hierarchical_names) resolve_port_references(resolve_port_references, term.predicate);
                 if (generated_scope) qualify_generated(qualify_generated, term.predicate);
-                term.predicate = history_state_lowerer.lower_past_nodes(
-                    term.predicate, four_state && falling);
+                if (!lowered.source_stages.empty() || capture ||
+                    term.predicate.kind == "event_property_if" ||
+                    term.predicate.kind == "event_property_implies") {
+                    term.predicate = history_state_lowerer.lower_handoff_predicate(term.predicate, source_clock, falling);
+                } else {
+                    term.predicate = !scalar_history && event_sampling
+                        ? history_state_lowerer.lower_temporal_predicate(term.predicate, false)
+                        : history_state_lowerer.lower_past_nodes(term.predicate, four_state && falling,
+                                                                scalar_history ? &readiness : nullptr);
+                }
             }
+            const auto attach_handoffs = [&](LoweredSvaSequence& sequence, TypedExpression clock_event,
+                                             bool negative, std::vector<LoweredHandoffStage>& stages) {
+                auto& first = sequence.sequence.terms.front().predicate;
+                const auto location = first.location;
+                first = {"event_handoff", negative ? "negedge" : "posedge", 1, false, location,
+                    {std::move(first), std::move(clock_event)}};
+                sequence.maximum_past_delay = 0;
+                sequence.required_history_warmup = 0;
+                for (auto& stage : stages) {
+                    if (generated_scope) qualify_generated(qualify_generated, stage.clock);
+                    for (auto& term : stage.sequence.sequence.terms) {
+                        if (resolve_hierarchical_names) resolve_port_references(resolve_port_references, term.predicate);
+                        if (generated_scope) qualify_generated(qualify_generated, term.predicate);
+                        term.predicate = history_state_lowerer.lower_handoff_predicate(term.predicate,
+                            stage.clock, stage.falling);
+                    }
+                    const auto where = stage.clock.location;
+                    first.operands.push_back({"event_handoff_stage", stage.falling ? "negedge" : "posedge",
+                        1, false, where, {pack_event_sequence(stage.sequence.sequence, where),
+                            std::move(stage.clock), {"literal", stage.strict ? "1'b1" : "1'b0", 1, false, where, {}}}});
+                }
+            };
+            if (!lowered.source_stages.empty())
+                attach_handoffs(lowered.antecedent, source_clock, falling, lowered.source_stages);
             if (lowered.consequent) {
+                if (lowered.destination && generated_scope)
+                    qualify_generated(qualify_generated, lowered.destination->first);
                 for (auto& term : lowered.consequent->sequence.terms) {
                     if (resolve_hierarchical_names) resolve_port_references(resolve_port_references, term.predicate);
                     if (generated_scope) qualify_generated(qualify_generated, term.predicate);
-                    term.predicate = history_state_lowerer.lower_past_nodes(
-                        term.predicate, four_state && falling);
+                    if (lowered.destination) {
+                        term.predicate = history_state_lowerer.lower_handoff_predicate(term.predicate,
+                            lowered.destination->first, lowered.destination->second);
+                    } else if (capture || term.predicate.kind == "event_property_if" ||
+                               term.predicate.kind == "event_property_implies") {
+                        term.predicate = history_state_lowerer.lower_handoff_predicate(term.predicate, source_clock, falling);
+                    } else {
+                        term.predicate = event_sampling
+                            ? history_state_lowerer.lower_temporal_predicate(term.predicate, false)
+                            : history_state_lowerer.lower_past_nodes(term.predicate, four_state && falling);
+                    }
                 }
+                if (lowered.destination)
+                    attach_handoffs(*lowered.consequent, std::move(lowered.destination->first),
+                                    lowered.destination->second, lowered.later_stages);
             }
             std::string property_kind;
             switch (check.kind) {
             case frontend::PropertyCheckKind::Assert: property_kind = "assert"; break;
             case frontend::PropertyCheckKind::Assume: property_kind = "assume"; break;
             case frontend::PropertyCheckKind::Cover: property_kind = "cover"; break;
+            }
+            if (!readiness.empty()) {
+                auto ready = join_sva_predicates(std::move(readiness), "&&", check.location);
+                const bool cover = check.kind == frontend::PropertyCheckKind::Cover;
+                if (!cover) ready = {"unary", "!", 1, false, check.location, {std::move(ready)}};
+                auto& predicate = lowered.antecedent.sequence.terms.front().predicate;
+                predicate = {"binary", cover ? "&&" : "||", 1, false, check.location,
+                             {std::move(ready), std::move(predicate)}};
             }
             const auto history_delay = std::max(
                 lowered.antecedent.maximum_past_delay,
@@ -7347,13 +9676,14 @@ static void lower_top_checks(
                     }
                     lowered_disable_span = {0, scoped_disable_tokens.size()};
                 }
-                auto disable = ExpressionParser(rewrite_disable ? scoped_disable_tokens : unit.tokens,
-                    lowered_disable_span, rewrite_disable ? standalone_signals : signals,
-                    constants, 0, four_state, sequence_scope.subprograms).parse();
+                auto disable = generated_defaults.disable ? *generated_defaults.disable :
+                    ExpressionParser(rewrite_disable ? scoped_disable_tokens : unit.tokens,
+                        lowered_disable_span, rewrite_disable ? standalone_signals : signals,
+                        constants, 0, four_state, sequence_scope.subprograms).parse();
                 if (rewrite_disable) resolve_port_references(resolve_port_references, disable);
                 bool reads_state = false;
                 const auto normalize_guard = [&](const auto& self, TypedExpression& value) -> void {
-                    if (value.kind == "past" || value.kind == "first_match_past") {
+                    if (value.kind == "past" || value.kind == "first_match_past" || value.kind == "gated_past") {
                         throw LoweringError(value.location, "sampled history in disable iff is unsupported",
                             frontend::InputDiagnosticKind::Unsupported);
                     }
@@ -7370,7 +9700,7 @@ static void lower_top_checks(
                     for (auto& operand : value.operands) self(self, operand);
                 };
                 normalize_guard(normalize_guard, disable);
-                if (generated_scope) qualify_generated(qualify_generated, disable);
+                if (generated_scope && !generated_defaults.disable) qualify_generated(qualify_generated, disable);
                 disable = lower_boolean_condition(std::move(disable));
                 if (four_state) {
                     const auto unrepeated = [](const auto& term) {
@@ -7455,6 +9785,8 @@ static void lower_top_checks(
         }
     };
     lower_checks(selected.property_declarations, selected.property_checks, selected_unit, false);
+    if (!event_bindings && !selected.covergroup_instances.empty())
+        lower_static_coverage(result, selected, selected_unit.tokens, signals, constants, history_state_lowerer);
     if (references) {
         for (const auto& unit : source_units) {
             lower_checks(unit.standalone_declarations, unit.standalone_checks, unit, true);
@@ -7623,6 +9955,31 @@ static TIRModule lower_module(
     TIRModule result;
     result.semantic_profile = elaborated.profile_id;
     const bool four_state = result.semantic_profile == frontend::kFourStateProfile;
+    if (four_state) {
+        const auto check_array = [](const elaboration::TypedSignal& signal, std::uint64_t limit) {
+            if (!signal.unpacked_array || signal.width <= limit) return;
+            const auto depth = frontend::packed_extent(signal.packed_dimensions.front().bounds);
+            throw LoweringError(signal.location, "unpacked array '" + signal.name + "' (" +
+                std::to_string(depth) + " x " + std::to_string(signal.width / depth) + " = " +
+                std::to_string(signal.width) + " bits) exceeds the " + std::to_string(limit) +
+                "-bit four-state transition storage limit",
+                frontend::InputDiagnosticKind::Unsupported);
+        };
+        const auto check_module = [&](const auto& instance) {
+            for (const auto& port : instance.ports) check_array(port, 4096);
+            for (const auto& signal : instance.signals) check_array(signal, PackedValue::max_storage_width);
+            for (const auto& scope : instance.generate_scopes)
+                if (scope.declared_signal) check_array(*scope.declared_signal, PackedValue::max_storage_width);
+        };
+        check_module(elaborated.top);
+        const auto check_children = [&](const auto& self, const auto& children) -> void {
+            for (const auto& child : children) {
+                check_module(child);
+                self(self, child.child_instances);
+            }
+        };
+        check_children(check_children, elaborated.top.instances);
+    }
     std::set<std::string> four_state_integers;
     const bool dynamic_packed_reads = event_bindings &&
         result.semantic_profile == frontend::kEventMaskSynthesisProfile;
@@ -7683,22 +10040,28 @@ static TIRModule lower_module(
         return TypedExpression{"conditional", "if", value.width, value.is_signed, location,
             {register_four_state_reset(reset, location), std::move(reset_value), std::move(value)}};
     };
-    for (const auto& memory : elaborated.top.memories) {
+    const auto event_memory_signal = [&](const elaboration::TypedMemory& memory, std::string name) {
         const auto first = std::min(memory.left, memory.right);
         const auto last = std::max(memory.left, memory.right);
         const auto distance = static_cast<std::uint64_t>(last) - static_cast<std::uint64_t>(first);
-        if (distance >= 64 || memory.element.width > 4096 / (distance + 1)) {
-            throw LoweringError(memory.element.location, "event memory exceeds 64 cells or 4096 packed bits",
-                                frontend::InputDiagnosticKind::Unsupported);
+        const auto max_cells = dynamic_packed_reads ? 1024U : 64U;
+        const auto max_bits = dynamic_packed_reads ? PackedValue::max_storage_width : 4096U;
+        if (distance >= max_cells || memory.element.width > max_bits / (distance + 1)) {
+            throw LoweringError(memory.element.location, "event memory exceeds " + std::to_string(max_cells) +
+                " cells or " + std::to_string(max_bits) + " packed bits", frontend::InputDiagnosticKind::Unsupported);
         }
         const auto cells = distance + 1;
-        TIRSignal signal{memory.element.name, memory.element.width * cells, false, "internal", memory.element.location};
+        TIRSignal signal{std::move(name), memory.element.width * cells, false, "internal", memory.element.location};
         std::optional<frontend::PackedBounds> packed_bounds;
         if (memory.element.packed_left_index && memory.element.packed_right_index) {
             packed_bounds.emplace(*memory.element.packed_left_index, *memory.element.packed_right_index);
         }
         signal.unpacked_memory = UnpackedMemoryShape{first, last, memory.element.width, memory.element.is_signed,
             memory.left > memory.right, std::move(packed_bounds)};
+        return signal;
+    };
+    for (const auto& memory : elaborated.top.memories) {
+        auto signal = event_memory_signal(memory, memory.element.name);
         signals.emplace(signal.name, signal);
         result.signals.push_back(std::move(signal));
     }
@@ -7720,7 +10083,7 @@ static TIRModule lower_module(
             const auto& constant = *scope.declared_constant;
             result.parameters.push_back(TIRConstant{constant.name, "localparam",
                 constant.value, constant.width, constant.is_signed, constant.location, constant.packed_bounds,
-                constant.wide_value, constant.packed_members, constant.packed_dimensions, constant.unpacked_array, constant.enum_type, constant.array_elements});
+                constant.wide_value, constant.packed_members, constant.packed_dimensions, constant.unpacked_array, constant.enum_type, constant.array_elements, constant.four_state_literal});
         }
         if (!scope.declared_signal) continue;
         const auto& source_signal = *scope.declared_signal;
@@ -7741,14 +10104,14 @@ static TIRModule lower_module(
     for (const auto& parameter : elaborated.top.parameters) {
         TIRConstant constant{parameter.name, "parameter", parameter.value, parameter.width,
                              parameter.is_signed, parameter.location, parameter.packed_bounds,
-                             parameter.wide_value, parameter.packed_members, parameter.packed_dimensions, parameter.unpacked_array, parameter.enum_type, parameter.array_elements};
+                             parameter.wide_value, parameter.packed_members, parameter.packed_dimensions, parameter.unpacked_array, parameter.enum_type, parameter.array_elements, parameter.four_state_literal};
         constants.emplace(constant.name, constant);
         result.parameters.push_back(std::move(constant));
     }
     for (const auto& localparam : elaborated.top.localparams) {
         TIRConstant constant{localparam.name, "localparam", localparam.value, localparam.width,
                              localparam.is_signed, localparam.location, localparam.packed_bounds,
-                             localparam.wide_value, localparam.packed_members, localparam.packed_dimensions, localparam.unpacked_array, localparam.enum_type, localparam.array_elements};
+                             localparam.wide_value, localparam.packed_members, localparam.packed_dimensions, localparam.unpacked_array, localparam.enum_type, localparam.array_elements, localparam.four_state_literal};
         if (!constants.emplace(constant.name, constant).second) {
             throw LoweringError(localparam.location,
                 "duplicate constant name in the elaborated symbol table");
@@ -7943,7 +10306,11 @@ static TIRModule lower_module(
         }
         data = resize_assignment(std::move(data), width, destination.is_signed);
         const auto qualify = [&](const auto& self, TypedExpression& expression) -> void {
-            if (expression.kind == "signal") expression.value = visible_signals.at(expression.value).name;
+            if (expression.kind == "signal") {
+                const auto& bindings = expression.module_capture && functions.module_signals
+                    ? *functions.module_signals : visible_signals;
+                expression.value = bindings.at(expression.value).name;
+            }
             for (auto& operand : expression.operands) self(self, operand);
         };
         qualify(qualify, enable);
@@ -8004,6 +10371,12 @@ static TIRModule lower_module(
                         source.packed_members, source.packed_dimensions, source.unpacked_array, source.enum_type});
                 };
                 for (const auto& source : instance.signals) add(source, "internal");
+                if (dynamic_packed_reads) {
+                    for (const auto& memory : instance.memories) {
+                        const auto name = scope + memory.element.name;
+                        hierarchical_read_signals.insert_or_assign(name, event_memory_signal(memory, name));
+                    }
+                }
                 for (const auto& port : instance.ports) add(port, "hierarchical_port");
                 for (const auto& node : instance.generate_scopes) {
                     if (node.declared_signal) add(*node.declared_signal, "internal");
@@ -8129,7 +10502,7 @@ static TIRModule lower_module(
             result.clocks.end()) {
             result.clocks.push_back(*process.clock);
         }
-        if (result.clocks.size() > 1 && !event_bindings) {
+        if (result.clocks.size() > 1 && !event_bindings && !four_state) {
             throw LoweringError(process.location,
                                    "multi-clock lowering is outside the Phase 0 profile",
                                    frontend::InputDiagnosticKind::Unsupported);
@@ -8185,6 +10558,8 @@ static TIRModule lower_module(
                 process.location, {}};
             CombinationalEnvironment environment;
             environment.subprograms = &top_functions;
+            if (target->second.unpacked_memory && large_event_memory(*target->second.unpacked_memory, target->second.width))
+                environment.loop_value_writer = &emit_loop_value;
             auto next_value = lower_clocked_process(process.body, target_name,
                 target->second, selected_unit->tokens, process_reads, constants,
                 std::move(hold), four_state, module_counters, environment);
@@ -8200,7 +10575,8 @@ static TIRModule lower_module(
             result.next_state_equations.push_back(TIREquation{
                 target_name, target->second.width, std::move(next_value),
                 process.location, four_state && process.falling_edge,
-                four_state ? process.async_reset : std::nullopt});
+                four_state ? process.async_reset : std::nullopt,
+                four_state ? *process.clock : std::string{}});
         }
     }
 
@@ -8220,7 +10596,7 @@ static TIRModule lower_module(
         for (const auto& [name, value] : local_constants) {
             scoped_constants.insert_or_assign(name, TIRConstant{value.name, "localparam",
                 value.value, value.width, value.is_signed, value.location, value.packed_bounds,
-                value.wide_value, value.packed_members, value.packed_dimensions, value.unpacked_array, value.enum_type, value.array_elements});
+                value.wide_value, value.packed_members, value.packed_dimensions, value.unpacked_array, value.enum_type, value.array_elements, value.four_state_literal});
             scoped_signals.erase(name);
         }
         for (const auto& [name, declaration] : elaboration::visible_generate_signals(
@@ -8232,6 +10608,34 @@ static TIRModule lower_module(
             }
             scoped_signals.insert_or_assign(name, signal->second);
             scoped_constants.erase(name);
+        }
+        for (const auto& capture : module_generate_scopes) {
+            const auto& owner = capture.scope_path;
+            if (capture.kind != "let_capture" || (scope_path != owner &&
+                !(owner.size() < scope_path.size() && scope_path.compare(0, owner.size(), owner) == 0 &&
+                  scope_path[owner.size()] == '.'))) continue;
+            const auto visible = elaboration::visible_generate_signals(module_generate_scopes, owner,
+                capture.scoped_constants);
+            const auto& name = capture.local_name;
+            if (const auto declaration = visible.find(name); declaration != visible.end()) {
+                scoped_signals.emplace(capture.path, module_signals.at(declaration->second->name));
+            } else if (const auto constant = capture.scoped_constants.find(name);
+                       constant != capture.scoped_constants.end()) {
+                const auto& value = constant->second;
+                scoped_constants.emplace(capture.path, TIRConstant{value.name, "localparam",
+                    value.value, value.width, value.is_signed, value.location, value.packed_bounds,
+                    value.wide_value, value.packed_members, value.packed_dimensions, value.unpacked_array,
+                    value.enum_type, value.array_elements, value.four_state_literal});
+            } else if (const auto genvar = capture.genvar_values.find(name);
+                       genvar != capture.genvar_values.end()) {
+                scoped_constants.emplace(capture.path, TIRConstant{name, "genvar", genvar->second, 32,
+                    true, capture.location, frontend::PackedBounds{31, 0}});
+            } else if (const auto signal = module_signals.find(name); signal != module_signals.end()) {
+                scoped_signals.emplace(capture.path, signal->second);
+            } else {
+                throw LoweringError(capture.location, "generated lexical capture does not name a value: '" + name + "'",
+                    frontend::InputDiagnosticKind::Unsupported);
+            }
         }
         return std::make_pair(std::move(scoped_signals), std::move(scoped_constants));
     };
@@ -8310,7 +10714,7 @@ static TIRModule lower_module(
             record_four_state_edge(result, process->falling_edge);
             if (std::find(result.clocks.begin(), result.clocks.end(), clock) == result.clocks.end())
                 result.clocks.push_back(clock);
-            if (!event_bindings && (result.clocks.size() > 1 || (reset && !four_state))) {
+            if (!event_bindings && !four_state && (result.clocks.size() > 1 || reset)) {
                 throw LoweringError(process->location, "generated asynchronous reset or multiple clocks require event-mask lowering");
             }
             if (reset) {
@@ -8324,6 +10728,7 @@ static TIRModule lower_module(
             CombinationalEnvironment environment;
             environment.subprograms = &functions;
             environment.touched = &writes;
+            environment.generated_process_signals = &process_signals;
             for (const auto& [name, signal] : process_signals) {
                 environment.values.emplace(name, TypedExpression{"signal", name,
                     signal.width, signal.is_signed, signal.location, {}});
@@ -8333,8 +10738,11 @@ static TIRModule lower_module(
         };
         std::set<std::string> generated_loop_values;
         const auto qualify_expression = [&](const auto& self, TypedExpression& node) -> void {
-            if (node.kind == "signal" && !generated_loop_values.count(node.value))
-                node.value = scoped_reads.at(node.value).name;
+            if (node.kind == "signal" && !generated_loop_values.count(node.value)) {
+                const auto& bindings = node.module_capture && functions.module_signals
+                    ? *functions.module_signals : scoped_reads;
+                node.value = bindings.at(node.value).name;
+            }
             if (node.kind == "packed_invalid" || node.kind == "memory_invalid")
                 node.value = scope.path + "." + node.value;
             for (auto& operand : node.operands) self(self, operand);
@@ -8367,6 +10775,7 @@ static TIRModule lower_module(
                 CombinationalEnvironment environment;
                 environment.subprograms = &functions;
                 environment.touched = &writes;
+                environment.generated_process_signals = &process_signals;
                 TypedExpression hold{"signal", name, lexical.width, lexical.is_signed, location, {}};
                 expression = lower_clocked_process(process->body, name, lexical, selected_unit->tokens,
                     scoped_reads, process_constants, std::move(hold), four_state, module_counters, environment);
@@ -8404,7 +10813,7 @@ static TIRModule lower_module(
                 }
                 result.next_state_equations.push_back(
                     {storage, width, std::move(value), location, four_state && process->falling_edge,
-                     four_state ? reset : std::nullopt});
+                     four_state ? reset : std::nullopt, four_state ? clock : std::string{}});
             };
 
             if (coverage.whole) {
@@ -8844,7 +11253,7 @@ static TIRModule lower_module(
                     const auto* pattern = assignment.assignment_pattern.empty() ? nullptr : &assignment.assignment_pattern;
                     return lower_struct_assignment(unit.tokens, assignment.expression, target_symbol->second.packed_members,
                         target_symbol->second.width, target_symbol->second.is_signed, pattern,
-                        assignment_signals, assignment_constants, lower_value);
+                        assignment_signals, assignment_constants, lower_value, &functions);
                 }
                 if (selected_target && struct_pattern) {
                     if (plain_field_select && struct_pattern->members.empty() && struct_pattern->rhs_overlap) {
@@ -8874,7 +11283,8 @@ static TIRModule lower_module(
                     }
                     return lower_array_pattern_assignment(unit.tokens, target_symbol->second,
                         lvalue.after_last_token == lvalue.first_token + 1, assignment.expression,
-                        assignment.assignment_pattern, assignment.location, assignment_signals, assignment_constants, lower_value);
+                        assignment.assignment_pattern, assignment.location, assignment_signals, assignment_constants, lower_value,
+                        true, &functions);
                 }
                 if (target_symbol->second.unpacked_array && !selected_target) {
                     return lower_whole_array_value(target_symbol->second, unit.tokens, assignment.expression,
@@ -8890,16 +11300,19 @@ static TIRModule lower_module(
             const auto rewrite_module_signal_aliases =
                 [&](const auto& self, TypedExpression& node) -> void {
                     if (node.kind == "signal") {
-                        const auto expression_alias =
-                            module_expression_aliases.find(node.value);
-                        if (expression_alias != module_expression_aliases.end()) {
+                        const auto& bindings = node.module_capture ? module_signals : assignment_signals;
+                        const auto alias = bindings.find(node.value);
+                        const auto module_signal = module_signals.find(node.value);
+                        const auto expression_alias = module_expression_aliases.find(node.value);
+                        if (expression_alias != module_expression_aliases.end() &&
+                            alias != bindings.end() && module_signal != module_signals.end() &&
+                            alias->second.name == module_signal->second.name) {
                             auto actual = expression_alias->second;
                             convert_context_operand(actual, node.width, node.is_signed);
                             node = std::move(actual);
                             return;
                         }
-                        const auto alias = assignment_signals.find(node.value);
-                        if (alias != assignment_signals.end()) {
+                        if (alias != bindings.end()) {
                             node.value = alias->second.name;
                             if (alias->second.role == "hierarchical_port")
                                 hierarchical_ports_read.insert(node.value);
@@ -8974,7 +11387,8 @@ static TIRModule lower_module(
                 const std::map<std::string, TIRSignal>& assignment_signals,
                 std::string_view generate_path) {
             const SubprogramScope functions{module.functions, module.tasks, module_constants, {},
-                dynamic_packed_reads, dynamic_packed_reads ? &module_signals : nullptr,
+                dynamic_packed_reads, (dynamic_packed_reads || result.semantic_profile == frontend::kLivenessProfile)
+                    ? &module_signals : nullptr,
                 packed_reads, &module_generated_functions, generate_path};
             if (assignment.concatenated_targets.empty()) {
                 lower_assignment(assignment, assignment_constants, assignment_signals, functions);
@@ -9568,6 +11982,28 @@ static TIRModule lower_module(
         }
     };
 
+    const auto lower_scoped_disable = [&](frontend::ExpressionSpan span,
+                                          const elaboration::GenerateResolution* owner) {
+        const auto [guard_signals, guard_constants] = owner
+            ? generated_symbols(owner->path, owner->genvar_values, owner->scoped_constants,
+                owner->location, elaborated.top.generate_scopes, signals, constants)
+            : std::make_pair(signals, constants);
+        const SubprogramScope functions{selected->functions, selected->tasks, constants, {},
+            dynamic_packed_reads, &signals, packed_reads, &top_generated_functions,
+            owner ? std::string_view{owner->path} : std::string_view{}};
+        auto expression = ExpressionParser(selected_unit->tokens, span, guard_signals, guard_constants,
+            0, four_state, &functions).parse();
+        const auto qualify = [&](const auto& self, TypedExpression& node) -> void {
+            if (node.kind == "signal") {
+                const auto& bindings = node.module_capture ? signals : guard_signals;
+                node.value = bindings.at(node.value).name;
+            }
+            for (auto& operand : node.operands) self(self, operand);
+        };
+        qualify(qualify, expression);
+        return expression;
+    };
+
     for (const auto& instance : elaborated.top.instances) {
         if (checkpoint) checkpoint();
         const auto& connection_unit = instance.binding
@@ -9605,6 +12041,10 @@ static TIRModule lower_module(
             throw LoweringError(syntax_instance->location,
                 "T016 hierarchy source module cannot be resolved");
         }
+        if (!child_module->covergroup_instances.empty())
+            throw LoweringError(child_module->covergroup_instances.front().location,
+                "static covergroup instances must be declared in the selected top module",
+                frontend::InputDiagnosticKind::Unsupported);
         std::map<std::string, TypedExpression> four_state_defaults;
         if (four_state) {
             std::map<std::string, TIRConstant> default_constants;
@@ -9613,7 +12053,7 @@ static TIRModule lower_module(
                     default_constants.emplace(value.name, TIRConstant{value.name, kind, value.value,
                         value.width, value.is_signed, value.location, value.packed_bounds, value.wide_value,
                         value.packed_members, value.packed_dimensions, value.unpacked_array, value.enum_type,
-                        value.array_elements});
+                        value.array_elements, value.four_state_literal});
                 }
             };
             for (std::size_t i = 0; i < child_module->ports.size(); ++i) {
@@ -9648,7 +12088,9 @@ static TIRModule lower_module(
         if (!syntax_instance->wildcard_port_connection &&
             syntax_instance->port_connections.size() != instance.connections.size() &&
             std::none_of(instance.connections.begin(), instance.connections.end(),
-                [](const auto& connection) { return connection.default_value.has_value(); })) {
+                [](const auto& connection) {
+                    return connection.default_value || connection.event_falling || connection.inferred_disable_token;
+                })) {
             throw LoweringError(syntax_instance->location,
                 "hierarchy source connection count does not match the elaborated instance");
         }
@@ -9686,7 +12128,8 @@ static TIRModule lower_module(
                 return {"signal", actual->second.name, actual->second.width, false, syntax_connection.location, {}};
             }
             const auto& constant = instance_constants.at(connection.actual_expression);
-            const auto value = constant.wide_value ? elaboration::packed_literal_text(*constant.wide_value) :
+            const auto value = !constant.four_state_literal.empty() ? constant.four_state_literal :
+                constant.wide_value ? elaboration::packed_literal_text(*constant.wide_value) :
                 elaboration::integral_value_text(constant.value, false);
             return {"constant", value, constant.width, false, syntax_connection.location, {}};
         };
@@ -9745,7 +12188,8 @@ static TIRModule lower_module(
                 const auto& connection = instance.connections[index];
                 const auto& name = connection.formal_port;
                 const auto* syntax = source_connection(index, name);
-                if (!connection.default_value && (!syntax || syntax->actual.first_token >= connection_tokens.size())) {
+                if (!connection.default_value && !connection.event_falling && !connection.inferred_disable_token &&
+                    (!syntax || syntax->actual.first_token >= connection_tokens.size())) {
                     throw LoweringError(syntax ? syntax->location : syntax_instance->location,
                         (nested ? context : "T016 hierarchy") + " connection could not be mapped to a source expression");
                 }
@@ -9755,6 +12199,45 @@ static TIRModule lower_module(
                 if (formal == instance.ports.end()) {
                     throw LoweringError(loc, (nested ? context : "elaborated hierarchy") +
                         " port cannot be mapped to its formal declaration");
+                }
+                if (connection.event_falling) {
+                    const auto& clock = signals.at(connection.actual_expression);
+                    TypedExpression signal{"signal", clock.name, 1, false, loc, {}};
+                    // Event Mask canonicalizes the inverted proxy to the source falling edge.
+                    if (*connection.event_falling) {
+                        const auto proxy_name = instance.instance_name + ".__q3a_checker_event." + formal->name;
+                        TIRSignal proxy{proxy_name, 1, false, "internal", loc};
+                        if (!signals.emplace(proxy_name, proxy).second)
+                            throw LoweringError(loc, "checker event proxy conflicts with a hierarchical signal");
+                        result.signals.push_back(proxy);
+                        result.combinational_equations.push_back({proxy_name, 1,
+                            TypedExpression{"unary", "~", 1, false, loc, {std::move(signal)}}, loc});
+                        driven_targets.insert(proxy_name);
+                        signal = {"signal", proxy_name, 1, false, loc, {}};
+                    }
+                    if (!connect_input(*formal, std::move(signal)))
+                        throw LoweringError(loc, duplicate_port);
+                    continue;
+                }
+                if (connection.inferred_disable_token) {
+                    const auto token = *connection.inferred_disable_token;
+                    const elaboration::GenerateResolution* owner = nullptr;
+                    if (token != selected->first_token) {
+                        const auto& scopes = elaborated.top.generate_scopes;
+                        const auto found = std::find_if(scopes.begin(), scopes.end(), [&](const auto& scope) {
+                            return scope.assertion_default_token == token &&
+                                (instance_scope == scope.path ||
+                                 instance_scope.compare(0, scope.path.size() + 1, scope.path + ".") == 0);
+                        });
+                        if (found == scopes.end())
+                            throw LoweringError(loc, "cannot locate checker inferred disable declaration scope");
+                        owner = &*found;
+                    }
+                    auto value = lower_scoped_disable(selected->assertion_disable_expressions.at(token), owner);
+                    if (value.width != formal->width)
+                        throw LoweringError(loc, "inferred disable width does not match checker input '" + name + "'");
+                    if (!connect_input(*formal, std::move(value))) throw LoweringError(loc, duplicate_port);
+                    continue;
                 }
                 if (connection.default_value) {
                     const auto* packed = std::get_if<PackedValue>(&*connection.default_value);
@@ -9872,9 +12355,10 @@ static TIRModule lower_module(
                 }
             }
         };
-        const bool generated_processes = std::any_of(instance.generate_scopes.begin(), instance.generate_scopes.end(),
-            [](const auto& scope) { return scope.kind == "process"; });
-        if (event_bindings || four_state || generated_processes ||
+        const bool liveness_child = result.semantic_profile == frontend::kLivenessProfile;
+        const bool generated_behavior = std::any_of(instance.generate_scopes.begin(), instance.generate_scopes.end(),
+            [&](const auto& scope) { return scope.kind == "process" || (liveness_child && scope.property_token); });
+        if (event_bindings || four_state || generated_behavior ||
             !instance.child_instances.empty() || !instance.memories.empty()) {
             elaboration::ElaborationResult nested_elaboration;
             nested_elaboration.profile_id = elaborated.profile_id;
@@ -10110,6 +12594,10 @@ static TIRModule lower_module(
                 }
                 rewrite_nested_expression(rewrite_nested_expression,
                                            equation.expression);
+                if (!equation.four_state_clock.empty()) {
+                    equation.four_state_clock = map_event_input(equation.four_state_clock,
+                        syntax_instance->location, "nested hierarchy clock");
+                }
                 if (equation.four_state_async_reset) {
                     equation.four_state_async_reset->signal =
                         map_reset(equation.four_state_async_reset->signal, equation.location);
@@ -10157,7 +12645,7 @@ static TIRModule lower_module(
                 if (std::find(result.clocks.begin(), result.clocks.end(), actual) == result.clocks.end()) {
                     result.clocks.push_back(actual);
                 }
-                if (result.clocks.size() > 1 && !event_bindings) {
+                if (result.clocks.size() > 1 && !event_bindings && !four_state) {
                     throw LoweringError(syntax_instance->location,
                         "multi-clock lowering is outside the Phase 0 profile",
                         frontend::InputDiagnosticKind::Unsupported);
@@ -10186,18 +12674,24 @@ static TIRModule lower_module(
                 property.clock = map_nested_clock(property.clock,
                                                    property.location);
                 property.name = instance.instance_name + "." + property.name;
-                const auto rewrite_nested_property_sequence =
-                    [&](TIRSequence& sequence) {
-                        for (auto& term : sequence.terms) {
-                            rewrite_nested_expression(
-                                rewrite_nested_expression, term.predicate);
-                        }
-                        for (auto& transition : sequence.automaton.transitions) {
-                            rewrite_nested_expression(
-                                rewrite_nested_expression,
-                                transition.predicate);
-                        }
-                    };
+                const auto rewrite_property_predicate = [&](const auto& self, TypedExpression& predicate) -> void {
+                    if (predicate.kind == "event_handoff" || predicate.kind == "event_handoff_stage") {
+                        auto& clock = predicate.operands[1];
+                        clock.value = map_nested_clock(clock.value, clock.location);
+                        rewrite_nested_expression(rewrite_nested_expression, predicate.operands[0]);
+                        if (predicate.kind == "event_handoff")
+                            for (auto i = std::size_t{2}; i < predicate.operands.size(); ++i)
+                                self(self, predicate.operands[i]);
+                    } else {
+                        rewrite_nested_expression(rewrite_nested_expression, predicate);
+                    }
+                };
+                const auto rewrite_nested_property_sequence = [&](TIRSequence& sequence) {
+                    for (auto& term : sequence.terms)
+                        rewrite_property_predicate(rewrite_property_predicate, term.predicate);
+                    for (auto& transition : sequence.automaton.transitions)
+                        rewrite_property_predicate(rewrite_property_predicate, transition.predicate);
+                };
                 if (property.disable_iff)
                     rewrite_nested_expression(rewrite_nested_expression, *property.disable_iff);
                 rewrite_nested_property_sequence(property.antecedent);
@@ -10219,6 +12713,10 @@ static TIRModule lower_module(
                         property.consequent_history_guard_signal;
                 }
                 append_named_property(result, std::move(property));
+            }
+            for (auto initial : nested_model.initial_values) {
+                initial.signal = instance.instance_name + "." + initial.signal;
+                result.initial_values.push_back(std::move(initial));
             }
             for (auto guard : nested_model.history_guards) {
                 guard.clock = map_nested_clock(guard.clock,
@@ -10296,7 +12794,7 @@ static TIRModule lower_module(
                                             const std::string& kind) {
             TIRConstant constant{value.name, kind, value.value, value.width,
                 value.is_signed, value.location, value.packed_bounds, value.wide_value,
-                value.packed_members, value.packed_dimensions, value.unpacked_array, value.enum_type, value.array_elements};
+                value.packed_members, value.packed_dimensions, value.unpacked_array, value.enum_type, value.array_elements, value.four_state_literal};
             if (!child_constants.emplace(constant.name, constant).second) {
                 throw LoweringError(value.location,
                     "duplicate child parameter/localparam name '" + value.name + "'");
@@ -10316,7 +12814,7 @@ static TIRModule lower_module(
             result.parameters.push_back(TIRConstant{
                 instance.instance_name + "." + value.name, "localparam", value.value,
                 value.width, value.is_signed, value.location, value.packed_bounds, value.wide_value,
-                value.packed_members, value.packed_dimensions, value.unpacked_array, value.enum_type, value.array_elements});
+                value.packed_members, value.packed_dimensions, value.unpacked_array, value.enum_type, value.array_elements, value.four_state_literal});
         }
         const auto child_generated_functions = generated_functions(*child_module, instance.generate_scopes,
             child_signals, child_constants);
@@ -10500,8 +12998,7 @@ static TIRModule lower_module(
         capture_child_output_bit_bindings(child_output_bindings);
         validate_routed_output_sources();
 
-        std::map<std::string,
-            const frontend::PropertyDeclarationSyntax*> child_property_declarations;
+        SvaPropertyDeclarations child_property_declarations;
         for (const auto& declaration : child_module->property_declarations) {
             if (!child_property_declarations.emplace(declaration.name,
                     &declaration).second) {
@@ -10518,6 +13015,7 @@ static TIRModule lower_module(
                 std::to_string(property_index + 1);
             std::string child_clock;
             bool child_falling = check.falling_edge;
+            auto child_disable = check.disable_iff;
             frontend::ExpressionSpan sequence_span;
             if (check.sequence) {
                 sequence_span = *check.sequence;
@@ -10538,10 +13036,16 @@ static TIRModule lower_module(
                 sequence_span = declaration->second->sequence;
                 child_clock = declaration->second->clock;
                 child_falling = declaration->second->falling_edge;
+                child_disable = declaration->second->disable_iff;
             } else {
                 throw LoweringError(check.location,
                     "child property check has neither an inline sequence nor a property reference");
             }
+            const bool liveness = result.semantic_profile == frontend::kLivenessProfile;
+            if (liveness && (child_clock.empty() || child_disable))
+                throw LoweringError(check.location, child_clock.empty() ?
+                    "named liveness check requires an explicit sampling clock" :
+                    "child liveness property has a disable iff clause", frontend::InputDiagnosticKind::Unsupported);
             if (check.label) local_property_name = *check.label;
             if (child_falling) {
                 throw LoweringError(check.location, "falling-edge child property requires event hierarchy lowering",
@@ -10575,6 +13079,19 @@ static TIRModule lower_module(
 
             SvaSequenceScope sequence_scope;
             sequence_scope.subprograms = &child_functions;
+            if (liveness) {
+                sequence_scope.liveness = true;
+                sequence_scope.property_clock.emplace(clock, child_falling);
+                sequence_scope.liveness_properties = &child_property_declarations;
+                sequence_scope.declaration_tokens = &child_unit->tokens;
+                sequence_scope.liveness_clock_aliases = &child_expression_aliases;
+                for (const auto& declaration : child_module->sequence_declarations)
+                    if (child_property_declarations.count(declaration.name) ||
+                        child_signals.count(declaration.name) || child_constants.count(declaration.name) ||
+                        !sequence_scope.declarations.emplace(declaration.name, &declaration).second)
+                        throw LoweringError(declaration.location,
+                            "conflicting child named sequence declaration '" + declaration.name + "'");
+            }
             auto lowered = lower_sva_property(sequence_span,
                 child_unit->tokens, child_signals, child_constants, false, &sequence_scope);
             const auto rewrite_child_property_aliases =
@@ -10709,44 +13226,158 @@ static TIRModule lower_module(
     }
 
     std::map<std::size_t, const frontend::PropertyCheckSyntax*> generated_checks;
-    index_generate_property_syntax(selected->generate_items, generated_checks);
+    std::map<std::size_t, const frontend::GenerateSyntax*> generated_declarations;
+    index_generate_assertion_syntax(selected->generate_items, generated_checks, generated_declarations);
     auto domains = result.clocks;
+    std::multimap<std::size_t, const elaboration::GenerateResolution*> assertion_defaults;
+    for (const auto& scope : elaborated.top.generate_scopes) {
+        if (scope.assertion_default_token) assertion_defaults.emplace(*scope.assertion_default_token, &scope);
+    }
+    frontend::ParsedModule generated_group;
+    generated_group.name = selected->name;
+    const bool liveness = result.semantic_profile == frontend::kLivenessProfile;
+    if (result.semantic_profile == frontend::kEventMaskSynthesisProfile || liveness)
+        generated_group.sequence_declarations = selected->sequence_declarations;
+    SvaPropertyDeclarations module_properties;
+    GeneratedLivenessScopes liveness_scopes;
+    const LivenessSymbolLookup liveness_symbols = [&](const auto& site) {
+        return generated_symbols(site.scope_path, site.genvar_values, site.scoped_constants,
+            site.location, elaborated.top.generate_scopes, signals, constants);
+    };
+    if (liveness) {
+        generated_group.property_declarations = selected->property_declarations;
+        for (const auto& declaration : selected->property_declarations)
+            module_properties.emplace(declaration.name, &declaration);
+        if (!generated_declarations.empty()) {
+            for (const auto& site : elaborated.top.generate_scopes) {
+                if (site.declared_signal || site.kind == "for-iteration") {
+                    liveness_scopes[site.scope_path].value_names.insert(site.local_name);
+                } else if (site.declared_constant) {
+                    const auto split = site.path.rfind('.');
+                    liveness_scopes[site.path.substr(0, split)].value_names.insert(site.path.substr(split + 1));
+                }
+            }
+            for (const auto& site : elaborated.top.generate_scopes) {
+                if (!site.assertion_declaration_token) continue;
+                auto& lexical = liveness_scopes[site.scope_path];
+                lexical.site = &site;
+                lexical.declaration_tokens.insert(*site.assertion_declaration_token);
+                const auto* node = generated_declarations.at(*site.assertion_declaration_token);
+                if (lexical.value_names.count(site.local_name) || lexical.properties.count(site.local_name) ||
+                    lexical.sequences.count(site.local_name))
+                    throw LoweringError(site.location, "duplicate generate-local assertion declaration '" +
+                        site.local_name + "'");
+                if (node->property_declaration)
+                    lexical.properties.emplace(site.local_name, &*node->property_declaration);
+                else
+                    lexical.sequences.emplace(site.local_name, &*node->sequence_declaration);
+            }
+            for (auto& [path, lexical] : liveness_scopes) {
+                const auto parent = path.rfind('.');
+                if (parent != std::string::npos)
+                    lexical.parent = find_liveness_scope(liveness_scopes, std::string_view(path).substr(0, parent));
+            }
+        }
+    }
     for (const auto& scope : elaborated.top.generate_scopes) {
         if (!scope.property_token) continue;
-        if (!dynamic_packed_reads && !four_state) {
-            throw LoweringError(scope.location, "generated property requires event-mask synthesis or four-state lowering",
+        if (!dynamic_packed_reads && !four_state && !liveness) {
+            throw LoweringError(scope.location, "generated property requires event-mask, four-state or liveness lowering",
                 frontend::InputDiagnosticKind::Unsupported);
         }
         const auto syntax = generated_checks.find(*scope.property_token);
         if (syntax == generated_checks.end())
             throw LoweringError(scope.location, "active generated property is missing from source syntax");
         auto check = *syntax->second;
+        const auto* lexical = find_liveness_scope(liveness_scopes, scope.path);
+        std::optional<LivenessSymbols> declared_clock_symbols;
+        if (liveness && !check.clock && check.property_reference) {
+            const auto declaration = resolve_liveness_declaration(*check.property_reference, module_properties,
+                lexical, &GeneratedLivenessScope::properties);
+            if (!declaration)
+                throw LoweringError(check.location,
+                    "unresolved generated liveness property reference '" + *check.property_reference + "'");
+            if (declaration.syntax->clock.empty())
+                throw LoweringError(check.location, "generated named liveness check requires an explicit sampling clock",
+                                    frontend::InputDiagnosticKind::Unsupported);
+            check.clock = declaration.syntax->clock;
+            check.falling_edge = declaration.syntax->falling_edge;
+            if (declaration.owner) declared_clock_symbols = liveness_symbols(*declaration.owner->site);
+            else check.default_clock_token = selected->first_token;
+        }
+        if (!check.clock)
+            throw LoweringError(check.location, "generated assertion has no bound sampling clock",
+                                frontend::InputDiagnosticKind::Unsupported);
         auto [visible, local_constants] = generated_symbols(scope.path, scope.genvar_values,
             scope.scoped_constants, scope.location, elaborated.top.generate_scopes, signals, constants);
+        const auto declaration_scope = [&](std::size_t token) -> const elaboration::GenerateResolution* {
+            if (token == selected->first_token) return nullptr;
+            const auto [first, last] = assertion_defaults.equal_range(token);
+            for (auto entry = first; entry != last; ++entry) {
+                const auto& owner = entry->second->assertion_declaration_token
+                    ? entry->second->scope_path : entry->second->path;
+                if (scope.path == owner || scope.path.compare(0, owner.size() + 1, owner + ".") == 0)
+                    return entry->second;
+            }
+            throw LoweringError(check.location, "cannot locate the declaration scope of an assertion default");
+        };
+        const auto default_symbols = [&](const elaboration::GenerateResolution* owner) {
+            if (!owner) return std::make_pair(signals, constants);
+            return generated_symbols(owner->assertion_declaration_token ? owner->scope_path : owner->path,
+                                     owner->genvar_values, owner->scoped_constants, owner->location,
+                                     elaborated.top.generate_scopes, signals, constants);
+        };
+
+        for (const auto& [key, binding] : check.inferred_clock_bindings) {
+            const auto [owner_signals, owner_constants] =
+                default_symbols(declaration_scope(binding.declaration_token));
+            const auto clock = owner_signals.find(binding.signal);
+            if (clock != owner_signals.end()) visible.emplace(key, clock->second);
+        }
         const bool falling = check.falling_edge;
-        const auto local_clock = visible.find(*check.clock);
-        if (local_clock == visible.end() || local_clock->second.role != "input" || local_clock->second.width != 1)
-            throw LoweringError(check.location, "generated property clock must resolve to a one-bit input");
+        const auto clock_scope = check.default_clock_token
+            ? std::optional{default_symbols(declaration_scope(*check.default_clock_token))} : std::nullopt;
+        const auto& clock_signals = declared_clock_symbols ? declared_clock_symbols->first :
+            clock_scope ? clock_scope->first : visible;
+        const auto local_clock = clock_signals.find(*check.clock);
+        const bool event_sampling = result.semantic_profile == frontend::kEventMaskSynthesisProfile;
+        if (local_clock == clock_signals.end() || local_clock->second.width != 1 ||
+            (!event_sampling && local_clock->second.role != "input"))
+            throw LoweringError(check.location, "generated property clock must resolve to a supported one-bit signal");
         const auto& clock = local_clock->second.name;
-        if (std::find(domains.begin(), domains.end(), clock) == domains.end()) domains.push_back(clock);
+        if (check.require_caller_clock_match) {
+            const auto caller_clock = visible.find(*check.clock);
+            if (caller_clock == visible.end() || caller_clock->second.name != clock)
+                throw LoweringError(check.location, "parameterized property call specifies conflicting sampling clocks",
+                                    frontend::InputDiagnosticKind::Unsupported);
+        }
+        std::optional<TypedExpression> disable;
+        if (check.default_disable_token) {
+            disable = lower_scoped_disable(*check.disable_iff, declaration_scope(*check.default_disable_token));
+        }
+        if (std::find(domains.begin(), domains.end(), clock) == domains.end()) {
+            if (liveness && !domains.empty())
+                throw LoweringError(check.location, "generated liveness property has a conflicting sampling clock",
+                                    frontend::InputDiagnosticKind::Unsupported);
+            domains.push_back(clock);
+        }
         auto label = check.label.value_or("property_check_" + std::to_string(*scope.property_token));
         if (!scope.path.empty()) label = scope.path + "." + label;
         check.label = std::move(label);
 
-        frontend::ParsedModule group;
-        group.name = selected->name;
-        group.property_checks.push_back(std::move(check));
-        const SubprogramScope functions{selected->functions, selected->tasks, constants, {}, dynamic_packed_reads, nullptr,
+        generated_group.property_checks.assign(1, std::move(check));
+        const SubprogramScope functions{selected->functions, selected->tasks, constants, {}, dynamic_packed_reads, &signals,
             packed_reads, &top_generated_functions, scope.path};
         if (!four_state) result.clocks.assign(1, clock);
         const auto start = result.next_state_equations.size();
-        lower_top_checks(result, group, *selected_unit, visible, local_constants, {}, nullptr,
-            dynamic_packed_reads, packed_reads, &functions);
+        lower_top_checks(result, generated_group, *selected_unit, visible, local_constants, {}, nullptr,
+            dynamic_packed_reads, packed_reads, &functions, {}, std::nullopt,
+            {&local_clock->second, disable ? &*disable : nullptr, lexical, &liveness_symbols}, event_bindings);
         if (event_bindings) {
             for (auto index = start; index < result.next_state_equations.size(); ++index) {
                 const auto& target = result.next_state_equations[index].target;
-                event_bindings->state_domains.emplace(target, clock);
-                if (falling) event_bindings->falling_edge_states.insert(target);
+                if (event_bindings->state_domains.emplace(target, clock).second && falling)
+                    event_bindings->falling_edge_states.insert(target);
             }
         }
     }
@@ -10790,11 +13421,12 @@ static TIRModule lower_module(
             result.clocks.assign(1, clock);
             const auto first_state = result.next_state_equations.size();
             lower_top_checks(result, standalone_only, *selected_unit, signals, constants,
-                source_units, references, dynamic_packed_reads, packed_reads, nullptr, clock, falling);
+                source_units, references, dynamic_packed_reads, packed_reads, nullptr, clock, falling,
+                {}, event_bindings);
             for (auto equation = first_state; equation < result.next_state_equations.size(); ++equation) {
                 const auto& target = result.next_state_equations[equation].target;
-                event_bindings->state_domains.emplace(target, clock);
-                if (falling) event_bindings->falling_edge_states.insert(target);
+                if (event_bindings->state_domains.emplace(target, clock).second && falling)
+                    event_bindings->falling_edge_states.insert(target);
             }
         }
         result.clocks = std::move(event_domains);
@@ -10920,6 +13552,26 @@ static TIRModule lower_module(
     return result;
 }
 
+#ifdef Q3A_ENABLE_DEVELOPMENT_FOUR_STATE
+TypedExpression lower_four_state_constant(const std::vector<frontend::Token>& tokens,
+    frontend::ExpressionSpan span, const std::map<std::string, TIRConstant>& constants,
+    std::uint64_t destination_width, std::optional<bool> comparison_signed) {
+    const std::map<std::string, TIRSignal> signals;
+    ExpressionParser parser(tokens, span, signals, constants, destination_width, true);
+    if (!comparison_signed) return parser.parse(destination_width != 0);
+
+    auto expression = parser.parse_raw();
+    if (has_context_operands(expression)) {
+        propagate_context_type(expression, destination_width, *comparison_signed);
+    } else {
+        normalize_expression_context(expression);
+        resolve_fill_width(expression, destination_width);
+    }
+    convert_context_operand(expression, destination_width, *comparison_signed);
+    return expression;
+}
+#endif
+
 bool packed_index_has_controlling_constant(const TypedExpression& expression) {
     return ExpressionParser::has_controlling_constant(expression);
 }
@@ -10943,6 +13595,14 @@ TIRModule lower_continuous_assignments(
     auto model = lower_module(source_units, elaborated, has_standalone ? &references : nullptr, has_standalone,
         nullptr, product_reads ? PackedReadEncoding::Product : PackedReadEncoding::Legacy);
     if (product_reads) materialize_product_packed_reads(model);
+    if (model.semantic_profile == frontend::kFourStateProfile && model.clocks.size() > 1) {
+        for (const auto& equation : model.next_state_equations) {
+            if (std::find(model.clocks.begin(), model.clocks.end(), equation.four_state_clock) == model.clocks.end()) {
+                throw LoweringError(equation.location, "four-state transition has no resolved sampling clock",
+                    frontend::InputDiagnosticKind::Unsupported);
+            }
+        }
+    }
     return model;
 }
 
@@ -11000,6 +13660,74 @@ static void materialize_function_locals(TIRModule& model) {
     }
     model.combinational_equations.insert(model.combinational_equations.end(),
         std::make_move_iterator(definitions.begin()), std::make_move_iterator(definitions.end()));
+}
+
+static void lower_event_endpoint_source_history(TIRModule& model, EventStateBindings& bindings,
+                                                const std::function<void()>& checkpoint) {
+    std::optional<HistoryStateLowerer> history;
+    const auto needs_history = [&](const auto& self, const TypedExpression& value) -> bool {
+        if (is_event_sequence_method(value)) return false;
+        return value.kind == "past" || value.kind == "gated_past" || value.kind == "sampled" ||
+            std::any_of(value.operands.begin(), value.operands.end(),
+                [&](const auto& operand) { return self(self, operand); });
+    };
+    const auto bind = [&](const auto& self, TypedExpression& value,
+                          const TypedExpression& clock, bool falling) -> void {
+        const bool endpoint = is_event_sequence_method(value);
+        const bool handoff = value.kind == "event_handoff" || value.kind == "event_handoff_stage";
+        if (endpoint || handoff) {
+            const bool declared = value.operands.size() > 1;
+            const auto& source = declared ? value.operands[1] : clock;
+            const bool source_falling = declared ? value.value == "negedge" : falling;
+            auto& body = value.operands.front();
+            self(self, body, source, source_falling);
+            if (endpoint && needs_history(needs_history, body)) {
+                if (!history) history.emplace(model, &bindings);
+                body = history->lower_handoff_predicate(body, source, source_falling);
+            }
+            for (std::size_t i = 2; i < value.operands.size(); ++i)
+                self(self, value.operands[i], clock, falling);
+            return;
+        }
+        if (value.kind == "gated_past" && value.operands.size() == 3) {
+            const auto& sampling_event = value.operands[2];
+            const auto& sampling_clock = sampling_event.operands.front();
+            const bool sampling_falling = sampling_event.value == "negedge";
+            self(self, value.operands[0], sampling_clock, sampling_falling);
+            self(self, value.operands[1], sampling_clock, sampling_falling);
+            return;
+        }
+        for (auto& operand : value.operands) self(self, operand, clock, falling);
+    };
+    const auto clock_signal = [](const std::string& name, const frontend::SourceLocation& location) {
+        return TypedExpression{"signal", name, 1, false, location, {}};
+    };
+    std::set<std::string> history_signals;
+    for (const auto& signal : model.signals)
+        if (signal.role == "history_data") history_signals.insert(signal.name);
+    const auto original_equations = model.next_state_equations.size();
+    for (std::size_t index = 0; index < original_equations; ++index) {
+        const auto& equation = model.next_state_equations[index];
+        if (!history_signals.count(equation.target)) continue;
+        if (checkpoint) checkpoint();
+        const auto& name = bindings.state_domains.at(equation.target);
+        const auto clock = clock_signal(name, equation.location);
+        const bool falling = bindings.falling_edge_states.count(equation.target) != 0;
+        auto value = std::move(model.next_state_equations[index].expression);
+        bind(bind, value, clock, falling);
+        model.next_state_equations[index].expression = std::move(value);
+    }
+    for (auto& property : model.properties) {
+        if (checkpoint) checkpoint();
+        const auto clock = clock_signal(property.clock, property.location);
+        const auto lower = [&](TIRSequence& sequence) {
+            for (auto& term : sequence.terms) bind(bind, term.predicate, clock, property.falling_edge);
+            for (auto& transition : sequence.automaton.transitions)
+                bind(bind, transition.predicate, clock, property.falling_edge);
+        };
+        lower(property.antecedent);
+        if (property.consequent) lower(*property.consequent);
+    }
 }
 
 static void fold_static_event_aliases(TIRModule& model, const EventStateBindings& bindings) {
@@ -11108,20 +13836,56 @@ static TIRModule lower_event_domain_equations_impl(const std::vector<frontend::S
             const auto& [clock, falling] = edge;
             group.name = selected->name;
             group.property_declarations = selected->property_declarations;
+            group.sequence_declarations = selected->sequence_declarations;
             group.functions = selected->functions;
             model.clocks.assign(1, clock);
             const auto first_generated_state = model.next_state_equations.size();
             lower_top_checks(model, group, *source_unit, signals, constants, {}, &hierarchy_references,
-                model.semantic_profile == frontend::kEventMaskSynthesisProfile, packed_reads);
+                model.semantic_profile == frontend::kEventMaskSynthesisProfile, packed_reads,
+                nullptr, {}, std::nullopt, {}, &collected);
             for (auto i = first_generated_state; i < model.next_state_equations.size(); ++i) {
                 const auto& target = model.next_state_equations[i].target;
-                collected.state_domains.emplace(target, clock);
-                if (falling) collected.falling_edge_states.insert(target);
+                if (collected.state_domains.emplace(target, clock).second && falling)
+                    collected.falling_edge_states.insert(target);
             }
         }
         model.clocks = domains;
     }
     if (model.semantic_profile == frontend::kEventMaskSynthesisProfile) {
+        if (attach_standalone && !selected->covergroup_instances.empty()) {
+            std::map<std::string, TIRSignal> signals;
+            for (const auto& signal : model.signals) signals.emplace(signal.name, signal);
+            std::map<std::string, TIRConstant> constants;
+            for (const auto& constant : model.parameters) constants.emplace(constant.name, constant);
+            HistoryStateLowerer history(model, &collected);
+            lower_static_coverage(model, *selected, source_unit->tokens, signals, constants, history);
+        }
+        lower_event_endpoint_source_history(model, collected, checkpoint);
+        // Sampled values can introduce a clock with no RTL processes or host properties.
+        for (const auto& equation : model.next_state_equations) {
+            const auto& clock = collected.state_domains.at(equation.target);
+            if (clock != kGlobalEventStep &&
+                std::find(model.clocks.begin(), model.clocks.end(), clock) == model.clocks.end()) {
+                model.clocks.push_back(clock);
+            }
+        }
+        const auto gather = [&](const auto& self, const TypedExpression& expression) -> void {
+            if ((expression.kind == "event_handoff" || expression.kind == "event_handoff_stage" ||
+                 is_event_sequence_method(expression)) && expression.operands.size() > 1) {
+                const auto& clock = expression.operands[1].value;
+                if (std::find(model.clocks.begin(), model.clocks.end(), clock) == model.clocks.end())
+                    model.clocks.push_back(clock);
+            }
+            for (const auto& operand : expression.operands) self(self, operand);
+        };
+        for (const auto& equation : model.next_state_equations) gather(gather, equation.expression);
+        const auto clocks = [&](const TIRSequence& sequence) {
+            for (const auto& term : sequence.terms) gather(gather, term.predicate);
+        };
+        for (const auto& property : model.properties) {
+            clocks(property.antecedent);
+            if (property.consequent) clocks(*property.consequent);
+        }
         materialize_function_locals(model);
         fold_static_event_aliases(model, collected);
         for (auto* equations : {&model.combinational_equations, &model.next_state_equations}) {
@@ -11168,7 +13932,7 @@ void attach_exact_memory_source_properties(TIRModule& model, const frontend::Syn
         for (const auto& value : declarations) {
             TIRConstant constant{value.name, kind, value.value, value.width, value.is_signed,
                 value.location, value.packed_bounds, value.wide_value, value.packed_members, value.packed_dimensions,
-                value.unpacked_array, value.enum_type, value.array_elements};
+                value.unpacked_array, value.enum_type, value.array_elements, value.four_state_literal};
             constants.emplace(value.name, constant);
             model.parameters.push_back(std::move(constant));
         }
@@ -11207,7 +13971,8 @@ void serialize_tir_into(Output& output, const TIRModule& module, std::string_vie
         const auto& parameter = module.parameters[i];
         output += "{\"name\":" + quote_json_string(parameter.name) +
             ",\"kind\":" + quote_json_string(parameter.kind) +
-            ",\"value\":" + (parameter.array_elements ? "null" : parameter.wide_value ?
+            ",\"value\":" + (parameter.array_elements ? "null" : !parameter.four_state_literal.empty() ?
+                quote_json_string(parameter.four_state_literal) : parameter.wide_value ?
                 quote_json_string(elaboration::integral_value_text(parameter.value, parameter.is_signed, parameter.wide_value)) :
                 elaboration::integral_value_text(parameter.value, parameter.is_signed)) +
             ",\"width\":" + std::to_string(parameter.width) +
@@ -11240,7 +14005,10 @@ void serialize_tir_into(Output& output, const TIRModule& module, std::string_vie
         if (i != 0) output.push_back(',');
         output += quote_json_string(module.clocks[i]);
     }
-    if (module.four_state_mixed_edges()) output += "],\"four_state_sampling_edge\":\"mixed\",\"history_guards\":[";
+    const bool four_state_multi_clock = module.semantic_profile == frontend::kFourStateProfile &&
+                                        module.clocks.size() > 1;
+    if (four_state_multi_clock) output += "],\"history_guards\":[";
+    else if (module.four_state_mixed_edges()) output += "],\"four_state_sampling_edge\":\"mixed\",\"history_guards\":[";
     else if (module.four_state_falling_edge) output += "],\"four_state_sampling_edge\":\"negedge\",\"history_guards\":[";
     else output += "],\"history_guards\":[";
     for (std::size_t i = 0; i < module.history_guards.size(); ++i) {
@@ -11384,7 +14152,10 @@ void serialize_tir_into(Output& output, const TIRModule& module, std::string_vie
         const auto& equation = module.next_state_equations[i];
         output += "{\"target\":" + quote_json_string(equation.target) +
             ",\"target_width\":" + std::to_string(equation.target_width);
-        if (module.four_state_mixed_edges()) {
+        if (four_state_multi_clock) {
+            output += ",\"sampling_clock\":" + quote_json_string(equation.four_state_clock);
+        }
+        if (four_state_multi_clock || module.four_state_mixed_edges()) {
             output += ",\"sampling_edge\":" + quote_json_string(equation.falling_edge ? "negedge" : "posedge");
             if (equation.four_state_async_reset) {
                 output += ",\"async_reset\":" + quote_json_string(equation.four_state_async_reset->signal);

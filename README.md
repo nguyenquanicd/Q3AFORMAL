@@ -36,7 +36,13 @@ Chạy `q3aformal-sourcecheck.exe gui` để mở GUI. Chọn **Open bundle** đ
 | macOS 15, Apple silicon (arm64) | GitHub Actions development artifact / Gói phát triển từ GitHub Actions `q3aformal-macos-arm64` | Offline HTML / HTML ngoại tuyến |
 | macOS 15, Intel (x86-64) | GitHub Actions development artifact / Gói phát triển từ GitHub Actions `q3aformal-macos-x64` | Offline HTML / HTML ngoại tuyến |
 
-[R17 Cross-platform Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview) · [Tested macOS packages](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46013581165#artifacts) · [Specification](q3aformal/docs/Q3AFORMAL_SPECIFICATION.md) · [User Guide / Hướng dẫn sử dụng (English and Vietnamese)](q3aformal/USER_GUIDE.md) · [Review and optimization record / Hồ sơ review và tối ưu](q3aformal/docs/Q3AFORMAL_REVIEW_AND_OPTIMIZATION.md)
+[R17 Cross-platform Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview) · [Earlier macOS qualification run / Lượt nghiệm thu macOS trước](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46013581165) · [Specification](q3aformal/docs/Q3AFORMAL_SPECIFICATION.md) · [User Guide / Hướng dẫn sử dụng (English and Vietnamese)](q3aformal/USER_GUIDE.md) · [Review and optimization record / Hồ sơ review và tối ưu](q3aformal/docs/Q3AFORMAL_REVIEW_AND_OPTIMIZATION.md)
+
+### Current source integration / Bản tích hợp mã nguồn hiện tại
+
+- **Windows x64.** The development package passed the Four-State regression and reopened archived source-backed bundles. / Gói phát triển đã qua hồi quy Four-State và xác minh lại các bundle đã lưu từ mã nguồn.
+- **Ubuntu 24.04 x86-64.** The installed integration build passed all eight functional regression groups in a virtual machine outside WSL. / Bản tích hợp sau khi cài đặt đã đạt cả tám nhóm hồi quy chức năng trên máy ảo ngoài WSL.
+- **macOS 15 on Apple silicon and Intel.** The current source received a static compatibility review of the command-line build, package selection and installer. Runtime qualification of this source revision was skipped. Build one architecture per package and use the command-line tools and offline HTML waveform viewer. / Mã nguồn hiện tại đã được rà soát tĩnh về build dòng lệnh, chọn gói và trình cài đặt. Đợt này bỏ qua nghiệm thu khi chạy trên macOS. Mỗi gói build cho một kiến trúc, dùng công cụ dòng lệnh và trình xem waveform HTML ngoại tuyến. [macOS build guide / Hướng dẫn build macOS](q3aformal/docs/macos.md)
 
 ### Package size and host resources / Dung lượng gói và tài nguyên máy
 
@@ -72,10 +78,14 @@ The product proof profile already qualifies packed `typedef`/`enum`/`struct`, pa
 
 Kết quả hữu hạn áp dụng đến độ sâu đã kiểm tra. Proof không giới hạn cần chứng chỉ đã xác minh với các giả định được ghi nhận. Profile sản phẩm hai trạng thái hỗ trợ các cấu trúc packed và một số phép toán, hàm hoặc tiến trình theo ma trận tương thích. Các profile phát triển có lệnh riêng cho bộ nhớ, reset bất đồng bộ và giá trị bốn trạng thái. [Ma trận tương thích](q3aformal/prototype/corpus/conformance-matrix.csv) · [Profile phát triển](q3aformal/prototype/source/frontend/README.md)
 
+The Windows and Ubuntu development builds check Four-State replay and bounded exact-output properties for separate binary clocks, including the original 1,024 × 32 SRAM. Coincident read and write edges share the same pre-edge state. Finite assertions can use separate clock domains, with one fixed sampling clock per property. [User Guide](q3aformal/USER_GUIDE.md#phát-lại-nhiều-clock--explicit-clock-replay)
+
+Bản phát triển Windows và Ubuntu hỗ trợ phát lại Four-State và kiểm tra hữu hạn giá trị đầu ra với các clock nhị phân độc lập, gồm SRAM gốc 1.024 × 32. Khi cạnh đọc và ghi trùng nhau, cả hai cùng dùng trạng thái trước cạnh. Các assertion hữu hạn có thể dùng các miền clock khác nhau, với một clock lấy mẫu cố định cho mỗi thuộc tính. [Hướng dẫn sử dụng](q3aformal/USER_GUIDE.md#phát-lại-nhiều-clock--explicit-clock-replay)
+
 ## Install / Cài đặt
 
 1. On Windows or Ubuntu, download the archive for your platform together with [install.py](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/install.py) and [INSTALL_SHA256SUMS](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/INSTALL_SHA256SUMS). Save all three files in the same directory.
-2. On macOS, download and unpack the Actions artifact for your architecture. It contains the `.tar.gz` archive, installer and checksum manifest. Use Python 3 running natively on your Mac so the installer detects the intended architecture. [macOS build and installation guide](q3aformal/docs/macos.md)
+2. On macOS, build from source or unpack an available Actions artifact for your architecture. The artifact contains the `.tar.gz` archive, installer and checksum manifest. Use Python 3 running natively on your Mac so the installer detects the intended architecture. [macOS build and installation guide](q3aformal/docs/macos.md)
 3. From the directory containing these files, run `python install.py` on Windows or `python3 install.py` on Ubuntu and macOS. On Windows, `py -3 install.py` works with the Python launcher. The installer chooses the archive for the current operating system and processor architecture, checks its SHA-256 checksum and extracts it.
 
 The default installation directory is `%LOCALAPPDATA%\Q3AFORMAL` on Windows and `~/.local/opt/q3aformal` on Ubuntu and macOS. Use `--prefix PATH` to choose a new destination or `--assets-dir PATH` to locate the downloads elsewhere. For manual installation, verify the archive against `INSTALL_SHA256SUMS` and extract it to a writable directory. [Installation details](q3aformal/USER_GUIDE.md#3-cài-đặt-và-build)

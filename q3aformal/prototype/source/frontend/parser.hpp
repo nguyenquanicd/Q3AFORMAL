@@ -2,6 +2,7 @@
 
 #include "lexer.hpp"
 
+#include <charconv>
 #include <map>
 #include <stdexcept>
 #include <optional>
@@ -48,6 +49,20 @@ auto parse_membership_entries(Accept accept, Require require, Parse parse, Rejec
 
 inline constexpr std::string_view type_width_prefix = "@q3a.type-width/";
 inline constexpr std::string_view generate_enum_prefix = "@q3a.generate-enum/";
+inline constexpr std::string_view let_capture_prefix = "@q3a.let-capture/";
+inline constexpr std::string_view liveness_lexical_prefix = "@q3a.liveness-lexical/";
+
+inline std::optional<std::pair<std::size_t, std::string_view>> liveness_lexical_name(std::string_view text) {
+    if (text.rfind(liveness_lexical_prefix, 0) != 0) return std::nullopt;
+    text.remove_prefix(liveness_lexical_prefix.size());
+    const auto separator = text.find('/');
+    if (separator == std::string_view::npos || separator + 1 == text.size()) return std::nullopt;
+    std::size_t owner = 0;
+    const auto end = text.data() + separator;
+    const auto parsed = std::from_chars(text.data(), end, owner);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) return std::nullopt;
+    return std::make_pair(owner, text.substr(separator + 1));
+}
 
 inline std::string read_scoped_name(const std::vector<Token>& tokens, std::size_t& index, std::size_t end) {
     auto name = tokens.at(index++).text;
@@ -116,7 +131,7 @@ struct PackedRangeSyntax {
     bool signed_element = false;
 };
 
-enum class ScalarType { Untyped, Integer, Logic, Bit };
+enum class ScalarType { Untyped, Integer, Logic, Bit, CheckerEvent };
 enum class PortDirection { Input, Output, Inout };
 
 inline const char* port_direction_name(PortDirection direction) noexcept {
@@ -190,12 +205,16 @@ struct PortSyntax {
     std::vector<AssignmentPatternEntry> default_pattern{};
 };
 
+inline bool has_unknown_digits(const Token& token) {
+    return token.kind == TokenKind::Number && token.text.find('\'') != std::string::npos &&
+        token.text.find_first_of("xXzZ?") != std::string::npos;
+}
+
 inline bool port_default_has_unknown_digits(const PortSyntax& port, const std::vector<Token>& tokens) {
     if (!port.default_value) return false;
     for (auto index = port.default_value->first_token; index < port.default_value->after_last_token; ++index) {
         const auto& token = tokens.at(index);
-        if (token.kind == TokenKind::Number && token.text.find('\'') != std::string::npos &&
-            token.text.find_first_of("xXzZ?") != std::string::npos) return true;
+        if (has_unknown_digits(token)) return true;
     }
     return false;
 }
@@ -232,6 +251,12 @@ struct PortConnectionSyntax {
     bool implicit_named = false;
 };
 
+struct AssertionClockSyntax {
+    std::string signal;
+    bool falling = false;
+    std::optional<std::size_t> declaration;
+};
+
 struct InstanceSyntax {
     std::string module_type;
     std::string instance_name;
@@ -239,6 +264,8 @@ struct InstanceSyntax {
     std::vector<ParameterOverrideSyntax> parameter_overrides;
     std::vector<PortConnectionSyntax> port_connections;
     bool wildcard_port_connection = false;
+    std::optional<AssertionClockSyntax> default_assertion_clock;
+    std::optional<std::size_t> default_disable_token;
 };
 
 struct BindSyntax {
@@ -258,7 +285,7 @@ struct ContinuousAssignmentSyntax {
 };
 
 enum class StatementKind {
-    Block, If, Case, CaseZ, Assignment, CaseX, For, TaskCall, TaskReturn, Foreach, Break, Continue
+    Block, If, Case, CaseZ, Assignment, CaseX, For, TaskCall, TaskReturn, Foreach, Break, Continue, LetDeclaration
 };
 
 struct StatementSyntax;
@@ -355,10 +382,25 @@ struct ProcessSyntax {
 
 enum class PropertyCheckKind { Assert, Assume, Cover };
 
+struct SvaLocalVariableSyntax {
+    PortSyntax type;
+    std::optional<ExpressionSpan> initializer = std::nullopt;
+};
+
+enum class SvaFormalKind { Packed, Sequence, Event, Property, Untyped };
+
+struct SvaFormalSyntax {
+    PortSyntax port;
+    SvaFormalKind kind = SvaFormalKind::Packed;
+};
+
 struct SequenceDeclarationSyntax {
     std::string name;
     SourceLocation location;
     ExpressionSpan body;
+    std::vector<SvaLocalVariableSyntax> locals{};
+    std::vector<SvaFormalSyntax> formals{};
+    std::map<std::string, ExpressionSpan> formal_defaults{};
 };
 
 struct PropertyDeclarationSyntax {
@@ -368,6 +410,16 @@ struct PropertyDeclarationSyntax {
     ExpressionSpan sequence;
     std::optional<ExpressionSpan> disable_iff = std::nullopt;
     bool falling_edge = false;
+    std::vector<SvaLocalVariableSyntax> locals{};
+    std::vector<SvaFormalSyntax> formals{};
+    std::map<std::string, ExpressionSpan> formal_defaults{};
+    bool clock_requires_event_actual = false;
+    bool clock_from_module_default = false;
+};
+
+struct ScopedAssertionClock {
+    std::string signal;
+    std::size_t declaration_token;
 };
 
 struct PropertyCheckSyntax {
@@ -379,6 +431,10 @@ struct PropertyCheckSyntax {
     std::optional<std::string> label;
     std::optional<ExpressionSpan> disable_iff = std::nullopt;
     bool falling_edge = false;
+    std::optional<std::size_t> default_clock_token;
+    std::optional<std::size_t> default_disable_token;
+    bool require_caller_clock_match = false;
+    std::map<std::string, ScopedAssertionClock> inferred_clock_bindings{};
 };
 
 struct StartupAssertionSyntax {
@@ -394,7 +450,7 @@ struct StartupParameterCheck {
     std::string message;
 };
 
-enum class GenerateKind { Block, Conditional, Case, Loop, Instance, Other };
+enum class GenerateKind { Block, Conditional, Case, Loop, Instance, Other, Let };
 
 struct GenerateSyntax {
     GenerateKind kind = GenerateKind::Other;
@@ -419,9 +475,122 @@ struct GenerateSyntax {
     std::optional<ProcessSyntax> process;
     std::optional<FunctionSyntax> function;
     std::optional<PropertyCheckSyntax> property_check;
+    std::optional<PropertyDeclarationSyntax> property_declaration;
+    std::optional<SequenceDeclarationSyntax> sequence_declaration;
     std::optional<StartupAssertionSyntax> startup_assertion;
     std::optional<std::string> elaboration_fatal;
     std::vector<StartupParameterCheck> startup_parameter_checks;
+    bool assertion_default = false;
+};
+
+struct CoverageRangeSyntax {
+    ExpressionSpan lower;
+    std::optional<ExpressionSpan> upper;
+};
+
+struct CoverageTransitionStepSyntax {
+    std::vector<CoverageRangeSyntax> ranges;
+    std::optional<CoverageRangeSyntax> repetition;
+};
+
+enum class CoverageBinKind { Value, Ignore, Illegal };
+enum class CoverageDefault { None, Value, Sequence };
+
+struct CoverageBinSyntax {
+    CoverageBinKind kind;
+    bool wildcard;
+    std::string name;
+    SourceLocation location;
+    std::vector<CoverageRangeSyntax> ranges;
+    std::vector<std::vector<CoverageTransitionStepSyntax>> transitions;
+    std::optional<ExpressionSpan> iff;
+    CoverageDefault fallback = CoverageDefault::None;
+};
+
+struct CoverageOptionsSyntax {
+    std::optional<ExpressionSpan> weight;
+    std::optional<ExpressionSpan> at_least;
+    std::optional<ExpressionSpan> per_instance;
+    std::optional<ExpressionSpan> auto_bin_max;
+    std::optional<ExpressionSpan> goal;
+    std::optional<ExpressionSpan> detect_overlap;
+    std::optional<ExpressionSpan> type_weight;
+    std::optional<ExpressionSpan> type_goal;
+    std::optional<ExpressionSpan> merge_instances;
+};
+
+struct CoverpointSyntax {
+    std::string name;
+    SourceLocation location;
+    ExpressionSpan expression;
+    std::optional<ExpressionSpan> iff;
+    std::vector<CoverageBinSyntax> bins;
+    CoverageOptionsSyntax options;
+};
+
+struct CoverageCrossRangeSyntax {
+    std::optional<ExpressionSpan> lower;
+    std::optional<ExpressionSpan> upper;
+};
+
+enum class CoverageSelectionKind { Binsof, All, Not, And, Or, With, Set };
+
+struct CoverageSelectionSyntax {
+    CoverageSelectionKind kind;
+    SourceLocation location;
+    std::string point;
+    std::optional<std::string> bin;
+    std::vector<CoverageCrossRangeSyntax> ranges;
+    std::size_t left = 0;
+    std::size_t right = 0;
+    std::optional<ExpressionSpan> filter = std::nullopt;
+    std::optional<ExpressionSpan> minimum_matches = std::nullopt;
+    bool all_matches = false;
+    std::vector<std::vector<ExpressionSpan>> value_tuples{};
+};
+
+struct CoverageCrossBinSyntax {
+    CoverageBinKind kind;
+    std::string name;
+    SourceLocation location;
+    std::vector<CoverageSelectionSyntax> selection;
+    std::optional<ExpressionSpan> iff;
+};
+
+struct CoverageCrossSyntax {
+    std::string name;
+    SourceLocation location;
+    std::vector<std::string> points;
+    std::optional<ExpressionSpan> iff;
+    std::vector<CoverageCrossBinSyntax> bins;
+    bool retain_automatic = true;
+    CoverageOptionsSyntax options;
+};
+
+struct CovergroupFormalSyntax {
+    std::string name;
+    SourceLocation location;
+    std::optional<PackedRangeSyntax> range;
+    bool is_signed;
+    bool integer;
+    std::optional<ExpressionSpan> fallback;
+};
+
+struct CovergroupSyntax {
+    std::string name;
+    SourceLocation location;
+    std::string clock;
+    std::vector<CoverpointSyntax> points;
+    std::vector<CoverageCrossSyntax> crosses;
+    CoverageOptionsSyntax options;
+    std::vector<CovergroupFormalSyntax> formals{};
+};
+
+struct CovergroupInstanceSyntax {
+    std::string name;
+    SourceLocation location;
+    std::string type;
+    std::vector<ExpressionSpan> arguments{};
 };
 
 struct ParsedModule {
@@ -443,6 +612,10 @@ struct ParsedModule {
     std::vector<PropertyCheckSyntax> property_checks;
     std::vector<GenerateSyntax> generate_items;
     std::vector<InstanceSyntax> instances;
+    std::vector<CovergroupSyntax> covergroups;
+    std::vector<CovergroupInstanceSyntax> covergroup_instances;
+    std::optional<AssertionClockSyntax> default_assertion_clock;
+    std::map<std::size_t, ExpressionSpan> assertion_disable_expressions;
 };
 
 struct SyntaxUnit {
@@ -539,7 +712,7 @@ struct PackageTypes {
     std::size_t declaration_order = 0;
     std::map<std::string, PackagePackedType> types;
     std::vector<PackageConstant> constants;
-    std::vector<std::vector<Token>> function_tokens;
+    std::vector<std::vector<Token>> member_tokens;
 };
 
 using PackageTypeContext = std::map<std::string, PackageTypes>;

@@ -90,7 +90,29 @@ Với assertion, `properties[].vacuity` ghi riêng khả năng kích hoạt và 
 
 Để kiểm tra riêng khả năng kích hoạt của một assertion, thêm `--check-activation` với engine PDR. Kết quả `ACTIVATION_UNREACHABLE` đi cùng chứng chỉ DRAT riêng và vacuity `DETECTED` trong phạm vi mô hình đã kiểm tra. `ACTIVATION_REACHED` cho biết công cụ đã phát lại một vết có đủ cửa sổ đánh giá. Dùng `--bundle-dir` để lưu waveform và `debug` để xem waveform cùng assertion gốc. Nếu hết độ sâu mà chưa kết luận, công cụ trả `UNKNOWN`. Khi mở lại chứng chỉ kích hoạt, dùng cùng tùy chọn. [Lệnh mẫu và phạm vi](specs/003-phase1-block-mvp/plan.md#feasibility-and-vacuity)
 
+**Kiểm tra kích hoạt hữu hạn / Bounded activation.** Dùng BMC với `--check-activation` để kiểm tra assertion có đủ điều kiện và đủ mẫu để đánh giá trong giới hạn đã chọn. `ACTIVATION_REACHED` trả về mẫu witness đã phát lại trong `properties[].vacuity.witness_frame`. `ACTIVATION_BOUNDED_MISS` trả mã thoát 1, nghĩa là chưa tìm thấy kích hoạt có thể đánh giá trong giới hạn. Kiểm tra `boundary_obligations` để biết giả định thời gian còn mở. Với `--bundle-dir`, BMC ghi bundle cho witness đã kiểm chứng. Dùng `--verify-bundle` để kiểm tra lại.
+
+Use BMC with `--check-activation` to find an eligible assertion attempt with enough samples to evaluate within the requested bound. `ACTIVATION_REACHED` returns the replayed witness sample in `properties[].vacuity.witness_frame`. `ACTIVATION_BOUNDED_MISS` exits with code 1 and reports the absence of an evaluable activation within that bound. Check `boundary_obligations` for open temporal assumptions. With `--bundle-dir`, BMC writes a bundle when it finds a replay-validated witness. Use `--verify-bundle` to revalidate it.
+
+```powershell
+q3aformal-sourcecheck prove project.q3a --engine bmc --property a_request --frames 16 --check-activation --bundle-dir activation
+q3aformal-sourcecheck --verify-bundle activation --require-source-model
+```
+
+**Điểm kết thúc khớp / Assertion endpoint.** Thêm `--check-endpoint` vào lượt BMC để tìm mẫu kết thúc của một lần khớp. Với implication, witness phải có cả vế trước khớp và vế sau khớp. Kết quả `ENDPOINT_REACHED` ghi mẫu kết thúc tại `properties[].endpoint.witness_frame`. `ENDPOINT_BOUNDED_MISS` báo chưa có điểm khớp trong giới hạn. Nếu giả định mâu thuẫn, kết quả là `INCONSISTENT_MODEL_OR_ASSUMPTIONS`. Chạy activation và endpoint thành hai lệnh riêng. Có thể lưu bundle của witness để xác minh lại hoặc mở trong GUI.
+
+Add `--check-endpoint` to a BMC run to search for a completed match. For an implication, both the antecedent and consequent must match. `ENDPOINT_REACHED` reports the end sample in `properties[].endpoint.witness_frame`. `ENDPOINT_BOUNDED_MISS` reports a finite miss. Contradictory assumptions yield `INCONSISTENT_MODEL_OR_ASSUMPTIONS`. Submit activation and endpoint as separate queries. Save a witness bundle to verify it or open it in the GUI.
+
+```powershell
+q3aformal-sourcecheck prove project.q3a --engine bmc --property a_request --frames 16 --check-endpoint --bundle-dir endpoint
+q3aformal-sourcecheck --verify-bundle endpoint --require-source-model
+```
+
 Đặt `--timeout-ms N`, `--cancel-file PATH`, `--run-record PATH` và `--parameter NAME VALUE` ở bất kỳ vị trí nào sau manifest của lệnh `prove`. Mỗi cờ phải đứng liền với đối số của nó. `N` là số nguyên từ 1 đến 86.400.000 mili giây. Khi một điểm kiểm tra phát hiện đã hết thời gian, lệnh trả `TIMEOUT`, mã thoát `1` và các trường `timeout_ms`, `elapsed_ms` và `timeout_stage`. Thời gian nạp đầu vào của lệnh `prove` được tính vào ngân sách. Công cụ kiểm tra thời hạn khi đọc danh sách tệp và xử lý các tệp nguồn, kể cả header. Một thao tác đọc, phân tích hoặc xuất bằng chứng có thể tiếp tục đến điểm kiểm tra kế tiếp hoặc tới khi hoàn thành thao tác xuất đã bắt đầu. Đây là thời hạn của lượt chứng minh, không phải cơ chế buộc tiến trình dừng đúng mili giây chỉ định.
+
+**Tinh chỉnh trạng thái PDR / PDR state refinement.** Thêm `--state-refinement` vào lượt `prove --engine pdr` để thử tinh chỉnh mô hình trạng thái cho assertion. Q3AFORMAL kiểm tra khả năng xảy ra của phản ví dụ trên mô hình gốc. Khi nghi vấn chỉ xuất hiện trên mô hình trừu tượng, công cụ khôi phục phương trình cập nhật ở điểm sai lệch đầu tiên. Sau tối đa bốn vòng, công cụ có thể quay lại tìm kiếm trên mô hình đầy đủ. Các vòng dùng chung ngân sách truy vấn, RAM và thời gian.
+
+Use `--state-refinement` with `prove --engine pdr` to enable optional counterexample-guided refinement for assertions. The tool checks candidate failures on the original model. If a candidate is spurious, it restores next-state equations at the first divergence. The search can fall back to the exact model after at most four rounds under the same query, memory, and time budgets. The returned proof is independently checked on the source model. The JSON `state_refinement` object reports the rounds, spurious candidates, restored equations, and bounded checks. [Counterexample-Guided Abstraction Refinement](https://cs.uwaterloo.ca/~bbonakda/teaching/ECE725/papers/CEGAR.pdf#page=1)
 
 Để hủy một lượt `prove` hoặc `prove-batch` trong terminal Windows, nhấn `Ctrl+C` hoặc `Ctrl+Break`. Q3AFORMAL dừng tại điểm kiểm tra và trả `CANCELLED` với mã thoát `1`. Với `prove`, tùy chọn `--run-record PATH` lưu kết quả JSON tại đường dẫn đã chọn, gồm nguyên nhân dừng và các bước đã hoàn tất. Khi chưa chọn đường dẫn, Q3AFORMAL tạo tệp `q3a-cancelled-<pid>-<id>.json` trong thư mục hiện tại và ghi vị trí vào standard error. Với `prove-batch`, nếu hủy khi đang nạp dự án chung, `batch.json` ghi `cancellation_stage: source_loading` và đánh dấu toàn bộ công việc là `NOT_RUN`. Nếu đã bắt đầu một công việc, công cụ lưu bản ghi của công việc đó và đánh dấu các công việc chưa chạy là `NOT_RUN`.
 
@@ -171,6 +193,25 @@ job faulty bmc p_hold 8 30000 param DROP_STALL 1
 
 Chạy bằng `prove-batch`. Báo cáo giữ giá trị khai báo và giá trị thực tế giải quyết được cho từng job. Khi tiếp tục batch, công cụ dựng lại đúng cấu hình trước khi kiểm tra bằng chứng. Kết luận chỉ áp dụng cho các cấu hình liệt kê trong kế hoạch. [Hợp đồng quét tham số](specs/005-phase3-profile-expansion/parameter-sweep.md) · [Bộ kiểm thử quét tham số / Parameter sweep tests](specs/005-phase3-profile-expansion/test_parameter_sweep.ps1)
 
+### Kiểm tra activation và endpoint hàng loạt / Batch assertion reachability
+
+Trong kế hoạch `Q3AFORMAL_BATCH 3`, thêm `goal activation` cho job BMC hoặc PDR và `goal endpoint` cho job BMC. Tạo hai job cho cùng assertion để lấy hai kết quả riêng. Khi resume, batch kiểm tra lại bundle witness và chứng chỉ PDR đã lưu. Kết quả chưa kết luận được chạy lại.
+
+In a `Q3AFORMAL_BATCH 3` plan, add `goal activation` to a BMC or PDR job and `goal endpoint` to a BMC job. Use two jobs for the same assertion to collect both results. On resume, the batch revalidates completed witness bundles and PDR certificates. Inconclusive jobs run again.
+
+```text
+Q3AFORMAL_BATCH 3
+memory_mib 384
+job request-active bmc a_request 16 10000 goal activation
+job request-completed bmc a_request 16 10000 goal endpoint
+job request-unreachable pdr a_request 32 10000 goal activation
+```
+
+```powershell
+q3aformal-sourcecheck prove-batch project.q3a --plan reachability.q3b --output-dir reachability --checkpoint --workers 2
+q3aformal-sourcecheck prove-batch project.q3a --plan reachability.q3b --output-dir reachability --resume --workers 2
+```
+
 ### Các profile trong R17 Preview
 
 Hai gói cung cấp lệnh dòng lệnh cho bộ nhớ đồng bộ một clock, lịch cạnh đa clock, hàm lấy mẫu, thuộc tính liveness và logic bốn trạng thái theo phạm vi đã công bố. Giao diện waveform native chạy trên Windows. Cả hai nền tảng đều có thể tạo waveform HTML ngoại tuyến. [Gói phát hành](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview) · [Lệnh theo profile](docs/windows-development-preview.md)
@@ -179,9 +220,13 @@ Hai gói cung cấp lệnh dòng lệnh cho bộ nhớ đồng bộ một clock,
 
 Bật `-EnableDevelopmentFourState` khi build và khai báo `option profile Q3A-FOUR-STATE-DEVELOPMENT` trong manifest phiên bản 2. Dùng `dev-eval-four-state PROJECT --input NAME BITS` với mỗi cổng vào. Chuỗi bit dùng `0`, `1`, `x`, `z` và phải đúng độ rộng cổng. Lệnh trả giá trị của một bộ đầu vào cụ thể. [Phạm vi và ví dụ](specs/005-phase3-profile-expansion/four-state-expressions.md#evaluate-source-rtl)
 
+Profile Four-State giữ `X/Z` khi dựng hằng từ assignment pattern của struct đóng gói, vector và mảng hằng có thể biểu diễn trong giới hạn độ rộng đóng gói. Việc sao chép mảng cùng kích thước và chọn phần tử cũng giữ các giá trị này. Bảng hằng lớn dùng lưu trữ từng phần tử yêu cầu dữ liệu đã biết.
+
+The Four-State profile preserves `X/Z` in constant assignment patterns for packed structs, vectors, and constant arrays within the packed storage limit. Shape-compatible array copies and element selections preserve these values. Large constant tables with separate element storage require known entries.
+
 Dùng `dev-prove-four-state PROJECT --expect OUTPUT BITS --evidence-dir DIR` để kiểm tra giá trị chính xác của cổng ra trên mọi tổ hợp đầu vào bốn trạng thái. Dùng `dev-verify-four-state` với cùng tham số để dựng lại truy vấn từ RTL và kiểm tra chứng chỉ. [Lệnh mẫu và ý nghĩa kết quả](specs/005-phase3-profile-expansion/four-state-expressions.md#prove-an-exact-output-value)
 
-Với RTL tuần tự được hỗ trợ, thêm `--steps N` để kiểm tra đúng mẫu sau N lần cập nhật. Mẫu 0 dùng trạng thái khởi tạo `X`. Phản ví dụ có đầy đủ các mẫu đến thời điểm kiểm tra. [Ngữ nghĩa lấy mẫu và lệnh chạy](specs/005-phase3-profile-expansion/four-state-expressions.md#check-a-sampled-sequential-design)
+Với RTL tuần tự được hỗ trợ, thêm `--steps N` để kiểm tra đúng mẫu sau N lần cập nhật. Bản development hiện hỗ trợ chỉ số mẫu từ 0 đến 512. / The current development CLI accepts sample indices from 0 through 512. Mẫu 0 dùng trạng thái khởi tạo `X`. Phản ví dụ có đầy đủ các mẫu đến thời điểm kiểm tra. [Ngữ nghĩa lấy mẫu và lệnh chạy](specs/005-phase3-profile-expansion/four-state-expressions.md#check-a-sampled-sequential-design)
 
 Dùng `dev-prove-four-state PROJECT --property NAME --evidence-dir DIR --steps N` để kiểm tra chuỗi assertion hữu hạn hoặc phép kéo theo `|->`, `|=>` trong phạm vi N bước. Với r8, dùng `or` để nhận đường khớp từ một trong hai chuỗi, `and` để yêu cầu cả hai khớp và `intersect` để yêu cầu cùng điểm kết thúc. Kết quả phản ví dụ chỉ rõ mẫu kích hoạt và mẫu vi phạm. [Cú pháp và lệnh mẫu](specs/005-phase3-profile-expansion/four-state-expressions.md#check-a-named-sampled-assertion)
 
@@ -189,17 +234,174 @@ Khai báo `assume property` để giới hạn đầu vào hợp lệ. Nếu cá
 
 Assertion hữu hạn hỗ trợ `$past`, `$stable`, `$changed`, `$rose` và `$fell` trên tín hiệu logic đóng gói và phép chọn bit hoặc lát có chỉ số hằng. `$past(signal, N)` nhận N từ 1 đến 128. Mẫu lịch sử chưa tồn tại có giá trị `X`. [Cú pháp và ngữ nghĩa](specs/005-phase3-profile-expansion/four-state-expressions.md#use-sampled-history)
 
+**Tiếng Việt.** Chứng chỉ Four-State gắn với mã build đã tạo chứng chỉ. Dùng đúng bản build đó cùng RTL, manifest và các tùy chọn ban đầu để xác minh lại. Khi chuyển sang bản build khác, chạy lại `dev-prove-four-state` để tạo chứng chỉ cho bản mới.
+
+**English.** Four-State certificates are bound to the emitting build ID. To revalidate a certificate from source, use that executable with the original RTL, manifest and proof options. On a different build, run `dev-prove-four-state` again to generate a certificate for that build.
+
 Dùng cùng lệnh `dev-prove-four-state --property NAME` để tìm một chuỗi khớp với `cover property`. `COVERED` kèm trace JSON đã được phát lại, mẫu bắt đầu và mẫu hoàn tất chuỗi. Công cụ lưu các mẫu đầu vào trong `cover.q3awitness`. Dùng `dev-verify-four-state` với cùng project, property và số bước để mở lại bằng chứng. Chế độ này dựng lại trace từ RTL mà không chạy lại bộ giải SAT. `NOT_FOUND_WITHIN_BOUND` kèm chứng chỉ cho toàn bộ phạm vi mẫu đã chọn. [Ví dụ và cách kiểm tra bằng chứng](specs/005-phase3-profile-expansion/four-state-expressions.md#find-a-completed-cover-match)
 
 Thêm `--save-witness` khi chạy `dev-prove-four-state` để lưu phản ví dụ thành `counterexample.q3awitness`. Mở lại bằng `dev-verify-four-state` với cùng tham số kiểm chứng. Công cụ dựng lại trace từ RTL và kiểm tra điểm vi phạm cùng các giả định đã hoàn tất. [Lệnh và định dạng bằng chứng](specs/005-phase3-profile-expansion/four-state-expressions.md#save-and-reopen-a-counterexample)
 
 Thêm `--vcd FILE` để xuất dạng sóng của trace cover hoặc phản ví dụ. Dạng sóng giữ nguyên `X` và `Z` và đánh dấu các mẫu khớp hoặc vi phạm. Dùng `trace view-vcd FILE` để tạo tệp HTML xem ngoại tuyến. [Lệnh mẫu](specs/005-phase3-profile-expansion/four-state-expressions.md#inspect-a-replayed-waveform)
 
+### Phát lại nhiều clock / Explicit-clock replay
+
+**Tiếng Việt.** Với bản build Four-State Development có lệnh explicit-clock replay, có thể phát lại RTL nhiều clock. Dùng `dev-lower-four-state project.q3a` để lấy thứ tự tín hiệu `input` trong mảng `signals`. Viết dòng đầu `Q3A_FOUR_STATE_STIMULUS_3`. Mỗi dòng tiếp theo nối các giá trị đầu vào theo đúng thứ tự và độ rộng, từ bit cao đến bit thấp, kết thúc bằng LF. Clock nhận `0/1`. Các đầu vào dữ liệu nhận `0/1/x/z`. Dòng dữ liệu đầu đặt mức clock ban đầu. Từ dòng thứ hai, công cụ phát hiện thay đổi mức clock và tính các cập nhật trùng cạnh từ cùng trạng thái trước cạnh.
+
+**English.** In a Four-State development build with explicit-clock replay, use this mode for multi-clock RTL. Run `dev-lower-four-state project.q3a` and use the order and widths of the `input` entries in `signals`. Start the stimulus file with `Q3A_FOUR_STATE_STIMULUS_3`. Each subsequent line joins the input values in that order, most significant bit first, followed by LF. Clocks take `0/1`. Data inputs take `0/1/x/z`. The first row establishes clock levels. From the second row onward, coincident edges use the same pre-edge state.
+
+~~~powershell
+q3aformal-sourcecheck.exe dev-replay-four-state project.q3a --stimulus clocks.txt --steps 19 --vcd replayed.vcd
+~~~
+
+`--steps 19` đọc 20 dòng dữ liệu. `TRACE_REPLAYED` xác nhận đã phát lại dữ liệu và xuất VCD. Với reset bất đồng bộ nhị phân, thêm `--assume-binary-async-reset`. Tín hiệu reset và tín hiệu đánh dấu xung giữa hai mẫu nhận `0/1` theo thứ tự input của mô hình.
+
+`--steps 19` reads 20 data rows. `TRACE_REPLAYED` confirms the replay and VCD export. For binary asynchronous resets, add `--assume-binary-async-reset`. Reset and between-sample pulse marker inputs take `0/1` in the model's input order.
+
+**Chứng minh giá trị đầu ra / Exact-value proof.** Với cùng profile, `dev-prove-four-state project.q3a --expect QR BITS --evidence-dir DIR --steps N` xét các lịch clock nhị phân độc lập tới bước N. Có thể thêm `--memory-mib 192` và `--assume-binary-async-reset` khi cần. Dùng `dev-verify-four-state` với cùng tùy chọn để mở lại.
+
+In the same profile, `dev-prove-four-state project.q3a --expect QR BITS --evidence-dir DIR --steps N` checks the exact output across independent binary clock schedules through step N. Use `--memory-mib 192` and `--assume-binary-async-reset` as needed. Reopen evidence with `dev-verify-four-state` and the same options.
+
+**Thuộc tính có tên / Named properties.** Bản source build Windows có hỗ trợ này cho phép chọn assertion hoặc cover bằng `--property`. Mỗi thuộc tính SystemVerilog Assertions (SVA) hữu hạn có một clock lấy mẫu cố định. Các thuộc tính trong cùng thiết kế có thể dùng clock và cạnh khác nhau. Bước toàn cục có thể không có cạnh hoặc có nhiều cạnh đồng thời. Thêm `--check-assertions` khi replay để kiểm tra các assertion trong mô hình. Với chuỗi chuyển clock bên trong cùng một thuộc tính, dùng profile Event Mask nhị phân.
+
+A Windows source build with this support accepts `--property` for a named assertion or cover. Each finite SystemVerilog Assertions (SVA) property has one fixed sampling clock. Properties in the same model can use different clocks and edge polarities. A global step can contain no edge or several simultaneous edges. Add `--check-assertions` to evaluate the assertions during replay. Use the binary Event Mask profile for a sequence that changes its clock within a property.
+
+~~~powershell
+q3aformal-sourcecheck.exe dev-prove-four-state project.q3a --property p_example --evidence-dir proof --steps 8
+q3aformal-sourcecheck.exe dev-verify-four-state project.q3a --property p_example --evidence-dir proof --steps 8
+q3aformal-sourcecheck.exe dev-replay-four-state project.q3a --stimulus clocks.txt --steps 19 --check-assertions --vcd checked.vcd
+~~~
+
 ### Kiểm tra liveness trong bản build phát triển Phase 3
 
-Bật `-EnableDevelopmentLiveness` khi build để dùng `dev-check-liveness`. Lệnh nhận hai tín hiệu RTL một bit biểu diễn yêu cầu và phản hồi. Có thể thêm `--justice SIGNAL` cho mỗi điều kiện phải xuất hiện vô hạn lần. Dùng `--evidence FILE` để lưu kết quả và `dev-verify-liveness` để xác minh lại bằng cùng project, các vị từ và giới hạn đồ thị. [Phạm vi hỗ trợ và lệnh mẫu](specs/005-phase3-profile-expansion/fair-cycle-liveness.md#save-and-reopen-evidence)
+Bật `-EnableDevelopmentLiveness` khi build để dùng `dev-check-liveness`. Lệnh nhận hai tín hiệu RTL một bit biểu diễn yêu cầu và phản hồi. Có thể thêm `--justice SIGNAL` cho mỗi điều kiện phải xuất hiện vô hạn lần. Đồ thị chỉ mở rộng từ các mẫu khởi tạo hợp lệ. Với chế độ tín hiệu trực tiếp trên manifest sản phẩm, khai báo startup reset giới hạn mẫu đầu. Dùng `--evidence FILE` để lưu kết quả và `dev-verify-liveness` để xác minh lại bằng cùng project, các vị từ và giới hạn đồ thị. [Phạm vi hỗ trợ và lệnh mẫu](specs/005-phase3-profile-expansion/fair-cycle-liveness.md#save-and-reopen-evidence)
 
-Với assertion SVA dùng `|-> s_eventually` hoặc `|=> s_eventually`, khai báo `option profile Q3A-LIVENESS-DEVELOPMENT` trong manifest phiên bản 2 rồi chọn assertion bằng `--property NAME`. Hai dạng khác nhau ở mẫu sớm nhất có thể thỏa phản hồi. [Cú pháp và ví dụ](specs/005-phase3-profile-expansion/fair-cycle-liveness.md#named-systemverilog-assertions)
+**Symbolic liveness / Kiểm tra liveness ký hiệu.** Dùng `--engine pdr --evidence DIRECTORY` với `dev-check-liveness` để chạy phép chuyển liveness thành safety. Lệnh trả phản ví dụ hoặc một vòng lặp công bằng dưới dạng tiền tố và vòng lặp trong JSON. Bản phát triển lưu chứng chỉ DRAT cho kết luận loại trừ. Dùng `dev-verify-liveness --engine pdr --proof-kind KIND` cùng project, danh sách justice và thư mục bằng chứng để kiểm lại chứng chỉ.
+
+The development build also supports symbolic liveness through Property Directed Reachability (PDR). The proof directory holds independently checked Deletion Resolution Asymmetric Tautology (DRAT) artifacts. The JSON result contains a replayed prefix and loop when one exists. Reopen the exclusion certificate with the reported `proof_kind`.
+
+~~~powershell
+q3aformal-sourcecheck.exe dev-check-liveness project.q3a --request req --response ack --justice grant --engine pdr --evidence live-proof
+q3aformal-sourcecheck.exe dev-verify-liveness project.q3a --request req --response ack --justice grant --engine pdr --evidence live-proof --proof-kind no-violation
+~~~
+
+**Liveness đa clock / Multi-clock liveness.** Với bản build bật cả Event Mask và Liveness, truy vấn trực tiếp có thể dùng hai miền clock khác nhau. Dùng `--request-clock DOMAIN` và `--response-clock DOMAIN` để chọn cạnh lấy mẫu của hai tín hiệu. Một phản hồi cùng bước toàn cục có thể hoàn thành yêu cầu vừa được lấy mẫu. Thêm `--fair-clock DOMAIN` cho mỗi miền mà bạn giả định sẽ có cạnh vô hạn lần. Nếu mô hình có cạnh xuống, truyền tên miền như `"negedge ack_clk"`. Dùng cùng các tùy chọn khi xác minh chứng chỉ hoặc phát lại vòng lặp.
+
+A build with both Event Mask and Liveness enabled can sample a direct request and response on different modeled clock domains. A response on the same global step can discharge a new request. Use `--fair-clock` for each edge that must occur infinitely often. Clock fairness is explicit. Use the same signals, clocks and fairness options when reopening the evidence. This interface checks direct signals.
+
+~~~powershell
+q3aformal-sourcecheck.exe dev-check-liveness project.q3a --request req --request-clock req_clk --response ack --response-clock ack_clk --fair-clock ack_clk --engine pdr --evidence live-proof
+q3aformal-sourcecheck.exe dev-verify-liveness project.q3a --request req --request-clock req_clk --response ack --response-clock ack_clk --fair-clock ack_clk --engine pdr --evidence live-proof --proof-kind no-violation
+~~~
+
+**Assertion liveness đa clock theo tên / Named multi-clock assertion.** Với manifest Event Mask synthesis, chọn assertion bằng `--property`. Clock ở vế trước xác định mẫu kích hoạt. Clock ở vế sau xác định mẫu phản hồi. `|->` cho phép phản hồi ngay trong bước kích hoạt nếu hai cạnh trùng nhau. `|=>` bắt đầu chờ ở cạnh đích đến sau. Điều kiện `disable iff` có thể hủy yêu cầu đang chờ giữa hai cạnh. [IEEE 1800-2017 §16.13](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=449)
+
+In the Event Mask synthesis profile, use `--property` for a finite single-clock antecedent followed by an explicitly clocked `s_eventually` Boolean response. The source supplies both clocks. `|->` can use a simultaneous destination edge, while `|=>` starts at a strictly later destination edge. An outer `disable iff` aborts pending work between clock edges. Use the same fairness options for proof and replay.
+
+~~~systemverilog
+ack_eventual: assert property (@(posedge req_clk) disable iff (!rst_n)
+    req |=> @(posedge ack_clk) s_eventually ack);
+~~~
+
+~~~powershell
+q3aformal-sourcecheck.exe dev-check-liveness project.q3a --property ack_eventual --fair-clock ack_clk --engine pdr --evidence ack-proof
+q3aformal-sourcecheck.exe dev-verify-liveness project.q3a --property ack_eventual --fair-clock ack_clk --engine pdr --evidence ack-proof --proof-kind no-violation
+~~~
+
+Thêm `s_eventually[2:$] ack` để chỉ nhận phản hồi từ offset 2 trở đi trong miền clock đích. Mẫu đầu tiên tại thời điểm chuyển miền là offset 0. Mỗi cận là hằng trong khoảng 0 đến 128. Nếu miền đích ngừng có cạnh trước khi phản hồi, nghĩa vụ vẫn tồn tại cho đến khi được hủy bằng `disable iff`. Dùng `s_eventually[1:3] ack` để giới hạn phản hồi trong các offset 1, 2 hoặc 3. `disable iff` có thể hủy trong lúc cửa sổ còn mở. Nếu phản hồi đã quá hạn, điều kiện hủy đến sau không xóa vi phạm.
+
+Use `s_eventually[2:$] ack` to accept a response at destination sample offset 2 or later. Offset 0 is the first eligible destination edge at the implication's clock handoff. Each explicit bound is a constant from 0 through 128. A stalled destination leaves the obligation pending unless `disable iff` cancels it. Use `s_eventually[1:3] ack` to require a response at offsets 1 through 3 inclusive. `disable iff` can abort an open attempt. A later abort does not cancel an expired attempt.
+
+Dùng dạng weak `eventually[1:3] ack` khi yêu cầu chỉ vi phạm nếu clock đích đi đến offset cuối mà chưa thấy phản hồi hợp lệ. Dạng này yêu cầu hai cận hữu hạn. Nếu clock dừng trước hạn, lần kích hoạt đó không tạo phản ví dụ. Dạng strong `s_eventually[1:3]` vẫn yêu cầu phản hồi thực sự. [IEEE 1800-2017 §16.12.13](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=436)
+
+Use weak `eventually[1:3] ack` when a miss requires the destination clock to reach the final offset without an eligible response. Both bounds must be finite. If the destination stops before the deadline, that attempt contributes no violation. Strong `s_eventually[1:3]` still requires an actual response.
+
+Dùng `nexttime[n] p` hoặc `s_nexttime[n] p` để kiểm tra điều kiện Boolean tại đúng offset `n` của clock đích. Bỏ chỉ số thì offset mặc định là 1. Với `always[m:n] p`, mỗi cạnh hiện có trong cửa sổ phải thỏa `p`. Dạng `always[m:$]` và `always p` tiếp tục kiểm tra khi clock còn chạy. Dạng mạnh `s_always[m:n] p` yêu cầu cả cạnh cuối của cửa sổ và tất cả mẫu trong cửa sổ đều hợp lệ.
+
+Use `nexttime[n] p` and `s_nexttime[n] p` to check a Boolean operand at exactly destination offset `n`. The default offset is 1. Weak `always[m:n] p` checks every existing destination edge in the window. `always[m:$]` and plain `always p` continue checking as the destination clock runs. Strong `s_always[m:n] p` also requires the final edge of its finite window to occur. [IEEE 1800-2017 §§16.12.10–16.12.11](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=432)
+
+**Lưu và phát lại vòng lặp PDR / Archive and replay a PDR loop.** Thêm `--witness loop.q3atrace` khi chạy để lưu vòng lặp. Khi mở lại, dùng cùng project, truy vấn và danh sách justice. Thêm `--vcd loop.vcd` để xuất VCD sau khi công cụ đã kiểm lại trạng thái đầu, chuyển trạng thái RTL, điều kiện fairness và điểm đóng vòng. Với kết quả `VIOLATION`, dùng `--proof-kind violation` và đường dẫn witness. Với `NO_VIOLATION`, dùng `--proof-kind no-violation`, thư mục chứng chỉ và đường dẫn witness.
+
+Add `--witness loop.q3atrace` to archive a symbolic loop. Replay uses the same project, query, and justice conditions. Use `--vcd` on replay to export the verified prefix and period.
+
+~~~powershell
+q3aformal-sourcecheck.exe dev-check-liveness project.q3a --request req --response ack --engine pdr --evidence live-proof --witness loop.q3atrace
+q3aformal-sourcecheck.exe dev-verify-liveness project.q3a --request req --response ack --engine pdr --proof-kind no-violation --evidence live-proof --witness loop.q3atrace --vcd loop.vcd
+~~~
+
+Với assertion SVA dùng `|-> s_eventually` hoặc `|=> s_eventually`, khai báo `option profile Q3A-LIVENESS-DEVELOPMENT` trong manifest phiên bản 2 rồi chọn assertion bằng `--property NAME`. Vế kích hoạt có thể là chuỗi hữu hạn, chẳng hạn `req ##[1:2] accept`. Mỗi điểm khớp tạo một yêu cầu phản hồi. `|->` cho phép phản hồi ngay tại điểm khớp, còn `|=>` bắt đầu chờ từ mẫu kế tiếp. [Cú pháp và ví dụ](specs/005-phase3-profile-expansion/fair-cycle-liveness.md#named-systemverilog-assertions)
+
+Để bắt đầu chờ phản hồi từ mẫu thứ `m`, dùng `req |-> s_eventually [m:$] ack` hoặc `req |-> strong(##[m:$] ack)`. `|=>` cộng thêm một mẫu. Phản hồi trước cửa sổ không hoàn thành yêu cầu. Mỗi điểm khớp của vế trước được dịch độc lập. Trong VCD, `__q3a_liveness.request` đánh dấu mẫu sau khi đã áp dụng độ trễ `m`. Giới hạn cửa sổ hữu hạn của monitor là 128 mẫu.
+
+Với profile liveness, `req |-> strong(hold[*m:$] ##0 ack)` yêu cầu ít nhất `m` mẫu `hold` liên tiếp và cho phép `ack` trùng mẫu cuối. Dạng `##1` đặt `ack` ở mẫu sau chuỗi `hold`. Dùng `[+]` thay cho `[*1:$]`. Phạm vi hiện tại gồm hai biểu thức Boolean một clock ở vế sau của implication, với `1 <= m <= 128`. Hai yêu cầu chồng nhau có thể đủ điều kiện nhận `ack` ở hai mẫu khác nhau.
+
+In the liveness profile, `strong(hold[*m:$] ##0 ack)` allows the terminal match at the last sample of at least `m` consecutive hold samples. The `##1` form places the terminal match one sample after the final hold sample. `[+]` is equivalent to `[*1:$]`. Use single-clock Boolean operands in an implication consequent, with a minimum from 1 to 128. An acknowledgement can close an older eligible attempt while a newer attempt still requires the hold condition. [IEEE 1800-2017 §16.9.2](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=393)
+
+Có thể bọc toàn bộ property liveness bằng `sync_accept_on(guard)` hoặc `sync_reject_on(guard)`. Guard dùng giá trị tại mẫu clock. Khi guard accept đúng, công cụ kết thúc các lần đánh giá còn mở, kể cả lần đang khớp vế trước hoặc chờ hết độ trễ. Guard reject tạo lỗi trên đường chạy công bằng. Nếu nhiều guard cùng đúng, guard ngoài cùng được ưu tiên. Một lần accept về sau vẫn giữ lỗi đã xảy ra.
+
+Wrap a complete single-clock liveness property in `sync_accept_on(guard)` or `sync_reject_on(guard)`. A true accept guard closes active attempts, including finite antecedent matches and delayed responses. A true reject guard records a failure, which the engine checks for a fair infinite continuation. Simultaneous guards use outermost priority. A completed failure persists through later acceptance. [IEEE 1800-2017 §16.12.14](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=437)
+
+```systemverilog
+a_response: assert property (@(posedge clk)
+    sync_accept_on(cancel) (req |-> s_eventually [2:$] ack));
+```
+
+Khi đặt guard ở vế sau của implication, guard bắt đầu có hiệu lực tại điểm khớp của vế trước với `|->` hoặc ở mẫu kế tiếp với `|=>`. Nếu phản hồi có độ trễ tối thiểu, guard vẫn được xét trong lúc chờ. Guard ở vế sau chỉ kết thúc các lần đánh giá đã bắt đầu vế sau. Có thể kết hợp guard ngoài implication và guard ở vế sau. Khi chúng cùng đúng, guard ngoài được ưu tiên.
+
+A guard in the implication consequent begins at the antecedent endpoint for `|->` and one sample later for `|=>`. It remains active while a delayed response is waiting for its first eligible sample. A consequent guard affects only attempts whose consequents have started. An outer guard takes precedence on a shared sample. [IEEE 1800-2017 §16.12.7 and §16.12.14](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=437)
+
+```systemverilog
+a_response: assert property (@(posedge clk)
+    req |=> sync_reject_on(error) s_eventually [2:$] ack);
+```
+
+Trong profile liveness, đặt `s_eventually ack` trực tiếp trong assertion để yêu cầu phản hồi từ mỗi cạnh lấy mẫu. `s_eventually [m:n] ack` và `strong(##[m:n] ack)` giới hạn phản hồi vào cửa sổ từ `m` đến `n`, tính cả hai đầu. Dùng trực tiếp hoặc ở vế sau của `|->` và `|=>`. Mỗi lần kích hoạt giữ hạn riêng; một phản hồi có thể hoàn tất các yêu cầu đã đủ tuổi trên cùng mẫu. Giới hạn đã hỗ trợ là `0 <= m <= n <= 128`.
+
+Use standalone `s_eventually ack` to require a future or same-sample response from every assertion sample. The finite forms `s_eventually [m:n] ack` and `strong(##[m:n] ack)` accept a response at either endpoint of the inclusive window. They support `|->` and `|=>`, with `|=>` adding one sample before the window starts. Supported finite bounds are `0 <= m <= n <= 128`. In an exported witness, `__q3a_liveness_deadline_miss` marks an expired response window. [IEEE 1800-2017 §16.12.13](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=436)
+
+```systemverilog
+a_recurring_ready: assert property (@(posedge clk) s_eventually ready);
+a_deadline: assert property (@(posedge clk) req |=> s_eventually [1:8] ack);
+a_hold: assert property (@(posedge clk) req |-> s_always [1:4] valid);
+```
+
+Với đường chạy công bằng vô hạn, `eventually [m:n] ack` có cùng kết quả với `s_eventually [m:n] ack`. `always [m:n] valid` và `s_always [m:n] valid` yêu cầu `valid` đúng ở **mọi mẫu** trong khoảng. `always valid` bắt đầu kiểm tra ngay, còn `always [m:$] valid` kiểm tra từ mẫu thứ `m` trở đi. Tín hiệu `__q3a_liveness_always_miss` đánh dấu mẫu mà một cửa sổ đang hiệu lực gặp điều kiện sai.
+
+On fair infinite executions, `eventually [m:n] ack` has the same result as `s_eventually [m:n] ack`. The finite forms `always [m:n] valid` and `s_always [m:n] valid` require `valid` at **every sample** in the window. Use `always valid` to start at offset zero or `always [m:$] valid` to start at offset `m` and continue indefinitely. The `__q3a_liveness_always_miss` waveform signal marks a false sample inside an active window. [Liveness syntax and bounds](specs/005-phase3-profile-expansion/fair-cycle-liveness.md#always-and-finite-weak-eventually)
+
+Với `dev-check-liveness --engine pdr`, Q3AFORMAL thử tìm vòng lặp bằng SAT tới 16 bước chuyển theo mặc định. Với một số monitor dài, công cụ còn dò đồ thị có giới hạn để tìm phản ví dụ hoặc đề xuất bất biến. Phản ví dụ phải phát lại được trên mô hình nguồn. Bất biến phải qua cả ba nghĩa vụ chứng minh và bộ kiểm tra DRAT độc lập. Dùng `--bounded-probe-frames 0` để tắt cả hai phép dò.
+
+For `dev-check-liveness --engine pdr`, the SAT loop probe defaults to 16 transitions. Selected long monitors also use a capped graph to look for a witness or propose an invariant. Every witness is replayed on the source model. An invariant counts as a proof only after independent DRAT checks for initiation, consecution and safety. Set `--bounded-probe-frames 0` to disable both probes. [Search limits and evidence](specs/005-phase3-profile-expansion/fair-cycle-liveness.md#bounded-probes-and-pdr)
+
+Với `hold until ack`, điều kiện `hold` phải đúng ở mọi mẫu trước khi `ack` đến. Dạng `until_with` kiểm tra cả mẫu có `ack`. Hai dạng yếu cho phép `ack` không bao giờ đến nếu `hold` luôn đúng. Dùng `s_until` hoặc `s_until_with` khi cần chứng minh `ack` cuối cùng sẽ đến.
+
+For `hold until ack`, hold must remain true until the sample before the first acknowledgement. The `_with` forms include the acknowledgement sample. Strong `s_until` and `s_until_with` also require an acknowledgement eventually. [Until semantics](specs/005-phase3-profile-expansion/fair-cycle-liveness.md#until-and-nexttime)
+
+`nexttime valid` và `s_nexttime valid` kiểm tra đúng mẫu kế tiếp. Dùng `nexttime [n] valid` hoặc `s_nexttime [n] valid` để kiểm tra đúng độ lệch mẫu `n`, với `0 <= n <= 128`. Sau `|=>`, tính `n` từ mẫu kế tiếp điểm khớp của vế trước.
+
+`nexttime valid` and `s_nexttime valid` check the next sample. Their indexed forms check exactly offset `n`, with `0 <= n <= 128`. After `|=>`, count from the sample following the antecedent match. The weak and strong forms agree on fair infinite executions for the supported Boolean operand. [Nexttime syntax and bounds](specs/005-phase3-profile-expansion/fair-cycle-liveness.md#until-and-nexttime)
+
+Trong profile liveness một clock, `nexttime always valid` bắt đầu kiểm tra `valid` ở mẫu kế tiếp và tiếp tục ở mọi mẫu sau đó. `s_nexttime [2] (hold until done)` bắt đầu kiểm tra `until` sau hai mẫu. Các độ lệch của `nexttime` lồng nhau được cộng dồn. Guard nằm bên trong một lớp `nexttime` chỉ có hiệu lực khi đã đến mẫu bắt đầu của lớp đó.
+
+Single-clock liveness also supports temporal operands such as `nexttime always valid`, `s_nexttime [2] s_eventually ack`, and `s_nexttime [2] (hold until done)`. Nested offsets add together. A synchronous abort inside a shifted operand takes effect only after that operand starts, while an enclosing guard can cancel the delay itself. [Supported operands and guard scope](specs/005-phase3-profile-expansion/fair-cycle-liveness.md#until-and-nexttime)
+
+Khai báo property không có tham số trong module rồi gọi bằng tên hoặc `p()`, kể cả trong `nexttime` và ở vế sau của implication. Property không khai báo clock dùng clock của assertion gọi nó. Nếu có clock riêng, clock đó phải trỏ đến cùng tín hiệu và cùng cạnh lấy mẫu. Quy tắc này cũng áp dụng cho property của module con nối trực tiếp về clock ở top.
+
+Reuse a parameterless module property by its name or with `()`, including inside `nexttime` and as an implication consequent. A declaration without an event uses the caller's sampling event. An explicit event must resolve to the same signal and edge. Child-module clock ports may resolve to the same top input. [Named liveness properties](specs/005-phase3-profile-expansion/fair-cycle-liveness.md#named-systemverilog-assertions)
+
+Assertion liveness trong `for` hoặc nhánh `if` hay `case` của `generate` dùng tên phân cấp sau elaboration, ví dụ `lane[2].a_ready` hoặc `u_child.lane[0].a_ready`. Biểu thức viết trực tiếp trong assertion dùng tín hiệu và hằng của instance đang xét. Property hoặc sequence cấp module được gọi từ assertion vẫn dùng phạm vi khai báo ban đầu.
+
+Select a generated assertion using its elaborated hierarchy name, such as `lane[2].a_ready` or `u_child.lane[0].a_ready`. Inline expressions use the active block's local signals and constants. A referenced module property or sequence retains its declaration scope. Only elaborated branches contribute checks. [Generated liveness assertions](specs/005-phase3-profile-expansion/fair-cycle-liveness.md#generated-liveness-assertions)
+
+Property và sequence không tham số có thể khai báo ngay trong khối `generate`. Khi gọi từ khối lồng bên trong, phần thân vẫn dùng tín hiệu, tham số cục bộ và giá trị `genvar` tại nơi khai báo. Tên khai báo ở một nhánh không tự xuất hiện trong nhánh anh em.
+
+Parameterless properties and sequences can be declared inside a generate block. A call from a descendant block keeps the declaration's signals, parameters, and iteration value. Bare names follow the enclosing lexical scopes. [Generate-block scope rules](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=730)
+
+Use `s_eventually [m:$] ack` or `strong(##[m:$] ack)` as the implication consequent when the response can arrive only from offset `m` onward. Nonoverlapping implication adds one sample. Each antecedent endpoint starts its own delay. An early response does not discharge that delayed obligation. The VCD request indicator shows the antecedent endpoint after offset `m` is applied. Both the explicit graph and PDR engines support this syntax. [Liveness profile and evidence workflow](specs/005-phase3-profile-expansion/fair-cycle-liveness.md#named-systemverilog-assertions)
+
+Engine đồ thị dùng `state` dạng số JSON cho bố cục tối đa 53 bit. Với bố cục rộng hơn, kết quả ghi `state_encoding: "hex"` và mỗi `state` là chuỗi `0x...` để giữ đủ bit khi đọc bằng JavaScript. Số tổ hợp trạng thái ban đầu, số tổ hợp đầu vào mỗi mẫu và kích thước đồ thị vẫn bị giới hạn.
+
+The explicit graph keeps numeric JSON `state` for layouts up to 53 bits. Wider layouts set `state_encoding: "hex"` and use `0x...` strings so readers preserve every bit. Initial assignments, input combinations per sample, and graph size remain subject to enumeration limits. [Graph evidence and encoding](specs/005-phase3-profile-expansion/fair-cycle-liveness.md#check-a-systemverilog-design)
 
 Thêm `--vcd FILE` khi mở lại bằng chứng có vòng lặp để xuất dạng sóng RTL và các dấu mốc bắt đầu, kết thúc vòng. Dùng `trace view-vcd FILE` để tạo tệp xem HTML. [Xuất và xem dạng sóng](specs/005-phase3-profile-expansion/fair-cycle-liveness.md#inspect-the-loop-waveform)
 
@@ -302,6 +504,10 @@ Drag the vertical splitter to resize the two columns. On the left, two horizonta
 Select **Full screen** on the toolbar, choose **View → Full Screen**, or press `F11` to fill the current monitor. Press `F11` again, press `Esc`, or click **Full screen** to restore the previous window placement. **Help → About Q3AFORMAL** shows the version, build ID, authors, and GitHub link.
 
 Select a signal to navigate to its RTL line, or select an RTL line and click **Show signal**. Use **Prev change** and **Next change** to visit signal transitions or **Radix** to change value display. **Mark/clear** and **Next marker** manage sample markers. **Save group** and **Use group** save and apply signal groups. **Save session** and **Open session** save or reopen the JSON state for the same bundle.
+
+**Clock trong waveform / Clock display.** Dòng `[sampled]` của proof một clock vẽ một xung minh họa cho mỗi mẫu. Cạnh lên nằm tại đầu mẫu và cạnh xuống nằm ở giữa mẫu. Khi thu nhỏ, dải màu biểu thị hoạt động clock. Khoảng giữa hai mẫu là quy ước hiển thị, vì trace chỉ ghi cạnh lấy mẫu. Với Event Mask, dòng `[edge]` đánh dấu các cạnh theo lịch đã phát lại. GUI hiển thị trực tiếp mức logic của clock nếu trace có lưu. **Prev change** và **Next change** trên dòng clock lấy mẫu hoặc dòng cạnh sẽ chuyển giữa các sự kiện lấy mẫu.
+
+The `[sampled]` lane for single-clock proofs draws an illustrative pulse per sample. The rising edge aligns with the sample and the falling edge appears halfway through the sample interval. At overview zoom, a band represents clock activity. Timing between samples is a display convention because the trace records only sampling edges. Event Mask `[edge]` lanes mark the replayed schedule. The GUI displays recorded logic levels directly when the trace includes them. **Prev change** and **Next change** on a sampled-clock or event lane move between sampling events.
 
 ![Giao diện tím của Q3AFORMAL với cây project và waveform trên Windows](docs/images/native-debug-gui-vlsit.png)
 
@@ -495,6 +701,10 @@ Repo có bản build phát triển cho macOS 15. Dùng CMake để build từ m�
 
 ### Thử nghiệm kiểm chứng bộ nhớ ở bản phát triển
 
+**English.** With `option profile Q3A-FOUR-STATE-DEVELOPMENT`, `--elaborate-project` accepts fixed-width unpacked signal arrays up to 1,048,576 logical bits per array. The development transition builder and replay support internal unpacked arrays up to 32,768 logical bits per array. Unpacked ports retain the 4,096-bit limit, and packed vectors retain the 8,192-bit limit. The sampled single-clock Four-State SAT path requires unpacked storage to fit within 8,192 bits. The explicit-clock exact-value path handles internal arrays through 32,768 bits for its supported operations. A larger array rejected during lowering is reported with its source location, depth, element width, and total size. For the separate single-clock exact-memory experiment, build with `-EnableDevelopmentMemory` and use `dev-prove-memory` with `--max-cells`. `Q3A-EXACT-MEMORY-DEVELOPMENT` is selected internally by that command. The dual-clock SRAM in issue 0912 elaborates in Four-State. Use explicit-clock replay to generate a Four-State waveform at full depth. Use `--expect` for bounded exact-value checks or the binary Event Mask workflow below for full-depth property proofs.
+
+**Tiếng Việt.** Với `option profile Q3A-FOUR-STATE-DEVELOPMENT`, lệnh `--elaborate-project` nhận mảng tín hiệu unpacked có phần tử độ rộng cố định, tối đa 1.048.576 bit logic mỗi mảng. Bản phát triển dựng và phát lại mô hình cho mảng unpacked nội bộ đến 32.768 bit logic mỗi mảng. Cổng unpacked giữ giới hạn 4.096 bit, còn vector packed giữ giới hạn 8.192 bit. Đường chứng minh Four-State lấy mẫu một clock hỗ trợ mảng đến 8.192 bit. Đường chứng minh giá trị chính xác theo mức clock hỗ trợ mảng nội bộ đến 32.768 bit đối với các phép toán được hỗ trợ. Khi từ chối mảng lớn hơn ở bước dựng mô hình, công cụ báo vị trí khai báo, độ sâu, độ rộng phần tử và tổng số bit. Để thử bộ nhớ một clock theo mô hình exact-memory, build với `-EnableDevelopmentMemory` và chạy `dev-prove-memory` với `--max-cells`. Lệnh tự chọn profile nội bộ `Q3A-EXACT-MEMORY-DEVELOPMENT`. SRAM hai clock trong báo cáo 0912 đã qua bước elaboration của Four-State. Dùng replay lấy mức clock từ đầu vào để tạo waveform Four-State đủ độ sâu. Dùng `--expect` để kiểm tra giá trị chính xác trong giới hạn bước, hoặc dùng quy trình Event Mask nhị phân ở phần dưới để chứng minh thuộc tính trên đủ độ sâu.
+
 Bản build với `-EnableDevelopmentMemory` bổ sung `dev-prove-memory` và `dev-verify-memory` cho cấu hình bộ nhớ đồng bộ một clock đang thử nghiệm. Cần một manifest dự án, tên assertion, thư mục bằng chứng và giới hạn số ô nhớ. Bản build phát triển hiện công bố thư mục bằng chứng sau khi cả ba chứng chỉ đã được kiểm tra. Khi mở lại kết quả, công cụ dựng lại mô hình từ mã nguồn rồi xác minh riêng chứng chỉ đọc, ghi và thuộc tính chính. [Cách build và chạy thử](specs/004-phase2-subsystem/memory-and-equivalence-review.md#development-command-line)
 
 Dùng `--activation-frames N` với lệnh chứng minh hoặc mở lại chứng chỉ để kiểm tra assertion có mẫu đánh giá trong N bước chuyển trạng thái. Kết quả phân biệt mẫu đã phát lại, mẫu còn phụ thuộc giả định tương lai và trường hợp chưa tìm được mẫu trong giới hạn. Khi các giả định mâu thuẫn trong phạm vi đã kiểm tra, công cụ trả `INCONSISTENT`. [Kiểm tra kích hoạt assertion](specs/004-phase2-subsystem/memory-and-equivalence-review.md#assumption-feasibility-and-assertion-activation)
@@ -505,6 +715,10 @@ Thêm `--diagnose-range` khi chạy `dev-prove-memory` để yêu cầu tìm v�
 
 Bản build riêng với `-EnableDevelopmentEventMask` cung cấp `dev-check-events` và `dev-verify-events`. Các lệnh lấy manifest dự án, tên thuộc tính, thư mục lưu bằng chứng và giới hạn số bước toàn cục khi chạy kiểm tra. Trace ghi cả bước toàn cục lẫn mẫu riêng theo miền clock. Thêm hai lệnh `dev-prove-events` và `dev-verify-event-proof` để chứng minh an toàn theo mô hình cạnh đã chọn và xác minh lại chứng chỉ. Công cụ giữ trạng thái chưa kết luận khi trace vẫn còn nghĩa vụ giả định. [Cách build và chạy thử](specs/004-phase2-subsystem/multi-clock-scheduling-review.md#development-event-commands)
 
+**English.** In the current development source build, `Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT` supports up to 1,024 words and 32,768 total bits per inferred unpacked memory. Both limits apply to the same array. Each address bit is preserved. The issue 0912 SRAM uses two independent clock events, active-low write masks, and the pre-edge value on simultaneous read and write. Use `dev-export-event-vcd` after checking a cover or counterexample to export its validated waveform. This profile uses binary signal values. [SRAM qualification](docs/Q3AFORMAL_REVIEW_AND_OPTIMIZATION.md#full-depth-event-mask-sram-candidate)
+
+**Tiếng Việt.** Bản build phát triển từ mã nguồn hiện tại hỗ trợ tối đa 1.024 từ và 32.768 bit cho mỗi bộ nhớ unpacked trong profile `Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT`. Mỗi mảng phải đáp ứng cả hai giới hạn. Mô hình giữ đủ các bit địa chỉ. Ca SRAM 0912 dùng hai sự kiện clock độc lập, mặt nạ ghi tích cực mức thấp và giá trị trước cạnh khi đọc ghi đồng thời. Dùng `dev-export-event-vcd` sau khi kiểm tra cover hoặc counterexample để xuất waveform đã xác minh. Profile này dùng giá trị tín hiệu nhị phân. [Kết quả kiểm tra SRAM](docs/Q3AFORMAL_REVIEW_AND_OPTIMIZATION.md#full-depth-event-mask-sram-candidate)
+
 Với bản build bật event-mask synthesis, dùng `q3aformal-sourcecheck properties project.q3a --json` để xem tên property sau elaboration, vị trí nguồn và miền clock gốc. Dùng tên đó cho `dev-check-events` hoặc `dev-prove-events`. Truyền cùng `--parameter NAME VALUE` khi cần liệt kê theo một cấu hình cụ thể.
 
 With a build that enables event-mask synthesis, run `q3aformal-sourcecheck properties project.q3a --json` to get the elaborated property names, source locations, and original clock domains. Pass those names to `dev-check-events` or `dev-prove-events`. Use the same `--parameter NAME VALUE` overrides when listing a particular configuration.
@@ -512,6 +726,14 @@ With a build that enables event-mask synthesis, run `q3aformal-sourcecheck prope
 Với cover, `dev-prove-events` thử tìm witness hữu hạn qua tối đa bốn transition trước khi chạy PDR. Nếu tìm được, tool phát hành witness và xác minh lại từ RTL. Nếu không tìm được hoặc bounded query chạm giới hạn tài nguyên, tool chuyển sang PDR; kết quả bounded miss không được xem là chứng minh unreachable.
 
 For cover properties, `dev-prove-events` first searches for a finite witness through at most four transitions. A found witness is published and revalidated from RTL. If the bounded query misses or reaches a resource limit, the command proceeds to PDR; a bounded miss is never treated as proof of unreachability.
+
+Với assertion Event Mask, thêm `--state-refinement on` vào `dev-prove-events` để thử tinh chỉnh trạng thái. Công cụ giữ nguyên lịch cạnh clock, reset tổng hợp và trạng thái của bộ theo dõi thuộc tính. Phần thử tinh chỉnh dùng tối đa một phần tám ngân sách truy vấn PDR. Q3AFORMAL dành phần ngân sách còn lại cho PDR trên mô hình đầy đủ nếu cần. Chứng chỉ và phản ví dụ được kiểm tra trên mô hình đầy đủ. Đối tượng JSON `pdr_search` báo số truy vấn và số lần dựng công thức SAT. Nếu bật tinh chỉnh, `state_refinement` báo thêm số vòng và số phản ví dụ chỉ xuất hiện trong mô hình trừu tượng.
+
+For Event Mask assertions, add `--state-refinement on` to `dev-prove-events` to try state refinement. The abstraction retains clock scheduling, synthesized reset scheduling, and property monitor state. The trial uses at most one eighth of the PDR query budget, leaving the rest for exact PDR if needed. Certificates and counterexamples are checked against the full model. The `pdr_search` JSON object reports the query and SAT formula build counts, and `state_refinement` adds the round and spurious counterexample counts when enabled.
+
+**Thử lại bằng mã hóa compact / Compact encoding retry.** Với assertion Event Mask, khi manifest không chỉ định `event_cnf`, `dev-prove-events` có thể thử lại một lần bằng `compact-v1` nếu SAT chạm giới hạn lan truyền. Lần thử dùng phần ngân sách truy vấn còn lại và giữ hạn thời gian, giới hạn bộ nhớ của lệnh. Trường `pdr_search.compact_retry` ghi nhận lần thử lại. Dùng cùng manifest với `dev-verify-event-proof` để xác minh chứng chỉ. Tùy chọn `--state-refinement on` tiếp tục dùng luồng tinh chỉnh riêng.
+
+For Event Mask assertions with no manifest `event_cnf` setting, `dev-prove-events` can retry once with `compact-v1` after the SAT propagation limit. The retry uses the remaining query budget and the original time and memory limits. The `pdr_search.compact_retry` field records the retry. Use the same manifest with `dev-verify-event-proof` to check the certificate. The `--state-refinement on` option continues to use its separate refinement flow.
 
 **Phạm vi R151.** Bản development có Event Mask hỗ trợ liệt kê thuộc tính bằng cả `properties` và `properties --json`. Chạy proof và xác minh lại bằng các lệnh `dev-*` tương ứng. Phạm vi này yêu cầu build với `-EnableDevelopmentEventMask`. Profile vẫn ở trạng thái development đối với `prove` và `prove-batch`.
 
@@ -521,9 +743,9 @@ Với thiết kế có reset bất đồng bộ, manifest phiên bản 2 có th�
 
 Manifest phiên bản 2 cũng hỗ trợ `initial STATE_SIGNAL VALUE` để ràng buộc rõ trạng thái tuần tự tại frame 0 cho các engine BMC, induction và PDR. Giá trị là số unsigned thập phân hoặc có tiền tố `0b`, `0o`, `0x`, và phải vừa độ rộng tín hiệu. Ví dụ `initial fifo_count 0x7` đặt thanh ghi đếm 3 bit bằng 7. Directive này chỉ ràng buộc trạng thái đầu, không thay đổi RTL và không tự suy ra reset. Tên tín hiệu phải là trạng thái tuần tự trong model; input, tín hiệu tổ hợp, tên không tồn tại, khai báo lặp và giá trị tràn độ rộng đều bị từ chối. Ràng buộc được ghi trong model identity và được kiểm tra lại khi mở bundle.
 
-**Việt.** Trong profile Event Mask và Four-State Development, cả `always` và `always_ff` đều nhận `@(posedge clk, negedge rst_n)` và `@(posedge clk or negedge rst_n)`. Mỗi process có một cạnh clock và tối đa một cạnh reset bất đồng bộ. Profile Four-State lấy mẫu chấp nhận `posedge` hoặc `negedge` chung cho RTL và các thuộc tính trên một clock. Nếu trộn hai cạnh, công cụ từ chối. Nếu reset active-high, dùng `posedge rst` và điều kiện ngoài cùng `if (rst)`. Reset có thể cập nhật thanh ghi giữa hai mẫu clock. Dùng `dev-check-events` hoặc `dev-prove-events` với profile Event Mask. Với mô hình Four-State lấy mẫu tại cạnh clock, dùng `dev-prove-four-state --assume-binary-async-reset` để mô hình hóa reset nhị phân, kể cả xung reset giữa hai mẫu. Dùng lại `--assume-binary-async-reset` khi mở chứng chỉ bằng `dev-verify-four-state`.
+**Việt.** Trong profile Event Mask và Four-State Development, cả `always` và `always_ff` đều nhận `@(posedge clk, negedge rst_n)` và `@(posedge clk or negedge rst_n)`. Mỗi process có một cạnh clock và tối đa một cạnh reset bất đồng bộ. Chế độ chứng minh SVA lấy mẫu Four-State dùng một clock. Khi thiết kế dùng cả hai cạnh trên clock đó, trace lấy mẫu lần lượt theo cạnh lên và cạnh xuống. Nếu reset active-high, dùng `posedge rst` và điều kiện ngoài cùng `if (rst)`. Reset có thể cập nhật thanh ghi giữa hai mẫu clock. Dùng `dev-check-events` hoặc `dev-prove-events` với profile Event Mask. Với mô hình Four-State lấy mẫu tại cạnh clock, dùng `dev-prove-four-state --assume-binary-async-reset` để mô hình hóa reset nhị phân, kể cả xung reset giữa hai mẫu. Dùng lại `--assume-binary-async-reset` khi mở chứng chỉ bằng `dev-verify-four-state`.
 
-**English.** In the Event Mask and Four-State development profiles, both `always` and `always_ff` accept `@(posedge clk, negedge rst_n)` and `@(posedge clk or negedge rst_n)`. Each process has one clock edge and at most one asynchronous reset edge. For active-high reset, use `posedge rst` with the outer guard `if (rst)`. The sampled Four-State development profile accepts a single common `posedge` or `negedge` clock for all RTL processes and properties. It rejects a mixture of edges. Reset can update registers between clock samples. Use `dev-check-events` or `dev-prove-events` for the Event Mask profile. In sampled Four-State, use `dev-prove-four-state --assume-binary-async-reset` to model binary resets, including pulses between clock samples. Use the same `--assume-binary-async-reset` option when reopening the certificate with `dev-verify-four-state`.
+**English.** In the Event Mask and Four-State development profiles, both `always` and `always_ff` accept `@(posedge clk, negedge rst_n)` and `@(posedge clk or negedge rst_n)`. Each process has one clock edge and at most one asynchronous reset edge. For active-high reset, use `posedge rst` with the outer guard `if (rst)`. Sampled Four-State SVA proofs use one clock. When the design uses both edges on that clock, traces alternate positive and negative edge samples. Reset can update registers between clock samples. Use `dev-check-events` or `dev-prove-events` for the Event Mask profile. In sampled Four-State, use `dev-prove-four-state --assume-binary-async-reset` to model binary resets, including pulses between clock samples. Use the same `--assume-binary-async-reset` option when reopening the certificate with `dev-verify-four-state`.
 
 **Việt.** Với một assertion Event Mask, dùng `--invariant-signal NAME` để kiểm tra quy nạp một biểu thức Boolean được đặt tên bằng tín hiệu một bit trong mã nguồn. Công cụ kiểm tra khởi tạo, bảo toàn qua mỗi bước và hệ quả an toàn. Nếu một nghĩa vụ có nghiệm, kết quả là `INCONCLUSIVE` và không có chứng thư mới. Truyền cùng tên tín hiệu khi xác minh lại.
 
@@ -533,6 +755,14 @@ Manifest phiên bản 2 cũng hỗ trợ `initial STATE_SIGNAL VALUE` để ràn
 q3aformal-sourcecheck dev-prove-events project.q3a --property p_safe --output-dir proof --invariant-signal invariant_ok
 q3aformal-sourcecheck dev-verify-event-proof project.q3a --property p_safe --evidence-dir proof --invariant-signal invariant_ok
 ```
+
+**Việt.** Với assertion Event Mask kiểm tra trực tiếp một tín hiệu một bit đã đặt tên, tool có thể tự thử chứng minh tín hiệu đó là bất biến. Nếu ứng viên không đủ, tool tiếp tục tìm bất biến bằng PDR. Chứng chỉ tự động mở lại bằng `dev-verify-event-proof` với cùng manifest và tên assertion.
+
+**English.** For an Event Mask assertion that directly checks a named one-bit signal, Q3AFORMAL can first try to prove that signal as an invariant. It continues with PDR search if the candidate is insufficient. Reopen an automatically generated certificate with `dev-verify-event-proof` using the same manifest and assertion name.
+
+**Việt.** Với một số assertion Event Mask có `$past`, tool cũng thử chứng minh điều kiện giữ dữ liệu ở mỗi bước toàn cục rồi kiểm tra điều kiện đó có kéo theo assertion gốc. Các cạnh lấy mẫu và điều kiện reset của assertion gốc vẫn được dùng khi xác minh chứng chỉ.
+
+**English.** For supported Event Mask assertions with `$past`, Q3AFORMAL can also try the lowered history predicate as an invariant at every global step. The certificate checks that it implies the original assertion with its sampling and reset guards.
 
 For an asynchronous-reset design, a version 2 manifest may declare `initial_reset i_rst_n_main active_low` (or `active_high`, matching the RTL). This directive is limited to the event-mask synthesis development profile and a one-bit input actually used as an RTL asynchronous reset. It assumes reset is asserted at frame zero and initializes the previous reset level to deasserted so the first transition models reset assertion. RTL state remains unconstrained at frame zero; functional properties must disable during reset or check behavior after reset according to the approved contract. Q3AFORMAL never adds a reset assumption implicitly.
 
@@ -545,6 +775,10 @@ For a single-clock product profile, add `reset rst_n active_low cycles 2` to a v
 Với event-mask synthesis development profile, khai báo miền cho từng reset bằng `reset SIGNAL active_low|active_high cycles N clock DOMAIN`. Thêm một dòng `reset_step` cho mỗi bước khởi tạo. Liệt kê các miền trên cùng một dòng để tạo cạnh đồng thời, hoặc dùng `reset_step none` cho một bước không có cạnh clock. Dùng `DOMAIN:fall` cho cạnh xuống. Mỗi reset giữ mức assert đến hết số cạnh đã khai báo của miền tương ứng. Thuộc tính bắt đầu lấy mẫu ở frame 0 sau bước khởi tạo cuối cùng. Các khai báo này được ghi vào cấu hình lần chạy và không dùng chung với `initial_reset`.
 
 In the event-mask synthesis development profile, use `reset SIGNAL active_low|active_high cycles N clock DOMAIN` to assign a clock domain to each reset. Add one `reset_step` line per startup step. List domains on the same line to schedule simultaneous edges, use `reset_step none` for a step without clock edges, and use `DOMAIN:fall` for a falling edge. Each reset stays asserted through its specified number of domain edges. Property sampling starts at frame zero after the last startup step. The run configuration records these directives, which cannot be combined with `initial_reset`.
+
+Startup directives accept a known clock alias. The alias schedules the same physical edge as its canonical clock, with polarity reversed for an inverted alias. Listing an alias and its canonical edge on the same line counts that edge once.
+
+Các khai báo khởi tạo chấp nhận bí danh clock đã được nhận diện. Bí danh dùng chung cạnh vật lý với clock gốc và đảo cực tính nếu tín hiệu clock bị đảo. Nếu cùng một dòng liệt kê cả bí danh lẫn cạnh gốc tương ứng, công cụ chỉ đếm cạnh đó một lần.
 
 ```text
 reset src_rst_n active_low cycles 1 clock src_clk
@@ -569,6 +803,10 @@ The event commands support falling-edge RTL processes such as `always_ff @(neged
 Với `dev-check-events`, công cụ tự chọn mã hóa XOR `compact-v7` cho 4 đến 7 bước và `compact-v8` từ 8 bước. Manifest có thể chọn rõ mã hóa bằng `option event_cnf compact-v7` hoặc `option event_cnf compact-v8`. Tốc độ phụ thuộc vào cấu trúc RTL và độ sâu. Kết quả `BOUNDED_INCOMPLETE` cho biết còn nghĩa vụ ở cuối cửa sổ.
 
 With `dev-check-events`, Q3AFORMAL selects XOR encoding `compact-v7` for four through seven steps and `compact-v8` from eight steps. A manifest can select an encoding explicitly with `option event_cnf compact-v7` or `option event_cnf compact-v8`. Search cost depends on the RTL structure and bound. A `BOUNDED_INCOMPLETE` result means obligations remain open at the window boundary.
+
+When available, the `boundary` object identifies the last global step and which obligations were open in one reachable assignment. It records whether the target was open and names the assumptions open in that assignment. The `window_sat` object gives separate counts of returned SAT queries, decisions, propagations, and conflicts by search stage. When a running SAT query stops at a command checkpoint, `interrupted_sat` reports its stage and partial counts.
+
+Khi có trường `boundary`, kết quả cho biết bước toàn cục cuối, trạng thái chờ của thuộc tính đang kiểm tra và tên các giả định còn chờ trong một mẫu trạng thái biên. Trường `window_sat` ghi riêng số truy vấn SAT đã trả kết quả, số quyết định, số lan truyền và số xung đột theo từng pha tìm kiếm. Khi truy vấn SAT đang chạy bị dừng tại điểm kiểm tra tài nguyên, `interrupted_sat` ghi tên pha và các bộ đếm đến thời điểm dừng.
 
 Để mở trace đa clock trong giao diện Windows, dùng bản build phát triển và chạy lệnh dưới đây với đúng manifest và tên thuộc tính của lần tạo trace. Giao diện kiểm tra trace trước khi mở và hiển thị bước toàn cục, mẫu riêng của từng clock hoặc trạng thái không có cạnh ở bước đang chọn.
 
@@ -818,6 +1056,270 @@ first_response: cover property (@(posedge clk) disable iff (!rst_n)
 
 Trường `sequence_monitor_state_bits` đếm các bit trạng thái do monitor chuỗi tạo trong mô hình đầy đủ trước khi thu gọn theo cone. / `sequence_monitor_state_bits` counts generated sequence-monitor state bits in the full model before projection.
 
+Trong cùng profile Event Mask, `guard throughout sequence` yêu cầu guard đúng ở mọi mẫu từ đầu đến cuối match, kể cả các mẫu nằm trong khoảng delay. `inner within outer` giữ điểm kết thúc của outer nếu có một match inner nằm trọn trong khoảng đó. Hai toán tử dùng chung clock lấy mẫu của assertion và hỗ trợ `disable iff`.
+
+In the same Event Mask profile, `guard throughout sequence` requires the guard at every sample from the start through the end of the match, including delay gaps. `inner within outer` keeps an outer endpoint when an inner match fits entirely inside that outer match. Both operators use the assertion's sample clock and support `disable iff`.
+
+**Clock và reset mặc định / Default clock and reset.** Event Mask hỗ trợ `default clocking` và `default disable iff` ở phạm vi module và khối `generate`. Assertion dùng clock hoặc điều kiện disable tường minh nếu có. Khối `generate` kế thừa mặc định của phạm vi cha và có thể ghi đè. Clock và điều kiện disable được liên kết tại phạm vi khai báo mặc định. Module con dùng phạm vi riêng.
+
+Event Mask supports `default clocking` and `default disable iff` in modules and generate blocks. Explicit clocking and disable conditions take precedence. Generate blocks inherit defaults from their enclosing scope and can override them locally. Default expressions use the names visible at the declaration, even if an inner block shadows those names. Child modules have their own scope. Defaults may appear after the assertions they govern. The supported clocking blocks declare a single edge without clocking items or skews.
+
+~~~systemverilog
+clocking monitor_clock @(posedge clk); endclocking
+default clocking monitor_clock;
+default disable iff !rst_n;
+
+request_response: cover property (req ##1 ack);
+explicit_clock: cover property (@(posedge other_clk) req ##1 ack);
+~~~
+
+**Chuyển tiếp giữa các clock / Clock handoff.** Event Mask hỗ trợ `@(posedge src_clk) req |-> @(posedge dst_clk) ack` và dạng `|=>`. Dạng `|->` dùng cạnh đích đầu tiên tại hoặc sau mẫu khớp của vế trái. Dạng `|=>` dùng cạnh đích đầu tiên đến sau. Dùng `##0` hoặc `##1` để ghép các chặng trong vế trái, vế phải hoặc chuỗi độc lập. Mọi điểm kết thúc của vế trái đều khởi động nghĩa vụ riêng. Khi vế phải bỏ clock tường minh, clock được kế thừa theo phạm vi dấu ngoặc. Delay và `$past` mặc định dùng clock của từng chặng. Chuỗi đặt tên không có tham số và chuỗi tuyến tính trong dấu ngoặc có thể chuyển clock nội bộ. Khi chuỗi kết thúc, phần tiếp nối bên ngoài dùng clock của nơi gọi.
+
+Event Mask supports explicit handoffs on either edge of named one-bit signals. Overlapped implication selects the first destination edge at or after the antecedent match. Nonoverlapped implication selects the first strictly later destination edge. Each segment's delays and inferred sampled history use its own clock. Use `##0` or `##1` to chain clocked segments in either implication operand or in a standalone assertion, assumption or cover. Every antecedent endpoint launches its own obligation. In `@(posedge a) req ##1 @(posedge b) grant |=> done`, an implicit consequent clock comes from `b`. Parenthesizing the whole antecedent sequence confines the inner clock, so in `@(posedge a) (req ##1 @(posedge b) grant) |=> done` the consequent uses `a`. A missing destination edge leaves the attempt pending in bounded checking. A witness that can fail in multiple segments reports the global step and retains the physical clock samples in the schedule. Parameterless named sequences and parenthesized linear subchains may change clocks internally. The continuation outside the subchain resumes on the calling scope's clock. [IEEE 1800, §16.13](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=449)
+
+**Biến cục bộ của assertion / Assertion-local variables.** Profile Event Mask development hỗ trợ biến packed trong property và sequence đặt tên trên một clock. Dùng `(req, saved = data)` để lấy mẫu khi chuỗi khớp. Mỗi lần `req` giữ giá trị riêng, kể cả khi nhiều phản hồi đang chờ. Hai vế của implication có thể dùng khoảng hữu hạn và nhánh `or`. Với `first_match`, nếu nhiều nhánh cùng khớp sớm nhất, mỗi nhánh giữ giá trị riêng và có nghĩa vụ kiểm tra riêng khi nằm ở vế trái. Có thể gọi chuỗi đặt tên không có tham số bên trong một chuỗi ghép. Mỗi lời gọi khởi tạo biến cục bộ tại mẫu bắt đầu của lời gọi. Biến cùng tên ở nơi gọi giữ giá trị của nó. Assertion và cover có thể truyền giá trị capture từ vế trái lấy mẫu trên một clock sang vế phải có nhiều miền clock. Các đường khớp hữu hạn ở vế trái giữ giá trị riêng. Vế phải dùng `##0` hoặc `##1` khi đổi clock. Match item có thể cập nhật biến capture rồi đọc lại ở cùng mẫu hoặc ở cạnh sau. Giá trị mới cũng có thể chuyển qua clock tiếp theo trong `assert`, `cover` và `assume` khi mỗi chặng đích trung gian có một đường khớp cố định. Với `assume`, monitor kiểm tra mọi giá trị đang chờ. Profile này giới hạn mỗi chặng đích của `assume` ở 6 bit capture phân biệt cần theo dõi tại chặng đó. Có thể lấy bit hoặc lát cắt tĩnh từ biến rộng hơn. Các bit xuất hiện trong nhiều lát cắt chỉ được tính một lần.
+
+The Event Mask development profile supports packed locals in named single-clock properties and sequences. Declaration initializers sample at attempt start. A whole-variable match item samples when its operand matches. This example checks each request against its own payload over a two-sample response window.
+
+```systemverilog
+property response_matches_request;
+    logic [DATA_WIDTH-1:0] saved;
+    @(posedge clk) disable iff (reset)
+        (req, saved = data) |-> ##[1:2] (ack && result == saved);
+endproperty
+check_response: assert property (response_matches_request);
+```
+
+The supported subset includes finite paths on both sides of an implication, `or`, nested `first_match`, and whole-variable assignments. An assertion or assumption checks the consequent of every matching antecedent path. A cover needs one matching path. When multiple paths finish at the first endpoint, each keeps its own local values. Parameterless named sequences with locals can be called inside compound sequences on the same edge. Each call initializes its own locals at its start sample and keeps them private to the declaration. Local variable formal arguments remain open. An assertion or cover can pass captures from finite antecedent paths on one source edge to a consequent with explicitly named destination edges. Use `##0` or `##1` to change clocks within that consequent. Every retained antecedent match carries its own values, including ties from `first_match`. Cross-clock assumptions track all pending values of up to six distinct captured bits. Static bit and part selects can read these bits from a wider local. Overlapping selections count each bit once. When a reference uses the whole local, its entire width counts toward the limit. A match item can update a captured variable and pass the new value to later terms. Assertions, covers, and assumptions can carry an update through successive destination clocks when each intermediate stage has one fixed path. The six-bit assumption limit applies to the captured bits live at each stage for this case. An overlapped handoff can sample the update on a coincident edge. Clock changes within the antecedent and updates in branching intermediate stages remain open. [IEEE 1800-2017, §16.10](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=419)
+
+**Ràng buộc formal / Formal restrictions.** Trong bản source build, khai báo `env: restrict property (@(posedge clk) legal_input);` để giới hạn các vết chạy của formal. Restrict áp dụng cùng ngữ nghĩa proof như `assume property` và hiển thị dưới loại `assume` trong danh sách property. Kết thúc bằng dấu chấm phẩy ngay sau dấu ngoặc đóng. Phạm vi construct được hỗ trợ theo profile đang dùng.
+
+In the source build, declare `env: restrict property (@(posedge clk) legal_input);` to constrain formal traces. Restrictions use the same proof semantics as `assume property` and appear as `assume` in the property inventory. End the statement with a semicolon immediately after the closing parenthesis. The active profile determines which property expressions are accepted.
+
+**Phủ định chuỗi / Sequence negation.** Event Mask hỗ trợ `not strong(sequence)` cho chuỗi hữu hạn trên một clock, ở cấp property hoặc ở vế sau của `|->` và `|=>`. Mỗi điểm khớp của vế trước khởi động một lần thử ở cùng mẫu với `|->` hoặc mẫu kế tiếp với `|=>`. Ví dụ `assert property (@(posedge clk) not strong(req ##[1:3] err));` báo vi phạm ngay khi chuỗi khớp. Với `cover property`, công cụ tìm vết chạy mà một lần thử đã hết khả năng khớp. Lần thử còn khả năng khớp tại biên tìm kiếm vẫn được theo dõi. `disable iff` hủy lần thử đang chờ.
+
+Event Mask supports `not strong(sequence)` as a property or as the consequent of `|->` or `|=>` on a single clock. Every antecedent match launches an attempt on the same sample for `|->` or on the next sample for `|=>`. Implication cover requires an antecedent match. An assertion fails when an attempt reaches its first match. A cover finds an attempt with a conclusive miss. A still-viable attempt remains pending at the search boundary. `disable iff` cancels an active attempt. General property negation remains open. [IEEE 1800-2017, §16.12.3](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=426)
+
+**Độ mạnh của chuỗi / Sequence strength.** Event Mask development hỗ trợ `strong(sequence)`, `weak(sequence)`, `not strong(sequence)` và `not weak(sequence)` với chuỗi hữu hạn trên một clock. Dùng ở cấp property, trong nhánh `if/else` hoặc ở vế sau của implication. Với chuỗi hữu hạn, một lần thử đã kết thúc cho cùng kết quả với `strong` và `weak`. Lần thử còn khả năng khớp ở cuối lượt BMC được giữ ở trạng thái đang chờ. `disable iff` có thể hủy lần thử giữa hai cạnh lấy mẫu. Toán hạng dùng lặp theo số lần xuất hiện `[->]`, `[=]`, cận vô hạn hoặc chuyển clock nằm ngoài phạm vi này.
+
+The Event Mask development profile supports explicit `strong(sequence)`, `weak(sequence)`, `not strong(sequence)` and `not weak(sequence)` for finite, single-clock sequences. Use them as standalone properties, in `if/else` branches or as implication consequents. A completed finite attempt has the same outcome for strong and weak forms. An attempt that can still match at the BMC boundary remains pending. `disable iff` can cancel an attempt between clock edges. Occurrence-count repetitions, unbounded operands and clock handoffs are outside this scope. [IEEE 1800-2017 §16.12.2](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=425)
+
+**Dừng đánh giá tại cạnh lấy mẫu / Synchronous abort.** Trong Event Mask development, dùng `req |-> sync_accept_on(flush) strong(1'b1 ##[1:3] ack)` để chấp nhận sớm các lần thử đang chờ khi `flush` đúng tại cạnh lấy mẫu. `sync_reject_on` làm lần thử thất bại. Điều kiện dừng được kiểm tra cả ở mẫu bắt đầu và mẫu kết thúc. Khi lồng toán tử, điều kiện ngoài cùng đang đúng có ưu tiên, và `disable iff` vẫn có thể vô hiệu hóa toàn bộ assertion. Lần dừng không tạo một cover hit. Có thể dùng toán tử ở đầu property, trong nhánh `if/else` hoặc ở vế sau của implication, với toán hạng là chuỗi hữu hạn một clock.
+
+The Event Mask development profile supports `sync_accept_on` and `sync_reject_on` around a finite, single-clock sequence. The condition is sampled while the attempt is active, including on its start or completion sample. If several nested conditions hold at a sample, the outermost one takes precedence. The property-level `disable iff` can still disable the attempt. A vacuous acceptance does not count as a cover hit. Sampled-value functions in the abort condition and general property expressions as abort operands remain outside this profile. [IEEE 1800-2017 §16.12.14](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=438)
+
+**Dừng đánh giá giữa hai cạnh / Asynchronous abort.** `accept_on` và `reject_on` kiểm tra điều kiện ở mỗi bước toàn cục trong khi lần thử đang hoạt động. Xung xảy ra giữa hai cạnh có thể kết thúc lần thử. Có thể lồng với dạng `sync_*`. Giữa hai cạnh, công cụ chỉ xét các điều kiện bất đồng bộ. Tại cạnh lấy mẫu, dạng đồng bộ và bất đồng bộ cùng tham gia theo thứ tự từ ngoài vào trong. Phản ví dụ của `reject_on` xuất hiện ở bước toàn cục, cùng lịch cạnh thực tế trong witness.
+
+`accept_on` and `reject_on` also evaluate at global steps between property-clock edges while an attempt is active. Mixed nesting is supported. Only asynchronous conditions take effect between edges; sampled edges consider both kinds in lexical order. The witness for an asynchronous rejection uses the global step and keeps the clock-edge schedule. These operators wrap finite single-clock sequences and use the same remaining operand restrictions as the synchronous operators. [IEEE 1800-2017 §16.12.14](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=438)
+
+**Chọn nhánh property / Conditional property.** Event Mask hỗ trợ `if (sel) property_expr else property_expr` trên một clock, ở cấp property hoặc ở vế sau của implication. Công cụ lấy mẫu `sel` khi lần thử bắt đầu và đánh giá nhánh đã chọn qua các mẫu tiếp theo. Khi bỏ `else` và điều kiện sai, assertion đạt theo trường hợp rỗng và cover không ghi nhận hit. Điều kiện chọn nhánh có thể dùng `$past` sâu, có gate hoặc clock lấy mẫu tường minh. Khi lịch sử chưa đủ, Event Mask chưa chọn nhánh và ghi nhận khoảng chưa kiểm theo chính sách khởi động của profile.
+
+Event Mask supports single-clock `if (sel) property_expr else property_expr` as a property or an implication consequent. Each attempt selects a branch at its start sample. The selected branch can contain a sequence, implication, nested conditional, or supported `not strong(sequence)`. With no `else`, a false condition gives a vacuous assertion pass and creates no nonvacuous cover hit. Selectors may use deep, gated or explicitly clocked `$past`. A selector with unavailable history leaves an unchecked interval under the Event Mask startup policy. [IEEE 1800-2017, §16.12.6](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=426)
+
+**Kéo theo logic / Logical implication.** Event Mask hỗ trợ `(a ##2 b) implies (c ##1 d)` với hai chuỗi hữu hạn trên cùng clock. Hai vế bắt đầu ở cùng mẫu. Assertion vi phạm khi vế trái khớp và vế phải đã hết khả năng khớp. Cover yêu cầu cả hai vế khớp trong cùng lần thử. Có thể dùng dạng này trong nhánh `if/else` hoặc vế sau của `|->` và `|=>`. Mỗi điểm khớp của vế trước tạo lần thử riêng. `req |=> a implies b` được hiểu là `req |=> (a implies b)`.
+
+Event Mask supports `implies` between two finite sequences on one sampling clock. Both operands start at the same sample. An assertion fails after a left match and a definitive right miss. A cover requires a match of both operands from the same start. The same form is accepted in an `if/else` branch or as the consequent of `|->` or `|=>`, with a separate attempt for each antecedent endpoint. `req |=> a implies b` parses as `req |=> (a implies b)`. [IEEE 1800-2017, §16.12.8](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=430)
+
+**Lặp theo số lần xuất hiện / Occurrence repetition.** Event Mask cho phép `event_expr[->m:n]` và `event_expr[=m:n]` trên biểu thức một bit, với `1 <= m <= n <= 128`. Dạng `->` kết thúc ở mẫu biểu thức đúng. Dạng `=` cũng có thể kết thúc ở các mẫu sai tiếp theo khi số lần xuất hiện vẫn trong khoảng. Giới hạn số lần xuất hiện không giới hạn số mẫu nằm giữa chúng. Bản development hỗ trợ cover, ghép chuỗi bằng `##` và `or`, và cả hai vế của implication. Với `req |-> (ack[->2] ##1 done)`, mỗi lần `req` kích hoạt có nghĩa vụ riêng. Nếu tới biên BMC mà lần kích hoạt vẫn có thể khớp, kết quả ghi nhận nghĩa vụ còn mở.
+
+Event Mask accepts `event_expr[->m:n]` and `event_expr[=m:n]` on one-bit expressions with `1 <= m <= n <= 128`. A goto match ends at an occurrence. A nonconsecutive match may also end at subsequent nonmatching samples while the count remains in range. The repetition operator adds no limit on gaps. The BMC frame limit still applies. The development profile supports covers, sequence composition with `##` and `or`, and both sides of implication. In `req |-> (ack[->2] ##1 done)`, each trigger has its own obligation. A viable attempt at the BMC boundary remains pending. A safety proof excludes finite violations. Eventual completion requires a separate liveness property. Each monitor for correlated attempts accepts up to 256 distinct live state sets and 2,048 predicate decision nodes.
+
+**Ghép chuỗi đếm / Counted sequence composition.** Với `and`, hai toán hạng bắt đầu cùng mẫu và chuỗi kết thúc ở điểm khớp muộn hơn. `intersect` yêu cầu cùng mẫu bắt đầu và kết thúc. `within` cho phép chuỗi trong bắt đầu muộn hơn và kết thúc trong khoảng của chuỗi ngoài. `throughout` yêu cầu điều kiện đúng trên mọi mẫu, kể cả khoảng giữa các lần xuất hiện.
+
+On counted operands, `and` pairs matches from a common start and uses the later endpoint. `intersect` requires the same start and endpoint. `within` searches for an inner match inside the outer match interval and uses the outer endpoint. `throughout` checks its guard at every sample in the operand interval, including gaps between occurrences.
+
+**`until` và `until_with` trong Event Mask.** Dùng `req |-> hold until ack` để yêu cầu `hold` đúng ở các mẫu trước `ack`. Dùng `until_with` nếu `hold` phải đúng cả ở mẫu có `ack`. Đây là hai dạng weak. Nếu `ack` không xuất hiện, lần thử có thể tiếp tục miễn là `hold` còn đúng. Cover cần quan sát mẫu kết thúc. Hai toán hạng là biểu thức Boolean lấy mẫu trên cùng clock. Có thể dùng tại cấp property, trong nhánh `if/else` hoặc ở vế sau của implication.
+
+The Event Mask development profile supports weak `until` and `until_with` over same-clock Boolean operands. Only `until_with` requires the hold expression on the sample where the terminal expression first holds. A live attempt can continue indefinitely if the hold expression remains true. A cover hit requires a terminal sample. Use strong forms in the liveness profile. Temporal or sampled-history operands remain outside the Event Mask scope. [IEEE 1800-2017 §16.12.12](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=435)
+
+**Điểm khớp đầu tiên / First match.** Dùng `req |-> (first_match(ack[=1] or retry[->2]) ##1 done)` để kiểm tra `done` ngay sau điểm khớp sớm nhất của mỗi lần kích hoạt. Event Mask hỗ trợ chuỗi đặt tên không có tham số khai báo ở cấp module và dùng trong thuộc tính cùng module.
+
+Use `req |-> (first_match(ack[=1] or retry[->2]) ##1 done)` to evaluate `done` one sample after the earliest endpoint of each attempt. The earliest endpoint is selected independently for overlapping triggers. Event Mask supports parameterless sequences declared at module scope and referenced by properties in that module. Finite `first_match` operands can assign locals and retain distinct values on tied earliest matches. Capture inside occurrence repetition and repetition of a compound counted sequence remain outside this profile.
+
+### Named sequences and endpoints / Sequence đặt tên và điểm kết thúc
+
+Trong profile Event Mask Development, dùng `s.triggered` hoặc `s().triggered` để kiểm tra sequence `s` có kết thúc ngay tại cạnh lấy mẫu hay không. Clock kết thúc của sequence phải trùng với clock của biểu thức gọi. `s.matched` chuyển kết quả đến cạnh lấy mẫu đầu tiên của clock đích xảy ra sau lần khớp. Nếu hai cạnh trùng nhau, lần khớp mới được chuyển đến cạnh đích sau đó. Sequence khai báo ở module có thể nhận tham số số nguyên packed. Truyền đối số theo vị trí, theo tên hoặc dùng giá trị mặc định. Đối số được chuyển kiểu và lấy mẫu tại những cạnh nguồn mà thân sequence sử dụng. Có thể gọi sequence trực tiếp trong biểu thức SVA. Nếu toàn bộ biểu thức là một lời gọi sequence, công cụ có thể dùng clock khai báo trong sequence. Sequence không khai báo clock kế thừa clock từ ngữ cảnh gọi. Trong `generate`, đối số tường minh được phân giải trong từng instance. Tín hiệu, clock, cận delay và giá trị mặc định viết trong khai báo sequence giữ scope của module khai báo. [IEEE 1800-2017 §16.13.5](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=452)
+
+In the Event Mask development profile, use `s.triggered` or `s().triggered` to test whether the named sequence has an endpoint at the current sample. Its endpoint clock must match the consuming clock. Use `s.matched` to observe a source endpoint at the first strictly later destination sample. Multiple source endpoints before that destination sample yield one Boolean result. The current subset covers finite, module-local source sequences with one sampling clock and optional packed integral formals. Supply actuals positionally, by name, or through defaults. Each actual is converted to the declared width and signedness and evaluated when the sequence uses it on the source clock. A direct call can also serve as a sequence operand. A complete named sequence call can use the declared leading edge, and an unclocked sequence inherits the sampling edge of its calling context. Finite single-clock calls can be used in `first_match`, Boolean sequence composition, and bounded repetition. Cross-clock concatenation uses `##0` or `##1` between sequence calls. Direct calls and endpoint methods can be used from elaborated `generate` instances. Explicit actuals bind in the caller. Module clocks, bounds, signals and defaults in the sequence declaration retain their declaring scope. Local captures on parameterized calls and use of a method inside the `disable iff` expression remain open. [IEEE 1800-2017 §16.13.5](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=452)
+
+Hàm `$sampled` đọc giá trị `s.triggered` tại cạnh hiện tại. Dùng `$past(s.triggered)` hoặc các hàm so sánh thay đổi `$rose`, `$fell`, `$stable`, `$changed` để kiểm tra các mẫu liên tiếp. Trước mẫu đầu tiên, giá trị lịch sử của `s.triggered` trực tiếp là 0. Với `$past`, clock lấy mẫu có thể được chỉ định tường minh và phải trùng cạnh của sequence nguồn. IEEE 1800 cấm dùng `.matched` trong hàm lấy mẫu. [IEEE 1800-2017 §§16.5.1, 16.9.3 và 16.13.6](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=453)
+
+`$sampled` reads `s.triggered` at the current clock tick. Use `$past(s.triggered)` or the value-change functions `$rose`, `$fell`, `$stable`, and `$changed` to inspect its sampled history. The default historical value of a direct `s.triggered` operand is zero before the first sample. An explicit event in `$past` must match the source sequence sampling edge. IEEE 1800 prohibits `.matched` in sampled-value functions. [IEEE 1800-2017 §§16.5.1, 16.9.3, and 16.13.6](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=453)
+
+Sequence nguồn một clock có thể dùng `$past` và các hàm lấy mẫu ngay trong thân sequence, chẳng hạn `@(posedge src_clk) ($past(req) && ready) ##1 $rose(ack)`. Lịch sử được lấy trên clock nguồn, kể cả khi `.matched` chuyển kết quả sang miền đích. Sequence không có clock riêng kế thừa clock của ngữ cảnh sử dụng. Với dữ liệu thông thường, một nhánh cần mẫu quá khứ chỉ có thể khớp khi mẫu đó đã có. Tùy chọn gate của `$past` chỉ đếm các cạnh thỏa gate.
+
+A single-clock source sequence can use `$past` and value-change functions inside its body, such as `@(posedge src_clk) ($past(req) && ready) ##1 $rose(ack)`. History belongs to the source clock when `.matched` transfers an endpoint to another domain. Unclocked sequences inherit the calling clock. For ordinary signal data, a path requiring past samples becomes eligible after those samples exist. Gated `$past` counts only samples on qualifying edges.
+
+Trong thân sequence, `$past(data, 2, gate, @(negedge hist_clk))` đọc mẫu thứ hai trước đó tại cạnh xuống của `hist_clk` mà `gate` đúng. Cạnh trùng thời điểm đánh giá hiện tại chưa được tính vào lịch sử. Sequence tiếp tục tiến triển trên clock đã khai báo hoặc kế thừa.
+
+Inside a sequence body, `$past(data, 2, gate, @(negedge hist_clk))` reads the second prior falling-edge sample at which `gate` was true. A coincident edge is excluded from the history at the current evaluation. The sequence still advances on its declared or inherited clock.
+
+```systemverilog
+sequence transfer(logic req, logic rsp = response);
+    @(posedge src_clk) req ##[1:2] rsp;
+endsequence
+
+c_sequence: cover property (transfer(request));
+c_source: cover property (@(posedge src_clk) transfer(request).triggered);
+c_destination: cover property (@(posedge dst_clk) transfer(.req(request)).matched && ready);
+
+for (genvar i = 0; i < 2; i++) begin : lane
+    c_transfer: cover property (transfer(request_by_lane[i]));
+end
+```
+
+### Sequence-typed arguments / Đối số kiểu sequence
+
+Event Mask Development hỗ trợ khai báo tham số kiểu `sequence` trong sequence và property. Có thể truyền một chuỗi hữu hạn viết trực tiếp hoặc tên sequence. Đối số tường minh dùng scope của nơi gọi và giá trị mặc định dùng scope của nơi khai báo. Có thể ghép thêm bước, dùng `.triggered` tại clock nguồn hoặc dùng `.matched` để nhận kết quả ở clock đích. [IEEE 1800-2017 §16.8.1](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=387)
+
+A sequence-typed formal accepts a finite inline sequence or a named sequence instance. Use it as a sequence operand or as the operand of `.triggered` and `.matched`. Endpoint methods in this subset require a single-clock source. Explicit actuals resolve in the caller and defaults resolve in the declaration. [IEEE 1800-2017 §16.8.1](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=387)
+
+```systemverilog
+sequence with_tail(sequence prefix, logic ready);
+    prefix ##1 ready;
+endsequence
+
+property arrived(sequence source_seq);
+    @(posedge dst_clk) source_seq.matched |-> accept;
+endproperty
+
+c_tail: cover property (@(posedge src_clk)
+    with_tail(request ##[1:2] response, ready));
+
+a_arrived: assert property (arrived(@(posedge src_clk) request ##1 response));
+```
+
+### Event-typed arguments / Đối số kiểu event
+
+Trong Event Mask Development, tham số kiểu `event` nhận một cạnh `posedge` hoặc `negedge` của clock một bit. Dùng `@(sample_on)` khi tham số là `sample_on`. Có thể truyền tham số này sang một sequence khác, hoặc kết hợp clock nguồn và clock đích trong một phép chuyển miền. Đối số tường minh dùng scope của nơi gọi và giá trị mặc định dùng scope của nơi khai báo. [IEEE 1800-2017 §16.8.1](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=387)
+
+An event-typed argument carries one positive or negative edge of a named one-bit clock. It can supply a leading event, a later handoff event, or a forwarded argument. In a generated instance, explicit actuals can select a lane-local clock and defaults retain their declaration bindings. Event lists, qualified edges, and named procedural events remain outside this subset. [IEEE 1800-2017 §16.8.1](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=387)
+
+```systemverilog
+property handoff(event source_edge, destination_edge, logic req, ack);
+    @(source_edge) req |=> @(destination_edge) ack;
+endproperty
+
+a_handoff: assert property (handoff(negedge src_clk, posedge dst_clk, request, acknowledge));
+```
+
+### Inferred clock defaults / Clock mặc định suy ra từ nơi gọi
+
+Event Mask Development hỗ trợ `$inferred_clock` làm toàn bộ giá trị mặc định của tham số kiểu `event` hoặc `untyped`. Khi bỏ đối số, tool dùng cạnh lấy mẫu tại nơi gọi. Cạnh ghi trực tiếp trong assertion ưu tiên hơn clock mặc định của scope. Trong `generate`, clock mặc định giữ liên kết với tín hiệu tại scope khai báo. Có thể ghi cạnh trực tiếp làm đối số để thay giá trị suy ra. Hai clock xung đột tại cùng điểm bắt đầu sẽ báo lỗi.
+
+Event Mask Development accepts `$inferred_clock` as the entire default for an `event` or `untyped` formal. An omitted actual uses the sampling edge at the call site. An explicit leading assertion edge takes precedence over the scope default, and a generated scope default keeps its declaration binding. An explicit actual overrides the inferred default. Conflicting edges at the same starting point are diagnosed. [IEEE 1800-2017 §16.14.7](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=470)
+
+```systemverilog
+property next_ack(logic req, ack, event sample_on = $inferred_clock);
+    @(sample_on) req |=> ack;
+endproperty
+
+a_next_ack: assert property (@(posedge bus_clk) next_ack(request, acknowledge));
+```
+
+Phạm vi đã kiểm chứng gồm lời gọi trực tiếp và qua sequence hoặc property trung gian, với cạnh clock một bit và chuỗi hữu hạn. Tool báo lỗi nếu không có cạnh lấy mẫu tại nơi gọi. Suy clock từ khối thủ tục và các biểu thức sự kiện nhiều cạnh chưa được hỗ trợ.
+
+The qualified scope covers direct calls and calls through sequence or property wrappers, using named one-bit edges and finite sequences. A call with no sampling edge is rejected. Procedural clock inference and compound event expressions remain open.
+
+### Property-typed arguments / Đối số kiểu property
+
+Event Mask Development hỗ trợ tham số kiểu `property` cho property hữu hạn dùng chung một clock. Có thể truyền biểu thức trực tiếp hoặc lời gọi đến property đặt tên có tham số, rồi dùng làm toàn bộ thân property, vế kết luận của implication hoặc một nhánh `if/else`. Các lời gọi lồng nhau giữ scope của từng đối số và phải tương thích về clock. Nếu điều kiện của implication bên trong không khớp, assertion có thể đúng theo ngữ nghĩa vacuity và cover sẽ không ghi hit cho lần đánh giá đó. [IEEE 1800-2017 §16.12.18](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=444)
+
+A property-typed actual can be an inline finite property, a finite sequence, a Boolean expression, or a named property instance with typed arguments. Named calls and defaults can be forwarded through multiple declarations. The subset covers a complete property operand, an implication consequent, and `if/else` branches on one sampling clock. Explicit actuals resolve in the caller and defaults resolve in their declaring scope. Recursive named property dependencies, local variables in named actuals, nested `disable iff`, and cross-clock property arguments remain open. [IEEE 1800-2017 §16.12.18](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=444)
+
+```systemverilog
+property next_response(logic request, acknowledge);
+    @(posedge clk) request |=> acknowledge;
+endproperty
+
+property when_enabled(logic enabled, property rule);
+    @(posedge clk) enabled |-> rule;
+endproperty
+
+a_response: assert property (when_enabled(active, next_response(request, acknowledge)));
+```
+
+### Untyped arguments / Đối số không khai báo kiểu
+
+Trong Event Mask Development, tham số có thể dùng từ khóa `untyped` hoặc bỏ kiểu ở đầu danh sách tham số. Công cụ thay biểu thức tại vị trí sử dụng để bảo toàn thứ tự ưu tiên và scope. Có thể dùng hằng số elaboration cho cận delay và số lần lặp, truyền sequence hoặc property hữu hạn, hoặc truyền cạnh của một clock được đặt tên.
+
+Untyped formals preserve the caller's expression and its grouping. Finite delay and repetition bounds require elaboration-time constants. Finite sequences, supported property expressions, and single named clock edges can be passed in their corresponding contexts. Passing the unbounded marker `$` remains open. [IEEE 1800-2017 §16.8](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=386)
+
+```systemverilog
+sequence wait_for_ack(req, ack, untyped max_cycles = 3);
+    req ##[1:max_cycles] ack;
+endsequence
+
+c_response: cover property (@(posedge clk) wait_for_ack(request, acknowledge, LATENCY + 1));
+```
+
+### Packed property arguments / Đối số packed của property
+
+Event Mask hỗ trợ lời gọi trực tiếp đến property khai báo ở module với đối số kiểu số nguyên packed, truyền theo vị trí hoặc theo tên. Công cụ chuyển mỗi đối số về độ rộng và dấu của tham số hình thức tại mẫu mà property dùng đối số đó. Có thể dùng tham số trong điều kiện, chọn bit, `disable iff` và biểu thức `$past` trong thân property. Có thể bỏ qua đối số nếu tham số đã khai báo giá trị mặc định. Biểu thức mặc định được phân giải trong module khai báo property. Trong khối `generate`, đối số tường minh dùng scope của từng instance được elaborate. Thân property và biểu thức mặc định giữ scope khai báo. Khi chuyển giữa các clock trong chuỗi hữu hạn, tên clock và cận thời gian cũng được phân giải tại nơi khai báo property. Tham số dùng làm clock hoặc có kiểu sequence/property vẫn nằm ngoài phạm vi này.
+
+Event Mask accepts direct calls to module-scoped properties with positional or named packed integral arguments. Each actual is converted to the corresponding formal width and signedness and evaluated at the sample where it is used. The scope includes bit selections, Boolean conditions, local `disable iff` guards, and sampled history in the property body. A default packed expression is resolved in the declaring module. Use an omitted argument, an empty positional slot, or `.formal()` to select the declared default. Positional arguments may precede named associations. A call in a generate block resolves explicit actuals in the elaborated caller scope and retains declaration scope for the property body, declared clock, and defaults. Finite clock handoffs use the property declaration’s clock names and compile-time bounds, including when a generated lane declares a name that shadows a module clock or parameter. Formal clocks, defaults that depend on another formal, untyped and temporal formals, sampled-value actuals, and parameterized properties with local variables remain outside this subset. [IEEE 1800-2017 §16.12.18](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=444)
+
+```systemverilog
+property data_matches(logic [7:0] actual, expected, logic enable);
+    @(posedge clk) disable iff (!enable) actual == expected;
+endproperty
+a_data_matches: assert property (data_matches(.enable(reset_done), .actual(bus_data), .expected(reference_data)));
+```
+
+**Lịch sử lấy mẫu có điều kiện / Gated sampled history.** Trong Event Mask, `$past(value, N, gate)` lấy giá trị từ mẫu thứ `N` trước đó trong số các cạnh lấy mẫu có `gate` đúng. Event Mask hỗ trợ `1 <= N <= 128`. Với kiểm tra một mẫu, assertion và assumption chưa áp nghĩa vụ khi thiếu lịch sử, và cover chưa thể khớp. `disable iff` hủy đánh giá thuộc tính trong lúc có hiệu lực. Lịch sử vẫn lấy mẫu khi gate đúng.
+
+In Event Mask, `$past(value, N, gate)` retrieves the `N`th preceding sample among assertion clock edges with a true gate. Event Mask supports `1 <= N <= 128`. A single-sample assertion or assumption imposes no obligation before history is ready, and a cover cannot match. `disable iff` cancels property evaluation while gated sampling continues. An expression may use sampled history in its value or gate.
+
+**Lịch sử lồng nhau / Nested history.** Với `$past($past(data, 1, inner_valid), 2, outer_valid)`, mỗi cạnh outer đủ điều kiện tiêu thụ đúng một vị trí, kể cả khi dữ liệu inner chưa sẵn sàng ở cạnh đó. Nếu outer gate đọc lịch sử chưa có, monitor chỉ dùng lại lịch sử outer sau khi đủ số cạnh có gate đúng đã xác định. Mỗi lời gọi dùng clock tường minh của nó hoặc clock thuộc tính nếu bỏ qua clock.
+
+In `$past($past(data, 1, inner_valid), 2, outer_valid)`, each eligible outer edge consumes one slot. A slot records whether the inner sample was ready at capture. An unavailable value in the outer gate makes previous positions uncertain until enough known eligible edges refill the history. Each call uses its explicit event or the property-inferred clock. Coincident events use the histories available before any pipeline update.
+
+**Lịch sử trong chuỗi theo thời gian / History in temporal sequences.** Với `req |-> ##2 ($past(data, 2, valid) == expected)`, monitor kiểm tra đủ lịch sử tại mẫu cách `req` hai cạnh. Theo quy tắc khởi tạo có điều kiện của Event Mask, nếu một toán hạng đang được đánh giá thiếu lịch sử, lần thử đó bị hủy và BMC ghi phần chưa kiểm tra. Reset của thuộc tính có thể xóa trạng thái này, còn pipeline lấy mẫu vẫn chạy. Chứng minh an toàn áp dụng cho các lần thử đủ lịch sử.
+
+In `req |-> ##2 ($past(data, 2, valid) == expected)`, the monitor tests readiness at the delayed sample. Under the Event Mask guarded startup policy, an active attempt that reads unavailable history is canceled and records an unchecked interval for bounded model checking. The check reports `BOUNDED_INCOMPLETE` if an unchecked interval remains reachable at the boundary and no violation was found. A cover relying on an unresolved assumption can carry `WITNESS_PENDING_ASSUMPTION`. An assertion disable condition clears its attempt state and unchecked interval while sampling continues. An unbounded safety proof applies to the guarded property. IEEE SystemVerilog specifies a default sampled value when the requested history is unavailable. [IEEE 1800, §16.9.3](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=398)
+
+**Clock lấy mẫu riêng / Explicit sampling clock.** Dùng `$past(data, 2, valid, @(posedge sample_clk))` để lấy lịch sử theo `sample_clk` và đánh giá theo clock của thuộc tính. Có thể dùng `negedge` trên tín hiệu một bit, bỏ trống gate để nhận mọi cạnh hoặc bỏ trống độ trễ để dùng một mẫu. Khi hai clock có cạnh cùng bước, thuộc tính chỉ thấy các mẫu trước bước đó.
+
+Use `$past(data, 2, valid, @(posedge sample_clk))` to sample on `sample_clk` and evaluate on the property clock. A named one-bit sampling signal supports either edge. An empty gate admits every sampling edge, and an empty delay defaults to one. Coincident edges read the history available before either edge updates it. The same readiness rule applies.
+
+**Điều kiện vô hiệu hóa lấy mẫu / Sampled disable condition.** Trong Event Mask, `disable iff ($sampled(reset_q) || abort_i)` đọc `reset_q` từ trạng thái trước cập nhật của bước hiện tại và đọc `abort_i` theo giá trị quan sát. Điều kiện vẫn có thể hủy chuỗi đang chờ giữa các cạnh clock. Cú pháp này cũng dùng được trong `default disable iff`.
+
+In Event Mask, `disable iff ($sampled(reset_q) || abort_i)` uses pre-update state for `reset_q` and the observed input for `abort_i`. It can still abort an active attempt between assertion clock edges. `default disable iff` accepts the same expression. In a sequence predicate, `$sampled(expr)` returns the same sampled value as `expr`.
+
+#### Biểu thức let / Let expressions
+
+The Event Mask synthesis development profile accepts `let` declared in a module, generate block, package, automatic function or task, or a procedural block. Code in a consuming module can use package templates through `pkg::name`, an explicit import or an unambiguous wildcard import. List the package source before its consumer in the manifest. Free names in package templates bind within the declaring package. Use it in concurrent assertions, continuous assignments, and supported procedural expressions, including calls inside package functions. A procedural template reads its captured formals and locals at the call site, after any intervening blocking assignments. A generate-local definition is visible in its block and descendants. It captures the declaring instance's signals, local constants, and genvars. Declare the template before calling it. Positional and named arguments, defaults, untyped formals, and packed integral formals are supported. The template's free names bind in its declaring scope. Actual arguments bind where the call appears. A sampled expression such as `$past(data)` uses the assertion's sampling clock. Procedural and continuous assignment calls can use the assignment patterns already supported by this profile, including named, positional, default, nested, and indexed packed-struct-array forms. A template can produce a pattern for a typed destination. Static checker bodies also accept let declarations. Captures of generate-local subprograms remain outside this profile. [IEEE 1800-2017 §11.12](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=294)
+
+Profile phát triển Event Mask synthesis nhận khai báo `let` ở cấp module, trong generate, package, function hoặc task kiểu automatic, và khối thủ tục. Module sử dụng mẫu từ package bằng `pkg::name`, import theo tên hoặc wildcard import không mơ hồ. Đặt tệp nguồn package trước tệp sử dụng trong manifest. Tên tự do trong mẫu thuộc package được tra cứu tại package khai báo. Có thể gọi trong assertion đồng thời, phép gán liên tục và biểu thức thủ tục được hỗ trợ, kể cả từ function của package. Mẫu trong khối thủ tục đọc tham số và biến cục bộ tại thời điểm gọi, sau các phép gán blocking đã thực hiện. Khai báo trong generate chỉ có hiệu lực trong khối và các khối con. Mỗi instance dùng đúng tín hiệu, hằng cục bộ và genvar của nơi khai báo. Khai báo mẫu trước khi gọi. Có thể truyền đối số theo vị trí hoặc theo tên, dùng giá trị mặc định, tham số không định kiểu hoặc tham số packed integral. Tên tự do trong mẫu được tra cứu tại phạm vi khai báo. Đối số được tra cứu tại nơi gọi. Biểu thức lấy mẫu như `$past(data)` dùng clock của assertion. Phép gán thủ tục và phép gán liên tục có thể dùng `let` trong các assignment pattern được profile hỗ trợ, gồm trường theo tên, theo vị trí, trường mặc định, pattern lồng nhau và mảng packed struct có khóa chỉ số. Mẫu `let` cũng có thể trả về một pattern cho đích có kiểu. Thân checker tĩnh cũng nhận khai báo let. Phạm vi hiện tại chưa gồm tham chiếu chương trình con cục bộ trong generate từ thân mẫu.
+
+```systemverilog
+let payload_ok(logic [3:0] payload, expected = 4'h0) = payload == expected;
+a_payload: assert property (@(posedge clk) valid |-> payload_ok(data, .expected(4'hA)));
+```
+
+#### Checker tĩnh / Static checkers
+
+Profile phát triển Event Mask synthesis nhận `checker/endchecker` ở cấp đơn vị biên dịch. Khởi tạo checker trong module hoặc gắn bằng `bind`. Đầu vào `logic` packed phải đúng độ rộng. Đầu vào `event` nhận một cạnh trên tín hiệu một bit, ví dụ `.sample(posedge clk)` hoặc `.sample(negedge clk)`. Dùng `@sample` hoặc `@(sample)` làm sự kiện lấy mẫu ở đầu assertion, property hoặc trong `default clocking`. Nếu cổng có mặc định `$inferred_clock` và đối số được bỏ trống, checker dùng `default clocking` tại nơi khởi tạo tĩnh, kể cả trong generate hoặc tại đích `bind`. Nếu phạm vi đó thiếu clock mặc định, bước dựng mô hình báo lỗi. Tương tự, `$inferred_disable` lấy biểu thức `default disable iff` tại nơi khởi tạo. Nếu thiếu điều kiện mặc định, giá trị là `1'b0`. Khi dùng biểu thức đó trong `disable iff`, điều kiện có thể hủy một lần kiểm tra đang chờ giữa hai cạnh. Thân checker hỗ trợ `default disable iff`, `let`, `localparam`, khai báo sequence/property và kiểm tra property đồng thời. Tham số không định kiểu, danh sách sự kiện và checker thủ tục vẫn nằm ngoài phạm vi.
+
+The Event Mask synthesis development profile supports compilation-unit `checker/endchecker` declarations. Instantiate a checker inside a module or attach it with `bind`. Packed `logic` inputs require matching widths. An `event` input accepts one edge on a scalar clock, such as `.sample(posedge clk)` or `.sample(negedge clk)`. Use `@sample` or `@(sample)` as a leading assertion or property event or in `default clocking`. With a `$inferred_clock` default and an omitted actual, the checker uses the effective `default clocking` at the static instance, including in generate scopes or at a `bind` target. Elaboration reports a missing default clocking. The `$inferred_disable` default uses the corresponding scope's `default disable iff` expression, or `1'b0` when absent. When used in `disable iff`, it can cancel a pending check between sampling edges. The checker body supports `default disable iff`, `let`, `localparam`, named sequences and properties, and concurrent property checks. Untyped formals, event lists, and procedural checkers remain outside this profile.
+
+```systemverilog
+checker payload_check(event sample = $inferred_clock, logic disabled = $inferred_disable, logic valid,
+                      logic [7:0] data, expected);
+    default clocking @sample;
+    endclocking
+    default disable iff disabled;
+    a_payload: assert property (valid |-> data == expected);
+endchecker
+
+module link(input logic clk, reset_n, valid, input logic [7:0] data, expected);
+    default clocking @(posedge clk);
+    endclocking
+    default disable iff !reset_n;
+    payload_check monitor(.valid(valid), .data(data), .expected(expected));
+endmodule
+```
+
 #### Incremental BMC cho Event Mask / Incremental BMC for Event Mask
 
 Thêm `--search incremental` vào `dev-check-events` để mở rộng từng transition trong cùng một phiên. Chế độ thử nghiệm dùng toàn bộ mô hình với lịch tự do. Các kiểm tra prefix được giới hạn tài nguyên. Một mục tiêu chỉ được loại khi truy vấn SAT chứng minh mục tiêu đó không đạt được trong prefix. Kết quả cuối xét giả định và nghĩa vụ còn mở tại bound yêu cầu. Witness được replay trên mô hình đầy đủ. Chạy lại lệnh với cùng tùy chọn khi so sánh; mặc định vẫn dùng BMC chuẩn.
@@ -827,6 +1329,10 @@ Add `--search incremental` to `dev-check-events` to append transitions in one se
 ```powershell
 & $q3a dev-check-events .\project.q3a --property p_rooted --frames 16 --memory-mib 192 --timeout-ms 240000 --search incremental --output-dir .\fifo-evidence
 ```
+
+**Reopening archived Event Mask evidence.** Retain the executable version with each archived witness. When `dev-verify-events` reports a model-identity or signal-count mismatch for an unchanged project, reopen the archive with the build that produced it. To obtain evidence for the current build, rerun the original property, assumptions and bound into a fresh directory, then verify that result. Record both verdicts and sample locations. A new valid witness may reach the property at a different sample.
+
+**Mở lại bằng chứng Event Mask lưu trữ.** Lưu phiên bản chương trình cùng mỗi witness. Nếu `dev-verify-events` báo lệch định danh mô hình hoặc số tín hiệu dù dự án giữ nguyên, hãy mở lại bằng bản build đã tạo witness. Để lấy bằng chứng cho bản hiện tại, chạy lại cùng thuộc tính, giả định và giới hạn vào thư mục mới rồi xác minh kết quả. Ghi cả hai kết quả và vị trí mẫu. Witness mới hợp lệ có thể đạt thuộc tính ở mẫu khác.
 
 ### 5.8 Giải file SAT theo DIMACS CNF
 
@@ -1026,6 +1532,187 @@ Với PDR, trường này ghi lần kiểm tra tiền tố đã hoàn thành, ba
 Để yêu cầu PDR kiểm tra tính khả thi sâu hơn, thêm `--feasibility-frames N` vào tùy chọn của engine. `N` nằm trong khoảng 0 đến 128 và đếm số chuyển trạng thái kể từ mẫu 0. Ví dụ, `--max-depth 1 --feasibility-frames 3` giữ giới hạn tìm kiếm PDR ở độ sâu 1 và kiểm tra giả định đến hết mẫu 3. Truy vấn này dùng chung ngân sách `--max-queries`, thời gian và bộ nhớ của lượt chạy. Job PDR trong kế hoạch batch phiên bản 2 dùng `feasibility_frames N`.
 
 Khi BMC, k-induction hoặc PDR xác nhận giả định mâu thuẫn, `--bundle-dir` lưu truy vấn khả thi cùng mã nguồn và mô hình. Kiểm tra lại bằng `--verify-bundle <dir> --require-source-model`. Bundle này ghi kết quả `INCONSISTENT_MODEL_OR_ASSUMPTIONS` và chỉ chứa bằng chứng về tiền tố đã kiểm tra. Trình xác minh dựng lại và chạy truy vấn đó một lần nữa.
+
+### 5.13 Đo functional coverage tĩnh / Measure static functional coverage
+
+Trong bản build từ mã nguồn, chọn profile hai trạng thái `Q3A-P0-R0.10` trong manifest. Khai báo `covergroup @(posedge clk)` ở module top và tạo từng instance bằng `new`. Mỗi coverpoint dùng bin giá trị hoặc khoảng hằng, có thể đặt `iff` trên coverpoint, bin thường, bin illegal và cross. Cross tự sinh tuple từ các bin thường theo thứ tự khai báo trục. Nếu một trục ghi trực tiếp tên tín hiệu packed, Q3AFORMAL tạo một coverpoint tự động cùng tên và dùng lại coverpoint đó trong các cross khác của cùng covergroup. Danh sách `properties` hiển thị tên gốc để chạy từng mục tiêu bằng `prove`.
+
+In a source build, select the two-state `Q3A-P0-R0.10` profile in the manifest. Declare the covergroup in the selected top module and construct each instance using `new`. The sampling event uses the proof model's single positive-edge clock. Use explicit constant values and inclusive ranges in the bins. Give a coverpoint an explicit label when sampling an expression. A labeled cross accepts 2 to 64 distinct coverpoints or packed integral signal names in the same covergroup, with at most 4096 eligible tuples. A bare signal name creates one implicit coverpoint with automatic bins. Every cross in the same covergroup reuses that point. [IEEE 1800-2017, Clauses 19.5 and 19.6](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=559)
+
+```systemverilog
+covergroup request_groups @(posedge clk);
+  op: coverpoint opcode iff (valid) {
+    bins read_or_write = {[0:3]};
+    ignore_bins reserved = {2};
+    illegal_bins bad_opcode = {3};
+  }
+  response: coverpoint accepted {
+    bins no = {0};
+    bins yes = {1};
+  }
+  op_response: cross op, response;
+endgroup
+request_groups requests = new();
+```
+
+```powershell
+& $q3a properties .\project.q3a --json
+& $q3a coverage .\project.q3a --engine bmc --frames 12 --output-dir .\coverage-bmc |
+    Set-Content -Encoding utf8 coverage-bmc.json
+& $q3a coverage .\project.q3a --engine pdr --max-depth 32 --output-dir .\coverage-pdr |
+    Set-Content -Encoding utf8 coverage-pdr.json
+```
+
+Mỗi lượt tạo một thư mục bằng chứng mới và xuất báo cáo JSON. `HIT` có witness đã replay, `UNREACHED_WITHIN_BOUND` là chưa đạt trong số transition đã kiểm, `UNREACHABLE_PROVEN` có chứng chỉ đã kiểm tra, `EXCLUDED` là bin bị loại, và `UNKNOWN` là chưa có kết luận. Giá trị ignored và illegal bị loại khỏi bin thường dù chúng chồng lấn. Witness của bin illegal được tính riêng. Dùng đường dẫn trong `proof.bundle_dir` với `--verify-bundle` hoặc `gui`.
+
+Each run creates a new evidence directory and prints a JSON report. The formal hit fraction uses normal bins and cross tuples as the denominator. Ignored and fully excluded normal bins are reported separately. Reached illegal bins are flagged and have their own witness bundles. The default per-target timeout is 10,000 ms. Exit `1` flags a reached illegal bin or an unknown result. Exit `2` denotes a setup error. The report measures reachability and does not calculate a simulation score based on hit counts or weights.
+
+#### Covergroup trong Event Mask / Covergroups in Event Mask
+
+Profile phát triển `Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT` hỗ trợ covergroup tĩnh ở module top. Có thể chọn một cạnh lên của tín hiệu clock đầu vào riêng cho mỗi covergroup. Transition bin chỉ cập nhật lịch sử tại cạnh của đúng miền clock và khi `iff` của coverpoint đúng. Dùng `properties --json` để lấy tên bin và miền lấy mẫu, rồi kiểm từng mục tiêu bằng `dev-check-events` hoặc `dev-prove-events`. Dùng `coverage` để chạy toàn bộ bin và nhận báo cáo theo miền clock. Báo cáo phân loại riêng kết quả trong giới hạn, chứng minh không thể đạt và ca chưa kết luận. Lệnh `coverage-sim` cũng nhận waveform mô phỏng có tín hiệu clock gốc với profile Event Mask.
+
+The `Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT` profile supports static covergroups in the selected top module. Different groups can use different positive edges of one-bit input clocks. A transition bin advances on its own clock and only on samples qualified by the coverpoint's `iff`. Use the property inventory to find the generated target and sampling domain. Use `dev-check-events` or `dev-prove-events` per target. Use `coverage` to report all event targets together. With BMC, choose `--search canonical` or `--search incremental`. PDR uses `--max-depth`. Both accept per-target `--timeout-ms` and `--memory-mib`. Each target shows its sampling domain and the path to any witness or certificate. Use `coverage-sim` on a simulator VCD with the original clock signals for either supported profile.
+
+```powershell
+& $q3a properties .\project.q3a --json
+& $q3a coverage .\project.q3a --engine bmc --frames 16 --search incremental --memory-mib 192 --output-dir .\coverage-events
+& $q3a dev-check-events .\project.q3a --property '__q3a_coverage.hit.requests.op.read_or_write' --frames 16 --search incremental --output-dir .\read-witness
+& $q3a dev-verify-events .\project.q3a --property '__q3a_coverage.hit.requests.op.read_or_write' --evidence-dir .\read-witness
+```
+
+Với witness của cross, JSON ghi `cross_attribution` gồm thứ tự các trục và từng tuple bin khớp tại mẫu witness. `dev-verify-events` dựng lại tuple từ mã nguồn và so với bản ghi trong `witness.schedule`. Với schedule cũ chưa lưu tuple, tool dựng lại chúng khi xác minh.
+
+A cross witness reports `cross_attribution` with the axis order and every matching bin tuple at the witness sample. `dev-verify-events` regenerates the attribution from source and compares it with the record in `witness.schedule`. It also computes the attribution when reopening a legacy schedule that predates this record.
+
+#### BMC chia sẻ lượt tìm kiếm / Shared BMC search
+
+Bật `--search shared` khi cần kiểm nhiều bin trong cùng project và cùng độ sâu. Một nghiệm SAT có thể cung cấp witness cho nhiều bin. Mỗi bin đạt vẫn có bundle riêng để mở trong GUI hoặc xác minh bằng `--verify-bundle`. Các bin chưa đạt trong bound có kết quả trong JSON. Dùng chế độ mặc định `--search canonical` khi cần cả bundle cho các truy vấn chưa tìm thấy witness.
+
+```powershell
+& $q3a coverage .\project.q3a --engine bmc --frames 16 --search shared `
+    --memory-mib 192 --output-dir .\coverage-shared
+```
+
+Shared search reuses the transition encoding and checks environmental feasibility once. It queries disjunctions of pending bins in groups of up to 64. An unsatisfiable query rules out the remaining group within the selected bound. Every hit is replayed before writing a standard bounded witness bundle. The shared report gives counts for feasibility and goal queries, satisfying assignments and replayed bundles. In shared mode, `--timeout-ms` applies to each encoding, solve or witness archive operation. `--memory-mib` sets the search memory budget. Unfinished targets retain `UNKNOWN` with the relevant proof status. Property Directed Reachability (PDR) continues to check each target separately.
+
+#### Bin chuyển trạng thái / Transition bins
+
+Dùng dạng `(0 => 1 => 2)`, nhóm giá trị như `([0:2], 4 => 5)`, hoặc phép lặp liên tiếp hữu hạn `(1[*2:4] => 2)`. Các mẫu có `iff` của coverpoint sai được bỏ qua. Điều kiện `iff` của bin được kiểm tại mẫu kết thúc. Một bin chuyển trạng thái và một bin giá trị có thể bắt cặp trong cross khi cả hai cùng khớp ở mẫu kết thúc.
+
+Use `(0 => 1 => 2)`, value sets such as `([0:2], 4 => 5)`, or bounded consecutive repetition such as `(1[*2:4] => 2)`. Each alternative of a transition bin is enclosed in parentheses. Coverpoint `iff` determines which samples enter the shared history. Bin `iff` gates the completion sample. Ignored or illegal transition patterns remove matching contiguous subpaths from normal transition bins. State-bin exclusions affect state bins only. [IEEE 1800-2017, Clauses 19.5.2 and 19.5.5–19.5.6](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=564) · [Questa SIM User's Manual, transition-bin enable semantics](https://ww1.microchip.com/downloads/aemDocuments/documents/FPGA/swdocs/questasim/questa_sim_user_2024_2.pdf#page=1238)
+
+#### Bin ký tự đại diện / Wildcard bins
+
+Thêm `wildcard` trước `bins`, `ignore_bins` hoặc `illegal_bins`. Các bit `X`, `Z` và `?` trong mẫu có thể khớp với 0 hoặc 1. Ví dụ, ``wildcard bins opcode = {4'b1?0?};`` khớp 8, 9, 12 và 13. Có thể dùng mẫu trong từng bước của transition bin. Giá trị bị loại khỏi bin thường vẫn có thể xuất hiện trong transition bin.
+
+Use sized binary, octal or hexadecimal literal patterns, or an ``'x`` or ``'z`` fill. Pattern widths up to 63 bits are supported. The effective coverpoint width determines which bits are compared. Extension of an unknown sign bit keeps the extended bits correlated. A range with wildcard endpoints begins at the least possible lower endpoint and ends at the greatest possible upper endpoint under the coverpoint's signedness. Value sets are represented as masks without enumerating each matching integer. An operation exceeding 4096 distinct symbolic masks in a set returns a source diagnostic. [IEEE 1800-2017, Clauses 19.5.4 and 19.5.7](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=568)
+
+#### Chọn bin của cross / Cross-bin selection
+
+Dùng `binsof(cp)` hoặc `binsof(cp.bin)` trong phần thân của cross. `intersect` chọn cả bin nếu tập giá trị của bin có giao với giá trị hay khoảng đã khai báo. Với transition bin, công cụ xét tập giá trị ở cuối chuỗi khi chọn bin, rồi kiểm tra cả chuỗi khi tìm witness. Có thể kết hợp các điều kiện bằng `!`, `&&`, `||` và dấu ngoặc.
+
+Use a labeled cross, for example `transactions: cross op, route, status;`. The axes may mix declared coverpoints and implicit points created from bare signal names. Select tuples with `binsof(point)`, `binsof(point.bin)` and optional value, closed range, or open range lists such as `intersect {[$:1], [3:$]}`. A selected tuple retains its original predicates. A named `bins` declaration counts as one formal target even if it groups multiple tuples. Unguarded `ignore_bins` and `illegal_bins` remove matching tuples from normal cross coverage at elaboration. Illegal cross bins retain their witness query when they overlap an ignore selector. [IEEE 1800-2017, Clauses 19.6.1–19.6.3](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=574)
+
+```systemverilog
+request_status: cross op, response {
+  bins accepted_read = binsof(op) intersect {0} && binsof(response.yes);
+  ignore_bins rejected_read = binsof(op) intersect {0} && binsof(response.no);
+}
+```
+
+Có thể thêm `iff (guard)` vào `ignore_bins` hoặc `illegal_bins` của coverpoint và cross. Điều kiện chỉ chặn lần lấy mẫu hoặc tuple đang xét. Bin thường vẫn nằm trong mẫu số nếu tập giá trị của nó còn phần hợp lệ về cấu trúc. Bin illegal vẫn ghi nhận vi phạm khi điều kiện của nó đúng, kể cả khi một bin ignore cũng khớp. Với transition bin, điều kiện được lấy tại mẫu kết thúc của đoạn chuyển bị loại, kể cả khi đoạn đó nằm trong một transition dài hơn.
+
+Guarded `ignore_bins` and `illegal_bins` apply only when their `iff` expression holds at the relevant sample. A guarded exclusion can suppress one tuple in a grouped cross while another matching tuple still contributes a hit. Witness tuples reflect those guards. A guarded exclusion alone leaves the ordinary bin in the scoring denominator. An enabled illegal bin still reports the violation when an ignore bin also matches. For a transition exclusion, the guard is evaluated at the end of the excluded segment. [IEEE 1800-2017 §§19.5–19.6](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=559)
+
+Dùng `with (expression)` để chọn tuple bin theo giá trị của các coverpoint đã khai báo trong cross. Mặc định chỉ cần một bộ giá trị thỏa điều kiện. `matches N` yêu cầu ít nhất `N` bộ giá trị phân biệt và `matches ($)` yêu cầu tất cả. Khi đã chọn một tuple bin, bộ đếm và formal witness dùng điều kiện lấy mẫu của toàn bộ tuple đó. Dùng `iff` khi cần lọc tại thời điểm lấy mẫu.
+
+Use `with (expression)` on a cross selector to test its candidate bin tuples at elaboration. The predicate sees abstract coverpoint values. The default is one satisfying value tuple. `matches N` requires at least `N` distinct value tuples, while `matches ($)` requires all of them. A selected bin tuple retains its original sampling predicates. Use `iff` for a runtime sample guard. The two-state profile accepts positive constant counts up to 4096. If the symbolic query exceeds its limits, elaboration reports the filter and rejects it. [IEEE 1800-2017 §19.6.1.2](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=575)
+
+```systemverilog
+transactions: cross op, response {
+  bins adjacent = transactions with (int'(op) + 1 == int'(response));
+  bins fixed_read = binsof(op.read) with (op == 0) matches ($);
+}
+```
+
+Có thể cung cấp trực tiếp tập value tuple bằng assignment pattern. Thứ tự các giá trị trong tuple phải theo thứ tự coverpoint của cross, hoặc dùng tên coverpoint cho từng trường. Tool đếm các tuple phân biệt sau khi chuyển kiểu theo coverpoint. `matches ($)` yêu cầu danh sách chứa mọi tổ hợp giá trị trong từng bin tuple được chọn.
+
+A cross set can use a literal queue of constant tuples. Provide positional values in cross declaration order, or name each field after its coverpoint. The tool counts distinct tuples after converting the fields to their coverpoint types. The literal may contain up to 1024 entries. The empty queue `{}` selects no bins. Queue-building functions and runtime queue expressions remain outside this static profile. [IEEE 1800-2017 §19.6.1.3–19.6.1.4](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf#page=577)
+
+```systemverilog
+transactions: cross op, response {
+  bins selected_pairs = '{ '{0, 1}, '{response: 3, op: 2} };
+  ignore_bins reserved_pair = '{ '{3, 0} };
+}
+```
+
+By default, tuples unclaimed by named declarations remain as individual targets. Set `option.cross_retain_auto_bins = 0;` inside a cross with named bins to suppress the remaining automatic tuples. A cross with no named bin declarations still creates automatic tuples. [IEEE 1800-2023 coverage option](https://standards.ieee.org/ieee/1800/7743/)
+
+**Tuple trong witness / Witness tuple.** Khi `coverage` hoặc `prove` tìm được witness cho một cross bin, trường `cross_witness` trong JSON chỉ đến tệp `cross-witness.json` trong bundle. Tệp ghi các coverpoint theo thứ tự khai báo của cross, mẫu kết thúc và tất cả tuple bin khớp tại mẫu đó. `--verify-bundle` đọc lại mã nguồn của bundle và tính lại danh sách tuple từ trace đã replay.
+
+When `coverage` or `prove` saves a cross witness bundle, the `cross_witness` field links to `cross-witness.json`. The file records the coverpoints in cross declaration order, the witness sample, and every selected tuple of bins that matches at that sample. This works with canonical and shared bounded model checking and with Property Directed Reachability (PDR) hits. The bundle verifier regenerates the cross selection from the source snapshot and compares the recorded tuples with the replayed trace.
+
+#### Điểm coverage từ waveform mô phỏng / Simulation waveform coverage
+
+Dùng `coverage-sim` để đếm hit trong Value Change Dump (VCD) số từ trình mô phỏng. Với mỗi cạnh lên, công cụ đọc giá trị đã ổn định trước timestamp của cạnh. `--scope` chọn đường dẫn DUT trong VCD, mặc định là tên module top. VCD cần chứa clock và các tín hiệu trạng thái hoặc đầu vào được bin sử dụng. Tín hiệu tổ hợp chưa dump có thể được tính từ các tín hiệu đã ghi.
+
+```powershell
+& $q3a coverage-sim .\project.q3a .\simulation.vcd --scope tb.dut
+```
+
+The JSON report has metric `SIMULATION_TRACE_COVERAGE`, a waveform SHA-256 digest, the sample count, and per-bin hit counts for each instance. `option.at_least` sets a positive hit threshold at group, coverpoint or cross scope. A point or cross can override the group's default. A group weight controls its contribution to `instance_weighted_percent`. Point and cross weights control their contributions to the enclosing instance. The `per_instance` declaration is reported alongside each instance, and the trace report always shows each instance separately. Excluded and illegal bins stay outside the score denominator. An empty scoring denominator produces JSON `null`. Illegal occurrences produce exit `1`. [IEEE 1800-2017 §19.7 and §19.11](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=587)
+
+`option.goal` đặt mục tiêu từ 0 đến 100 cho covergroup, coverpoint hoặc cross. Mặc định là 100 ở mỗi cấp. `coverage-sim` báo `goal_percent` và `goal_met` mà giữ nguyên điểm thực đo. Nếu mẫu số trống, `goal_met` là `null`. Bật `option.detect_overlap = 1` ở covergroup hoặc coverpoint để báo các cặp bin giá trị hoặc chuỗi hữu hạn có khai báo chồng lấn. Coverpoint có thể ghi đè tùy chọn của nhóm.
+
+Set `option.goal` from 0 to 100 on a covergroup, coverpoint, or cross. Each scope defaults to 100. `coverage-sim` reports `goal_percent` and `goal_met` alongside the measured score. An empty scoring denominator produces `null` for `goal_met`. Set `option.detect_overlap = 1` on a group or point to diagnose overlapping ordinary bin declarations. The point can override the group setting. For transitions, the diagnostic compares finite paths of equal length, step by step. Both coverage commands show the pairs and source locations. Overlap warnings leave hit counts, scores and formal verdicts unchanged. [IEEE 1800-2017 §19.7](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=580)
+
+This mode supports continuously dumped digital VCD for static two-state and Event Mask synthesis covergroups. A missing or unknown sampled value fails the run, as do ambiguous transitions on the clock or a dump pause. The trace must have stable data between timestamps because a VCD timestamp cannot distinguish simulator scheduling regions. Formal `coverage` still reports witnessed reachability and proofs separately. Simulation coverage uses observed trace values and the coverage predicates.
+
+Với Event Mask, `clock_samples` ghi số cạnh lên của từng miền, còn `samples` ghi số timestamp có ít nhất một cạnh. Các miền có cạnh cùng timestamp đọc cùng dữ liệu trước timestamp đó. Lịch sử transition bin chỉ cập nhật ở miền sở hữu và khi coverpoint được lấy mẫu theo `iff`. Cần khai báo và dump mọi clock dùng cho covergroup. Miền có clock được dump nhưng không có cạnh lên báo 0 mẫu. Dùng VCD từ mô phỏng với các tín hiệu clock gốc.
+
+For Event Mask, `clock_samples` counts rising edges by domain. The top-level `samples` counts distinct timestamps containing a rising edge. Coincident domains share the same pre-timestamp input values. Transition history advances only on its own clock and eligible `iff` samples. Dump every covergroup clock. A dumped clock that stays inactive reports zero samples. The scorer uses the simulator's signal levels and cannot recover event-region ordering that VCD does not record. [IEEE 1800-2017 §19.3](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=556)
+
+Với VCD tạo bằng `dev-export-event-vcd`, thêm `--event-vcd` để chấm các frame trực tiếp theo mặt nạ của từng miền. Báo cáo ghi riêng số frame toàn cục và số mẫu của mỗi miền. Kết quả mô tả độ bao phủ trên trace hữu hạn. Dùng `dev-verify-events` khi cần xác minh bằng chứng formal từ mã nguồn.
+
+For a VCD produced by `dev-export-event-vcd`, add `--event-vcd` to score the recorded values at each domain's event-mask samples. The report gives global frames and per-domain samples separately and labels the result `EVENT_WITNESS_TRACE_COVERAGE`. It measures the supplied finite trace. Use `dev-verify-events` for source-backed verification of the original evidence.
+
+```powershell
+& $q3a coverage-sim .\project.q3a .\event-witness.vcd --event-vcd
+```
+
+#### Điểm theo covergroup type / Covergroup type scores
+
+`coverage-sim` báo cả điểm của từng instance và của từng covergroup type. Khi `type_option.merge_instances = 1`, công cụ gộp bin theo tên trong cùng coverpoint hoặc cross rồi cộng hit. Ngưỡng của type lấy giá trị `option.at_least` cao nhất trong các instance của mục đó. `type_option.weight` và `type_option.goal` áp dụng cho điểm theo type. Mặc định `merge_instances = 0`, điểm type là trung bình có trọng số của các instance.
+
+The `types` array reports each covergroup type. With `type_option.merge_instances = 1`, the tool adds hit counts for matching bin names within each coverpoint or cross. A merged bin reaches coverage at the greatest `option.at_least` of that item across the type's instances. Merged items contribute to the type score using `type_option.weight`. With merging disabled, the tool uses the instance scores and their `option.weight` values. The project-level `type_weighted_percent` uses covergroup type weights. Existing `instances` and `instance_weighted_percent` report instance results. [IEEE 1800-2017 §19.7 and §19.11.3](https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf#page=590)
+
+Hàm khởi tạo tĩnh `new(...)` nhận đối số hằng theo vị trí và giá trị mặc định ở cuối danh sách. Tham số `int`, `logic` hoặc `bit` được truyền theo giá trị. Đối số có thể điều khiển tùy chọn instance, tập giá trị bin hoặc điều kiện lấy mẫu. Tùy chọn type dùng hằng của module. Lệnh formal `coverage` vẫn báo kết quả theo từng instance.
+
+Static `new(...)` accepts positional constant arguments and trailing defaults for by-value `int`, `logic` or `bit` constructor inputs. Use arguments to set instance options, bin definitions or sample guards. Type options use module constants. Formal `coverage` still reports the reachability of each instance target.
+
+```systemverilog
+covergroup packet_coverage(input logic port_id, input int minimum_hits = 2) @(posedge clk);
+    type_option.merge_instances = 1;
+    option.at_least = minimum_hits;
+    opcode: coverpoint command iff (port_select == port_id);
+endgroup
+packet_coverage port0 = new (0);
+packet_coverage port1 = new (1, 3);
+```
+
+The current subset supports packed integral coverpoint values up to 63 bits, transition paths of 2 to 64 qualified samples, and at most 4096 expanded symbolic paths per transition bin and 4096 eligible tuples per cross. Positive bounded consecutive repetition is supported. Goto and nonconsecutive repetition, transition-bin arrays, computed cross queue expressions, constructor reference arguments, procedural type options, and class-based or procedural instantiation are outside this subset.
+
+Dùng `bins other = default iff (enable)` để quan sát giá trị nằm ngoài các bin giá trị đã khai báo. Bin thường vẫn giữ tập giá trị của nó khi điều kiện `iff` tắt. `coverage` báo khả năng đạt tới bin mặc định, còn `coverage-sim` báo số lần gặp giá trị đó. Bin mặc định không góp vào mẫu số hoặc tạo cross tuple. Dùng `illegal_bins other = default` khi giá trị ngoài danh sách cần được báo là vi phạm. Mỗi coverpoint hỗ trợ một bin giá trị mặc định.
+
+Use `bins other = default iff (enable)` to observe values outside the explicitly defined value bins. An explicit bin keeps its assigned values while its `iff` guard is false. `coverage` reports the fallback target's reachability, while `coverage-sim` reports its sample count. Default bins are excluded from coverage scores and cross tuples. Use `illegal_bins other = default` to flag unclassified values as violations. Each coverpoint supports one scalar value default. [IEEE 1800-2017 §19.5](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=562)
+
+Dùng `bins other_transition = default sequence` để quan sát các bước chuyển chưa được phân loại. Từ mẫu hợp lệ thứ hai, bin này ghi nhận những mẫu không hoàn tất chuỗi hữu hạn đã khai báo và không tiếp tục chuỗi nào bắt đầu trước đó. Điều kiện `iff` của coverpoint quyết định mẫu nào đi vào lịch sử. Có thể khai báo một bin mặc định cho giá trị và một bin mặc định cho chuỗi trên cùng coverpoint. Dùng `illegal_bins unexpected = default sequence` khi bước chuyển chưa phân loại cần được báo là vi phạm.
+
+Use `bins other_transition = default sequence` to observe unclassified transitions. Starting with the second qualified sample, this bin can hit if no explicit finite transition completes and no earlier attempt remains active. A coverpoint's `iff` determines which samples advance the history. A coverpoint may declare one default value bin and one default sequence bin. Both stay outside coverage scores and cross tuples. Use `illegal_bins unexpected = default sequence` to flag an unclassified transition as a violation. [IEEE 1800-2017 §19.5.2](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=567)
+
+Coverpoint dạng `p: coverpoint data;` tự sinh bin. Với kiểu số nguyên packed, `option.auto_bin_max` mặc định là 64 và có thể đặt ở covergroup hoặc coverpoint. Coverpoint ưu tiên giá trị khai báo riêng. Nếu miền giá trị không chia hết, bin cuối nhận phần dư. Với enum, mỗi hằng khai báo có một bin. Các bin tự sinh dùng được với cross và cả hai lệnh `coverage`, `coverage-sim`.
+
+A declaration such as `p: coverpoint data;` creates automatic bins. For packed integral coverpoints, `option.auto_bin_max` defaults to 64 and accepts 1–4096. Set it on the covergroup or override it on a coverpoint. The last range receives any remainder. Enum coverpoints get one bin per named enumerator independently of this option. Explicit normal or default bins suppress automatic generation. Explicit ignored and illegal values are removed from automatic bins, and empty bins do not contribute to the score or to crosses. Reports retain names such as `auto[0:1]`. Bundle paths encode the colon as `%3A` for platform compatibility. [IEEE 1800-2017 §19.5.3](https://rfsoc.mit.edu/6S965/_static/F25/documentation/1800-2017.pdf#page=568)
 
 ## 7. Tùy chọn của `--sat-dimacs`
 

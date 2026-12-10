@@ -1,4 +1,7 @@
 #include "evidence.hpp"
+#include "symbolic.hpp"
+
+#include "../bundle/indexed_trace.hpp"
 
 #include "../bundle/windows_file_path.hpp"
 #include "../source_manager/platform_support.hpp"
@@ -11,6 +14,7 @@
 #include <chrono>
 #include <fstream>
 #include <iomanip>
+#include <sstream>
 #include <string_view>
 
 namespace q3a::liveness {
@@ -210,8 +214,11 @@ SavedEvidence reopen_evidence(const std::filesystem::path& path, const EvidenceI
     return {std::move(result), sha256_stream(in, static_cast<std::uint64_t>(bytes))};
 }
 
-std::string save_lasso_vcd(const std::filesystem::path& path, const lowering::TIRModule& model,
-    const SourceGraph& graph, const Lasso& lasso, const MemoryBudget& budget) {
+namespace {
+
+template <typename ReadSample>
+std::string export_lasso_vcd(const std::filesystem::path& path, const lowering::TIRModule& model,
+    std::size_t count, std::size_t loop_start, ReadSample read, const MemoryBudget& budget) {
     std::string scope = "__q3a_liveness";
     const auto occupied = [&](const std::string& name) {
         const auto prefix = name + ".";
@@ -237,16 +244,14 @@ std::string save_lasso_vcd(const std::filesystem::path& path, const lowering::TI
         frame.emplace(signal->name, 0);
     }
     constexpr std::uint64_t maximum_payload = 128 * 1024 * 1024;
-    if (lasso.path.size() > maximum_payload / bytes_per_frame) {
+    if (count > maximum_payload / bytes_per_frame) {
         throw MemoryBudgetExceeded("liveness waveform exceeds the export size limit");
     }
-    const replay::FrameView frames(lasso.path.size(), [&](std::size_t index) -> const replay::Frame& {
+    const replay::FrameView frames(count, [&](std::size_t index) -> const replay::Frame& {
         if (index % 256 == 0) budget.check();
-        const auto vertex = lasso.path[index];
-        reconstruct_sample(graph, vertex, frame);
-        const auto& sample = graph.samples.at(vertex);
-        const std::array<bool, names.size()> values{sample.request, sample.response, sample.waiting,
-            index == lasso.loop_start, index >= lasso.loop_start, index == lasso.path.size() - 1};
+        const auto sample = read(index, frame);
+        const std::array<bool, names.size()> values{sample[0], sample[1], sample[2],
+            index == loop_start, index >= loop_start, index == count - 1};
         for (std::size_t bit = 0; bit < values.size(); ++bit) frame.at(diagnostic[bit].name) = values[bit];
         return frame;
     });
@@ -257,6 +262,81 @@ std::string save_lasso_vcd(const std::filesystem::path& path, const lowering::TI
         if (!out) throw std::runtime_error("cannot write liveness waveform");
         WriteLockedInput input(staged_file);
         return sha256_stream(input.stream());
+    });
+}
+
+std::string witness_binding(const EvidenceIdentity& identity, const Query& query, bool unsafe_loop) {
+    std::ostringstream canonical;
+    const auto field = [&](const std::string& value) { canonical << value.size() << ':' << value; };
+    field("Q3A_SYMBOLIC_LASSO_1");
+    field(identity.model_sha256);
+    field(identity.manifest_sha256);
+    field(identity.build_id);
+    field(unsafe_loop ? "violation" : "fair-execution");
+    field(query.property);
+    field(query.request);
+    field(query.response);
+    for (const auto& name : query.justice) field(name);
+    return "symbolic-lasso-" + sha256_hex(canonical.str());
+}
+
+} // namespace
+
+std::string save_lasso_vcd(const std::filesystem::path& path, const lowering::TIRModule& model,
+    const SourceGraph& graph, const Lasso& lasso, const MemoryBudget& budget) {
+    return export_lasso_vcd(path, model, lasso.path.size(), lasso.loop_start,
+        [&](std::size_t index, replay::Frame& frame) {
+            const auto vertex = lasso.path[index];
+            reconstruct_sample(graph, vertex, frame);
+            const auto& sample = graph.samples.at(vertex);
+            return std::array<bool, 3>{sample.request, sample.response, sample.waiting};
+        }, budget);
+}
+
+SavedSymbolicWitness reopen_symbolic_witness(const std::filesystem::path& path, const EvidenceIdentity& identity,
+    const lowering::TIRModule& source, const Query& query, bool unsafe_loop,
+    const std::filesystem::path& vcd, const MemoryBudget& budget) {
+    WriteLockedInput locked(bundle::detail::absolute_windows_file_path(path));
+    auto& stream = locked.stream();
+    stream.seekg(0, std::ios::end);
+    const auto bytes = stream.tellg();
+    if (bytes < 0 || bytes > static_cast<std::streamoff>(maximum_artifact_bytes))
+        throw std::invalid_argument("cannot determine symbolic liveness witness size or size exceeds its limit");
+    locked.rewind();
+    const auto resolved = resolve_query(source, query);
+    SavedSymbolicWitness result{};
+    trace::visit_indexed_witness(stream, source, witness_binding(identity, query, unsafe_loop), std::nullopt,
+        [&](std::uint64_t size) { budget.check(size); },
+        [&](const replay::FrameView& frames, std::size_t start) {
+            if (frames.size() > kMaximumSymbolicLassoFrames)
+                throw std::invalid_argument("symbolic liveness witness exceeds the archive frame limit");
+            const auto outstanding = validate_symbolic_lasso(source, resolved, frames, start, unsafe_loop, budget);
+            result.frames = frames.size();
+            result.loop_start = start;
+            if (!vcd.empty())
+                result.vcd_sha256 = export_lasso_vcd(vcd, source, frames.size(), start,
+                    [&](std::size_t index, replay::Frame& frame) {
+                        const auto& sample = frames[index];
+                        for (const auto& [name, value] : sample) frame.at(name) = value;
+                        return std::array<bool, 3>{replay::evaluate_word(resolved.request, sample) != 0,
+                            replay::evaluate_word(resolved.response, sample) != 0, outstanding[index]};
+                    }, budget);
+        });
+    locked.rewind();
+    result.sha256 = sha256_stream(stream, static_cast<std::uint64_t>(bytes));
+    return result;
+}
+
+std::string save_symbolic_witness(const std::filesystem::path& path, const EvidenceIdentity& identity,
+    const lowering::TIRModule& source, const Query& query, const SymbolicLasso& witness,
+    bool unsafe_loop, const MemoryBudget& budget) {
+    return publish_artifact(path, budget, [&](const auto& staged_file) {
+        std::ofstream out(staged_file, std::ios::binary);
+        trace::write_indexed_trace(out, source, witness.frames, witness_binding(identity, query, unsafe_loop),
+                                   witness.loop_start);
+        out.close();
+        if (!out) throw std::runtime_error("cannot write symbolic liveness witness");
+        return reopen_symbolic_witness(staged_file, identity, source, query, unsafe_loop, {}, budget).sha256;
     });
 }
 

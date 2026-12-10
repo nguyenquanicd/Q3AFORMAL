@@ -85,6 +85,17 @@ struct RunBundleRequest {
 void write_result_bundle(const ProjectInput& project,
                         const RunBundleRequest& request);
 
+inline constexpr const char* kCrossWitnessRole = "coverage_cross_witness";
+
+const lowering::TIRCoverageCross* find_coverage_cross(const lowering::TIRModule& model,
+                                                       const std::string& property);
+std::string property_artifact_prefix(const std::string& property);
+std::string query_artifact_prefix(const std::string& property);
+std::string cross_witness_path(const std::string& property);
+void write_cross_witness(std::ostream& output, const lowering::TIRModule& model,
+                         const lowering::TIRCoverageCross& cross, const replay::Frame& frame,
+                         const std::string& property, std::size_t candidate_frame);
+
 void write_trace_json(
     std::ostream& output,
     const replay::FrameView& trace,

@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cctype>
 #include <cstdint>
+#include <limits>
 #include <new>
 #include <sstream>
 #include <stdexcept>
@@ -20,6 +21,12 @@ CheckerLimits artifact_checker_limits(std::string_view query_kind) {
         limits.maximum_variables = 2000000;
         limits.maximum_cnf_clauses = 4000000;
         limits.maximum_cnf_literals = 12000000;
+    } else if (query_kind == "pdr-initiation" || query_kind == "pdr-consecution" || query_kind == "pdr-safety") {
+        // These certificates use the signed literal and watch-list limits.
+        // Integrated and standalone checks both apply their active memory budget.
+        limits.maximum_variables = static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
+        limits.maximum_cnf_clauses = std::numeric_limits<std::uint32_t>::max() / 2;
+        limits.maximum_cnf_literals = std::numeric_limits<std::uint64_t>::max();
     }
     return limits;
 }

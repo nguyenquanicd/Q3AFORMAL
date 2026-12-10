@@ -8,11 +8,16 @@
 #include <filesystem>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+namespace q3a::lowering {
+struct EventMaskModel;
+}
 
 namespace q3a::pdr {
 
@@ -22,6 +27,9 @@ enum class Status { InvariantFound, CounterexampleCandidate, Inconsistent, Unkno
 inline constexpr unsigned kPropertyConeInvariantSchema = 3;
 inline constexpr std::size_t kMaximumDepth = 128;
 inline constexpr std::size_t kDefaultSearchQueries = 10000;
+
+std::string_view event_history_invariant(const lowering::TIRModule& model,
+                                         const lowering::TIRProperty& property);
 
 struct Result {
     Status status;
@@ -36,6 +44,10 @@ struct Result {
     std::size_t initial_zero_rejections = 0;
     std::optional<std::size_t> feasible_prefix_bound = std::nullopt;
     const char* limit_reason = nullptr;
+    std::size_t abstraction_rounds = 0;
+    std::size_t spurious_candidates = 0;
+    std::size_t restored_equations = 0;
+    std::size_t abstraction_checks = 0;
 };
 
 // Violation of the derived assertion is exactly activation of the source
@@ -60,6 +72,20 @@ BoundedCone project_bounded_model(lowering::TIRModule&& model, std::string_view 
 Result search(const lowering::TIRModule& model, const std::string& property,
               std::size_t maximum_depth, std::size_t maximum_search_queries,
               const MemoryBudget& memory, std::size_t minimum_feasibility_bound = 0);
+
+Result search_with_state_refinement(const lowering::TIRModule& model, const std::string& property,
+    std::size_t maximum_depth, std::size_t maximum_search_queries, const MemoryBudget& memory,
+    std::size_t minimum_feasibility_bound = 0);
+
+Result search_with_event_state_refinement(const lowering::EventMaskModel& model, const std::string& property,
+    std::size_t maximum_depth, std::size_t maximum_search_queries, const MemoryBudget& memory,
+    std::size_t minimum_feasibility_bound = 0);
+
+class CertificateIdentityMismatch : public std::runtime_error {
+public:
+    CertificateIdentityMismatch()
+        : std::runtime_error("PDR certificate model or property identity does not match") {}
+};
 
 struct CertificateObligation {
     std::string kind;
@@ -88,7 +114,8 @@ struct CertificateLimit {
 std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, const std::string& property,
              const Invariant& invariant, const std::filesystem::path& directory,
              const MemoryBudget& memory, std::string_view run_configuration = {},
-             CertificateLimit* limit = nullptr, std::string_view invariant_signal = {});
+             CertificateLimit* limit = nullptr, std::string_view invariant_signal = {},
+             bool speculative = false);
 
 struct CertificateGroupEntry {
     std::string property;

@@ -25,6 +25,7 @@ struct UndrivenPackedRange {
 struct EventMaskModel : EventStateBindings {
     TIRModule transition;
     std::map<std::string, std::string> edge_signals;
+    std::map<std::string, std::string> clock_domain_aliases;
     std::map<std::string, std::string> clock_history;
     std::map<std::string, std::string> property_domains;
     std::map<std::string, std::string> pending_at_boundary;
@@ -42,8 +43,9 @@ inline constexpr const char* kGlobalEventStep = "__q3a_global_event_step";
 // active domain with a common pre-state. The synthesis profile can derive
 // events from clock levels when the source reads a clock pin as data.
 EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& units,
-                                    const elaboration::ElaborationResult& design, std::string_view cnf_encoding = {},
-                                    const std::function<void()>& checkpoint = {});
+                                    const elaboration::ElaborationResult& design, std::string_view cnf_encoding,
+                                    const std::function<void()>& checkpoint,
+                                    std::optional<std::string_view> liveness_target);
 
 // Internal extraction used by the event-mask adapter. Each state equation gets
 // its owning source clock from the normal always_ff compiler.

@@ -85,7 +85,7 @@ public:
         if (!input_.read(magic.data(), magic.size()) || (magic != kMagic && magic != kWideMagic)) {
             invalid("unsupported format");
         }
-        const auto maximum_width = magic == kMagic ? 64 : PackedValue::max_width;
+        const auto maximum_width = magic == kMagic ? 64 : PackedValue::max_storage_width;
         frame_count = read_number(input_);
         candidate = read_number(input_);
         const auto signal_count = read_number(input_, 4);
@@ -268,7 +268,7 @@ void write_indexed_trace(std::ostream& output, const lowering::TIRModule& model,
     std::vector<Signal> signals;
     std::size_t dictionary_bytes = property.size();
     for (const auto& signal : model.signals) {
-        if (!valid_name(signal.name) || signal.width == 0 || signal.width > PackedValue::max_width ||
+        if (!valid_name(signal.name) || signal.width == 0 || signal.width > PackedValue::max_storage_width ||
             signal.name.size() > kMaximumDictionaryBytes - dictionary_bytes) {
             invalid("unsupported witness signal identity or width");
         }
@@ -409,8 +409,15 @@ void visit_indexed_witness(
     const std::function<void(const replay::FrameView&, std::size_t)>& visit) {
     IndexedReader reader(input);
     const auto frame_count = static_cast<std::size_t>(reader.frame_count);
-    if (reader.property != property || (expected_frames && frame_count != *expected_frames) ||
-        reader.signals.size() != model.signals.size()) invalid("witness and model identities differ");
+    if (reader.property != property) invalid("witness property differs from the requested property");
+    if (expected_frames && frame_count != *expected_frames) {
+        invalid("witness frame count differs from the expected bound");
+    }
+    if (reader.signals.size() != model.signals.size()) {
+        throw std::invalid_argument("indexed trace: witness signal count (" +
+            std::to_string(reader.signals.size()) + ") differs from model signal count (" +
+            std::to_string(model.signals.size()) + ")");
+    }
     const auto signal_count = reader.signals.size();
     for (const auto& signal : model.signals) {
         const auto match = std::lower_bound(reader.signals.begin(), reader.signals.end(), signal.name,

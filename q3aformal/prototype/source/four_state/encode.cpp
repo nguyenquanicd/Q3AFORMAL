@@ -172,7 +172,8 @@ EncodedWord Encoder::bitwise(Binary operation, const EncodedWord& left, const En
 EncodedWord Encoder::indexed_read(const EncodedWord& value, const EncodedWord& index,
                                   bool signed_index, std::int64_t left, std::int64_t right,
                                   unsigned width, bool upward, unsigned element_width) {
-    require_width(value.size());
+    if (value.empty() || value.size() > PackedValue::max_storage_width)
+        throw std::invalid_argument("indexed four-state storage exceeds the array profile");
     require_width(index.size());
     require_width(width);
     if (element_width == 0 || value.size() % element_width != 0 ||
@@ -188,6 +189,36 @@ EncodedWord Encoder::indexed_read(const EncodedWord& value, const EncodedWord& i
     }
     auto unknown = -true_;
     for (const auto bit : index) unknown = disjunction(unknown, bit.meta);
+
+    if (value.size() > Word::max_width && !signed_index && width == element_width &&
+        (left == 0 || right == 0) && (count & (count - 1)) == 0) {
+        // Build a tree of port-width multiplexers instead of decoding and ORing
+        // every address for every bit. Ascending arrays store index zero at the top.
+        auto layer = value;
+        std::size_t address_bit = 0;
+        for (auto words = count; words > 1; words /= 2, ++address_bit) {
+            const auto bit = address_bit < index.size() ? index[address_bit].data : -true_;
+            const auto select_high = descending ? bit : -bit;
+            for (std::size_t word = 0; word < words / 2; ++word) {
+                const auto dst = word * element_width;
+                const auto a = dst * 2;
+                const auto z = a + element_width;
+                for (std::size_t i = 0; i < element_width; ++i) {
+                    const auto low = layer[a+i];
+                    const auto high = layer[z+i];
+                    layer[dst+i] = {choose(select_high, high.meta, low.meta), choose(select_high, high.data, low.data)};
+                }
+            }
+            layer.resize(words / 2 * element_width);
+        }
+        for (; address_bit < index.size(); ++address_bit)
+            unknown = disjunction(unknown, index[address_bit].data);
+        for (auto& bit : layer) {
+            bit.meta = disjunction(unknown, bit.meta);
+            bit.data = conjunction(-unknown, bit.data);
+        }
+        return layer;
+    }
 
     constexpr unsigned index_width = 65;
     std::map<std::pair<std::uint64_t, bool>, Literal> decoded_bases;
@@ -429,6 +460,23 @@ EncodedBit Encoder::wildcard_equality(const EncodedWord& left, const EncodedWord
             conjunction(known, exclusive_or(left[i].data, right[i].data)));
     }
     return {conjunction(-failed, unresolved), conjunction(-failed, -unresolved)};
+}
+
+EncodedWord Encoder::select_storage(Literal control, const EncodedWord& when_true,
+                                    const EncodedWord& when_false) {
+    if (when_true.empty() || when_true.size() != when_false.size() ||
+        when_true.size() > PackedValue::max_storage_width) {
+        throw std::invalid_argument("invalid four-state storage selection width");
+    }
+    if (control == true_) return when_true;
+    if (control == -true_) return when_false;
+    EncodedWord result;
+    result.reserve(when_true.size());
+    for (std::size_t i = 0; i < when_true.size(); ++i) {
+        result.push_back({choose(control, when_true[i].meta, when_false[i].meta),
+                          choose(control, when_true[i].data, when_false[i].data)});
+    }
+    return result;
 }
 
 EncodedWord Encoder::select(const EncodedWord& condition,

@@ -154,6 +154,7 @@ public:
         const std::string& property_name, std::size_t frame);
     std::vector<Literal> encode_induction_obligation(
         const lowering::TIRProperty& property, std::uint64_t depth, bool base);
+    CoverQuery add_assertion_endpoint(const std::string& property_name);
     CoverQuery add_cover_hit(
         const std::string& property_name, bool skip_closed_attempts = false);
 
@@ -191,6 +192,7 @@ private:
         const lowering::TIRSequence& sequence,
         std::size_t start_frame,
         std::uint64_t& predicate_budget);
+    CoverQuery add_sequence_hit(const lowering::TIRProperty& property, bool skip_closed_attempts);
     const lowering::TIRProperty* bounded_property(const std::string& name, std::string_view kind) const;
     template<class Visitor>
     void visit_implication_matches(const lowering::TIRProperty& property, bool cover,

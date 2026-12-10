@@ -40,6 +40,8 @@ public:
     EncodedBit wildcard_case(const EncodedWord& left, const EncodedWord& right, bool ignore_x);
     EncodedBit equality(const EncodedWord& left, const EncodedWord& right, bool exact);
     EncodedBit wildcard_equality(const EncodedWord& left, const EncodedWord& right);
+    EncodedWord select_storage(sat::Literal control, const EncodedWord& when_true,
+                               const EncodedWord& when_false);
     EncodedWord select(const EncodedWord& condition,
                        const EncodedWord& when_true, const EncodedWord& when_false);
 

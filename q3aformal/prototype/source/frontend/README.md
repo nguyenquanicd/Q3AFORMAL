@@ -226,7 +226,9 @@ Fixed one-dimensional unpacked arrays of supported packed element types can be u
 
 Generate-local fixed unpacked arrays can contain packed structs with enum fields. Nested generate blocks can read each field and drive distinct fields at constant element indices. Procedural assignments to enum fields require a value of the same enum type.
 
-The four-state frontend accepts unsized based literals with known digits, including `'b0` and `'h1_0000_0000`. It uses the shared literal decoder to determine a width of at least 32 bits and retains an explicit signed modifier. Based literals with X or Z digits require an explicit width in this profile. See [IEEE 1800-2023, Section 5.7.1](https://standards.ieee.org/ieee/1800/7743/).
+The four-state frontend accepts unsized based literals such as `'b0`, `'h1_0000_0000`, `'hx3`, and `'o?1`. The self-determined width is at least 32 bits. In a wider expression context, an unsized leading X or Z pads with that value. A leading known zero still pads with zero. Decimal based literals can represent X or Z with a single unknown digit, such as `'dX` or `8'd?`. The `s` modifier continues to determine signedness.
+
+Packed `parameter` and `localparam` expression initializers can preserve X/Z through named references and scoped overrides. A `bit` parameter converts X/Z to zero. Array dimensions and bounded sequence delays require known integers. See [IEEE 1800-2023, Section 5.7.1](https://standards.ieee.org/ieee/1800/7743/).
 
 Named casts to supported packed types keep the target width, signedness, and enumeration type. An `always_comb` process can drive a fixed packed slice while another driver handles disjoint bits. The frontend checks definite assignment of every bit the process can drive and rejects overlap between drivers. Four-state assertions accept `$onehot`, `$onehot0`, and `$countones`. These functions count only bits equal to 1, so neither X nor Z increases the count.
 

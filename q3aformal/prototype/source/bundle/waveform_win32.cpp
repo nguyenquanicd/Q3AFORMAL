@@ -56,7 +56,7 @@ void draw_text(HDC dc, const std::wstring& text, RECT box) {
 }
 
 void validate_signal(const WaveSignal& signal, const WaveViewport& view) {
-    if (signal.width == 0 || signal.width > lowering::PackedValue::max_width || signal.changes.empty() ||
+    if (signal.width == 0 || signal.width > lowering::PackedValue::max_storage_width || signal.changes.empty() ||
         signal.changes.front().frame != view.first) {
         throw std::invalid_argument("waveform lane lacks its checkpoint sample or width");
     }
@@ -156,6 +156,64 @@ void paint_waveform(HDC context, const RECT& bounds, const WaveViewport& view) {
     int row = top;
     for (const auto& signal : view.signals) {
         if (row + lane_height > bounds.bottom) break;
+        if (signal.sampled_clock) {
+            const auto high = row + high_offset;
+            const auto low = row + low_offset;
+            const auto frames = view.last - view.first;
+            const auto plot_width = bounds.right - plot;
+            // At overview scale the half-cycle levels cannot be resolved.
+            // Draw the activity as a band without iterating the trace.
+            SetDCPenColor(context, waveform_color);
+            if (frames >= static_cast<std::uint64_t>(plot_width / 4)) {
+                const RECT band{plot, high + 1, bounds.right, low};
+                SetDCBrushColor(context, RGB(224, 211, 241));
+                FillRect(context, &band, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                line(context, plot, high, bounds.right, high);
+                line(context, plot, low, bounds.right, low);
+            } else {
+                for (auto frame = view.first;; ++frame) {
+                    const auto start = sample_position(bounds, view, frame);
+                    const auto end = frame == view.last ? static_cast<int>(bounds.right)
+                                                        : sample_position(bounds, view, frame + 1);
+                    const auto fall = start + (end - start) / 2;
+                    line(context, start, low, start, high);
+                    line(context, start, high, fall, high);
+                    line(context, fall, high, fall, low);
+                    line(context, fall, low, end, low);
+                    if (frame == view.last) break;
+                }
+            }
+            draw_text(context, L"[sampled] " + signal.name,
+                      {bounds.left + 8, row, plot - 6, row + lane_height});
+            row += lane_height;
+            continue;
+        }
+        if (signal.events) {
+            const auto middle = row + lane_height / 2;
+            SetDCPenColor(context, RGB(224, 211, 241));
+            line(context, plot, middle, bounds.right, middle);
+            SetDCPenColor(context, waveform_color);
+            for (const auto frame : *signal.events) {
+                const auto left = sample_position(bounds, view, frame);
+                const auto right = frame == view.last ? static_cast<int>(bounds.right)
+                                                      : sample_position(bounds, view, frame + 1);
+                const auto x = left;
+                const auto tip = row + high_offset;
+                const auto foot = row + low_offset;
+                line(context, x, foot, x, tip);
+                const auto wing = std::min(3, (right - left) / 3);
+                if (wing > 0) {
+                    line(context, x, tip, x + wing, tip + wing);
+                    line(context, x + wing, tip + wing, x, tip + 2 * wing);
+                }
+            }
+            const bool cursor_visible = view.cursor >= view.first && view.cursor <= view.last;
+            const bool sampled = std::binary_search(signal.events->begin(), signal.events->end(), view.cursor);
+            draw_text(context, L"[edge] " + signal.name + (cursor_visible ? (sampled ? L"  edge" : L"  idle") : L""),
+                      {bounds.left + 8, row, plot - 6, row + lane_height});
+            row += lane_height;
+            continue;
+        }
         auto selected = signal.changes.front().value;
         for (std::size_t i = 0; i < signal.changes.size(); ++i) {
             const auto& change = signal.changes[i];

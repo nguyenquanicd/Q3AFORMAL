@@ -23,6 +23,24 @@ void write_logic_vcd(std::ostream& output, const lowering::TIRModule& module,
 
 // Imports digital VCD for display. Round-trip mode additionally enforces
 // Q3A timestamp and two-valued signal constraints.
+struct VcdSignalDeclaration {
+    std::vector<std::string> scope;
+    std::string name;
+    std::string range;
+    std::size_t width;
+    std::string type;
+};
+
+struct VcdSampleObserver {
+    std::function<void(const std::vector<VcdSignalDeclaration>&, std::string_view)> bind;
+    std::function<void(std::size_t, std::string_view)> change;
+    std::function<void(std::uint64_t)> sample;
+};
+
+// Streams digital changes grouped by timestamp without retaining the trace.
+void observe_vcd(std::istream& input, const VcdSampleObserver& observer, const MemoryBudget& memory,
+                 bool event_witness);
+
 void import_vcd(std::istream& input, std::ostream& output, bool roundtrip,
                 const MemoryBudget& memory);
 
