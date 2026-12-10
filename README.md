@@ -36,7 +36,13 @@ Chạy `q3aformal-sourcecheck.exe gui` để mở GUI. Chọn **Open bundle** đ
 | macOS 15, Apple silicon (arm64) | GitHub Actions development artifact / Gói phát triển từ GitHub Actions `q3aformal-macos-arm64` | Offline HTML / HTML ngoại tuyến |
 | macOS 15, Intel (x86-64) | GitHub Actions development artifact / Gói phát triển từ GitHub Actions `q3aformal-macos-x64` | Offline HTML / HTML ngoại tuyến |
 
-[R17 Cross-platform Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview) · [Tested macOS packages](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46013581165#artifacts) · [Specification](q3aformal/docs/Q3AFORMAL_SPECIFICATION.md) · [User Guide / Hướng dẫn sử dụng (English and Vietnamese)](q3aformal/USER_GUIDE.md) · [Review and optimization record / Hồ sơ review và tối ưu](q3aformal/docs/Q3AFORMAL_REVIEW_AND_OPTIMIZATION.md)
+[R17 Cross-platform Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview) · [Earlier macOS qualification run / Lượt nghiệm thu macOS trước](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46013581165) · [Specification](q3aformal/docs/Q3AFORMAL_SPECIFICATION.md) · [User Guide / Hướng dẫn sử dụng (English and Vietnamese)](q3aformal/USER_GUIDE.md) · [Review and optimization record / Hồ sơ review và tối ưu](q3aformal/docs/Q3AFORMAL_REVIEW_AND_OPTIMIZATION.md)
+
+### macOS source compatibility / Tương thích mã nguồn trên macOS
+
+Q3AFORMAL targets macOS 15 on Apple silicon and Intel. It builds command-line proof and replay tools and exports offline HTML waveforms. Build for one architecture per archive. CPack names the archive from the CMake target architecture, and the installer selects it using the architecture of the running Python process. This revision received a static compatibility review. Native runtime qualification was skipped. [macOS build and installation guide](q3aformal/docs/macos.md)
+
+Q3AFORMAL hỗ trợ build cho macOS 15 trên Apple silicon và Intel. Bản build cung cấp công cụ dòng lệnh để chứng minh và phát lại, đồng thời xuất waveform HTML ngoại tuyến. Mỗi gói dành cho một kiến trúc. CPack đặt tên gói theo kiến trúc đích của CMake, còn trình cài đặt chọn gói theo kiến trúc của tiến trình Python. Phiên bản này đã được rà soát tĩnh. Đợt này bỏ qua nghiệm thu chạy trực tiếp trên macOS. [Hướng dẫn build và cài đặt macOS](q3aformal/docs/macos.md)
 
 ### Package size and host resources / Dung lượng gói và tài nguyên máy
 
@@ -75,12 +81,12 @@ Kết quả hữu hạn áp dụng đến độ sâu đã kiểm tra. Proof khô
 ## Install / Cài đặt
 
 1. On Windows or Ubuntu, download the archive for your platform together with [install.py](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/install.py) and [INSTALL_SHA256SUMS](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/INSTALL_SHA256SUMS). Save all three files in the same directory.
-2. On macOS, download and unpack the Actions artifact for your architecture. It contains the `.tar.gz` archive, installer and checksum manifest. Use Python 3 running natively on your Mac so the installer detects the intended architecture. [macOS build and installation guide](q3aformal/docs/macos.md)
+2. On macOS, build from source or unpack an available Actions artifact for your architecture. The artifact contains the `.tar.gz` archive, installer and checksum manifest. Use Python 3 running natively on your Mac so the installer detects the intended architecture. [macOS build and installation guide](q3aformal/docs/macos.md)
 3. From the directory containing these files, run `python install.py` on Windows or `python3 install.py` on Ubuntu and macOS. On Windows, `py -3 install.py` works with the Python launcher. The installer chooses the archive for the current operating system and processor architecture, checks its SHA-256 checksum and extracts it.
 
 The default installation directory is `%LOCALAPPDATA%\Q3AFORMAL` on Windows and `~/.local/opt/q3aformal` on Ubuntu and macOS. Use `--prefix PATH` to choose a new destination or `--assets-dir PATH` to locate the downloads elsewhere. For manual installation, verify the archive against `INSTALL_SHA256SUMS` and extract it to a writable directory. [Installation details](q3aformal/USER_GUIDE.md#3-cài-đặt-và-build)
 
-**Tiếng Việt.** Trên Windows và Ubuntu, tải gói tương ứng cùng `install.py` và `INSTALL_SHA256SUMS`, rồi đặt chúng cùng thư mục. Trên macOS, giải nén artifact GitHub Actions đúng kiến trúc và dùng Python 3 chạy native. Chạy `python install.py` trên Windows hoặc `python3 install.py` trên Ubuntu và macOS. Trình cài tự nhận hệ điều hành và kiến trúc, xác minh SHA-256 rồi giải nén.
+**Tiếng Việt.** Trên Windows và Ubuntu, tải gói tương ứng cùng `install.py` và `INSTALL_SHA256SUMS`, rồi đặt chúng cùng thư mục. Trên macOS, build từ mã nguồn hoặc giải nén artifact GitHub Actions đúng kiến trúc nếu có, rồi dùng Python 3 chạy native. Chạy `python install.py` trên Windows hoặc `python3 install.py` trên Ubuntu và macOS. Trình cài tự nhận hệ điều hành và kiến trúc, xác minh SHA-256 rồi giải nén.
 
 Thư mục mặc định là `%LOCALAPPDATA%\Q3AFORMAL` trên Windows và `~/.local/opt/q3aformal` trên Ubuntu/macOS. Dùng `--prefix PATH` để đổi nơi cài hoặc `--assets-dir PATH` để chỉ định nơi tải gói. Khi cài thủ công, kiểm tra SHA-256 với `INSTALL_SHA256SUMS` trước khi giải nén. [Hướng dẫn cài đặt](q3aformal/USER_GUIDE.md#3-cài-đặt-và-build)
 

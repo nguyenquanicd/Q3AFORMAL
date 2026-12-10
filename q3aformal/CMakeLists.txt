@@ -48,12 +48,17 @@ install(FILES prototype/corpus/source-model-vectors/pdr_pipeline.sv
     prototype/corpus/source-model-vectors/pdr_cover.sv prototype/corpus/source-model-vectors/four_state_cover.sv
     DESTINATION prototype/corpus/source-model-vectors)
 if(APPLE)
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+    set(macos_architecture "${CMAKE_SYSTEM_PROCESSOR}")
+    if(CMAKE_OSX_ARCHITECTURES)
+        set(macos_architecture "${CMAKE_OSX_ARCHITECTURES}")
+    endif()
+    if(macos_architecture MATCHES "^(arm64|aarch64)$")
         set(architecture arm64)
-    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    elseif(macos_architecture MATCHES "^(x86_64|AMD64)$")
         set(architecture x64)
     else()
-        message(FATAL_ERROR "Unsupported macOS architecture ${CMAKE_SYSTEM_PROCESSOR}")
+        message(FATAL_ERROR
+            "Unsupported macOS package architecture '${macos_architecture}'. Build for one architecture: arm64 or x86_64.")
     endif()
     install(FILES docs/macos.md DESTINATION . RENAME README.md)
     set(CPACK_PACKAGE_FILE_NAME "q3aformal-macos-${architecture}")
@@ -68,14 +73,23 @@ add_test(NAME unix-cli COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/prototype/tests/test_linux_cli.py"
     "$<TARGET_FILE:q3aformal-sourcecheck>" "$<TARGET_FILE:q3aformal-proofcheck>")
 
-add_test(NAME manifest-filelists COMMAND "${Python3_EXECUTABLE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/prototype/tests/test_manifest_filelists.py"
-    "$<TARGET_FILE:q3aformal-sourcecheck>")
+# These checks use local scripts excluded from repository checkouts.
+set(local_tests "${CMAKE_CURRENT_SOURCE_DIR}/prototype/tests")
+if(EXISTS "${local_tests}/test_manifest_filelists.py")
+    add_test(NAME manifest-filelists COMMAND "${Python3_EXECUTABLE}"
+        "${local_tests}/test_manifest_filelists.py" "$<TARGET_FILE:q3aformal-sourcecheck>")
+else()
+    message(STATUS "Local manifest-filelists test unavailable")
+endif()
 
-add_test(NAME build-source-identity COMMAND "${Python3_EXECUTABLE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/prototype/tests/test_linux_build_identity.py"
-    --binary "$<TARGET_FILE:q3aformal-sourcecheck>"
-    --build-directory "${CMAKE_CURRENT_BINARY_DIR}")
+if(EXISTS "${local_tests}/test_linux_build_identity.py")
+    add_test(NAME build-source-identity COMMAND "${Python3_EXECUTABLE}"
+        "${local_tests}/test_linux_build_identity.py"
+        --binary "$<TARGET_FILE:q3aformal-sourcecheck>"
+        --build-directory "${CMAKE_CURRENT_BINARY_DIR}")
+else()
+    message(STATUS "Local build-source-identity test unavailable")
+endif()
 
 set(CPACK_GENERATOR TGZ)
 set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY OFF)
