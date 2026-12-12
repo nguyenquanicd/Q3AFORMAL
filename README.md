@@ -110,6 +110,12 @@ The product proof profile already qualifies packed `typedef`/`enum`/`struct`, pa
 
 Kết quả hữu hạn áp dụng đến độ sâu đã kiểm tra. Proof không giới hạn cần chứng chỉ đã xác minh với các giả định được ghi nhận. Profile sản phẩm hai trạng thái hỗ trợ các cấu trúc packed và một số phép toán, hàm hoặc tiến trình theo ma trận tương thích. Các profile phát triển có lệnh riêng cho bộ nhớ, reset bất đồng bộ và giá trị bốn trạng thái. [Ma trận tương thích](q3aformal/prototype/corpus/conformance-matrix.csv) · [Profile phát triển](q3aformal/prototype/source/frontend/README.md)
 
+### Event Mask scan loops / Vòng lặp quét trong Event Mask
+
+Event Mask now reuses the expansion budget charge for repeated terms in straight-line bitwise loops. Windows and Ubuntu 24.04 x86-64 source builds passed all seven issue 1312 fixtures, including the 64-slot scans with 8-bit and 32-bit words. The separate 128-request early-exit regression uses `option event_cnf compact-v6`. On Windows, the proof and all three independent certificate checks passed, and the final-slot cover witness replayed. All 12 selected Windows regressions passed. macOS builds use the same frontend source. The current macOS update is available as source for Apple silicon and Intel. [macOS build guide](q3aformal/docs/macos.md)
+
+Event Mask tái sử dụng chi phí ngân sách mở rộng của các biểu thức lặp lại trong vòng lặp bitwise. Bản build Windows và Ubuntu 24.04 x86-64 đã đạt cả bảy ca issue 1312, gồm bộ quét 64 slot với từ dữ liệu 8 bit và 32 bit. Ca hồi quy riêng kiểm tra thoát sớm trên 128 yêu cầu dùng `option event_cnf compact-v6`. Trên Windows, chứng minh và cả ba lượt kiểm tra chứng chỉ độc lập đều đạt, đồng thời phát lại được cover ở slot cuối. Cả 12 ca hồi quy Windows được chọn đều đạt. macOS dùng chung mã nguồn frontend. Bản cập nhật macOS hiện ở dạng mã nguồn cho Apple silicon và Intel. [Hướng dẫn build macOS](q3aformal/docs/macos.md)
+
 ## Install / Cài đặt
 
 1. On Windows or Ubuntu, download the archive for your platform together with [install.py](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/install.py) and [INSTALL_SHA256SUMS](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/INSTALL_SHA256SUMS). Save all three files in the same directory.

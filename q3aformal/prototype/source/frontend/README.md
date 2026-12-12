@@ -112,6 +112,8 @@ In the same profile, X/Z in the default arm of a plain `case` or `casez` can be 
 
 A finite procedural `for` can declare a signed `int` counter in its initializer or reuse a block-local signed 32-bit counter. The update may use increment, decrement, ordinary assignment, `+=`, or `-=`. The initializer, condition, and update must resolve statically. A reused counter retains its final value, including the initialized value of a loop with zero iterations. The loop body cannot write the active counter.
 
+Event Mask synthesis and Four-State lowering reuse the cumulative node charge of repeated prefixes in straight-line bitwise combinational loops, including masked OR reductions. The shared procedural limits are 4,096 iterations, 65,536 nodes per expression tree, 65,536 cumulative charged nodes, and a depth limit of 256. These are internal limits.
+
 R0.10 and the event-mask synthesis and four-state development profiles accept `int'(expression)` in module and package scope, including constant loop conditions. The cast produces a signed 32-bit result. Extension uses the operand's signedness. Wider values are truncated to 32 bits.
 
 The event-mask synthesis and four-state development profiles also support declared and reused unsigned 32-bit counters. Initialization and updates truncate to 32 bits. Unsigned increments and decrements wrap at that width, and the counter retains its unsigned type in comparisons, compound updates, and body expressions. The expansion limit and repeated-value checks apply to these loops.

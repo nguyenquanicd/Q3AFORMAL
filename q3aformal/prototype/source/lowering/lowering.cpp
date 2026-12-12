@@ -2307,9 +2307,15 @@ struct ProcessExpansion {
     bool reuse_packed_slices = false;
     std::string_view target;
 
-    void check_expression(const TypedExpression& expression, const frontend::SourceLocation& location) {
+    void check_expression(const TypedExpression& expression, const frontend::SourceLocation& location,
+                          bool reuse_bitwise_prefix = false) {
         auto physical_nodes = node_limit;
-        check_node(expression, location, physical_nodes, 0);
+        if (reuse_bitwise_prefix && expression.kind == "binary" &&
+            (expression.value == "|" || expression.value == "&" || expression.value == "^")) {
+            check_accumulator(expression, location, physical_nodes, 0);
+        } else {
+            check_node(expression, location, physical_nodes, 0);
+        }
     }
 
 private:
@@ -2319,7 +2325,10 @@ private:
     };
     std::size_t remaining_nodes = node_limit;
     std::map<std::string, TermSize> charged_loop_terms;
+    std::map<std::string, std::size_t> charged_accumulator_nodes;
     std::size_t loop_term_cache_bytes = 0;
+    std::size_t accumulator_cache_bytes = 0;
+    static constexpr std::size_t cache_limit = 4 * 1024 * 1024;
 
     [[noreturn]] void too_large(const frontend::SourceLocation& location,
                                const char* budget) const {
@@ -2328,13 +2337,43 @@ private:
         throw LoweringError(location, message, frontend::InputDiagnosticKind::Unsupported);
     }
 
-    std::size_t check_node(const TypedExpression& expression, const frontend::SourceLocation& location,
-                           std::size_t& physical_nodes, std::size_t depth, bool loop_terms = false) {
+    void check_physical_node(const frontend::SourceLocation& location,
+                             std::size_t& physical_nodes, std::size_t depth) const {
         if (physical_nodes == 0) too_large(location, "physical tree");
         if (depth > 256) too_large(location, "depth");
+        --physical_nodes;
+    }
+
+    void charge_node(const frontend::SourceLocation& location) {
         if (remaining_nodes == 0) too_large(location, "cumulative expansion");
         --remaining_nodes;
-        --physical_nodes;
+    }
+
+    std::size_t check_accumulator(const TypedExpression& expression, const frontend::SourceLocation& location,
+                                  std::size_t& physical_nodes, std::size_t depth) {
+        check_physical_node(location, physical_nodes, depth);
+        // Key each node with its children’s IDs so repeated chains are never serialized as full subtrees.
+        auto key = quote_json_string(expression.kind) + quote_json_string(expression.value) + ":" +
+            std::to_string(expression.width) + (expression.is_signed ? "s" : "u");
+        for (const auto& operand : expression.operands) {
+            key += ":" + std::to_string(check_accumulator(operand, location, physical_nodes, depth + 1));
+        }
+        if (const auto found = charged_accumulator_nodes.find(key); found != charged_accumulator_nodes.end()) {
+            return found->second;
+        }
+        charge_node(location);
+        const auto id = node_limit - remaining_nodes;
+        if (key.size() <= cache_limit - accumulator_cache_bytes) {
+            accumulator_cache_bytes += key.size();
+            charged_accumulator_nodes.emplace(std::move(key), id);
+        }
+        return id;
+    }
+
+    std::size_t check_node(const TypedExpression& expression, const frontend::SourceLocation& location,
+                           std::size_t& physical_nodes, std::size_t depth, bool loop_terms = false) {
+        check_physical_node(location, physical_nodes, depth);
+        charge_node(location);
         auto maximum_depth = depth;
         const bool reduction = expression.kind == "unary" && expression.value == "|";
         const bool cached_terms = loop_terms || (reuse_packed_slices && expression.kind == "concatenation");
@@ -2363,7 +2402,6 @@ private:
         }
         const auto before = physical_nodes;
         const auto maximum_depth = check_node(term, location, physical_nodes, depth);
-        constexpr std::size_t cache_limit = 4 * 1024 * 1024;
         if (key.size() <= cache_limit - loop_term_cache_bytes && charged_loop_terms.size() < 4096) {
             loop_term_cache_bytes += key.size();
             charged_loop_terms.emplace(std::move(key), TermSize{before - physical_nodes, maximum_depth - depth});
@@ -5302,9 +5340,10 @@ void lower_combinational_statement(
     if (statement.kind == frontend::StatementKind::For || statement.kind == frontend::StatementKind::Foreach) {
         const auto* writer = environment.loop_value_writer;
         const bool share_values = writer && contains_procedural_branch(statement.body.front());
+        const bool reuse_bitwise_prefix = writer && !share_values;
         const auto finish_value = [&](const std::string& name, CombinationalEnvironment& active) {
             auto& value = active.values.at(name);
-            budget.check_expression(value, statement.location);
+            budget.check_expression(value, statement.location, reuse_bitwise_prefix);
             if (!share_values) return;
             const auto& coverage = active.assigned.at(name);
             if (coverage.whole) {

@@ -5065,6 +5065,7 @@ endmodule
 """)
     with project.open("a", encoding="utf-8") as manifest:
         manifest.write("option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT\n")
+        manifest.write("option event_cnf compact-v6\n")
     proof = workspace / "proof"
     assert claim("dev-prove-events", project, "--property", "p_scan", "--output-dir", proof,
                  cwd=workspace)["status"] == "PROVEN"
