@@ -24,6 +24,12 @@ assert not bench.arguments_match(["--bundle-dir", str(root)], ["--output-dir", s
 assert not bench.arguments_match(["--output-dir", str(root.parent)], ["--output-dir", str(root)])
 
 workloads = bench.load_json(bench.WORKLOADS)
+approved_model = workloads["transport_model_sha256"]
+assert approved_model == bench.TRANSPORT_MODEL_V04
+assert bench.transport_model_matches(bench.TRANSPORT_MODEL_V04, approved_model)
+assert bench.transport_model_matches(bench.TRANSPORT_MODEL_V05, approved_model)
+assert not bench.transport_model_matches("0" * 64, approved_model)
+assert not bench.transport_model_matches(bench.TRANSPORT_MODEL_V05, "0" * 64)
 proposal = bench.load_json(bench.PROPOSAL)
 bench.validate_inputs(workloads, bench.load_json(preflight), exe)
 try:
