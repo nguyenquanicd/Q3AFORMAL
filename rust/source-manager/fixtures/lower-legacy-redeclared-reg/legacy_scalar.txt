@@ -1,0 +1,3 @@
+Q3A_PARSE_PROJECT profile=Q3A-P0-R0.9.1 input_sha256=1a1da547a52063c460d7e298259731536fcb177da1ba2a8dfe0cdff0d92c7033 sources=1
+Q3A_SYNTAX_OK "legacy_scalar.sv" modules=1
+module legacy_scalar 1:1 continuous_assignments=0 processes=1 property_declarations=0 property_checks=1 generate_items=0

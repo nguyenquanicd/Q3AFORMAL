@@ -1,4 +1,5 @@
 use crate::memory_budget::MemoryBudget;
+use crate::prove_pdr::eligible_snapshot;
 use q3aformal_json::{JsonValue, parse};
 use q3aformal_model::{TIRModule, parse_tir_model_for_replay};
 use q3aformal_sat::{DratLimits, sha256_hex, verify_drat_artifact_for_inputs};
@@ -379,20 +380,6 @@ fn string_array_match(config: &JsonValue, field: &str, expected: &[String]) -> b
             .iter()
             .zip(expected)
             .all(|(value, expected)| value.string().ok() == Some(expected.as_str()))
-}
-
-fn eligible_snapshot(snapshot: &ProjectSourceSnapshot) -> bool {
-    snapshot.manifest_version == 2
-        && snapshot.profile_id == "Q3A-P0-R0.9.1"
-        && snapshot.sources.len() == 1
-        && snapshot.headers.is_empty()
-        && snapshot.filelists.is_empty()
-        && snapshot.parameters.is_empty()
-        && snapshot.macros.is_empty()
-        && snapshot.include_dirs.is_empty()
-        && snapshot.external_source_root_count == 0
-        && snapshot.manifest.contents.len() <= 1024 * 1024
-        && snapshot.sources[0].contents.len() <= 1024 * 1024
 }
 
 fn eligible_model(model: &TIRModule, snapshot: &ProjectSourceSnapshot) -> bool {

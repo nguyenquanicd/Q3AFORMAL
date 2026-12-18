@@ -608,18 +608,23 @@ fn render_witness(
     }
 }
 
-fn eligible_snapshot(snapshot: &ProjectSourceSnapshot) -> bool {
+pub(crate) fn eligible_snapshot(snapshot: &ProjectSourceSnapshot) -> bool {
     snapshot.manifest_version == 2
         && snapshot.profile_id == "Q3A-P0-R0.9.1"
         && snapshot.sources.len() == 1
-        && snapshot.headers.is_empty()
         && snapshot.filelists.is_empty()
         && snapshot.parameters.is_empty()
         && snapshot.macros.is_empty()
-        && snapshot.include_dirs.is_empty()
         && snapshot.external_source_root_count == 0
         && snapshot.manifest.contents.len() <= MAX_SOURCE_BYTES
-        && snapshot.sources[0].contents.len() <= MAX_SOURCE_BYTES
+        && snapshot
+            .sources
+            .iter()
+            .chain(&snapshot.headers)
+            .try_fold(MAX_SOURCE_BYTES, |left, file| {
+                left.checked_sub(file.contents.len())
+            })
+            .is_some()
 }
 
 fn eligible_model(model: &TIRModule, snapshot: &ProjectSourceSnapshot, property: &str) -> bool {

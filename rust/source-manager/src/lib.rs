@@ -6589,6 +6589,42 @@ option depth 4
     }
 
     #[test]
+    fn non_ansi_separate_output_register_declarations_match_frozen_cpp() {
+        let fixtures =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-legacy-redeclared-reg");
+        for name in ["legacy_scalar", "legacy_inherited", "legacy_reset"] {
+            let project = fixtures.join(format!("{name}.q3a"));
+            let model = super::lower_bmc_project_model(&project).expect(name);
+            assert_eq!(
+                super::serialize_tir(&model),
+                std::fs::read_to_string(fixtures.join(format!("{name}.json")))
+                    .unwrap()
+                    .trim_end(),
+                "{name}"
+            );
+            assert_eq!(
+                super::inspect_project_report(&project).unwrap(),
+                std::fs::read_to_string(fixtures.join(format!("{name}.txt"))).unwrap(),
+                "{name}"
+            );
+        }
+        for source in [
+            "module m(y,c,d); input c,d; output [1:0] y; reg [2:0] y; always_ff @(posedge c) y <= d; endmodule",
+            "module m(y,c,d); input c,d; output y; reg signed y; always_ff @(posedge c) y <= d; endmodule",
+            "module m(y,c,d); input c,d; output reg y; reg y; always_ff @(posedge c) y <= d; endmodule",
+            "module m(y,c,d); input c,d; output y; reg y; reg y; always_ff @(posedge c) y <= d; endmodule",
+            "module m(y,c,d); input c,d; output y; reg y; always_ff @(posedge c) if (d) y <= 1'b0; else d <= y; endmodule",
+            "module m(y,c,d); input c,d; output y; reg y; always_ff @(posedge c or negedge d) if (!d) y <= 1'b0; else y <= d; endmodule",
+        ] {
+            let tokens = q3aformal_frontend::tokenize(source.as_bytes(), "m.sv").unwrap();
+            assert!(
+                super::inspect_source_report("m.sv", &tokens).is_none(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn product_bmc_lowers_flat_packed_member_reads_like_frozen_cpp() {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("fixtures/lower-flat-packed-struct/project.q3a");

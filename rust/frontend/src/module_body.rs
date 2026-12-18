@@ -289,10 +289,16 @@ pub fn parse_module_bodies(
         if legacy {
             parser.resolve_legacy_ports(&mut header)?;
         }
-        let body = parser.parse()?;
+        let mut body = parser.parse()?;
         if legacy {
-            let port_names: HashSet<_> =
-                header.ports.iter().map(|port| port.name.as_str()).collect();
+            reconcile_legacy_register_ports(&mut header, &mut body.signals, tokens).ok_or_else(
+                || SyntaxParseError {
+                    location: header.location.clone(),
+                    message: "unqualified legacy port redeclaration requires the reference parser"
+                        .into(),
+                    kind: ParseDiagnosticKind::Unsupported,
+                },
+            )?;
             let mut unwritten_register_ports: HashSet<_> = header
                 .ports
                 .iter()
@@ -306,18 +312,10 @@ pub fn parse_module_bodies(
                 unwritten_register_ports.remove(target)
                     || legacy_local_register(target, &body.signals)
             });
-            if !qualified_processes
-                || !unwritten_register_ports.is_empty()
-                || body
-                    .signals
-                    .iter()
-                    .any(|signal| port_names.contains(signal.name.as_str()))
-            {
+            if !qualified_processes || !unwritten_register_ports.is_empty() {
                 return Err(SyntaxParseError {
                     location: header.location.clone(),
-                    message:
-                        "legacy port redeclarations or unqualified processes require the reference parser"
-                            .into(),
+                    message: "unqualified legacy process requires the reference parser".into(),
                     kind: ParseDiagnosticKind::Unsupported,
                 });
             }
@@ -325,6 +323,59 @@ pub fn parse_module_bodies(
         modules.push(ParsedModuleSyntax { header, body });
     }
     Ok(modules)
+}
+
+fn reconcile_legacy_register_ports(
+    header: &mut ModuleHeaderSyntax,
+    signals: &mut Vec<SignalSyntax>,
+    tokens: &[Token],
+) -> Option<()> {
+    let ports: HashMap<_, _> = header
+        .ports
+        .iter()
+        .enumerate()
+        .map(|(index, port)| (port.name.clone(), index))
+        .collect();
+    let same_span = |left: ExpressionSpan, right: ExpressionSpan| {
+        let left = &tokens[left.first_token..left.after_last_token];
+        let right = &tokens[right.first_token..right.after_last_token];
+        left.len() == right.len()
+            && left
+                .iter()
+                .zip(right)
+                .all(|(l, r)| l.kind == r.kind && l.text == r.text)
+    };
+    let mut qualified = true;
+    signals.retain_mut(|signal| {
+        let Some(&index) = ports.get(&signal.name) else {
+            return true;
+        };
+        let port = &mut header.ports[index];
+        let matching_bounds = match (&port.packed_ranges[..], &signal.packed_ranges[..]) {
+            ([], _) | (_, []) => true,
+            ([left], [right]) => {
+                same_span(left.left, right.left) && same_span(left.right, right.right)
+            }
+            _ => false,
+        };
+        if port.direction != Some(PortDirection::Output)
+            || port.storage != Some(PortStorageSyntax::Implicit)
+            || signal.storage != SignalStorageSyntax::Reg
+            || signal.scalar_type != Some(ScalarType::Logic)
+            || !legacy_register_shape(signal)
+            || !matching_bounds
+        {
+            qualified = false;
+            return true;
+        }
+        if port.packed_ranges.is_empty() {
+            port.packed_ranges = std::mem::take(&mut signal.packed_ranges);
+        }
+        port.storage = Some(PortStorageSyntax::Reg);
+        port.is_net = Some(false);
+        false
+    });
+    qualified.then_some(())
 }
 
 fn legacy_clocked_assignment_target<'a>(
@@ -347,16 +398,37 @@ fn legacy_clocked_assignment_target<'a>(
         } if local_declarations.is_empty() && statements.len() == 1 => &statements[0],
         statement => statement,
     };
-    let StatementSyntax::Assignment {
-        lvalue, operator, ..
-    } = statement
-    else {
-        return None;
-    };
-    let [target] = tokens.get(lvalue.first_token..lvalue.after_last_token)? else {
-        return None;
-    };
-    (operator == "<=" && target.kind == TokenKind::Identifier).then_some(target.text.as_slice())
+    legacy_statement_target(statement, tokens)
+}
+
+fn legacy_statement_target<'a>(
+    statement: &StatementSyntax,
+    tokens: &'a [Token],
+) -> Option<&'a [u8]> {
+    match statement {
+        StatementSyntax::Assignment {
+            lvalue, operator, ..
+        } if operator == "<=" => {
+            let [target] = tokens.get(lvalue.first_token..lvalue.after_last_token)? else {
+                return None;
+            };
+            (target.kind == TokenKind::Identifier).then_some(target.text.as_slice())
+        }
+        StatementSyntax::If {
+            qualifier: None,
+            then_statement,
+            else_statement,
+            ..
+        } => {
+            let target = legacy_statement_target(then_statement, tokens)?;
+            if let Some(else_statement) = else_statement {
+                (legacy_statement_target(else_statement, tokens)? == target).then_some(target)
+            } else {
+                Some(target)
+            }
+        }
+        _ => None,
+    }
 }
 
 fn legacy_local_register(target: &[u8], signals: &[SignalSyntax]) -> bool {
@@ -364,16 +436,18 @@ fn legacy_local_register(target: &[u8], signals: &[SignalSyntax]) -> bool {
         .iter()
         .filter(|signal| signal.name.as_bytes() == target);
     declarations.next().is_some_and(|signal| {
-        signal.storage != SignalStorageSyntax::Wire
-            && matches!(
-                signal.scalar_type,
-                Some(ScalarType::Logic | ScalarType::Bit)
-            )
-            && signal.type_name.is_none()
-            && !signal.is_signed
-            && signal.unpacked_ranges.is_empty()
-            && signal.packed_ranges.len() <= 1
+        signal.storage != SignalStorageSyntax::Wire && legacy_register_shape(signal)
     }) && declarations.next().is_none()
+}
+
+fn legacy_register_shape(signal: &SignalSyntax) -> bool {
+    matches!(
+        signal.scalar_type,
+        Some(ScalarType::Logic | ScalarType::Bit)
+    ) && signal.type_name.is_none()
+        && !signal.is_signed
+        && signal.unpacked_ranges.is_empty()
+        && signal.packed_ranges.len() <= 1
 }
 
 struct ModuleBodyParser<'a> {

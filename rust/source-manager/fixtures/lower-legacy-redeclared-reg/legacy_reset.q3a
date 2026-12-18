@@ -1,0 +1,4 @@
+Q3AFORMAL_PROJECT 2
+top legacy_reset
+source systemverilog "legacy_reset.sv"
+option profile Q3A-P0-R0.9.1

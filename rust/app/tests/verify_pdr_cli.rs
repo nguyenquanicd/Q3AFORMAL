@@ -209,3 +209,148 @@ fn product_verify_pdr_reports_the_exact_checked_configuration_digest() {
 fn product_verify_pdr_accepts_direct_self_equality_natively() {
     verify_fixture("pdr-direct-self-equality");
 }
+
+#[test]
+fn product_verify_pdr_authenticates_headers_used_in_a_sequential_cone() {
+    verify_fixture("pdr-mixed-arithmetic-header");
+
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/pdr-mixed-arithmetic-header");
+    let temporary = TempDir::new();
+    for name in ["project.q3a", "source.sv", "ops.svh"] {
+        fs::copy(fixture.join(name), temporary.path(name)).unwrap();
+    }
+    let evidence = fixture.join("certificate");
+    let fallback = temporary.path("fallback.jsonl");
+    let verify = || {
+        Command::new(env!("CARGO_BIN_EXE_q3aformal-sourcecheck"))
+            .arg("verify-pdr")
+            .arg(temporary.path("project.q3a"))
+            .args(["--property", "p_safe", "--evidence-dir"])
+            .arg(&evidence)
+            .env("RUST_ANYTHING_FALLBACK_LOG", &fallback)
+            .output()
+            .unwrap()
+    };
+    assert!(verify().status.success());
+    assert!(fs::read_to_string(&fallback).unwrap().is_empty());
+    let header = temporary.path("ops.svh");
+    let text = fs::read_to_string(&header).unwrap();
+    let changed = text.replace("value + data", "value - data");
+    assert_ne!(text, changed);
+    fs::write(header, changed).unwrap();
+    let rejected = verify();
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(!fs::read_to_string(&fallback).unwrap().is_empty());
+}
+
+#[test]
+fn product_verify_pdr_cross_checks_native_and_reference_mixed_updates() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/pdr-mixed-arithmetic-header");
+    for configured_include in [false, true] {
+        cross_check_mixed_updates(&fixture, configured_include);
+    }
+}
+
+fn cross_check_mixed_updates(fixture: &Path, configured_include: bool) {
+    let temporary = TempDir::new();
+    let project = temporary.path("project.q3a");
+    let fallback = temporary.path("fallback.jsonl");
+    fs::copy(fixture.join("source.sv"), temporary.path("source.sv")).unwrap();
+    let mut project_text = fs::read_to_string(fixture.join("project.q3a")).unwrap();
+    let header = if configured_include {
+        fs::create_dir(temporary.path("inc")).unwrap();
+        project_text.push_str("include_dir \"inc\"\n");
+        temporary.path("inc/ops.svh")
+    } else {
+        temporary.path("ops.svh")
+    };
+    fs::copy(fixture.join("ops.svh"), header).unwrap();
+    fs::write(&project, project_text).unwrap();
+
+    let native = std::ffi::OsStr::new(env!("CARGO_BIN_EXE_q3aformal-sourcecheck"));
+    let reference = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY");
+    let prove = |program: &std::ffi::OsStr, evidence: &Path| {
+        let output = Command::new(program)
+            .arg("prove")
+            .arg(&project)
+            .args(["--engine", "pdr", "--property", "p_safe", "--evidence-dir"])
+            .arg(evidence)
+            .args(["--max-depth", "16", "--max-queries", "10000"])
+            .env_remove("RUST_ANYTHING_MODE")
+            .env("RUST_ANYTHING_FALLBACK_LOG", &fallback)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("\"status\":\"PROVEN\""));
+    };
+    let verify = |program: &std::ffi::OsStr, evidence: &Path| {
+        let output = Command::new(program)
+            .arg("verify-pdr")
+            .arg(&project)
+            .args(["--property", "p_safe", "--evidence-dir"])
+            .arg(evidence)
+            .env_remove("RUST_ANYTHING_MODE")
+            .env("RUST_ANYTHING_FALLBACK_LOG", &fallback)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Q3A_PDR_CERTIFICATE VERIFIED"));
+    };
+    let native_evidence = temporary.path("native");
+    prove(native, &native_evidence);
+    verify(native, &native_evidence);
+    if let Some(reference) = reference {
+        let reference_evidence = temporary.path("reference");
+        prove(&reference, &reference_evidence);
+        for name in ["initiation.cnf", "consecution.cnf", "safety.cnf"] {
+            assert_eq!(
+                fs::read(native_evidence.join(name)).unwrap(),
+                fs::read(reference_evidence.join(name)).unwrap(),
+                "{name}"
+            );
+        }
+        verify(native, &reference_evidence);
+        verify(&reference, &native_evidence);
+    }
+    let source = temporary.path("source.sv");
+    let original = fs::read_to_string(&source).unwrap();
+    let mismatched = original.replace("`UPDATE(r,data)", "r - data");
+    assert_ne!(original, mismatched);
+    fs::write(source, mismatched).unwrap();
+    let bundle = temporary.path("witness");
+    let failed = Command::new(native)
+        .arg("prove")
+        .arg(&project)
+        .args(["--engine", "pdr", "--property", "p_safe", "--evidence-dir"])
+        .arg(temporary.path("unexpected-certificate"))
+        .args([
+            "--max-depth",
+            "16",
+            "--max-queries",
+            "10000",
+            "--bundle-dir",
+        ])
+        .arg(&bundle)
+        .env_remove("RUST_ANYTHING_MODE")
+        .env("RUST_ANYTHING_FALLBACK_LOG", &fallback)
+        .output()
+        .unwrap();
+    assert!(failed.status.success(), "{failed:?}");
+    assert!(String::from_utf8_lossy(&failed.stdout).contains("\"status\":\"FAIL\""));
+    assert!(
+        String::from_utf8_lossy(&failed.stderr)
+            .contains("Q3A_BMC_COUNTEREXAMPLE_CANDIDATE frame=1")
+    );
+    let replay = Command::new(native)
+        .arg("--verify-bundle")
+        .arg(&bundle)
+        .env_remove("RUST_ANYTHING_MODE")
+        .env("RUST_ANYTHING_FALLBACK_LOG", &fallback)
+        .output()
+        .unwrap();
+    assert!(replay.status.success(), "{replay:?}");
+    assert!(String::from_utf8_lossy(&replay.stdout).contains("candidate_frame=1"));
+    assert!(fs::read_to_string(&fallback).unwrap().is_empty());
+}

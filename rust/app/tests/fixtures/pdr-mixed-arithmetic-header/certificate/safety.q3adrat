@@ -1,0 +1,14 @@
+Q3A_DRAT_ARTIFACT 2
+query_kind pdr-safety
+checker_id q3a-drat-checker-0.2
+model_sha256 3f3365f20da6ee828a8ad143aee840110b73f2fd9df26784f832f52635097bd6
+query_sha256 a9a22b34f214d60f61712fd6877c41619193b08e8e5c29798cd5538e65202fe9
+proof_records 6
+proof_begin
+-8 -15 0
+-15 0
+-7 -14 0
+-14 0
+-6 0
+0
+proof_end

@@ -1,0 +1,4 @@
+Q3AFORMAL_PROJECT 2
+top legacy_inherited
+source systemverilog "legacy_inherited.sv"
+option profile Q3A-P0-R0.9.1
