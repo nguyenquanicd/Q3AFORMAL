@@ -690,7 +690,8 @@ fn supported_transition_shape(model: &TIRModule) -> bool {
     }
     if !states.iter().all(|state| {
         (1..=64).contains(&state.target_width)
-            && supported_state_expression(&state.expression, state.target_width, model)
+            && (supported_state_expression(&state.expression, state.target_width, model)
+                || supported_sampled_input(&state.expression, state.target_width, model))
             && model.signals.iter().any(|signal| {
                 signal.name == state.target
                     && signal.role == "state"
@@ -724,6 +725,20 @@ fn supported_transition_shape(model: &TIRModule) -> bool {
         }
         _ => false,
     }
+}
+
+fn supported_sampled_input(expression: &TypedExpression, width: u64, model: &TIRModule) -> bool {
+    expression.kind == "signal"
+        && expression.operands.is_empty()
+        && expression.width == width
+        && !expression.is_signed
+        && !model.clocks.contains(&expression.value)
+        && model.signals.iter().any(|signal| {
+            signal.name == expression.value
+                && signal.role == "input"
+                && signal.width == width
+                && !signal.is_signed
+        })
 }
 
 fn supported_state_expression(expression: &TypedExpression, width: u64, model: &TIRModule) -> bool {
@@ -1489,7 +1504,7 @@ mod tests {
     }
 
     #[test]
-    fn packed_state_copy_rejects_a_non_state_driver() {
+    fn packed_state_sampling_requires_a_matching_unsigned_input() {
         let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/pdr-packed-swap-inequality/project.q3a");
         let snapshot = q3aformal_source_manager::capture_project_source_snapshot(&manifest)
@@ -1509,6 +1524,8 @@ mod tests {
         input.role = "input".into();
         model.signals.push(input);
         model.next_state_equations[0].expression.value = "data_in".into();
+        assert!(eligible_model(&model, &snapshot, "p_safe"));
+        model.signals.last_mut().unwrap().width += 1;
         assert!(!eligible_model(&model, &snapshot, "p_safe"));
     }
 

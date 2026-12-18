@@ -898,6 +898,73 @@ fn resolve_one_integer_parameter(
     Some(())
 }
 
+/// Qualify signed integer dimensions without using them as runtime operands.
+fn qualify_static_width_parameters(
+    syntax: &ParsedModuleSyntax,
+    tokens: &[Token],
+    overrides: &BTreeMap<String, String>,
+    values: &HashMap<String, i64>,
+) -> Option<Vec<TIRConstant>> {
+    let supported_expression = |span: ExpressionSpan| {
+        tokens[span.first_token..span.after_last_token]
+            .iter()
+            .all(|token| {
+                matches!(token.text.as_slice(), b"+" | b"-" | b"(" | b")")
+                    || token.kind == TokenKind::Number && token.text.iter().all(u8::is_ascii_digit)
+                    || token.kind == TokenKind::Identifier
+                        && std::str::from_utf8(&token.text)
+                            .is_ok_and(|name| values.contains_key(name))
+            })
+    };
+    if overrides
+        .values()
+        .any(|value| value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()))
+        || syntax
+            .header
+            .ports
+            .iter()
+            .flat_map(|port| &port.packed_ranges)
+            .chain(
+                syntax
+                    .body
+                    .signals
+                    .iter()
+                    .flat_map(|signal| &signal.packed_ranges),
+            )
+            .any(|range| !supported_expression(range.left) || !supported_expression(range.right))
+    {
+        return None;
+    }
+    syntax
+        .header
+        .parameters
+        .iter()
+        .chain(&syntax.body.localparams)
+        .map(|parameter| {
+            if parameter.scalar_type != Some(ScalarType::Integer)
+                || !parameter.is_signed
+                || !supported_expression(parameter.initializer?)
+            {
+                return None;
+            }
+            Some(TIRConstant {
+                name: parameter.name.clone(),
+                kind: if parameter.is_localparam {
+                    "localparam"
+                } else {
+                    "parameter"
+                }
+                .to_owned(),
+                value: *values.get(&parameter.name)?,
+                width: 32,
+                is_signed: true,
+                location: parameter.location.clone(),
+                ..TIRConstant::default()
+            })
+        })
+        .collect()
+}
+
 fn evaluate_parameter_initializer(
     span: ExpressionSpan,
     tokens: &[Token],
@@ -1012,7 +1079,6 @@ fn lower_project_model(
 ) -> Option<TIRModule> {
     let project = load_simple_project(manifest_path)?;
     if (project.profile != DEFAULT_PROFILE && project.profile != EXPANDED_PROFILE)
-        || (!developer_lowering && !project.parameters.is_empty())
         || !project.input_domains.is_empty()
         || !project.initial_resets.is_empty()
     {
@@ -1080,10 +1146,6 @@ fn lower_loaded_model(
     let (source, syntax) = modules.next()?;
     if modules.next().is_some()
         || syntax.header.name != project.top
-        || (!developer_lowering
-            && (syntax.header.parameter_port_list_present
-                || !syntax.header.parameters.is_empty()
-                || !syntax.body.localparams.is_empty()))
         || !syntax.body.instances.is_empty()
         || syntax.body.processes.len() > 1
         || (four_state && !syntax.body.processes.is_empty())
@@ -1096,6 +1158,24 @@ fn lower_loaded_model(
         &project.parameters,
         &source.tokens,
     )?;
+    let has_static_parameters =
+        syntax.header.parameter_port_list_present || !syntax.body.localparams.is_empty();
+    let product_parameters = if !developer_lowering && has_static_parameters {
+        if four_state
+            || !syntax.body.typedefs.is_empty()
+            || assumption_scope == AssumptionScope::Direct
+        {
+            return None;
+        }
+        qualify_static_width_parameters(
+            syntax,
+            &source.tokens,
+            &project.parameters,
+            &parameter_values,
+        )?
+    } else {
+        Vec::new()
+    };
     let resolved_aliases = resolve_local_packed_aliases(
         &syntax.body.typedefs,
         &source.tokens,
@@ -1103,22 +1183,34 @@ fn lower_loaded_model(
         developer_lowering,
         !four_state && syntax.body.processes.is_empty(),
     )?;
-    let mut expression_constants = parameter_values.clone();
+    let mut expression_constants = if developer_lowering {
+        parameter_values.clone()
+    } else {
+        HashMap::new()
+    };
     for (name, value) in &resolved_aliases.enum_values {
         if expression_constants.insert(name.clone(), *value).is_some() {
             return None;
         }
     }
     let packed_aliases = resolved_aliases.layouts;
+    let parameters = product_parameters
+        .into_iter()
+        .chain(resolved_aliases.product_enum_constants)
+        .collect();
 
     let mut model = TIRModule {
         semantic_profile: project.profile.clone(),
         input_hash: canonical_source_digest(&project)?,
         name: project.top.clone(),
-        parameters: resolved_aliases.product_enum_constants,
+        parameters,
         ..TIRModule::default()
     };
-    let mut names: HashSet<String> = expression_constants.keys().cloned().collect();
+    let mut names: HashSet<String> = expression_constants
+        .keys()
+        .chain(parameter_values.keys())
+        .cloned()
+        .collect();
     for port in &syntax.header.ports {
         if !names.insert(port.name.clone())
             || port.direction.is_none()
@@ -1466,7 +1558,7 @@ fn lower_loaded_model(
         let expression = resize_assignment_expression(
             expression,
             target.width,
-            !parameter_values.is_empty() || developer_lowering && !expression_constants.is_empty(),
+            developer_lowering && !expression_constants.is_empty(),
         )?;
         model.combinational_equations.push(TIREquation {
             target: target_name.to_owned(),
@@ -6329,6 +6421,27 @@ option depth 4
         for name in ["legacy.q3a", "signed.q3a", "context.q3a"] {
             assert!(super::lower_bmc_project_model(&fixture.join(name)).is_none());
         }
+    }
+
+    #[test]
+    fn signed_int_width_defaults_and_overrides_match_frozen_cpp_tir() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-static-width-parameters");
+        for (project, reference) in [
+            (
+                "defaults.q3a",
+                include_str!("../fixtures/lower-static-width-parameters/defaults.json"),
+            ),
+            (
+                "override.q3a",
+                include_str!("../fixtures/lower-static-width-parameters/override.json"),
+            ),
+        ] {
+            let model = super::lower_bmc_project_model(&fixture.join(project))
+                .expect("signed width parameters should lower in the product subset");
+            assert_eq!(q3aformal_model::serialize_tir(&model), reference.trim_end());
+        }
+        assert!(super::lower_bmc_project_model(&fixture.join("expression-override.q3a")).is_none());
     }
 
     #[test]

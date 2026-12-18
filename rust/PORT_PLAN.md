@@ -536,6 +536,26 @@ The Windows command `gui` starts the native Rust window with no bundle. **Open b
 
 The integrated Windows build passed 74 source-manager, 37 transition, and 94 application tests. All 18 recorded CLI replay cases ran without fallback.
 
+## Wave 115 — Signed integer parameters for packed widths
+
+The Rust frontend lowers qualified single-module packed dimensions derived from signed `int` or `integer` parameters and localparams. Decimal manifest overrides are supported. The default and override fixtures match frozen C++ T-IR byte for byte. Four bounded runs match the reference outcomes, and their native Rust bundles verify without delegation. A valid arithmetic override still produces identical reference output through the C++ path. General parameter expressions, typed unsigned parameters, hierarchy, four-state semantics and PDR parameterization remain open. Weighted progress reaches **60.35%**.
+
+## Wave 116 — PDR with registers sampling data inputs
+
+The product PDR engine accepts direct unsigned equal-width data inputs as registered next-state expressions within its existing model limits. Two three-bit registers taking the same arbitrary sample prove equality with three byte-identical certificate queries and independent validation by C++. Two independent data inputs yield a replayed frame-one counterexample in both implementations. Clock-as-data continues to delegate. Weighted progress reaches **60.75%**.
+
+## Wave 117 — Native HTML debug for verified bounded witnesses
+
+`debug <bundle>` can generate the reference HTML using Rust for qualified Rust-authored indexed bounded witness bundles. It checks integrity, recompiles the archived model, regenerates the saved query and replays the witness. The complete HTML matches frozen C++ byte for byte for a covered property and a bounded counterexample, with no fallback. The `--group` option and other unqualified modes continue through C++. Weighted progress reaches **61.25%**.
+
+## Wave 118 — Standalone Cargo version report
+
+A plain Cargo build now serves `--version` without a C++ reference executable. The Rust report preserves the product JSON schema and identifies the current executable by the same SHA-256 digest used by Rust proof run records. Embedded paired builds retain the version bytes from the frozen reference, and an explicit reference override retains delegation. The standalone CLI and paired compatibility tests both passed in their respective configurations. Weighted progress reaches **61.45%**.
+
+The Rust branch now runs installed-binary checks on Ubuntu x86-64 and macOS arm64/x86-64. The first hosted attempt exposed a Unix file-lock error conversion, a Linux cgroup string-lifetime error, and a macOS integer-type mismatch in the C++ fallback's trace writer. Ubuntu compiled after the two Rust fixes. CTest then identified two missing source regression scripts and a reset schedule check that compared hexadecimal values as text. The scripts and the radix-independent check are included in the next attempt. Native Unix qualification receives credit after the hosted jobs pass.
+
+Windows passed 75 source-manager, 37 transition, and 97 application tests, plus strict Clippy. All 18 recorded CLI replay cases passed without delegation.
+
 ## Opt-in BMC query capture (2026-12-06)
 
 `q3aformal-sat::Cnf::to_dimacs` now emits the C++ solver's canonical DIMACS layout, and `check_direct_assertion_with_query_cnf` retains those bytes only when requested. The normal BMC path does not serialize or retain a second CNF copy. The experimental `--rust-bmc-tir` and `--rust-bmc-project` commands accept `--query-cnf-out <file>` for differential investigation.
@@ -600,14 +620,14 @@ This estimate measures how much of the requested product conversion has an imple
 
 | Workstream | Weight | Readiness | Weighted contribution | Current boundary |
 |---|---:|---:|---:|---|
-| RTL/SVA frontend and elaboration | 20% | 37% | 7.4% | Qualified procedural forms, standalone source parsing, packed types and arithmetic, and bounded temporal and four-state subsets. |
-| Model and RTL/SVA semantics | 20% | 37% | 7.4% | Bounded startup reset, packed shift and power replay, same-type enum assignments, sampled history, and finite assumptions. |
-| Formal engines: BMC, induction and PDR | 20% | 63% | 12.6% | Product bounded checks including unsigned packed power, qualified induction, and qualified PDR proofs. |
+| RTL/SVA frontend and elaboration | 20% | 40% | 8.0% | Qualified procedural forms, standalone parsing, packed types and arithmetic, static width parameters, and bounded temporal and four-state subsets. |
+| Model and RTL/SVA semantics | 20% | 38% | 7.6% | Bounded startup reset, packed arithmetic replay, width parameter overrides, same-type enum assignments, sampled history, and finite assumptions. |
+| Formal engines: BMC, induction and PDR | 20% | 65% | 13.0% | Product bounded checks, qualified induction, and qualified PDR proofs including direct input sampling. |
 | Independent proof checker and proof artifacts | 15% | 95% | 14.25% | Independent DRAT checks, qualified certificate regeneration and PDR run-configuration digests. |
-| CLI, source manager and result bundles | 10% | 74% | 7.4% | Native waveform inspection, standalone source parsing, qualified R0.10 source-backed BMC bundles, and expanded proof selection. |
-| GUI, waveform and debug experience | 10% | 75% | 7.5% | Windows product empty startup, verified witness loading and saved sessions for eligible bundles. |
+| CLI, source manager and result bundles | 10% | 77% | 7.7% | Native waveform inspection, standalone parsing and version reporting, qualified source-backed bundles, and expanded proof selection. |
+| GUI, waveform and debug experience | 10% | 79% | 7.9% | Windows startup, verified witness loading, saved sessions, and byte-compatible offline HTML for qualified witnesses. |
 | Build, packaging, platform and performance qualification | 5% | 60% | 3.0% | Windows ZIP installation validated locally, Linux/macOS TAR payloads matched on Windows, target-aware build wiring awaiting native Unix qualification. |
-| **Overall** | **100%** |  | **59.55% → 60%** | Weighted estimate updated after each major milestone. |
+| **Overall** | **100%** |  | **61.45% → 61%** | Weighted estimate updated after each major milestone. |
 
 - **Maturity:** this remains an early, incremental port, not a Rust replacement. Native product commands include no-argument usage, `--help`, `--lex`, restricted project parse/elaboration and property-inventory subsets, narrow packed `--bmc`, bounded `--verify-bundle` replay/reexecution, assertion PASS/FAIL and direct-cover hit/miss bundle creation, a narrowly gated direct-assertion `prove --engine induction` route, an exact-CNF-gated `verify-pdr` route with thirteen narrowly qualified schema-3 fixtures, and one exact-form `prove --engine pdr` route with 31 certificate fixtures. These include packed initialization, direct register copies, and unary `!` on a one-bit self-hold state. The developer-only `--lower-project` source lowerer has unverified static-parameter width/value handling and restricted `always_comb` lowering for independent assignments plus complete `if/else` or `case/casez` trees; signed/context-determined parameter sizing, packed typed parameters, procedural read-after-write dependencies and hierarchical overrides remain outside that slice. The induction and PDR routes are tightly limited by source/model and solver caps; PDR reports `PROVEN` only after all aggregate obligations receive independent DRAT checks. Other `prove` forms/options and unsupported inputs remain on C++. The saved 18/18 aggregate still includes ten non-product SAT diagnostics and all eight saved product replay cases are native; those counts are not product-completion percentages. C++-created cover-miss bundles and nonqualified/general PDR prove/search remain on C++.
 - **Functional completeness:** accepted packed BMC FAIL bundles receive trace replay; PASS bundles have saved CNF regenerated from serialized T-IR, bounded feasibility/activity rerun, a fresh UNSAT proof checked with DRAT, and their stored schema-2 DRAT artifact validated against exact model/query bytes. Direct single-sample cover without bundles returns a replay-validated witness or an explicitly bounded miss. Eligible C++-created and Rust-created `COVERED` bundles receive source recompile/T-IR equality, exact saved-CNF regeneration and witness replay; none of these paths independently proves RTL-to-T-IR equivalence. Product k-induction handles a narrow direct-assertion subset. Its four fixture statuses/exit codes and SAT witness values match C++, but all seven C++/Rust induction CNF hashes differ and Rust proof artifacts are not cross-validated by C++. Product PDR now has a narrowly accepted `prove --engine pdr` `PROVEN` route for twenty fixtures, including one-bit self-hold `!q`, a state alias, and direct comparisons of packed registers; a native `verify-pdr` route covers thirteen exact unsigned equality/relational certificate shapes. The qualified generated certificates reopen in both Rust and C++ verifiers. Native PDR counterexamples/`FAIL`, temporal properties, assumptions, activation, arbitrary widths, signed/four-state comparisons, general unary expressions and general cones remain open. Broad schema-3 cone regeneration and broad SVA remain open.

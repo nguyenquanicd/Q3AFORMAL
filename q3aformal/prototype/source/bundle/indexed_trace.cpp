@@ -300,7 +300,7 @@ void write_indexed_trace(std::ostream& output, const lowering::TIRModule& model,
         blocks.push_back(position);
         offsets.clear();
         std::uint64_t bytes = 0;
-        const auto end = std::min(frame_count, start + kBlockFrames);
+        const auto end = std::min<std::size_t>(frame_count, start + kBlockFrames);
         for (const auto& signal : signals) {
             offsets.push_back(bytes);
             PackedValue previous;

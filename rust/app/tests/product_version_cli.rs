@@ -58,3 +58,57 @@ fn embedded_product_version_matches_reference_bytes_without_fallback() {
     );
     fs::remove_file(&journal).unwrap();
 }
+
+#[test]
+fn standalone_cargo_build_reports_its_own_version_without_reference() {
+    if option_env!("Q3AFORMAL_BUILD_REFERENCE_BINARY").is_some() {
+        return;
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let journal = scratch.path().join("fallback.log");
+    let binary = env!("CARGO_BIN_EXE_q3aformal-sourcecheck");
+    let output = Command::new(binary)
+        .arg("--version")
+        .env_remove("RUST_ANYTHING_MODE")
+        .env_remove("Q3AFORMAL_REFERENCE_BINARY")
+        .env("RUST_ANYTHING_FALLBACK_LOG", &journal)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(output.stderr.is_empty());
+    let version = q3aformal_json::parse(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+    let binary_digest = q3aformal_sat::sha256_reader(fs::File::open(binary).unwrap()).unwrap();
+    assert_eq!(
+        version.at("build_id").unwrap().string().unwrap(),
+        binary_digest
+    );
+    assert_eq!(
+        version.at("tool").unwrap().string().unwrap(),
+        "q3aformal-sourcecheck"
+    );
+    assert!(
+        version
+            .at("compiler")
+            .unwrap()
+            .string()
+            .unwrap()
+            .starts_with("rustc ")
+    );
+    assert_eq!(
+        version
+            .at("proof_artifact_schema")
+            .unwrap()
+            .number()
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        version
+            .at("pdr_invariant_schema")
+            .unwrap()
+            .number()
+            .unwrap(),
+        3
+    );
+    assert!(fs::read(&journal).unwrap().is_empty());
+}

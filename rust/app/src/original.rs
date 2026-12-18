@@ -19,6 +19,10 @@ pub fn has_reference_override() -> bool {
     std::env::var_os(REFERENCE_BINARY_ENV).is_some()
 }
 
+pub fn has_packaged_reference() -> bool {
+    sibling_reference_binary().is_some_and(|path| path.is_file())
+}
+
 fn reference_binary() -> OsString {
     if let Some(path) = std::env::var_os(REFERENCE_BINARY_ENV) {
         return path;

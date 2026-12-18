@@ -1,0 +1,5 @@
+Q3AFORMAL_PROJECT 2
+top static_width
+source systemverilog "static_width.sv"
+parameter W 8
+option profile Q3A-P0-R0.10

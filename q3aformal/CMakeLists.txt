@@ -64,6 +64,7 @@ set(rust_proofcheck_binary "${rust_release_dir}/${CMAKE_EXECUTABLE_PREFIX}q3afor
 set(rust_install_binary "${rust_release_dir}/${CMAKE_EXECUTABLE_PREFIX}q3aformal-install${CMAKE_EXECUTABLE_SUFFIX}")
 file(GLOB_RECURSE rust_app_sources CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/../rust/app/src/*.rs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../rust/app/src/*.html"
     "${CMAKE_CURRENT_SOURCE_DIR}/../rust/bundle/src/*.rs"
     "${CMAKE_CURRENT_SOURCE_DIR}/../rust/frontend/src/*.rs"
     "${CMAKE_CURRENT_SOURCE_DIR}/../rust/four-state/src/*.rs"

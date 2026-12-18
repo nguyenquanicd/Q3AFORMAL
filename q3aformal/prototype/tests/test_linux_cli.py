@@ -285,10 +285,15 @@ endmodule
     assert replayed["status"] == "REVALIDATED", replayed
     schedule = (witness / "witness.schedule").read_text(encoding="utf-8")
     assert schedule.startswith("Q3AFORMAL_EVENT_SCHEDULE 2\n")
-    assert 'initial "rst_n" 0' in schedule
-    assert 'initial "__q3a_reset_previous_rst_n" 1' in schedule
-    assert 'initial "rst_high" 1' in schedule
-    assert 'initial "__q3a_reset_previous_rst_high" 0' in schedule
+    initial = {}
+    for line in schedule.splitlines():
+        if line.startswith('initial "'):
+            name, value = line[len('initial "'):].rsplit('" ', 1)
+            initial[name] = int(value, 0)
+    assert initial["rst_n"] == 0
+    assert initial["__q3a_reset_previous_rst_n"] == 1
+    assert initial["rst_high"] == 1
+    assert initial["__q3a_reset_previous_rst_high"] == 0
 
     bad_polarity = project.read_text(encoding="utf-8").replace(
         "initial_reset rst_n active_low", "initial_reset rst_n active_high")

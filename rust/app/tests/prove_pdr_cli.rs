@@ -763,6 +763,7 @@ fn product_prove_pdr_certifies_the_supported_certificate_matrix_natively() {
         "pdr-state-invariant",
         "pdr-variable-equality",
         "pdr-two-state-equality",
+        "pdr-sampled-input-equality",
         "pdr-two-state-inequality",
         "pdr-packed-self-equality",
         "pdr-packed-swap-inequality",
@@ -779,6 +780,96 @@ fn product_prove_pdr_certifies_the_supported_certificate_matrix_natively() {
         "pdr-input-protocol-proof",
     ] {
         prove_and_reverify(fixture);
+    }
+}
+
+#[test]
+fn sampled_input_state_updates_match_the_reference_proof_and_witness() {
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdr-sampled-input-equality");
+    let scratch = TempDir::new();
+    let manifest = scratch.path("project.q3a");
+    let source = scratch.path("source.sv");
+    fs::copy(fixture.join("project.q3a"), &manifest).unwrap();
+    let rtl = fs::read_to_string(fixture.join("source.sv")).unwrap();
+    let native = std::ffi::OsStr::new(env!("CARGO_BIN_EXE_q3aformal-sourcecheck"));
+    let reference = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY");
+    let journal = scratch.path("fallback.log");
+    let run = |binary: &std::ffi::OsStr, label: &str, status: &str| {
+        let result = Command::new(binary)
+            .arg("prove")
+            .arg(&manifest)
+            .args(["--engine", "pdr", "--property", "p_safe", "--evidence-dir"])
+            .arg(scratch.path(&format!("{label}-certificate")))
+            .args(["--max-depth", "16", "--max-queries", "10000"])
+            .env_remove("RUST_ANYTHING_MODE")
+            .env("RUST_ANYTHING_FALLBACK_LOG", &journal)
+            .current_dir(&scratch.0)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{label}: {stdout}\n{stderr}");
+        let record = stdout
+            .lines()
+            .rev()
+            .find(|line| line.starts_with('{'))
+            .unwrap_or_else(|| panic!("{label}: no result record in {stdout}"));
+        let record = q3aformal_json::parse(record).unwrap();
+        assert_eq!(record.at("status").unwrap().string().unwrap(), status);
+        if status == "FAIL" {
+            assert!(stderr.contains("Q3A_BMC_REPLAY VALIDATED"), "{stderr}");
+            assert!(
+                stderr.contains("Q3A_BMC_COUNTEREXAMPLE_CANDIDATE frame=1"),
+                "{stderr}"
+            );
+            let bundle = record.at("bundle_dir").unwrap().string().unwrap();
+            let verify = Command::new(binary)
+                .arg("--verify-bundle")
+                .arg(bundle)
+                .output()
+                .unwrap();
+            assert!(
+                verify.status.success(),
+                "{label}: {}",
+                String::from_utf8_lossy(&verify.stderr)
+            );
+            assert!(String::from_utf8_lossy(&verify.stdout).contains("candidate_frame=1"));
+        }
+    };
+
+    fs::write(&source, &rtl).unwrap();
+    run(native, "native-proof", "PROVEN");
+    assert!(fs::read_to_string(&journal).unwrap().is_empty());
+    if let Some(reference) = &reference {
+        run(reference, "reference-proof", "PROVEN");
+        for name in ["initiation.cnf", "consecution.cnf", "safety.cnf"] {
+            assert_eq!(
+                fs::read(scratch.path("native-proof-certificate").join(name)).unwrap(),
+                fs::read(scratch.path("reference-proof-certificate").join(name)).unwrap(),
+                "{name}",
+            );
+        }
+    }
+
+    fs::write(
+        &source,
+        rtl.replace("[2:0] data,", "[2:0] data, other,")
+            .replace("r <= data;", "r <= other;"),
+    )
+    .unwrap();
+    run(native, "native-witness", "FAIL");
+    assert!(fs::read_to_string(&journal).unwrap().is_empty());
+    if let Some(reference) = &reference {
+        run(reference, "reference-witness", "FAIL");
+        fs::write(
+            &source,
+            rtl.replace("[2:0]", "").replace("q <= data;", "q <= clk;"),
+        )
+        .unwrap();
+        run(reference, "reference-clock", "FAIL");
+        run(native, "delegated-clock", "FAIL");
+        assert!(fs::read_to_string(&journal).unwrap().starts_with("prove "));
     }
 }
 

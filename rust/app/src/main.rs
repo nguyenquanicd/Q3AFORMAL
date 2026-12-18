@@ -1,6 +1,7 @@
 mod bundle_create;
 mod bundle_verify;
 mod cli;
+mod debug_page;
 #[cfg(windows)]
 mod debug_session_context;
 mod elaborate_project;
@@ -24,6 +25,7 @@ mod trace_display;
 mod trace_window;
 mod units;
 mod verify_pdr;
+mod version;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -146,6 +148,13 @@ fn main() -> ExitCode {
         && argv.len() == 3
         && argv[1] == "--parse"
         && let Some(code) = project_parse::run_source(&argv[2])
+    {
+        return code;
+    }
+    if rust_enabled
+        && argv.len() == 3
+        && argv[1] == "debug"
+        && let Some(code) = debug_page::try_run(&argv[2])
     {
         return code;
     }
@@ -287,6 +296,14 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
         };
+    }
+    if rust_enabled
+        && argv.len() == 2
+        && argv[1] == "--version"
+        && !original::has_reference_override()
+        && !original::has_packaged_reference()
+    {
+        return version::run();
     }
     if rust_enabled && argv.len() == 3 && argv[1] == "--lex" {
         return lexer::run(&argv[2]);

@@ -539,7 +539,7 @@ fn run_configuration(
     )
 }
 
-fn json_string(value: &str) -> String {
+pub(super) fn json_string(value: &str) -> String {
     let mut output = String::from("\"");
     for character in value.chars() {
         match character {

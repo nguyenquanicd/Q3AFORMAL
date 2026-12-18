@@ -8,11 +8,9 @@ use std::process::ExitCode;
 /// parameter evaluation for packed widths. Unsupported projects fall back.
 pub fn run(manifest: &OsStr) -> Option<ExitCode> {
     let manifest = Path::new(manifest);
-    let mut output = q3aformal_source_manager::lower_static_parameter_widths_json(manifest)
-        .or_else(|| {
-            q3aformal_source_manager::lower_bmc_project_model(manifest)
-                .map(|model| q3aformal_model::serialize_tir(&model))
-        })?;
+    let mut output = q3aformal_source_manager::lower_bmc_project_model(manifest)
+        .map(|model| q3aformal_model::serialize_tir(&model))
+        .or_else(|| q3aformal_source_manager::lower_static_parameter_widths_json(manifest))?;
     output.push('\n');
     #[cfg(windows)]
     let output = output.replace('\n', "\r\n");
