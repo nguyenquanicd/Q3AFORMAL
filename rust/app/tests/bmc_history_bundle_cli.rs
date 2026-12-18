@@ -143,6 +143,70 @@ fn run(command: &mut Command, fallback: &Path) -> Output {
         .unwrap()
 }
 
+#[test]
+fn sibling_sampled_history_matches_the_reference_and_replays_bundles() {
+    let project = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../source-manager/fixtures/lower-hierarchy-child-history/project.q3a");
+    let temp = tempfile::tempdir().unwrap();
+    let fallback = temp.path().join("fallback.log");
+    let native = env!("CARGO_BIN_EXE_q3aformal-sourcecheck");
+    let reference = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY");
+    let comparable = |output: &[u8]| {
+        String::from_utf8_lossy(output)
+            .lines()
+            .filter(|line| {
+                [
+                    "Q3A_BMC_STATUS ",
+                    "Q3A_BMC_VACUITY ",
+                    "Q3A_BMC_COUNTEREXAMPLE_CANDIDATE ",
+                ]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    for (property, frames, marker) in [
+        ("first.p_one", "0", "Q3A_BUNDLE_DRAT_ARTIFACT ACCEPTED"),
+        ("first.p_one", "1", "candidate_frame=1"),
+        ("second.p_mixed", "2", "candidate_frame=2"),
+        ("p_top", "2", "candidate_frame=2"),
+    ] {
+        let bundle = temp.path().join(format!("{property}-{frames}"));
+        let output = run(
+            Command::new(native)
+                .arg("--bmc")
+                .arg(&project)
+                .args(["--property", property, "--frames", frames, "--bundle-dir"])
+                .arg(&bundle),
+            &fallback,
+        );
+        assert!(output.status.success(), "{output:?}");
+        if let Some(reference) = &reference {
+            let oracle = Command::new(reference)
+                .arg("--bmc")
+                .arg(&project)
+                .args(["--property", property, "--frames", frames])
+                .output()
+                .unwrap();
+            assert!(oracle.status.success(), "{oracle:?}");
+            assert_eq!(comparable(&output.stdout), comparable(&oracle.stdout));
+        }
+        let checked = run(
+            Command::new(native).arg("--verify-bundle").arg(&bundle),
+            &fallback,
+        );
+        assert!(checked.status.success(), "{checked:?}");
+        let log = String::from_utf8_lossy(&checked.stdout);
+        assert!(log.contains(marker), "{log}");
+        assert!(
+            log.contains("Q3A_BUNDLE_SOURCE_TO_TIR RECOMPILED_MATCHED"),
+            "{log}"
+        );
+    }
+    assert_eq!(fs::read_to_string(fallback).unwrap(), "");
+}
+
 fn repair_report_integrity(bundle: &Path, report_path: &str, report: &str) {
     let path = bundle.join("manifest.json");
     let mut manifest = parse(&fs::read_to_string(&path).unwrap()).unwrap();

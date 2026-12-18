@@ -289,11 +289,23 @@ pub fn check_bounded_assertion_activation(
         .terms
         .first_mut()
         .ok_or_else(|| BmcError::new("bounded activation requires a predicate"))?;
-    let predicate = TypedExpression {
+    let false_predicate = TypedExpression {
         kind: "literal".to_owned(),
         value: "1'b0".to_owned(),
         width: 1,
         ..TypedExpression::default()
+    };
+    // Keep sampled references visible to the guard validator when forcing failure.
+    let predicate = if property.history_guard_delay == 0 {
+        false_predicate
+    } else {
+        TypedExpression {
+            kind: "binary".to_owned(),
+            value: "&&".to_owned(),
+            width: 1,
+            operands: vec![std::mem::take(&mut term.predicate), false_predicate],
+            ..TypedExpression::default()
+        }
     };
     term.predicate = predicate.clone();
     if let Some(transition) = sequence.automaton.transitions.first_mut() {
@@ -1156,16 +1168,6 @@ fn validate_history_chain(module: &TIRModule) -> Result<(), BmcError> {
         return Ok(());
     }
     let invalid = || BmcError::new("invalid sampled-history state chain");
-    let [guard] = module.history_guards.as_slice() else {
-        return Err(invalid());
-    };
-    if !(1..=256).contains(&guard.delay)
-        || guard.state_chain.len() as u64 != guard.delay
-        || module.clocks.first() != Some(&guard.clock)
-        || guard.state_chain.last() != Some(&guard.valid_signal)
-    {
-        return Err(invalid());
-    }
     let signals: HashMap<_, _> = module
         .signals
         .iter()
@@ -1194,46 +1196,84 @@ fn validate_history_chain(module: &TIRModule) -> Result<(), BmcError> {
         }
         Ok(expression)
     };
-    let mut seen = HashSet::new();
-    let mut previous_data = None;
-    for (index, state) in guard.state_chain.iter().enumerate() {
-        if !seen.insert(state) {
+    let mut delays = HashSet::new();
+    for guard in &module.history_guards {
+        if !(1..=256).contains(&guard.delay)
+            || !delays.insert(guard.delay)
+            || guard.state_chain.len() as u64 != guard.delay
+            || module.clocks.first() != Some(&guard.clock)
+            || guard.state_chain.last() != Some(&guard.valid_signal)
+        {
             return Err(invalid());
         }
-        let expression = stage_expression(state, "history_valid")?;
-        let expected = if index == 0 {
-            expression.kind == "literal" && expression.value == "1'b1"
-        } else {
-            expression.kind == "signal" && expression.value == guard.state_chain[index - 1]
-        };
-        if !expected {
-            return Err(invalid());
+        for (index, state) in guard.state_chain.iter().enumerate() {
+            if *state != format!("__q3a_history_valid_stage_{index}") {
+                return Err(invalid());
+            }
+            let expression = stage_expression(state, "history_valid")?;
+            let expected = if index == 0 {
+                expression.kind == "literal" && expression.value == "1'b1"
+            } else {
+                expression.kind == "signal" && expression.value == guard.state_chain[index - 1]
+            };
+            if !expected {
+                return Err(invalid());
+            }
         }
-        let data = format!("__q3a_history_data_0_stage_{index}");
-        let expression = stage_expression(&data, "history_data")?;
-        let predecessor_matches = if let Some(previous) = previous_data {
-            expression.value == previous
-        } else {
-            expression.value != guard.clock
+    }
+    for signal in module
+        .signals
+        .iter()
+        .filter(|signal| signal.role == "history_data")
+    {
+        let (chain, stage) = history_data_stage(&signal.name).ok_or_else(invalid)?;
+        let expression = stage_expression(&signal.name, "history_data")?;
+        let predecessor_matches = if stage == 0 {
+            module.clocks.first() != Some(&expression.value)
                 && signals.get(expression.value.as_str()).is_some_and(|input| {
                     input.role == "input" && input.width == 1 && !input.is_signed
                 })
+        } else {
+            let previous = format!("__q3a_history_data_{chain}_stage_{}", stage - 1);
+            expression.value == previous
+                && signals
+                    .get(previous.as_str())
+                    .is_some_and(|signal| signal.role == "history_data")
         };
         if expression.kind != "signal" || !predecessor_matches {
             return Err(invalid());
         }
-        previous_data = Some(data);
     }
     Ok(())
+}
+
+fn history_data_stage(name: &str) -> Option<(usize, usize)> {
+    let (chain, stage) = name
+        .strip_prefix("__q3a_history_data_")?
+        .split_once("_stage_")?;
+    let chain = chain.parse().ok()?;
+    let stage = stage.parse().ok()?;
+    (name == format!("__q3a_history_data_{chain}_stage_{stage}")).then_some((chain, stage))
 }
 
 fn bounded_history_guard<'a>(
     module: &TIRModule,
     property: &'a TIRProperty,
 ) -> Result<Option<&'a str>, BmcError> {
-    fn references_match(expression: &TypedExpression, history_data: Option<&str>) -> bool {
+    fn references_match(
+        expression: &TypedExpression,
+        module: &TIRModule,
+        maximum_stage: &mut Option<usize>,
+    ) -> bool {
         if expression.kind == "history_ref" {
-            return history_data == Some(expression.value.as_str())
+            let Some((_, stage)) = history_data_stage(&expression.value) else {
+                return false;
+            };
+            *maximum_stage = Some(maximum_stage.map_or(stage, |maximum| maximum.max(stage)));
+            return module
+                .signals
+                .iter()
+                .any(|signal| signal.role == "history_data" && signal.name == expression.value)
                 && expression.width == 1
                 && !expression.is_signed
                 && expression.operands.is_empty();
@@ -1241,15 +1281,21 @@ fn bounded_history_guard<'a>(
         expression
             .operands
             .iter()
-            .all(|operand| references_match(operand, history_data))
+            .all(|operand| references_match(operand, module, maximum_stage))
     }
-    let matches_references = |history_data| {
-        property
-            .antecedent
-            .terms
-            .iter()
-            .all(|term| references_match(&term.predicate, history_data))
-    };
+    let mut maximum_stage = None;
+    let valid_references = property
+        .antecedent
+        .terms
+        .iter()
+        .all(|term| references_match(&term.predicate, module, &mut maximum_stage));
+    let mut consequent_stage = None;
+    let valid_consequent = property
+        .consequent
+        .iter()
+        .flat_map(|sequence| &sequence.terms)
+        .all(|term| references_match(&term.predicate, module, &mut consequent_stage))
+        && consequent_stage.is_none();
     let name = property.history_guard_signal.as_str();
     let delay = property.history_guard_delay;
     if name.is_empty()
@@ -1258,7 +1304,9 @@ fn bounded_history_guard<'a>(
         && property.antecedent_history_guard_delay == 0
         && property.consequent_history_guard_signal.is_empty()
         && property.consequent_history_guard_delay == 0
-        && matches_references(None)
+        && valid_references
+        && valid_consequent
+        && maximum_stage.is_none()
     {
         return Ok(None);
     }
@@ -1272,7 +1320,9 @@ fn bounded_history_guard<'a>(
         && module.history_guards.iter().any(|guard| {
             guard.clock == property.clock && guard.delay == delay && guard.valid_signal == name
         })
-        && matches_references(Some(&format!("__q3a_history_data_0_stage_{}", delay - 1)))
+        && valid_references
+        && valid_consequent
+        && maximum_stage == Some(delay as usize - 1)
     {
         Ok(Some(name))
     } else {
@@ -3696,6 +3746,34 @@ mod tests {
         let wrong_start =
             serialized.replace("\"initially_valid\":false", "\"initially_valid\":true");
         assert!(q3aformal_model::parse_tir_model_for_replay(&wrong_start).is_err());
+    }
+
+    #[test]
+    fn bounded_history_rejects_cross_chain_edges_and_early_activation() {
+        let model = q3aformal_model::parse_tir_model_for_replay(include_str!(
+            "../../source-manager/fixtures/lower-hierarchy-child-history/reference.json"
+        ))
+        .unwrap();
+        let property = "second.p_mixed";
+        let mut wrong_chain = model.clone();
+        let second_stage = wrong_chain
+            .next_state_equations
+            .iter_mut()
+            .find(|equation| equation.target == "__q3a_history_data_1_stage_1")
+            .unwrap();
+        second_stage.expression.value = "__q3a_history_data_0_stage_0".to_owned();
+        assert!(check_direct_assertion(&wrong_chain, property, 2, SolveLimits::default()).is_err());
+        let mut early_guard = model;
+        let check = early_guard
+            .properties
+            .iter_mut()
+            .find(|check| check.name == property)
+            .unwrap();
+        check.history_guard_delay = 1;
+        check.antecedent_history_guard_delay = 1;
+        check.history_guard_signal = "__q3a_history_valid_stage_0".to_owned();
+        check.antecedent_history_guard_signal = check.history_guard_signal.clone();
+        assert!(check_direct_assertion(&early_guard, property, 2, SolveLimits::default()).is_err());
     }
 
     #[test]

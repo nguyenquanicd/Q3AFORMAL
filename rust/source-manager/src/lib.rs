@@ -1610,6 +1610,7 @@ fn lower_loaded_model(
             &expression_constants,
             assumption_scope,
         )?;
+        finalize_sampled_history(&mut model, &expression_constants)?;
     }
     if !model.parameters.is_empty() && !check_enum_constant_uses(&mut model) {
         return None;
@@ -1922,7 +1923,6 @@ fn lower_direct_assertions(
     assumption_scope: AssumptionScope,
 ) -> Option<()> {
     let mut property_names = HashSet::new();
-    let mut history = None;
     for property in &syntax.body.properties {
         let assumption = property.kind == PropertyKindSyntax::Assume;
         if (assumption && assumption_scope == AssumptionScope::None)
@@ -1998,13 +1998,7 @@ fn lower_direct_assertions(
                 {
                     return None;
                 }
-                lower_sampled_predicate(
-                    expression,
-                    expression_signals,
-                    parameters,
-                    property,
-                    &mut history,
-                )?
+                lower_sampled_predicate(expression, expression_signals, parameters, property)?
             } else {
                 (
                     lower_scalar_expression_with_constants(
@@ -2023,11 +2017,6 @@ fn lower_direct_assertions(
                 delay,
             )
         };
-        let valid_signal = if delay == 0 {
-            String::new()
-        } else {
-            history_valid_name(delay - 1)
-        };
         model.properties.push(TIRProperty {
             name: name.clone(),
             kind: match property.kind {
@@ -2039,18 +2028,13 @@ fn lower_direct_assertions(
             clock: property.clock.clone(),
             implication: implication.to_owned(),
             history_guard_delay: delay as u64,
-            history_guard_signal: valid_signal.clone(),
             split_history_guards: true,
             antecedent_history_guard_delay: delay as u64,
-            antecedent_history_guard_signal: valid_signal,
             antecedent,
             consequent,
             location: property.location.clone(),
             ..TIRProperty::default()
         });
-    }
-    if let Some(history) = history {
-        history.append_to(model, parameters)?;
     }
     Some(())
 }
@@ -2313,18 +2297,6 @@ fn lower_bounded_sequence(
     Some(linear_sequence(terms))
 }
 
-struct SampledHistory {
-    depth: usize,
-    input: TypedExpression,
-    call_location: SourceLocation,
-    property_location: SourceLocation,
-    clock: String,
-}
-
-fn history_data_name(stage: usize) -> String {
-    format!("__q3a_history_data_0_stage_{stage}")
-}
-
 fn history_valid_name(stage: usize) -> String {
     format!("__q3a_history_valid_stage_{stage}")
 }
@@ -2334,61 +2306,67 @@ fn lower_sampled_predicate(
     signals: &[TIRSignal],
     parameters: &HashMap<String, i64>,
     property: &q3aformal_frontend::PropertySyntax,
-    history: &mut Option<SampledHistory>,
 ) -> Option<(TypedExpression, usize)> {
-    let offset = tokens.iter().position(|token| token.text == b"$past")?;
-    let call = tokens.get(offset..offset + 6)?;
-    if call[1].text != b"("
-        || call[2].kind != TokenKind::Identifier
-        || call[3].text != b","
-        || call[4].kind != TokenKind::Number
-        || call[5].text != b")"
-    {
-        return None;
-    }
-    let depth_text = std::str::from_utf8(&call[4].text).ok()?;
-    let depth: usize = depth_text.parse().ok()?;
-    if !depth_text.bytes().all(|byte| byte.is_ascii_digit()) || !(1..=256).contains(&depth) {
-        return None;
-    }
-    let name = std::str::from_utf8(&call[2].text).ok()?;
-    let signal = signals.iter().find(|signal| {
-        signal.name == name && signal.role == "input" && signal.width == 1 && !signal.is_signed
-    })?;
-    if name == property.clock {
-        return None;
-    }
-    if let Some(first) = history {
-        if first.depth != depth || first.input.value != name {
+    let mut cursor = 0;
+    let mut maximum_depth = 0;
+    let mut samples = HashMap::new();
+    let mut substituted_tokens = Vec::with_capacity(tokens.len());
+    let mut sampled_signals = signals.to_vec();
+    while let Some(token) = tokens.get(cursor) {
+        if token.text != b"$past" {
+            substituted_tokens.push(token.clone());
+            cursor += 1;
+            continue;
+        }
+        let [_, open, input, comma, depth, close] = tokens.get(cursor..cursor + 6)? else {
+            return None;
+        };
+        if open.text != b"("
+            || input.kind != TokenKind::Identifier
+            || comma.text != b","
+            || depth.kind != TokenKind::Number
+            || close.text != b")"
+        {
             return None;
         }
-    } else {
-        *history = Some(SampledHistory {
-            depth,
-            input: scalar_signal_reference(name, signal, call[2].location.clone()),
-            call_location: call[0].location.clone(),
-            property_location: property.location.clone(),
-            clock: property.clock.clone(),
+        let depth_text = std::str::from_utf8(&depth.text).ok()?;
+        let depth: usize = depth_text.parse().ok()?;
+        if !depth_text.bytes().all(|byte| byte.is_ascii_digit()) || !(1..=256).contains(&depth) {
+            return None;
+        }
+        let name = std::str::from_utf8(&input.text).ok()?;
+        let signal = signals.iter().find(|signal| {
+            signal.name == name && signal.role == "input" && signal.width == 1 && !signal.is_signed
+        })?;
+        if name == property.clock {
+            return None;
+        }
+        let placeholder = format!("__q3a_pending_sample_{}", samples.len());
+        if signals.iter().any(|signal| signal.name == placeholder)
+            || parameters.contains_key(&placeholder)
+            || tokens
+                .iter()
+                .any(|token| token.text == placeholder.as_bytes())
+        {
+            return None;
+        }
+        samples.insert(
+            placeholder.clone(),
+            (
+                scalar_signal_reference(name, signal, input.location.clone()),
+                depth,
+            ),
+        );
+        sampled_signals.push(TIRSignal {
+            name: placeholder.clone(),
+            ..signal.clone()
         });
+        let mut replacement = token.clone();
+        replacement.text = placeholder.into_bytes();
+        substituted_tokens.push(replacement);
+        maximum_depth = maximum_depth.max(depth);
+        cursor += 6;
     }
-
-    let stage_name = history_data_name(depth - 1);
-    if signals.iter().any(|signal| signal.name == stage_name)
-        || parameters.contains_key(&stage_name)
-        || tokens
-            .iter()
-            .any(|token| token.text == stage_name.as_bytes())
-    {
-        return None;
-    }
-    let mut substituted_tokens = tokens.to_vec();
-    substituted_tokens[offset].text = stage_name.as_bytes().to_vec();
-    substituted_tokens.drain(offset + 1..offset + 6);
-    let mut sampled_signals = signals.to_vec();
-    sampled_signals.push(TIRSignal {
-        name: stage_name.clone(),
-        ..signal.clone()
-    });
     let span = ExpressionSpan {
         first_token: 0,
         after_last_token: substituted_tokens.len(),
@@ -2399,74 +2377,187 @@ fn lower_sampled_predicate(
         &sampled_signals,
         parameters,
     )?;
-    mark_sampled_reference(&mut predicate, &stage_name);
-    Some((predicate, depth))
+    defer_sampled_references(&mut predicate, &samples);
+    Some((predicate, maximum_depth))
 }
 
-fn mark_sampled_reference(expression: &mut TypedExpression, stage_name: &str) {
-    if expression.kind == "signal" && expression.value == stage_name {
-        expression.kind = "history_ref".to_owned();
+fn defer_sampled_references(
+    expression: &mut TypedExpression,
+    samples: &HashMap<String, (TypedExpression, usize)>,
+) {
+    if expression.kind == "signal"
+        && let Some((sample, depth)) = samples.get(&expression.value)
+    {
+        expression.kind = "pending_history_ref".to_owned();
+        expression.value = depth.to_string();
+        expression.operands.push(sample.clone());
+        return;
     }
     for operand in &mut expression.operands {
-        mark_sampled_reference(operand, stage_name);
+        defer_sampled_references(operand, samples);
     }
 }
 
-impl SampledHistory {
-    fn append_to(self, model: &mut TIRModule, parameters: &HashMap<String, i64>) -> Option<()> {
-        for (role, stage_name, location, mut previous) in [
-            (
-                "history_data",
-                history_data_name as fn(usize) -> String,
-                self.call_location,
-                self.input,
-            ),
-            (
-                "history_valid",
-                history_valid_name,
-                self.property_location.clone(),
-                TypedExpression {
-                    kind: "literal".to_owned(),
-                    value: "1'b1".to_owned(),
-                    width: 1,
-                    location: self.property_location,
-                    ..TypedExpression::default()
-                },
-            ),
-        ] {
-            for stage in 0..self.depth {
-                let name = stage_name(stage);
-                if parameters.contains_key(&name)
-                    || model.signals.iter().any(|signal| signal.name == name)
-                {
-                    return None;
-                }
-                let signal = TIRSignal {
-                    name: name.clone(),
-                    role: role.to_owned(),
-                    width: 1,
-                    location: location.clone(),
-                    ..TIRSignal::default()
-                };
-                model.next_state_equations.push(TIREquation {
-                    target: name,
-                    target_width: 1,
-                    expression: previous,
-                    location: location.clone(),
-                    ..TIREquation::default()
-                });
-                previous = scalar_signal_reference(&signal.name, &signal, location.clone());
-                model.signals.push(signal);
-            }
+struct SampledHistoryChain {
+    number: usize,
+    stages: usize,
+    source: SourceLocation,
+    previous: TypedExpression,
+}
+
+fn finalize_sampled_history(
+    model: &mut TIRModule,
+    parameters: &HashMap<String, i64>,
+) -> Option<()> {
+    let Some(maximum_delay) = model
+        .properties
+        .iter()
+        .map(|property| property.history_guard_delay as usize)
+        .filter(|&delay| delay != 0)
+        .max()
+    else {
+        return Some(());
+    };
+    let [clock] = model.clocks.as_slice() else {
+        return None;
+    };
+    let clock = clock.clone();
+    let source = model.properties.first()?.location.clone();
+    let inputs: HashSet<_> = model
+        .signals
+        .iter()
+        .filter(|signal| signal.role == "input" && signal.width == 1 && !signal.is_signed)
+        .map(|signal| signal.name.clone())
+        .collect();
+    let mut names: HashSet<_> = model
+        .signals
+        .iter()
+        .map(|signal| signal.name.clone())
+        .chain(parameters.keys().cloned())
+        .collect();
+    let mut chains = HashMap::new();
+    let mut guards = HashSet::new();
+    let mut properties = std::mem::take(&mut model.properties);
+    for property in &mut properties {
+        if property.history_guard_delay == 0 {
+            continue;
         }
-        model.history_guards.push(TIRHistoryGuard {
-            clock: self.clock,
-            delay: self.depth as u64,
-            valid_signal: history_valid_name(self.depth - 1),
-            state_chain: (0..self.depth).map(history_valid_name).collect(),
-        });
-        Some(())
+        let delay = property.history_guard_delay as usize;
+        let [term] = property.antecedent.terms.as_mut_slice() else {
+            return None;
+        };
+        let [transition] = property.antecedent.automaton.transitions.as_mut_slice() else {
+            return None;
+        };
+        let mut pending = vec![&mut term.predicate];
+        while let Some(expression) = pending.pop() {
+            if expression.kind != "pending_history_ref" {
+                pending.extend(expression.operands.iter_mut().rev());
+                continue;
+            }
+            let [sample] = expression.operands.as_slice() else {
+                return None;
+            };
+            if sample.kind != "signal" || sample.value == clock || !inputs.contains(&sample.value) {
+                return None;
+            }
+            let requested_depth = expression.value.parse::<usize>().ok()?;
+            if !(1..=delay).contains(&requested_depth) {
+                return None;
+            }
+            let number = chains.len();
+            let chain = chains
+                .entry(sample.value.clone())
+                .or_insert_with(|| SampledHistoryChain {
+                    number,
+                    stages: 0,
+                    source: expression.location.clone(),
+                    previous: sample.clone(),
+                });
+            while chain.stages < requested_depth {
+                let name = format!("__q3a_history_data_{}_stage_{}", chain.number, chain.stages);
+                chain.previous = append_history_stage(
+                    model,
+                    &mut names,
+                    name,
+                    "history_data",
+                    &chain.source,
+                    chain.previous.clone(),
+                )?;
+                chain.stages += 1;
+            }
+            expression.kind = "history_ref".to_owned();
+            expression.value = format!(
+                "__q3a_history_data_{}_stage_{}",
+                chain.number,
+                requested_depth - 1
+            );
+            expression.operands.clear();
+        }
+        transition.predicate = term.predicate.clone();
+        let valid_signal = history_valid_name(delay - 1);
+        property.history_guard_signal.clone_from(&valid_signal);
+        property
+            .antecedent_history_guard_signal
+            .clone_from(&valid_signal);
+        if guards.insert(delay) {
+            model.history_guards.push(TIRHistoryGuard {
+                clock: clock.clone(),
+                delay: delay as u64,
+                valid_signal,
+                state_chain: (0..delay).map(history_valid_name).collect(),
+            });
+        }
     }
+    model.properties = properties;
+    let mut previous = TypedExpression {
+        kind: "literal".to_owned(),
+        value: "1'b1".to_owned(),
+        width: 1,
+        location: source.clone(),
+        ..TypedExpression::default()
+    };
+    for stage in 0..maximum_delay {
+        previous = append_history_stage(
+            model,
+            &mut names,
+            history_valid_name(stage),
+            "history_valid",
+            &source,
+            previous,
+        )?;
+    }
+    Some(())
+}
+
+fn append_history_stage(
+    model: &mut TIRModule,
+    names: &mut HashSet<String>,
+    name: String,
+    role: &str,
+    source: &SourceLocation,
+    expression: TypedExpression,
+) -> Option<TypedExpression> {
+    if !names.insert(name.clone()) {
+        return None;
+    }
+    let signal = TIRSignal {
+        name: name.clone(),
+        role: role.to_owned(),
+        width: 1,
+        location: source.clone(),
+        ..TIRSignal::default()
+    };
+    model.next_state_equations.push(TIREquation {
+        target: name,
+        target_width: 1,
+        expression,
+        location: source.clone(),
+        ..TIREquation::default()
+    });
+    let reference = scalar_signal_reference(&signal.name, &signal, source.clone());
+    model.signals.push(signal);
+    Some(reference)
 }
 
 type ParsedModuleRef<'a> = (&'a ParsedSource, &'a ParsedModuleSyntax);
@@ -2543,20 +2634,19 @@ fn lower_hierarchical_assignments(
         assumption_scope,
     )?;
     let mut property_names = HashSet::new();
-    if !lowering.model.history_guards.is_empty()
-        || lowering.model.properties.iter().any(|property| {
-            !property_names.insert(property.name.as_str())
-                || !matches!(property.kind.as_str(), "assert" | "cover")
-                || (assumption_scope == AssumptionScope::Direct
-                    && !is_direct_hierarchy_property(property))
-                || std::iter::once(&property.antecedent)
-                    .chain(property.consequent.iter())
-                    .flat_map(|sequence| &sequence.terms)
-                    .any(|term| term.repeat_min != term.repeat_max)
-        })
-    {
+    if lowering.model.properties.iter().any(|property| {
+        !property_names.insert(property.name.as_str())
+            || !matches!(property.kind.as_str(), "assert" | "cover")
+            || (assumption_scope == AssumptionScope::Direct
+                && (property.history_guard_delay != 0 || !is_direct_hierarchy_property(property)))
+            || std::iter::once(&property.antecedent)
+                .chain(property.consequent.iter())
+                .flat_map(|sequence| &sequence.terms)
+                .any(|term| term.repeat_min != term.repeat_max)
+    }) {
         return None;
     }
+    finalize_sampled_history(&mut lowering.model, &HashMap::new())?;
     Some(lowering.model)
 }
 
@@ -2854,7 +2944,12 @@ fn lower_child_hierarchy_properties(
         &HashMap::new(),
         AssumptionScope::None,
     )?;
-    if !local.history_guards.is_empty() {
+    if (instance_path.contains('.') || !syntax.body.instances.is_empty())
+        && local
+            .properties
+            .iter()
+            .any(|property| property.history_guard_delay != 0)
+    {
         return None;
     }
     let [clock] = local.clocks.as_slice() else {
@@ -6007,7 +6102,7 @@ mod tests {
             "a == $past(b, 0)",
             "a == $past(b, 257)",
             "a == $past(b, 2, a)",
-            "$past(b, 2) == $past(a, 2)",
+            "$past(b, 2) == $past(a, 0)",
             "a |=> $past(b, 2)",
             "a |-> ##[1:$] b",
             "a ##[2:1] b",
@@ -6365,6 +6460,30 @@ mod tests {
             super::lower_bmc_project_model(&fixture).expect("child temporal properties lower");
         assert_eq!(super::serialize_tir(&model), expected);
         assert!(super::lower_pdr_project_json(&fixture).is_none());
+    }
+
+    #[test]
+    fn sibling_history_and_top_share_frozen_sample_chains() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-hierarchy-child-history/project.q3a");
+        let expected =
+            include_str!("../fixtures/lower-hierarchy-child-history/reference.json").trim_end();
+        let model = super::lower_bmc_project_model(&fixture).expect("child sampled history lowers");
+        assert_eq!(super::serialize_tir(&model), expected);
+        assert_eq!(model.history_guards.len(), 2);
+        assert_eq!(model.next_state_equations.len(), 6);
+        assert!(super::lower_pdr_project_json(&fixture).is_none());
+
+        let root = super::create_snapshot_temp_root(&std::sync::atomic::AtomicU64::new(0)).unwrap();
+        let project = root.join("project.q3a");
+        std::fs::copy(&fixture, &project).unwrap();
+        std::fs::copy(fixture.with_file_name("child.sv"), root.join("child.sv")).unwrap();
+        let top = std::fs::read_to_string(fixture.with_file_name("top.sv")).unwrap();
+        let nested = top.replace("child first", "wrapper first")
+            + "module wrapper(input logic clk, d, e, output logic x); child nested(clk,d,e,x); endmodule\n";
+        std::fs::write(root.join("top.sv"), nested).unwrap();
+        assert!(super::lower_bmc_project_model(&project).is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
