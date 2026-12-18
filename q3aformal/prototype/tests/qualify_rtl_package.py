@@ -104,8 +104,15 @@ def write_text(path, value):
 
 
 def run(binary, arguments, log, expected=0):
-    result = subprocess.run([binary, *arguments], cwd=log.parent, capture_output=True,
-                            encoding="utf-8", errors="replace", timeout=60)
+    try:
+        result = subprocess.run([binary, *arguments], cwd=log.parent, capture_output=True,
+                                encoding="utf-8", errors="replace", timeout=60)
+    except subprocess.TimeoutExpired as error:
+        for suffix, partial in ((".stdout", error.stdout), (".stderr", error.stderr)):
+            if isinstance(partial, bytes):
+                partial = partial.decode("utf-8", errors="replace")
+            write_text(log.with_suffix(suffix), partial or "")
+        raise RuntimeError(f"{log.parent.name}/{log.name} timed out after {error.timeout} seconds") from error
     write_text(log.with_suffix(".stdout"), result.stdout)
     write_text(log.with_suffix(".stderr"), result.stderr)
     if result.returncode != expected:

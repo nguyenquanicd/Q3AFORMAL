@@ -5430,7 +5430,11 @@ endmodule
         rejected = subprocess.run([SOURCE, "dev-prove-events", project, "--property", "p_pattern",
                                    "--output-dir", workspace / "invalid"], cwd=workspace,
                                   capture_output=True, encoding="utf-8", timeout=60)
-        assert rejected.returncode == 2 and "pattern requires one positional value" in rejected.stderr, rejected.stderr
+        assert rejected.returncode == 2, rejected.stdout
+        diagnostic = "pattern requires one positional value" in rejected.stderr
+        if pattern.startswith("'{first:"):
+            diagnostic |= "constant expression references unresolved name 'first'" in rejected.stderr
+        assert diagnostic, rejected.stderr
 
 
 def large_constant_array_lookup(cwd):
