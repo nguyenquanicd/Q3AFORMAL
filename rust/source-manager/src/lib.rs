@@ -1555,6 +1555,14 @@ fn lower_loaded_model(
                 &expression_signals,
                 &parameter_values,
             )
+            .or_else(|| {
+                lower_direct_parameter_value(
+                    assignment.expression,
+                    &source.tokens,
+                    &model.parameters,
+                    target.width,
+                )
+            })
         })?;
         if !developer_lowering && target.enum_type.is_some() {
             if expression.enum_type != target.enum_type
@@ -4068,6 +4076,37 @@ fn four_state_binary_literal_width(text: &str) -> Option<u64> {
     .then_some(width)
 }
 
+/// A direct integer parameter read carries its own signed width in T-IR.
+fn lower_direct_parameter_value(
+    span: ExpressionSpan,
+    tokens: &[Token],
+    parameters: &[TIRConstant],
+    target_width: u64,
+) -> Option<TypedExpression> {
+    let name = single_identifier(span, tokens)?;
+    let parameter = parameters.iter().find(|item| item.name == name)?;
+    let location = tokens.get(span.first_token)?.location.clone();
+    let value = TypedExpression {
+        kind: "constant".to_owned(),
+        value: parameter.value.to_string(),
+        width: parameter.width,
+        is_signed: parameter.is_signed,
+        location: location.clone(),
+        ..TypedExpression::default()
+    };
+    if target_width == parameter.width {
+        return Some(value);
+    }
+    Some(TypedExpression {
+        kind: "assignment_resize".to_owned(),
+        value: "assignment".to_owned(),
+        width: target_width,
+        location,
+        operands: vec![value],
+        ..TypedExpression::default()
+    })
+}
+
 /// Lower a complete packed RHS select using only elaboration-time bounds.
 fn lower_static_parameter_select(
     span: ExpressionSpan,
@@ -6545,6 +6584,27 @@ option depth 4
             assert_eq!(q3aformal_model::serialize_tir(&model), reference.trim_end());
         }
         assert!(super::lower_bmc_project_model(&fixture.join("expression-override.q3a")).is_none());
+    }
+
+    #[test]
+    fn direct_signed_parameter_values_match_frozen_cpp_tir() {
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-direct-parameter-value");
+        for (manifest, reference) in [
+            (
+                "defaults.q3a",
+                include_str!("../fixtures/lower-direct-parameter-value/defaults.json"),
+            ),
+            (
+                "override.q3a",
+                include_str!("../fixtures/lower-direct-parameter-value/override.json"),
+            ),
+        ] {
+            let model = super::lower_bounded_project_model(&fixture.join(manifest))
+                .expect("whole-signal parameter assignments lower");
+            assert_eq!(q3aformal_model::serialize_tir(&model), reference.trim_end());
+        }
+        assert!(super::lower_bounded_project_model(&fixture.join("expression.q3a")).is_none());
     }
 
     #[test]

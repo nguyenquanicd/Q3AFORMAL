@@ -2,14 +2,14 @@ use super::{
     BmcError, BoolValue, ProductConstantCache, SignalLayout, add_unit, encode_product_expression,
     equate_vector, validate_model,
 };
-use q3aformal_model::TIRModule;
+use q3aformal_model::{TIRModule, TypedExpression};
 use q3aformal_sat::CnfBuilder;
 use std::collections::HashMap;
 use std::fmt::Write;
 
 const MAX_EXPORTED_FRAME_BITS: u64 = 16_384;
 
-/// Export the reference DIMACS layout for qualified unsigned copies and literals.
+/// Export the reference DIMACS layout for qualified unsigned wiring and bitwise logic.
 pub fn export_transition_cnf(module: &TIRModule, transitions: u64) -> Result<String, BmcError> {
     validate_model(module, transitions, false, false)?;
     let bits = module
@@ -23,11 +23,7 @@ pub fn export_transition_cnf(module: &TIRModule, transitions: u64) -> Result<Str
             .combinational_equations
             .iter()
             .chain(&module.next_state_equations)
-            .any(|equation| {
-                equation.expression.is_signed
-                    || !equation.expression.operands.is_empty()
-                    || !matches!(equation.expression.kind.as_str(), "signal" | "literal")
-            })
+            .any(|equation| !qualified_expression(&equation.expression))
     {
         return Err(BmcError::new("unsupported product transition CNF model"));
     }
@@ -113,4 +109,36 @@ pub fn export_transition_cnf(module: &TIRModule, transitions: u64) -> Result<Str
     }
     output.push_str(&builder.finish().to_dimacs());
     Ok(output)
+}
+
+fn qualified_expression(expression: &TypedExpression) -> bool {
+    if expression.is_signed {
+        return false;
+    }
+    match (expression.kind.as_str(), expression.operands.as_slice()) {
+        ("signal" | "literal", []) => true,
+        ("concatenation", members) => {
+            !members.is_empty() && members.iter().all(qualified_expression)
+        }
+        ("select", [base, offset]) => {
+            matches!(expression.value.as_str(), "bit" | "part")
+                && offset.kind == "constant"
+                && !offset.is_signed
+                && offset.operands.is_empty()
+                && qualified_expression(base)
+        }
+        ("unary", [operand]) => {
+            expression.value == "~"
+                && expression.width == operand.width
+                && qualified_expression(operand)
+        }
+        ("binary", [left, right]) => {
+            matches!(expression.value.as_str(), "&" | "|" | "^" | "~^" | "^~")
+                && expression.width == left.width
+                && expression.width == right.width
+                && qualified_expression(left)
+                && qualified_expression(right)
+        }
+        _ => false,
+    }
 }

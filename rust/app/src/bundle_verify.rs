@@ -2,11 +2,16 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::process::ExitCode;
 
+mod interruption_record;
+
 /// Handle the Rust-supported BMC witness bundle slice. `None` means the
 /// serialized result class is outside this slice and should use the reference
 /// verifier; a recognized but invalid bundle fails closed.
 pub(super) fn try_run(argument: &OsStr) -> Option<ExitCode> {
     let path = Path::new(argument);
+    if path.is_file() {
+        return interruption_record::try_run(path);
+    }
     if let Some(verification) = q3aformal_bundle::verify_bmc_failure_bundle(path) {
         return Some(match verification {
             Ok(witness) => {

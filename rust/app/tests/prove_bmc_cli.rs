@@ -244,12 +244,26 @@ fn runtime_packed_shift_bundles_match_reference_outcomes_and_verify_natively() {
 }
 
 #[test]
-fn transition_cnf_exports_packed_copies_and_initial_state_in_reference_order() {
+fn transition_cnf_exports_packed_wiring_and_bitwise_state_in_reference_order() {
     let temporary = TempDir::create();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let rust = OsStr::new(env!("CARGO_BIN_EXE_q3aformal-sourcecheck"));
     let reference = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY");
     let log = temporary.0.join("fallback.log");
+    let bitwise = temporary.0.join("bitwise.q3a");
+    fs::write(
+        &bitwise,
+        "Q3AFORMAL_PROJECT 2\ntop bitwise\nsource systemverilog \"bitwise.sv\"\noption profile Q3A-P0-R0.10\n",
+    )
+    .unwrap();
+    fs::write(
+        temporary.0.join("bitwise.sv"),
+        "module bitwise(input logic clk, input logic [3:0] a, b, output logic [3:0] q, y);\n\
+         always_ff @(posedge clk) q <= ~(a ^ b);\n\
+         assign y = {2'b11, 2'b10} ~^ b;\n\
+         p: assert property (@(posedge clk) q == y);\nendmodule\n",
+    )
+    .unwrap();
     for (fixture, frames, native) in [
         (
             "../source-manager/fixtures/lower-vector-copy/project.q3a",
@@ -276,6 +290,17 @@ fn transition_cnf_exports_packed_copies_and_initial_state_in_reference_order() {
             "2",
             true,
         ),
+        (
+            "../source-manager/fixtures/lower-static-parameter-select/override.q3a",
+            "3",
+            true,
+        ),
+        (
+            "tests/fixtures/pdr-packed-bitwise-equality/project.q3a",
+            "2",
+            true,
+        ),
+        (bitwise.to_str().unwrap(), "3", true),
         (
             "../source-manager/fixtures/lower-packed-power/project.q3a",
             "2",
@@ -318,7 +343,11 @@ fn transition_cnf_exports_packed_copies_and_initial_state_in_reference_order() {
                 .variable_count()
                 > 0
         );
-        assert_eq!(fs::read_to_string(&log).unwrap().is_empty(), native);
+        assert_eq!(
+            fs::read_to_string(&log).unwrap().is_empty(),
+            native,
+            "{fixture}"
+        );
         if let Some(reference) = &reference {
             let expected = run(reference);
             assert_eq!(actual.status, expected.status, "{fixture}");
