@@ -96,9 +96,13 @@ impl MemoryBudget {
     }
 
     pub(crate) fn check(&self, pending: u64) -> Result<(), String> {
+        if self.private_limit == 0 && self.reserve == 0 {
+            return Ok(());
+        }
+        let snapshot = sample();
         if self.private_limit != 0 {
             let limit = self.private_limit;
-            let used = sample()
+            let used = snapshot
                 .private
                 .ok_or_else(|| "process private memory measurement unavailable".to_owned())?;
             if exceeds(used, pending, limit) {
@@ -109,7 +113,7 @@ impl MemoryBudget {
             }
         }
         if self.reserve != 0 {
-            let available = sample()
+            let available = snapshot
                 .available
                 .ok_or_else(|| "available physical memory measurement unavailable".to_owned())?;
             if exceeds(self.reserve, pending, available) {
@@ -129,15 +133,19 @@ impl MemoryBudget {
 
     /// Return the current headroom for allocations governed by the process and host limits.
     pub(crate) fn remaining(&self) -> Result<u64, String> {
+        if self.private_limit == 0 && self.reserve == 0 {
+            return Ok(0);
+        }
+        let snapshot = sample();
         let mut remaining = u64::MAX;
         if self.private_limit != 0 {
-            let used = sample()
+            let used = snapshot
                 .private
                 .ok_or_else(|| "process private memory measurement unavailable".to_owned())?;
             remaining = remaining.min(self.private_limit.saturating_sub(used));
         }
         if self.reserve != 0 {
-            let available = sample()
+            let available = snapshot
                 .available
                 .ok_or_else(|| "available physical memory measurement unavailable".to_owned())?;
             remaining = remaining.min(available.saturating_sub(self.reserve));

@@ -73,10 +73,36 @@ impl CheckError {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Formula {
     variables: u32,
     clauses: Vec<Vec<Literal>>,
+    literal_storage_bytes: u64,
+}
+
+impl Formula {
+    fn push_clause(&mut self, clause: Vec<Literal>) -> Result<(), CheckError> {
+        let bytes = literal_capacity_bytes(clause.capacity())?;
+        self.literal_storage_bytes = checked_sum(self.literal_storage_bytes, bytes)?;
+        self.clauses.push(clause);
+        Ok(())
+    }
+
+    fn remove_clause(&mut self, index: usize) -> Result<(), CheckError> {
+        let bytes = literal_capacity_bytes(self.clauses[index].capacity())?;
+        self.literal_storage_bytes = self
+            .literal_storage_bytes
+            .checked_sub(bytes)
+            .ok_or_else(|| CheckError::limit("DRAT checker clause storage accounting underflow"))?;
+        self.clauses.remove(index);
+        Ok(())
+    }
+
+    fn storage_bytes(&self) -> Result<u64, CheckError> {
+        let headers = capacity_bytes(self.clauses.capacity(), size_of::<Vec<Literal>>())
+            .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
+        checked_sum(headers, self.literal_storage_bytes)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -193,28 +219,6 @@ fn check_pending_memory(
     Ok(())
 }
 
-fn clauses_storage_bytes(
-    clauses: &[Vec<Literal>],
-    outer_capacity: usize,
-) -> Result<u64, CheckError> {
-    let clause_headers = (outer_capacity as u64)
-        .checked_mul(size_of::<Vec<Literal>>() as u64)
-        .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
-    clauses.iter().try_fold(clause_headers, |total, clause| {
-        total
-            .checked_add(
-                (clause.capacity() as u64)
-                    .checked_mul(size_of::<Literal>() as u64)
-                    .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?,
-            )
-            .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))
-    })
-}
-
-fn formula_storage_bytes(formula: &Formula) -> Result<u64, CheckError> {
-    clauses_storage_bytes(&formula.clauses, formula.clauses.capacity())
-}
-
 fn limits_with_line_buffer(
     limits: DratLimits,
     line_capacity: usize,
@@ -268,17 +272,6 @@ fn checked_sum(left: u64, right: u64) -> Result<u64, CheckError> {
         .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))
 }
 
-fn parsed_storage_bytes(
-    clauses: &[Vec<Literal>],
-    outer_capacity: usize,
-    pending_capacity: usize,
-) -> Result<u64, CheckError> {
-    checked_sum(
-        clauses_storage_bytes(clauses, outer_capacity)?,
-        literal_capacity_bytes(pending_capacity)?,
-    )
-}
-
 fn try_reserve<T>(values: &mut Vec<T>, additional: usize) -> Result<(), CheckError> {
     values
         .try_reserve_exact(additional)
@@ -299,8 +292,7 @@ fn try_reserve_queue<T>(values: &mut VecDeque<T>, additional: usize) -> Result<(
 }
 
 fn parse_dimacs(input: &[u8], limits: DratLimits) -> Result<Formula, CheckError> {
-    let mut variables = 0_u32;
-    let mut clauses = Vec::new();
+    let mut formula = Formula::default();
     let mut pending = Vec::new();
     let mut header_seen = false;
     let mut declared_clauses = 0_u64;
@@ -322,7 +314,7 @@ fn parse_dimacs(input: &[u8], limits: DratLimits) -> Result<Formula, CheckError>
             continue;
         }
         if first == b"p" {
-            if header_seen || !clauses.is_empty() || !pending.is_empty() {
+            if header_seen || !formula.clauses.is_empty() || !pending.is_empty() {
                 return Err(CheckError::invalid(format!(
                     "DIMACS line {line_number}: duplicate or misplaced problem header"
                 )));
@@ -352,7 +344,7 @@ fn parse_dimacs(input: &[u8], limits: DratLimits) -> Result<Formula, CheckError>
             if clause_count as u64 > limits.maximum_cnf_clauses {
                 return Err(CheckError::limit("DRAT checker CNF clause limit exceeded"));
             }
-            variables = variable_count as u32;
+            formula.variables = variable_count as u32;
             declared_clauses = clause_count as u64;
             header_seen = true;
             continue;
@@ -364,7 +356,7 @@ fn parse_dimacs(input: &[u8], limits: DratLimits) -> Result<Formula, CheckError>
         }
 
         for token in std::iter::once(first).chain(tokens) {
-            if clauses.len() as u64 == declared_clauses {
+            if formula.clauses.len() as u64 == declared_clauses {
                 return Err(CheckError::invalid(
                     "DIMACS clause count disagrees with the problem header",
                 ));
@@ -374,11 +366,14 @@ fn parse_dimacs(input: &[u8], limits: DratLimits) -> Result<Formula, CheckError>
                 normalize_clause(&mut pending);
                 let mut clause = Vec::new();
                 std::mem::swap(&mut clause, &mut pending);
-                try_reserve(&mut clauses, 1)?;
-                clauses.push(clause);
+                try_reserve(&mut formula.clauses, 1)?;
+                formula.push_clause(clause)?;
                 checked_memory(
                     limits,
-                    parsed_storage_bytes(&clauses, clauses.capacity(), pending.capacity())?,
+                    checked_sum(
+                        formula.storage_bytes()?,
+                        literal_capacity_bytes(pending.capacity())?,
+                    )?,
                 )?;
                 continue;
             }
@@ -387,7 +382,7 @@ fn parse_dimacs(input: &[u8], limits: DratLimits) -> Result<Formula, CheckError>
                     "DIMACS literal is outside the supported range",
                 ));
             }
-            if value.unsigned_abs() > u64::from(variables) {
+            if value.unsigned_abs() > u64::from(formula.variables) {
                 return Err(CheckError::invalid(
                     "DIMACS literal references an undeclared variable",
                 ));
@@ -400,7 +395,10 @@ fn parse_dimacs(input: &[u8], limits: DratLimits) -> Result<Formula, CheckError>
             pending.push(value as Literal);
             checked_memory(
                 limits,
-                parsed_storage_bytes(&clauses, clauses.capacity(), pending.capacity())?,
+                checked_sum(
+                    formula.storage_bytes()?,
+                    literal_capacity_bytes(pending.capacity())?,
+                )?,
             )?;
         }
     }
@@ -412,13 +410,12 @@ fn parse_dimacs(input: &[u8], limits: DratLimits) -> Result<Formula, CheckError>
             "DIMACS input ends before a clause terminator 0",
         ));
     }
-    if clauses.len() as u64 != declared_clauses {
+    if formula.clauses.len() as u64 != declared_clauses {
         return Err(CheckError::invalid(
             "DIMACS clause count disagrees with the problem header",
         ));
     }
-    let formula = Formula { variables, clauses };
-    checked_memory(limits, formula_storage_bytes(&formula)?)?;
+    checked_memory(limits, formula.storage_bytes()?)?;
     Ok(formula)
 }
 
@@ -497,7 +494,8 @@ fn rup(
         .ok_or_else(|| CheckError::limit("DRAT checker watch table size overflow"))?;
     let watch_slots = usize::try_from(watch_count)
         .map_err(|_| CheckError::limit("DRAT checker watch index limit exceeded"))?;
-    let required = formula_storage_bytes(formula)?
+    let required = formula
+        .storage_bytes()?
         .checked_add(workspace)
         .and_then(|value| value.checked_add(active_candidate_bytes))
         .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
@@ -525,7 +523,8 @@ fn rup(
             value.checked_add(capacity_bytes(watches.capacity(), size_of::<Watch>())?)
         })
         .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
-    let actual_required = formula_storage_bytes(formula)?
+    let actual_required = formula
+        .storage_bytes()?
         .checked_add(active_candidate_bytes)
         .and_then(|value| value.checked_add(actual_workspace))
         .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
@@ -630,7 +629,8 @@ fn rat(
                 .checked_add(existing.len())
                 .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
             let resolvent_bytes = literal_capacity_bytes(resolvent_capacity)?;
-            let required = formula_storage_bytes(formula)?
+            let required = formula
+                .storage_bytes()?
                 .checked_add(candidate_storage_bytes)
                 .and_then(|value| value.checked_add(resolvent_bytes))
                 .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
@@ -783,7 +783,7 @@ where
             "artifact requires at least one proof record",
         ));
     }
-    checked_memory(limits, formula_storage_bytes(&formula)?)?;
+    checked_memory(limits, formula.storage_bytes()?)?;
     let mut checked_records = 0_u64;
     let mut proof_literals = 0_u64;
     let mut derived_empty = false;
@@ -804,10 +804,7 @@ where
         }
         let line_bytes = u64::try_from(line_buffer.capacity())
             .map_err(|_| CheckError::limit("DRAT checker memory size overflow"))?;
-        checked_memory(
-            limits,
-            checked_sum(formula_storage_bytes(&formula)?, line_bytes)?,
-        )?;
+        checked_memory(limits, checked_sum(formula.storage_bytes()?, line_bytes)?)?;
         let proof_limits = limits_with_line_buffer(limits, line_buffer.capacity())?;
         let line = normalized_line(raw_line);
         let mut first = AsciiTokens::new(line);
@@ -837,7 +834,7 @@ where
             line_number,
             formula.variables,
             &mut proof_literals,
-            formula_storage_bytes(&formula)?,
+            formula.storage_bytes()?,
             proof_limits,
             memory_check,
         )?;
@@ -852,7 +849,7 @@ where
                     "deletion record names a clause not in the database",
                 ));
             };
-            formula.clauses.remove(index);
+            formula.remove_clause(index)?;
             continue;
         }
         let clause_storage_bytes = literal_capacity_bytes(clause.capacity())?;
@@ -874,18 +871,19 @@ where
         derived_empty = clause.is_empty();
         let (_, pending_headers) =
             projected_growth::<Vec<Literal>>(formula.clauses.len(), formula.clauses.capacity(), 1)?;
-        let preflight = formula_storage_bytes(&formula)?
+        let preflight = formula
+            .storage_bytes()?
             .checked_add(literal_capacity_bytes(clause.capacity())?)
             .and_then(|bytes| bytes.checked_add(pending_headers))
             .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
         checked_memory(proof_limits, preflight)?;
         check_pending_memory(memory_check, pending_headers)?;
         try_reserve(&mut formula.clauses, 1)?;
-        formula.clauses.push(clause);
+        formula.push_clause(clause)?;
         checked_memory(
             limits,
             checked_sum(
-                formula_storage_bytes(&formula)?,
+                formula.storage_bytes()?,
                 u64::try_from(line_buffer.capacity())
                     .map_err(|_| CheckError::limit("DRAT checker memory size overflow"))?,
             )?,
@@ -904,7 +902,7 @@ where
     checked_memory(
         limits,
         checked_sum(
-            formula_storage_bytes(&formula)?,
+            formula.storage_bytes()?,
             u64::try_from(line_buffer.capacity())
                 .map_err(|_| CheckError::limit("DRAT checker memory size overflow"))?,
         )?,
@@ -948,7 +946,7 @@ fn formula_from_cnf(
     }
     let mut formula = Formula {
         variables: cnf.variable_count(),
-        clauses: Vec::new(),
+        ..Formula::default()
     };
     let (projected_headers, pending_headers) =
         projected_growth::<Vec<Literal>>(0, formula.clauses.capacity(), cnf.clause_count())?;
@@ -970,15 +968,16 @@ fn formula_from_cnf(
         }
         let mut owned = Vec::new();
         let clause_storage_bytes = literal_capacity_bytes(clause.len())?;
-        let projected_formula_bytes = formula_storage_bytes(&formula)?
+        let projected_formula_bytes = formula
+            .storage_bytes()?
             .checked_add(clause_storage_bytes)
             .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
         checked_memory(limits, projected_formula_bytes)?;
-        check_pending_memory(memory_check, literal_capacity_bytes(clause.len())?)?;
+        check_pending_memory(memory_check, clause_storage_bytes)?;
         try_reserve(&mut owned, clause.len())?;
         owned.extend_from_slice(clause);
-        formula.clauses.push(owned);
-        checked_memory(limits, formula_storage_bytes(&formula)?)?;
+        formula.push_clause(owned)?;
+        checked_memory(limits, formula.storage_bytes()?)?;
     }
     Ok(formula)
 }
@@ -1114,6 +1113,30 @@ mod tests {
 
     fn check(cnf: &[u8], proof: &[u8]) -> super::DratCheckResult {
         verify_drat(cnf, proof, DratLimits::default())
+    }
+
+    #[test]
+    fn formula_storage_counts_actual_capacity_across_insertions_and_deletions() {
+        fn assert_exact(formula: &Formula) {
+            let stored_literals = formula.clauses.iter().map(Vec::capacity).sum::<usize>();
+            let expected = stored_literals * size_of::<super::Literal>()
+                + formula.clauses.capacity() * size_of::<Vec<super::Literal>>();
+            assert_eq!(formula.storage_bytes().unwrap(), expected as u64);
+        }
+
+        let mut formula = Formula::default();
+        for capacity in [5, 17, 0, 145] {
+            let mut clause = Vec::with_capacity(capacity);
+            if capacity != 0 {
+                clause.push(1);
+            }
+            formula.push_clause(clause).unwrap();
+            assert_exact(&formula);
+        }
+        for index in [1, 2, 0, 0] {
+            formula.remove_clause(index).unwrap();
+            assert_exact(&formula);
+        }
     }
 
     #[test]
@@ -1259,10 +1282,13 @@ mod tests {
                 .filter(|(index, _)| mask & (1 << index) != 0)
                 .map(|(_, clause)| clause.clone())
                 .collect();
-            let formula = Formula {
+            let mut formula = Formula {
                 variables: 2,
-                clauses: clauses.clone(),
+                ..Formula::default()
             };
+            for clause in &clauses {
+                formula.push_clause(clause.clone()).unwrap();
+            }
             for candidate in &candidates {
                 let mut no_memory_check = None;
                 assert_eq!(

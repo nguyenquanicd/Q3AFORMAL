@@ -9,7 +9,7 @@ use crate::module_header::{
     ModuleHeaderSyntax, PackedRangeSyntax, ParameterHeaderSyntax, PortDirection, PortStorageSyntax,
     ScalarType, parse_module_headers,
 };
-use crate::procedural::{ProcessSyntax, parse_process};
+use crate::procedural::{ProcessKindSyntax, ProcessSyntax, StatementSyntax, parse_process};
 use crate::{
     ExpressionContext, ExpressionSpan, ParseDiagnosticKind, SyntaxParseError, SyntaxProfile, Token,
     TokenKind, parse_expression,
@@ -293,7 +293,10 @@ pub fn parse_module_bodies(
         if legacy {
             let port_names: HashSet<_> =
                 header.ports.iter().map(|port| port.name.as_str()).collect();
-            if !body.processes.is_empty()
+            if !body
+                .processes
+                .iter()
+                .all(|process| legacy_process_writes_local_register(process, &body.signals, tokens))
                 || body
                     .signals
                     .iter()
@@ -302,7 +305,7 @@ pub fn parse_module_bodies(
                 return Err(SyntaxParseError {
                     location: header.location.clone(),
                     message:
-                        "legacy port redeclarations and processes require the reference parser"
+                        "legacy port redeclarations or unqualified processes require the reference parser"
                             .into(),
                     kind: ParseDiagnosticKind::Unsupported,
                 });
@@ -311,6 +314,55 @@ pub fn parse_module_bodies(
         modules.push(ParsedModuleSyntax { header, body });
     }
     Ok(modules)
+}
+
+fn legacy_process_writes_local_register(
+    process: &ProcessSyntax,
+    signals: &[SignalSyntax],
+    tokens: &[Token],
+) -> bool {
+    if process.kind != ProcessKindSyntax::AlwaysFf
+        || process.clock.is_none()
+        || process.async_reset.is_some()
+        || process.falling_edge
+    {
+        return false;
+    }
+    let statement = match &process.body {
+        StatementSyntax::Block {
+            label: None,
+            local_declarations,
+            statements,
+            ..
+        } if local_declarations.is_empty() && statements.len() == 1 => &statements[0],
+        statement => statement,
+    };
+    let StatementSyntax::Assignment {
+        lvalue, operator, ..
+    } = statement
+    else {
+        return false;
+    };
+    let Some([target]) = tokens.get(lvalue.first_token..lvalue.after_last_token) else {
+        return false;
+    };
+    let mut declarations = signals
+        .iter()
+        .filter(|signal| signal.name.as_bytes() == target.text);
+    operator == "<="
+        && target.kind == TokenKind::Identifier
+        && declarations.next().is_some_and(|signal| {
+            signal.storage != SignalStorageSyntax::Wire
+                && matches!(
+                    signal.scalar_type,
+                    Some(ScalarType::Logic | ScalarType::Bit)
+                )
+                && signal.type_name.is_none()
+                && !signal.is_signed
+                && signal.unpacked_ranges.is_empty()
+                && signal.packed_ranges.len() <= 1
+        })
+        && declarations.next().is_none()
 }
 
 struct ModuleBodyParser<'a> {

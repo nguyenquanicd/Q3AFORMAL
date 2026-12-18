@@ -6531,6 +6531,34 @@ option depth 4
     }
 
     #[test]
+    fn non_ansi_net_ports_with_clocked_local_state_match_frozen_cpp() {
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-legacy-net-clocked");
+        let project = fixture.join("project.q3a");
+        let model = super::lower_bmc_project_model(&project).expect("legacy net ports lower");
+        assert_eq!(
+            q3aformal_model::serialize_tir(&model),
+            include_str!("../fixtures/lower-legacy-net-clocked/reference.json").trim_end()
+        );
+        assert_eq!(
+            super::inspect_project_report(&project).unwrap(),
+            include_str!("../fixtures/lower-legacy-net-clocked/parse.txt")
+        );
+        for source in [
+            "module m(y,clk,d); input clk,d; output y; always_ff @(posedge clk) y <= d; endmodule",
+            "module m(y,clk,d); input clk,d; output y; wire q; always_ff @(posedge clk) q <= d; assign y=q; endmodule",
+            "module m(y,clk,d); input clk,d; output y; logic q; wire q; always_ff @(posedge clk) q <= d; assign y=q; endmodule",
+            "module m(y,clk,d); input clk,d; output y; logic q; always_ff @(negedge clk) q <= d; assign y=q; endmodule",
+        ] {
+            let tokens = q3aformal_frontend::tokenize(source.as_bytes(), "m.sv").unwrap();
+            assert!(
+                super::inspect_source_report("m.sv", &tokens).is_none(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn product_bmc_lowers_flat_packed_member_reads_like_frozen_cpp() {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("fixtures/lower-flat-packed-struct/project.q3a");

@@ -860,6 +860,11 @@ fn sampled_input_state_updates_match_the_reference_proof_and_witness() {
         ("xnor", "data ~^ 3'd5"),
         ("xnor-alternate", "data ^~ 3'd5"),
         ("xor-two-inputs", "data ^ other"),
+        ("add", "data + 3'd5"),
+        ("add-two-inputs", "data + other"),
+        ("subtract", "data - 3'd5"),
+        ("subtract-from-literal", "3'd5 - data"),
+        ("subtract-two-inputs", "data - other"),
     ] {
         fs::write(
             &source,
@@ -917,6 +922,18 @@ fn sampled_input_state_updates_match_the_reference_proof_and_witness() {
 
     fs::write(
         &source,
+        rtl.replace("q <= data;", "q <= data + 3'd1;")
+            .replace("r <= data;", "r <= data - 3'd1;"),
+    )
+    .unwrap();
+    run(native, "native-arithmetic-witness", "FAIL");
+    assert!(fs::read_to_string(&journal).unwrap().is_empty());
+    if let Some(reference) = &reference {
+        run(reference, "reference-arithmetic-witness", "FAIL");
+    }
+
+    fs::write(
+        &source,
         rtl.replace("[2:0] data,", "[2:0] data, other,")
             .replace("r <= data;", "r <= other;"),
     )
@@ -925,9 +942,9 @@ fn sampled_input_state_updates_match_the_reference_proof_and_witness() {
     assert!(fs::read_to_string(&journal).unwrap().is_empty());
     if let Some(reference) = &reference {
         run(reference, "reference-witness", "FAIL");
-        fs::write(&source, rtl.replace("<= data;", "<= data + 3'd1;")).unwrap();
-        run(reference, "reference-arithmetic", "PROVEN");
-        run(native, "delegated-arithmetic", "PROVEN");
+        fs::write(&source, rtl.replace("<= data;", "<= (data + 3'd1) ^ 3'd2;")).unwrap();
+        run(reference, "reference-nested-arithmetic", "PROVEN");
+        run(native, "delegated-nested-arithmetic", "PROVEN");
         assert!(fs::read_to_string(&journal).unwrap().starts_with("prove "));
         fs::write(&journal, "").unwrap();
         fs::write(
