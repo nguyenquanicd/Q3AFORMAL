@@ -52,10 +52,12 @@ fn supports_direct_property_replay(
     {
         return false;
     }
-    module
-        .combinational_equations
+    module.combinational_equations.iter().all(|equation| {
+        replay_signed_parameter_assignment(&equation.expression).is_some()
+            || expression_is_supported(&equation.expression, module)
+    }) && module
+        .next_state_equations
         .iter()
-        .chain(&module.next_state_equations)
         .all(|equation| expression_is_supported(&equation.expression, module))
 }
 
@@ -427,7 +429,10 @@ fn validate_trace_model<'a>(
             let target = *signal_indices
                 .get(equation.target.as_str())
                 .ok_or_else(|| format!("combinational target '{}' is missing", equation.target))?;
-            let expected = evaluate(&equation.expression, frame, &signal_indices)?;
+            let expected = match replay_signed_parameter_assignment(&equation.expression) {
+                Some(value) => value,
+                None => evaluate(&equation.expression, frame, &signal_indices)?,
+            };
             if frame[target] != expected {
                 return Err(format!(
                     "frame {frame_index} combinational signal '{}' is {}, expected {}",
@@ -652,6 +657,34 @@ fn direct_property_predicate(
         return Err("property predicate is not one bit wide".to_owned());
     }
     Ok(predicate)
+}
+
+fn replay_signed_parameter_assignment(expression: &TypedExpression) -> Option<u64> {
+    let constant = match (expression.kind.as_str(), expression.operands.as_slice()) {
+        ("constant", []) => expression,
+        ("assignment_resize", [operand])
+            if expression.value == "assignment" && !expression.is_signed =>
+        {
+            operand
+        }
+        _ => return None,
+    };
+    if !constant.is_signed
+        || constant.kind != "constant"
+        || constant.width != 32
+        || !constant.operands.is_empty()
+        || !(1..=64).contains(&expression.width)
+    {
+        return None;
+    }
+    let integer: i32 = constant.value.parse().ok()?;
+    let low = u64::from(u32::from_le_bytes(integer.to_le_bytes()));
+    let mask = width_mask(expression.width);
+    Some(if integer < 0 && expression.width > 32 {
+        low | (mask & !u64::from(u32::MAX))
+    } else {
+        low & mask
+    })
 }
 
 fn evaluate(

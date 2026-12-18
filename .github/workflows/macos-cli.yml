@@ -37,7 +37,8 @@ jobs:
           cmake -S q3aformal -B build-macos-cross-x64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
           grep -F 'rust-target/x86_64-apple-darwin/release/' build-macos-cross-x64/cmake_install.cmake
           grep -F 'set(CPACK_PACKAGE_FILE_NAME "q3aformal-macos-x64")' build-macos-cross-x64/CPackConfig.cmake
-      - name: Build and run shared formal regressions
+      - name: Build the tool
+        id: build
         run: |
           set -euo pipefail
           sw_vers
@@ -46,8 +47,11 @@ jobs:
           cargo fetch --locked --target ${{ matrix.rust_target }} --manifest-path rust/app/Cargo.toml
           cmake -S q3aformal -B build-macos -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=${{ matrix.architecture }} -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG"
           cmake --build build-macos --parallel 3
-          ctest --test-dir build-macos --output-on-failure
-      - name: Package, install and test the shipped executables
+      - name: Run the build-tree formal regressions
+        run: ctest --test-dir build-macos --output-on-failure
+      - name: Package and verify installation
+        id: install
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           set -euo pipefail
           package=q3aformal-macos-${{ matrix.package_architecture }}.tar.gz
@@ -72,11 +76,9 @@ jobs:
             test -x "$binary"
             test "$(lipo -archs "$binary")" = "${{ matrix.architecture }}"
           done
-          python3 q3aformal/prototype/tests/qualify_rtl_package.py "$native" rtl-compatibility
-          python3 q3aformal/prototype/tests/test_linux_cli.py "$native/prototype/bin/q3aformal-sourcecheck" "$native/prototype/bin/q3aformal-proofcheck"
 
       - name: Verify the installed Rust bounded proof path
-        if: github.ref_name == 'codex/rust-port-q3aformal'
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && github.ref_name == 'codex/rust-port-q3aformal' }}
         run: |
           set -euo pipefail
           export RUST_ANYTHING_FALLBACK_LOG="$RUNNER_TEMP/rust-fallback.log"
@@ -87,6 +89,13 @@ jobs:
           grep -qx "Q3A_BMC_REPLAY VALIDATED" rust-bmc.log
           test -f "$RUST_ANYTHING_FALLBACK_LOG"
           test ! -s "$RUST_ANYTHING_FALLBACK_LOG"
+      - name: Run the installed-tool regressions
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          native="$RUNNER_TEMP/q3aformal-native"
+          python3 q3aformal/prototype/tests/qualify_rtl_package.py "$native" rtl-compatibility
+          python3 q3aformal/prototype/tests/test_linux_cli.py "$native/prototype/bin/q3aformal-sourcecheck" "$native/prototype/bin/q3aformal-proofcheck"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

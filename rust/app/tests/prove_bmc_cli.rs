@@ -358,6 +358,44 @@ fn transition_cnf_exports_packed_wiring_and_bitwise_state_in_reference_order() {
 }
 
 #[test]
+fn signed_integer_parameter_assignments_run_bounded_checks_natively() {
+    let root = TempDir::create();
+    let reference = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY");
+    let native = OsStr::new(env!("CARGO_BIN_EXE_q3aformal-sourcecheck"));
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../source-manager/fixtures/lower-direct-parameter-value");
+    for manifest in ["defaults.q3a", "override.q3a"] {
+        let log = root.0.join("fallback.log");
+        fs::write(&log, "").unwrap();
+        let run = |program: &OsStr| {
+            let mut command = Command::new(program);
+            command
+                .arg("--bmc")
+                .arg(fixture.join(manifest))
+                .args(["--property", "p_nonzero", "--frames", "0"])
+                .current_dir(&root.0)
+                .env_remove("RUST_ANYTHING_MODE")
+                .env_remove("Q3A_MEMORY_LIMIT_MIB")
+                .env_remove("Q3A_MEMORY_RESERVE_MIB")
+                .env("RUST_ANYTHING_FALLBACK_LOG", &log);
+            if let Some(reference) = &reference {
+                command.env("Q3AFORMAL_REFERENCE_BINARY", reference);
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{manifest}: {:?}", output.stderr);
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("Q3A_BMC_STATUS BOUNDED_PASS")
+            );
+        };
+        run(native);
+        assert!(fs::read(&log).unwrap().is_empty(), "{manifest}");
+        if let Some(reference) = &reference {
+            run(reference);
+        }
+    }
+}
+
+#[test]
 fn product_bmc_matches_reference_summary_exit_and_replay() {
     let temporary = TempDir::create();
     let dir = &temporary.0;

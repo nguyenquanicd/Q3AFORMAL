@@ -1,4 +1,5 @@
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
@@ -18,6 +19,36 @@ pub fn run_text(manifest: &OsStr) -> Option<ExitCode> {
     let output = host_text(output);
     let _ = std::io::stdout().lock().write_all(output.as_bytes());
     Some(ExitCode::SUCCESS)
+}
+
+/// Describe a qualified source set from the same snapshot used by proof commands.
+pub fn run_inventory(manifest: &OsStr) -> Option<ExitCode> {
+    let path = Path::new(manifest);
+    if !path.is_file() {
+        return None;
+    }
+    let snapshot = q3aformal_source_manager::capture_project_source_snapshot(path)?;
+    let mut output = format!(
+        "Q3A_SOURCE_SET 1\nprofile {}\ntop {}\ninput_sha256 {}\n",
+        snapshot.profile_id, snapshot.top_module, snapshot.source_set_sha256
+    );
+    for (name, value) in snapshot.parameters {
+        writeln!(output, "parameter {name} {value}").ok()?;
+    }
+    for source in snapshot.sources {
+        let path = source
+            .relative_path
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        writeln!(output, "source {} \"{path}\"", source.sha256).ok()?;
+    }
+    let output = host_text(output);
+    Some(
+        match std::io::stdout().lock().write_all(output.as_bytes()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        },
+    )
 }
 
 /// Native lexical diagnostics and complete module-only standalone reports.

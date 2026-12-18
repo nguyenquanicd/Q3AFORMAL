@@ -113,3 +113,50 @@ fn standalone_parse_matches_reference_and_keeps_unqualified_inputs_on_fallback()
         }
     }
 }
+
+#[test]
+fn source_inventory_matches_reference_for_resolved_sources_and_parameters() {
+    let reference = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY");
+    let binary = OsStr::new(env!("CARGO_BIN_EXE_q3aformal-sourcecheck"));
+    let root =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../source-manager/fixtures");
+    let scratch = tempfile::tempdir().unwrap();
+    let journal = scratch.path().join("fallback");
+    for manifest in [
+        "filelist-project.q3a",
+        "library-project/project.q3a",
+        "source-root-project/project.q3a",
+        "lower-static-width-parameters/override.q3a",
+        "lower-legacy-net-ports/project.q3a",
+    ] {
+        let path = root.join(manifest);
+        fs::write(&journal, "").unwrap();
+        let run = |program: &OsStr| {
+            let mut command = Command::new(program);
+            command
+                .arg(&path)
+                .current_dir(scratch.path())
+                .env_remove("RUST_ANYTHING_MODE")
+                .env("RUST_ANYTHING_FALLBACK_LOG", &journal);
+            if let Some(reference) = &reference {
+                command.env("Q3AFORMAL_REFERENCE_BINARY", reference);
+            }
+            command.output().unwrap()
+        };
+        let actual = run(binary);
+        assert!(actual.status.success(), "{manifest}: {:?}", actual.stderr);
+        let stdout = std::str::from_utf8(&actual.stdout).unwrap();
+        assert!(stdout.starts_with("Q3A_SOURCE_SET 1"));
+        assert!(stdout.lines().any(|line| line.starts_with("source ")));
+        if manifest == "lower-static-width-parameters/override.q3a" {
+            assert!(stdout.lines().any(|line| line == "parameter W 8"));
+        }
+        assert!(fs::read(&journal).unwrap().is_empty(), "{manifest}");
+        if let Some(reference) = &reference {
+            let expected = run(reference);
+            assert_eq!(actual.status, expected.status, "{manifest}");
+            assert_eq!(actual.stdout, expected.stdout, "{manifest}");
+            assert_eq!(actual.stderr, expected.stderr, "{manifest}");
+        }
+    }
+}

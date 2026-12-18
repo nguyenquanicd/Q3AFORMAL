@@ -6,7 +6,8 @@
 //! skipped.
 
 use crate::module_header::{
-    ModuleHeaderSyntax, PackedRangeSyntax, ParameterHeaderSyntax, ScalarType, parse_module_headers,
+    ModuleHeaderSyntax, PackedRangeSyntax, ParameterHeaderSyntax, PortDirection, PortStorageSyntax,
+    ScalarType, parse_module_headers,
 };
 use crate::procedural::{ProcessSyntax, parse_process};
 use crate::{
@@ -14,6 +15,7 @@ use crate::{
     TokenKind, parse_expression,
 };
 use q3aformal_model::SourceLocation;
+use std::collections::{HashMap, HashSet};
 
 const MAX_BODY_ITEMS: usize = 1_000_000;
 const MAX_DECLARATORS: usize = 65_536;
@@ -274,16 +276,38 @@ pub fn parse_module_bodies(
 ) -> Result<Vec<ParsedModuleSyntax>, SyntaxParseError> {
     let headers = parse_module_headers(tokens, profile)?;
     let mut modules = Vec::with_capacity(headers.len());
-    for header in headers {
+    for mut header in headers {
         let body_end = header.body_end.unwrap_or(header.body_start);
-        let body = ModuleBodyParser {
+        let mut parser = ModuleBodyParser {
             tokens,
             index: header.body_start,
             end: body_end,
             profile,
             item_count: 0,
+        };
+        let legacy = header.ports.iter().any(|port| port.direction.is_none());
+        if legacy {
+            parser.resolve_legacy_net_ports(&mut header)?;
         }
-        .parse()?;
+        let body = parser.parse()?;
+        if legacy {
+            let port_names: HashSet<_> =
+                header.ports.iter().map(|port| port.name.as_str()).collect();
+            if !body.processes.is_empty()
+                || body
+                    .signals
+                    .iter()
+                    .any(|signal| port_names.contains(signal.name.as_str()))
+            {
+                return Err(SyntaxParseError {
+                    location: header.location.clone(),
+                    message:
+                        "legacy port redeclarations and processes require the reference parser"
+                            .into(),
+                    kind: ParseDiagnosticKind::Unsupported,
+                });
+            }
+        }
         modules.push(ParsedModuleSyntax { header, body });
     }
     Ok(modules)
@@ -298,6 +322,80 @@ struct ModuleBodyParser<'a> {
 }
 
 impl ModuleBodyParser<'_> {
+    fn resolve_legacy_net_ports(
+        &mut self,
+        header: &mut ModuleHeaderSyntax,
+    ) -> Result<(), SyntaxParseError> {
+        let slots: HashMap<_, _> = header
+            .ports
+            .iter()
+            .enumerate()
+            .map(|(index, port)| (port.name.clone(), index))
+            .collect();
+        if slots.len() != header.ports.len() {
+            return self.fail(ParseDiagnosticKind::InvalidInput, "duplicate non-ANSI port");
+        }
+        while self.at(b"input") || self.at(b"output") {
+            let direction = if self.advance().text == b"input" {
+                PortDirection::Input
+            } else {
+                PortDirection::Output
+            };
+            let storage = if self.accept(b"wire") {
+                PortStorageSyntax::Wire
+            } else {
+                PortStorageSyntax::Implicit
+            };
+            if self.at(b"reg") || self.at(b"signed") || self.at(b"unsigned") {
+                return self.fail(
+                    ParseDiagnosticKind::Unsupported,
+                    "legacy port storage or signing requires the reference parser",
+                );
+            }
+            let ranges = self.parse_ranges()?;
+            if ranges.len() > 1 {
+                return self.fail(
+                    ParseDiagnosticKind::Unsupported,
+                    "multidimensional legacy ports require the reference parser",
+                );
+            }
+            loop {
+                let token = self.expect_identifier("non-ANSI port declaration name")?;
+                let name = display(&token.text);
+                let Some(&index) = slots.get(&name) else {
+                    return self.fail(
+                        ParseDiagnosticKind::InvalidInput,
+                        "non-ANSI port declaration is absent from the header",
+                    );
+                };
+                let port = &mut header.ports[index];
+                if port.direction.is_some() {
+                    return self.fail(
+                        ParseDiagnosticKind::InvalidInput,
+                        "duplicate non-ANSI port direction declaration",
+                    );
+                }
+                port.location = token.location;
+                port.direction = Some(direction);
+                port.storage = Some(storage);
+                port.is_net = Some(true);
+                port.scalar_type = Some(ScalarType::Logic);
+                port.packed_ranges.clone_from(&ranges);
+                if !self.accept(b",") {
+                    break;
+                }
+            }
+            self.expect(b";")?;
+        }
+        if header.ports.iter().any(|port| port.direction.is_none()) {
+            return self.fail(
+                ParseDiagnosticKind::Unsupported,
+                "non-ANSI ports require leading direction declarations",
+            );
+        }
+        Ok(())
+    }
+
     fn current(&self) -> &Token {
         self.tokens
             .get(self.index)
@@ -383,7 +481,12 @@ impl ModuleBodyParser<'_> {
                     "module body exceeds the structural parser item limit",
                 );
             }
-            if self.at(b"assign") {
+            if self.at(b"input") || self.at(b"output") || self.at(b"inout") {
+                return self.fail(
+                    ParseDiagnosticKind::Unsupported,
+                    "body port directions outside the leading non-ANSI declarations require the reference parser",
+                );
+            } else if self.at(b"assign") {
                 body.continuous_assignments
                     .push(self.parse_continuous_assignment()?);
             } else if self.at(b"initial") {

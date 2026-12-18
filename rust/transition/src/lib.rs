@@ -583,12 +583,19 @@ fn encode_direct_goal<'a>(
             let target = *signal_layouts
                 .get(equation.target.as_str())
                 .ok_or_else(|| BmcError::new("combinational target is missing"))?;
-            let value = encode_expression(
-                &equation.expression,
-                &frames[frame_index],
-                &signal_layouts,
-                &mut builder,
-            )?;
+            let value =
+                if let Some((value, width)) = signed_parameter_assignment(&equation.expression) {
+                    (0..width)
+                        .map(|bit| BoolValue::Constant((value >> bit) & 1 != 0))
+                        .collect()
+                } else {
+                    encode_expression(
+                        &equation.expression,
+                        &frames[frame_index],
+                        &signal_layouts,
+                        &mut builder,
+                    )?
+                };
             let target_bits = &frames[frame_index][target.offset..target.offset + target.width];
             equate_vector(&mut builder, target_bits, &value)?;
         }
@@ -1781,6 +1788,37 @@ fn is_single_term_automaton(
                 && transition.predicate == term.predicate
         };
     elided || canonical
+}
+
+/// A direct assignment may read a signed decimal integer constant from elaboration.
+/// Other signed expressions remain outside the Rust transition subset.
+fn signed_parameter_assignment(expression: &TypedExpression) -> Option<(u64, u64)> {
+    let (constant, extend) = match (expression.kind.as_str(), expression.operands.as_slice()) {
+        ("constant", []) => (expression, false),
+        ("assignment_resize", [constant])
+            if expression.value == "assignment" && !expression.is_signed =>
+        {
+            (constant, true)
+        }
+        _ => return None,
+    };
+    if !(1..=64).contains(&expression.width)
+        || constant.kind != "constant"
+        || constant.width != 32
+        || !constant.is_signed
+        || !constant.operands.is_empty()
+    {
+        return None;
+    }
+    let value: i32 = constant.value.parse().ok()?;
+    Some((
+        if extend {
+            value as i64 as u64
+        } else {
+            value as u32 as u64
+        },
+        expression.width,
+    ))
 }
 
 fn encode_expression(
@@ -3531,6 +3569,59 @@ mod tests {
         let diagnostic = super::validate_bmc_counterexample(&module, "p_safe", &trace, 1)
             .expect_err("compound packed-input assumption must also hold at the final frame");
         assert!(diagnostic.contains("assumption 'a_capacity' is false at frame 1"));
+    }
+
+    #[test]
+    fn signed_integer_parameter_assignments_match_frozen_witness_values() {
+        for (serialized, expected) in [
+            (
+                include_str!(
+                    "../../source-manager/fixtures/lower-direct-parameter-value/defaults.json"
+                ),
+                [13, 0xffff_fffe, 0xf_ffff_fffd],
+            ),
+            (
+                include_str!(
+                    "../../source-manager/fixtures/lower-direct-parameter-value/override.json"
+                ),
+                [5, 6, 5],
+            ),
+        ] {
+            let mut module = q3aformal_model::parse_tir_model_for_replay(serialized).unwrap();
+            let holds =
+                check_direct_assertion(&module, "p_nonzero", 0, SolveLimits::default()).unwrap();
+            assert_eq!(holds.status, SatStatus::Unsatisfiable);
+            module.properties = vec![assertion(binary(
+                "==",
+                packed_signal("wide_value", 36),
+                packed_literal("36'd0", 36),
+            ))];
+            let result =
+                check_direct_assertion(&module, "p_safe", 0, SolveLimits::default()).unwrap();
+            assert_eq!(result.counterexample_frame, Some(0));
+            let mut trace = result.counterexample_trace;
+            for (name, expected) in ["low_value", "exact_value", "wide_value"]
+                .into_iter()
+                .zip(expected)
+            {
+                let index = module
+                    .signals
+                    .iter()
+                    .position(|signal| signal.name == name)
+                    .unwrap();
+                assert_eq!(trace[0][index], expected, "{name}");
+            }
+            assert!(super::validate_bmc_counterexample(&module, "p_safe", &trace, 0).is_ok());
+            let index = module
+                .signals
+                .iter()
+                .position(|signal| signal.name == "wide_value")
+                .unwrap();
+            trace[0][index] ^= 1 << 32;
+            assert!(super::validate_bmc_counterexample(&module, "p_safe", &trace, 0).is_err());
+            module.combinational_equations[0].expression.operands[0].width = 31;
+            assert!(check_direct_assertion(&module, "p_safe", 0, SolveLimits::default()).is_err());
+        }
     }
 
     #[test]

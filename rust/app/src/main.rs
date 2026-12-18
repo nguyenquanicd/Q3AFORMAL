@@ -324,6 +324,12 @@ fn main() -> ExitCode {
     {
         return sat_dimacs::run(&argv[2..]);
     }
+    if rust_enabled
+        && let [_, manifest] = argv.as_slice()
+        && let Some(code) = project_parse::run_inventory(manifest)
+    {
+        return code;
+    }
     if rust_enabled && let Ok(matches) = cli::command().try_get_matches_from(&argv) {
         let (command, sub) = matches.subcommand().unwrap_or((cli::ROOT, &matches));
         if let Some(code) = units::dispatch(command, sub) {

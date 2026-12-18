@@ -20,7 +20,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - name: Build and test
+      - name: Build the tool
+        id: build
         run: |
           set -euo pipefail
           uname -a
@@ -29,8 +30,11 @@ jobs:
           cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path rust/app/Cargo.toml
           cmake -S q3aformal -B q3aformal/build/linux -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG"
           cmake --build q3aformal/build/linux --parallel 3
-          ctest --test-dir q3aformal/build/linux --output-on-failure
-      - name: Package and test installation
+      - name: Run the build-tree formal regressions
+        run: ctest --test-dir q3aformal/build/linux --output-on-failure
+      - name: Package and verify installation
+        id: install
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           set -euo pipefail
           cpack --config q3aformal/build/linux/CPackConfig.cmake -B candidate
@@ -56,11 +60,9 @@ jobs:
             test -x "$binary"
             LC_ALL=C readelf -h "$binary" | grep -q "Advanced Micro Devices X86-64"
           done
-          python3 q3aformal/prototype/tests/qualify_rtl_package.py "$native" rtl-compatibility
-          python3 q3aformal/prototype/tests/test_linux_cli.py "$native/prototype/bin/q3aformal-sourcecheck" "$native/prototype/bin/q3aformal-proofcheck"
 
       - name: Verify the installed Rust bounded proof path
-        if: github.ref_name == 'codex/rust-port-q3aformal'
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && github.ref_name == 'codex/rust-port-q3aformal' }}
         run: |
           set -euo pipefail
           export RUST_ANYTHING_FALLBACK_LOG="$RUNNER_TEMP/rust-fallback.log"
@@ -71,6 +73,13 @@ jobs:
           grep -qx "Q3A_BMC_REPLAY VALIDATED" rust-bmc.log
           test -f "$RUST_ANYTHING_FALLBACK_LOG"
           test ! -s "$RUST_ANYTHING_FALLBACK_LOG"
+      - name: Run the installed-tool regressions
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          native="$RUNNER_TEMP/q3aformal-native"
+          python3 q3aformal/prototype/tests/qualify_rtl_package.py "$native" rtl-compatibility
+          python3 q3aformal/prototype/tests/test_linux_cli.py "$native/prototype/bin/q3aformal-sourcecheck" "$native/prototype/bin/q3aformal-proofcheck"
       - name: Benchmark the installed binary
         run: |
           set -euo pipefail

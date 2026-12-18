@@ -151,7 +151,7 @@ pub fn inspect_project_report(manifest_path: &Path) -> Option<String> {
 
 /// Render the successful standalone parse report for complete module-only input.
 pub fn inspect_source_report(name: &str, tokens: &[Token]) -> Option<String> {
-    let modules = parse_modules_with_ansi_ports(tokens, SyntaxProfile::Released)?;
+    let modules = parse_module_bodies(tokens, SyntaxProfile::Released).ok()?;
     if modules.is_empty() {
         return None;
     }
@@ -5271,25 +5271,6 @@ struct IncludeCache {
     files: Vec<SourceFile>,
 }
 
-fn parse_modules_with_ansi_ports(
-    tokens: &[Token],
-    profile: SyntaxProfile,
-) -> Option<Vec<ParsedModuleSyntax>> {
-    let modules = parse_module_bodies(tokens, profile).ok()?;
-    // Non-ANSI headers require reconciling body port declarations and storage.
-    // The reference parser still owns that validation.
-    modules
-        .iter()
-        .all(|module| {
-            module
-                .header
-                .ports
-                .iter()
-                .all(|port| port.direction.is_some())
-        })
-        .then_some(modules)
-}
-
 fn parse_project_sources(project: &mut Project) -> Option<Vec<ParsedSource>> {
     parse_project_sources_with_profile(project, SyntaxProfile::Released)
 }
@@ -5359,7 +5340,7 @@ fn parse_project_sources_with_profile(
         }) {
             return None;
         }
-        let modules = parse_modules_with_ansi_ports(&tokens, syntax_profile)?;
+        let modules = parse_module_bodies(&tokens, syntax_profile).ok()?;
         if modules.is_empty() {
             return None;
         }
@@ -5422,7 +5403,7 @@ fn parse_project_sources_with_profile(
             }) {
                 return None;
             }
-            let modules = parse_modules_with_ansi_ports(&tokens, syntax_profile)?;
+            let modules = parse_module_bodies(&tokens, syntax_profile).ok()?;
             if modules.is_empty()
                 || !modules
                     .iter()
@@ -6519,6 +6500,34 @@ option depth 4
             include_str!("../fixtures/lower-vector-casez/reference.json")
                 .trim_end_matches(['\r', '\n'])
         );
+    }
+
+    #[test]
+    fn non_ansi_net_ports_match_frozen_cpp_and_reject_unqualified_declarations() {
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-legacy-net-ports");
+        let project = fixture.join("project.q3a");
+        let model = super::lower_bmc_project_model(&project).expect("legacy net ports lower");
+        let expected = include_str!("../fixtures/lower-legacy-net-ports/reference.json").trim_end();
+        assert_eq!(q3aformal_model::serialize_tir(&model), expected);
+        assert_eq!(
+            super::inspect_project_report(&project).unwrap(),
+            include_str!("../fixtures/lower-legacy-net-ports/parse.txt")
+        );
+        for source in [
+            "module m(y, a); input a; assign y = a; endmodule",
+            "module m(y, a); input b; output y; assign y = a; endmodule",
+            "module m(y, a); input a; input a; output y; assign y = a; endmodule",
+            "module m(y, y); output y; endmodule",
+            "module m(y, a); input a; output y; reg y; endmodule",
+            "module m(y, a); input a; output y; always @* y = a; endmodule",
+        ] {
+            let tokens = q3aformal_frontend::tokenize(source.as_bytes(), "m.sv").unwrap();
+            assert!(
+                super::inspect_source_report("m.sv", &tokens).is_none(),
+                "{source}"
+            );
+        }
     }
 
     #[test]
