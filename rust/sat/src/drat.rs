@@ -953,31 +953,43 @@ fn formula_from_cnf(
     check_pending_memory(memory_check, pending_headers)?;
     checked_memory(limits, projected_headers)?;
     try_reserve(&mut formula.clauses, cnf.clause_count())?;
+    const COPY_BATCH_CLAUSES: usize = 256;
     let mut total_literals = 0_u64;
-    for index in 0..cnf.clause_count() {
-        let clause = cnf
-            .clause(index)
-            .ok_or_else(|| CheckError::invalid("normalized CNF clause disappeared"))?;
-        total_literals = total_literals
-            .checked_add(clause.len() as u64)
-            .ok_or_else(|| CheckError::limit("DRAT CNF literal count overflow"))?;
+    for first in (0..cnf.clause_count()).step_by(COPY_BATCH_CLAUSES) {
+        let end = first
+            .saturating_add(COPY_BATCH_CLAUSES)
+            .min(cnf.clause_count());
+        let clause_at = |index| {
+            cnf.clause(index)
+                .ok_or_else(|| CheckError::invalid("normalized CNF clause disappeared"))
+        };
+        let batch_literals = (first..end).try_fold(0_u64, |total, index| {
+            checked_sum(total, clause_at(index)?.len() as u64)
+        })?;
+        total_literals = checked_sum(total_literals, batch_literals)?;
         if total_literals > limits.maximum_cnf_literals {
             return Err(CheckError::limit(
                 "DRAT checker literal limit exceeded in CNF",
             ));
         }
-        let mut owned = Vec::new();
-        let clause_storage_bytes = literal_capacity_bytes(clause.len())?;
-        let projected_formula_bytes = formula
-            .storage_bytes()?
-            .checked_add(clause_storage_bytes)
+        let pending = batch_literals
+            .checked_mul(size_of::<Literal>() as u64)
             .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
-        checked_memory(limits, projected_formula_bytes)?;
-        check_pending_memory(memory_check, clause_storage_bytes)?;
-        try_reserve(&mut owned, clause.len())?;
-        owned.extend_from_slice(clause);
-        formula.push_clause(owned)?;
-        checked_memory(limits, formula.storage_bytes()?)?;
+        checked_memory(limits, checked_sum(formula.storage_bytes()?, pending)?)?;
+        check_pending_memory(memory_check, pending)?;
+        for index in first..end {
+            let clause = clause_at(index)?;
+            let mut owned = Vec::new();
+            try_reserve(&mut owned, clause.len())?;
+            let requested_bytes = literal_capacity_bytes(clause.len())?;
+            let actual_bytes = literal_capacity_bytes(owned.capacity())?;
+            if actual_bytes > requested_bytes {
+                check_pending_memory(memory_check, actual_bytes - requested_bytes)?;
+            }
+            owned.extend_from_slice(clause);
+            formula.push_clause(owned)?;
+            checked_memory(limits, formula.storage_bytes()?)?;
+        }
     }
     Ok(formula)
 }
@@ -1137,6 +1149,36 @@ mod tests {
             formula.remove_clause(index).unwrap();
             assert_exact(&formula);
         }
+    }
+
+    #[test]
+    fn cnf_copy_checks_each_batch_before_allocating_and_preserves_memory_rejection() {
+        let mut builder = CnfBuilder::new();
+        let variable = builder.new_variable().unwrap();
+        for _ in 0..300 {
+            builder.add_clause(&[variable]).unwrap();
+        }
+        let cnf = builder.finish();
+        let mut checkpoints = Vec::new();
+        let mut sample = |pending| {
+            checkpoints.push(pending);
+            Ok(())
+        };
+        let mut monitor: super::MemoryCheck<'_> = Some(&mut sample);
+        let formula = super::formula_from_cnf(&cnf, DratLimits::default(), &mut monitor).unwrap();
+        assert_eq!(formula.clauses.len(), 300);
+        assert_eq!(&checkpoints[1..], &[256 * 4, 44 * 4]);
+        let mut restrict = |pending| {
+            if pending == 256 * 4 {
+                return Err("reserve threshold reached".to_owned());
+            }
+            Ok(())
+        };
+        let mut monitor: super::MemoryCheck<'_> = Some(&mut restrict);
+        let failure =
+            super::formula_from_cnf(&cnf, DratLimits::default(), &mut monitor).unwrap_err();
+        assert!(failure.resource_limited);
+        assert!(failure.message.contains("reserve threshold"));
     }
 
     #[test]
