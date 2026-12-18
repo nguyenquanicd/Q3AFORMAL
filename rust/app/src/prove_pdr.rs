@@ -611,7 +611,7 @@ fn render_witness(
 pub(crate) fn eligible_snapshot(snapshot: &ProjectSourceSnapshot) -> bool {
     snapshot.manifest_version == 2
         && snapshot.profile_id == "Q3A-P0-R0.9.1"
-        && snapshot.sources.len() == 1
+        && !snapshot.sources.is_empty()
         && snapshot.filelists.is_empty()
         && snapshot.parameters.is_empty()
         && snapshot.macros.is_empty()
@@ -690,6 +690,14 @@ fn supported_initial_values(model: &TIRModule) -> bool {
 
 fn supported_transition_shape(model: &TIRModule) -> bool {
     let states = &model.next_state_equations;
+    if states.is_empty() {
+        return model.combinational_equations.iter().all(|equation| {
+            equation.expression.kind == "signal"
+                && equation.expression.operands.is_empty()
+                && equation.expression.width == equation.target_width
+                && !equation.expression.is_signed
+        });
+    }
     if !(1..=2).contains(&states.len()) {
         return false;
     }
@@ -891,6 +899,17 @@ fn supported_state_condition(expression: &TypedExpression, model: &TIRModule) ->
 }
 
 fn supported_property_expression(model: &TIRModule, expression: &TypedExpression) -> bool {
+    if model.next_state_equations.is_empty()
+        && let [left, right] = expression.operands.as_slice()
+    {
+        return expression.kind == "binary"
+            && expression.width == 1
+            && matches!(expression.value.as_str(), "==" | "!=")
+            && [left, right]
+                .iter()
+                .all(|operand| operand.kind == "signal" && !operand.is_signed)
+            && left.width == right.width;
+    }
     if let [first, second] = model.next_state_equations.as_slice() {
         let [left, right] = expression.operands.as_slice() else {
             return false;

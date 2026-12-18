@@ -34,6 +34,152 @@ impl Drop for TempDir {
 }
 
 #[test]
+fn multi_source_pdr_verifies_the_explicit_top_and_combinational_hierarchy() {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../source-manager/fixtures");
+    let native = std::ffi::OsStr::new(env!("CARGO_BIN_EXE_q3aformal-sourcecheck"));
+    let reference = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY");
+    for (fixture, property) in [
+        ("lower-selected-top", "p_safe"),
+        ("lower-hierarchy-direct-property", "p_h"),
+    ] {
+        let temporary = TempDir::new();
+        let fallback = temporary.path("fallback.jsonl");
+        let manifest = fixtures.join(fixture).join("project.q3a");
+        let native_cert = temporary.path("native");
+        let reference_cert = temporary.path("reference");
+        let prove = |program: &std::ffi::OsStr, evidence: &std::path::Path| {
+            let output = Command::new(program)
+                .arg("prove")
+                .arg(&manifest)
+                .args(["--engine", "pdr", "--property", property, "--evidence-dir"])
+                .arg(evidence)
+                .args(["--max-depth", "16", "--max-queries", "10000"])
+                .env_remove("RUST_ANYTHING_MODE")
+                .env("RUST_ANYTHING_FALLBACK_LOG", &fallback)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{fixture}: {output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("\"status\":\"PROVEN\""));
+            assert_eq!(fs::read_to_string(&fallback).unwrap_or_default(), "");
+        };
+        let verify = |program: &std::ffi::OsStr, evidence: &std::path::Path| {
+            let output = Command::new(program)
+                .arg("verify-pdr")
+                .arg(&manifest)
+                .args(["--property", property, "--evidence-dir"])
+                .arg(evidence)
+                .env_remove("RUST_ANYTHING_MODE")
+                .env("RUST_ANYTHING_FALLBACK_LOG", &fallback)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{fixture}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("Q3A_PDR_CERTIFICATE VERIFIED")
+            );
+            assert_eq!(fs::read_to_string(&fallback).unwrap_or_default(), "");
+        };
+        prove(native, &native_cert);
+        verify(native, &native_cert);
+        if let Some(reference) = &reference {
+            prove(reference, &reference_cert);
+            for name in ["initiation.cnf", "consecution.cnf", "safety.cnf"] {
+                assert_eq!(
+                    fs::read(native_cert.join(name)).unwrap(),
+                    fs::read(reference_cert.join(name)).unwrap(),
+                    "{fixture}: {name}"
+                );
+            }
+            verify(native, &reference_cert);
+            verify(reference, &native_cert);
+        }
+    }
+}
+
+#[test]
+fn stateless_hierarchy_reports_sample_zero_witnesses_and_checks_unreachable_cover() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../source-manager/fixtures/lower-hierarchy-direct-property");
+    let temp = TempDir::new();
+    let manifest = temp.path("project.q3a");
+    let source = temp.path("top.sv");
+    let original = fs::read_to_string(fixture.join("top.sv")).unwrap();
+    let fallback = temp.path("fallback.jsonl");
+    fs::copy(fixture.join("project.q3a"), &manifest).unwrap();
+    fs::copy(fixture.join("leaf.sv"), temp.path("leaf.sv")).unwrap();
+    let binary = env!("CARGO_BIN_EXE_q3aformal-sourcecheck");
+    for (name, text, status, witness_label) in [
+        (
+            "failure",
+            original.replace("y == a", "y != a"),
+            "FAIL",
+            "Q3A_BMC_COUNTEREXAMPLE_CANDIDATE frame=0",
+        ),
+        (
+            "covered",
+            original.replace("assert property", "cover property"),
+            "COVERED",
+            "Q3A_BMC_COVER_WITNESS frame=0",
+        ),
+        (
+            "unreachable",
+            original
+                .replace("assert property", "cover property")
+                .replace("y == a", "y != a"),
+            "UNREACHABLE",
+            "",
+        ),
+    ] {
+        fs::write(&source, text).unwrap();
+        let certificate = temp.path(&format!("{name}-certificate"));
+        let bundle = temp.path(&format!("{name}-bundle"));
+        let mut invocation = Command::new(binary);
+        invocation
+            .arg("prove")
+            .arg(&manifest)
+            .args(["--engine", "pdr", "--property", "p_h", "--evidence-dir"])
+            .arg(&certificate)
+            .args(["--max-depth", "16", "--max-queries", "10000"])
+            .env_remove("RUST_ANYTHING_MODE")
+            .env("RUST_ANYTHING_FALLBACK_LOG", &fallback);
+        if !witness_label.is_empty() {
+            invocation.arg("--bundle-dir").arg(&bundle);
+        }
+        let output = invocation.output().unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(&format!("\"status\":\"{status}\"")),
+            "{name}: {output:?}"
+        );
+        let mut verification = Command::new(binary);
+        verification.env("RUST_ANYTHING_FALLBACK_LOG", &fallback);
+        let marker = if witness_label.is_empty() {
+            verification
+                .arg("verify-pdr")
+                .arg(&manifest)
+                .args(["--property", "p_h", "--evidence-dir"])
+                .arg(&certificate);
+            "Q3A_PDR_RESULT UNREACHABLE"
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(witness_label), "{name}: {stderr}");
+            assert!(
+                stderr.contains("Q3A_BMC_REPLAY VALIDATED"),
+                "{name}: {stderr}"
+            );
+            verification.arg("--verify-bundle").arg(&bundle);
+            "candidate_frame=0"
+        };
+        let checked = verification.output().unwrap();
+        assert!(checked.status.success(), "{name}: {checked:?}");
+        assert!(
+            String::from_utf8_lossy(&checked.stdout).contains(marker),
+            "{name}: {checked:?}"
+        );
+        assert_eq!(fs::read_to_string(&fallback).unwrap_or_default(), "");
+    }
+}
+
+#[test]
 fn fixed_sequences_match_reference_horizons_and_witness_labels() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/bmc-fixed-sequences/project.q3a");

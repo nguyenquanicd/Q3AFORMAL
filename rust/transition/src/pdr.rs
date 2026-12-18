@@ -378,19 +378,7 @@ impl PdrEngine {
             .find(|property| property.name == property_name)
             .ok_or_else(|| BmcError::new(format!("unknown property '{property_name}'")))?;
         validate_property(module, property, cover_goal)?;
-        if module.next_state_equations.is_empty() {
-            return Err(BmcError::new("direct PDR requires at least one state bit"));
-        }
-        let state_bits = module
-            .next_state_equations
-            .iter()
-            .try_fold(0_usize, |sum, equation| {
-                sum.checked_add(equation.target_width as usize)
-            })
-            .ok_or_else(|| BmcError::new("PDR state-bit count exceeds platform limits"))?;
-        if state_bits > MAX_PDR_STATE_BITS {
-            return Err(BmcError::new("PDR state-bit limit reached"));
-        }
+        pdr_state_bits(module)?;
         let signal_bits = module
             .signals
             .iter()
@@ -1021,40 +1009,7 @@ fn certify_direct_pdr_invariant_impl(
         .find(|property| property.name == property_name)
         .ok_or_else(|| BmcError::new(format!("unknown property '{property_name}'")))?;
     validate_property(module, property, false)?;
-    if module.next_state_equations.is_empty() {
-        return Err(BmcError::new(
-            "PDR certification requires at least one state bit",
-        ));
-    }
-    let state_bits = module
-        .next_state_equations
-        .iter()
-        .try_fold(0_usize, |sum, equation| {
-            sum.checked_add(equation.target_width as usize)
-        })
-        .ok_or_else(|| BmcError::new("PDR state-bit count exceeds platform limits"))?;
-    if state_bits > MAX_PDR_STATE_BITS {
-        return Err(BmcError::new("PDR state-bit limit reached"));
-    }
-    let mut literal_count = 0_usize;
-    for clause in invariant {
-        for literal in clause {
-            let index = literal
-                .unsigned_abs()
-                .checked_sub(1)
-                .ok_or_else(|| BmcError::new("PDR invariant contains literal zero"))?
-                as usize;
-            if index >= state_bits {
-                return Err(BmcError::new(
-                    "PDR invariant references an unknown state bit",
-                ));
-            }
-            literal_count = literal_count.saturating_add(1);
-            if literal_count > MAX_PDR_INVARIANT_LITERALS {
-                return Err(BmcError::new("PDR invariant literal limit reached"));
-            }
-        }
-    }
+    validate_pdr_invariant(module, invariant)?;
 
     let initial = QueryBase::new(module, property_name, false, true, false, true)?;
     let free_bad = QueryBase::new(module, property_name, false, false, false, true)?;
@@ -1205,35 +1160,7 @@ pub fn regenerate_product_pdr_obligations(
             "product PDR query regeneration requires a direct same-sample assertion or cover without history guards",
         ));
     }
-    let state_bits = module
-        .next_state_equations
-        .iter()
-        .try_fold(0_usize, |sum, equation| {
-            sum.checked_add(equation.target_width as usize)
-        })
-        .ok_or_else(|| BmcError::new("PDR state-bit count exceeds platform limits"))?;
-    if state_bits == 0 || state_bits > MAX_PDR_STATE_BITS {
-        return Err(BmcError::new("PDR state-bit limit reached"));
-    }
-    let mut literal_count = 0_usize;
-    for clause in invariant {
-        for literal in clause {
-            let index = literal
-                .unsigned_abs()
-                .checked_sub(1)
-                .ok_or_else(|| BmcError::new("PDR invariant contains literal zero"))?
-                as usize;
-            if index >= state_bits {
-                return Err(BmcError::new(
-                    "PDR invariant references an unknown state bit",
-                ));
-            }
-            literal_count = literal_count.saturating_add(1);
-            if literal_count > MAX_PDR_INVARIANT_LITERALS {
-                return Err(BmcError::new("PDR invariant literal limit reached"));
-            }
-        }
-    }
+    validate_pdr_invariant(module, invariant)?;
 
     let cone = direct_property_cone(module, property_name)?;
     let initial = QueryBase::new(&cone.model, property_name, false, true, true, false)?;
@@ -1288,6 +1215,47 @@ pub fn regenerate_product_pdr_obligations(
         cnf: safety.finish(),
     });
     Ok(obligations)
+}
+
+fn pdr_state_bits(module: &TIRModule) -> Result<usize, BmcError> {
+    let count = module
+        .next_state_equations
+        .iter()
+        .try_fold(0_usize, |sum, equation| {
+            sum.checked_add(equation.target_width as usize)
+        })
+        .ok_or_else(|| BmcError::new("PDR state-bit count exceeds platform limits"))?;
+    if count > MAX_PDR_STATE_BITS {
+        return Err(BmcError::new("PDR state-bit limit reached"));
+    }
+    Ok(count)
+}
+
+fn validate_pdr_invariant(module: &TIRModule, invariant: &PdrInvariant) -> Result<(), BmcError> {
+    let state_bits = pdr_state_bits(module)?;
+    if state_bits == 0 && !invariant.is_empty() {
+        return Err(BmcError::new("stateless PDR requires an empty invariant"));
+    }
+    let mut literal_count = 0_usize;
+    for clause in invariant {
+        for literal in clause {
+            let index = literal
+                .unsigned_abs()
+                .checked_sub(1)
+                .ok_or_else(|| BmcError::new("PDR invariant contains literal zero"))?
+                as usize;
+            if index >= state_bits {
+                return Err(BmcError::new(
+                    "PDR invariant references an unknown state bit",
+                ));
+            }
+            literal_count = literal_count.saturating_add(1);
+            if literal_count > MAX_PDR_INVARIANT_LITERALS {
+                return Err(BmcError::new("PDR invariant literal limit reached"));
+            }
+        }
+    }
+    Ok(())
 }
 
 struct DirectPdrCone {

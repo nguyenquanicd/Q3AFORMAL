@@ -4484,6 +4484,61 @@ mod tests {
     }
 
     #[test]
+    fn stateless_pdr_certification_requires_only_an_empty_invariant() {
+        let mut module = TIRModule {
+            name: "stateless_safe".into(),
+            semantic_profile: "Q3A-P0-R0.9.1".into(),
+            clocks: vec!["clk".into()],
+            signals: vec![bit("clk", "input"), bit("req", "input")],
+            ..TIRModule::default()
+        };
+        let predicate = binary("==", signal("req"), signal("req"));
+        let mut property = assertion(predicate.clone());
+        property.antecedent.automaton = TIRSequenceAutomaton {
+            state_count: 2,
+            start_state: 0,
+            accepting_state: 1,
+            transitions: vec![TIRSequenceTransition {
+                source_state: 0,
+                target_state: 1,
+                repeat_min: 1,
+                repeat_max: 1,
+                predicate,
+                ..TIRSequenceTransition::default()
+            }],
+        };
+        module.properties.push(property);
+        let empty = crate::PdrInvariant::new();
+        let certificate = crate::certify_direct_pdr_invariant(
+            &module,
+            "p_safe",
+            &empty,
+            8,
+            SolveLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            certificate.conclusion,
+            crate::PdrCertificationConclusion::CertifiedForTir
+        );
+        assert_eq!(certificate.drat_checked_queries, 1);
+        for invalid in [
+            crate::PdrInvariant::from([vec![1]]),
+            crate::PdrInvariant::from([vec![]]),
+        ] {
+            let error = crate::regenerate_product_pdr_obligations(&module, "p_safe", &invalid)
+                .err()
+                .expect("stateless invariant may not constrain a nonexistent state");
+            assert!(
+                error
+                    .to_string()
+                    .contains("stateless PDR requires an empty invariant"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn clock_assumptions_and_malformed_implications_fail_closed() {
         let mut module = TIRModule {
             name: "unsupported_property_forms".into(),

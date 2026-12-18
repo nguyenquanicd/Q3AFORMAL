@@ -1,0 +1,9 @@
+Q3AFORMAL_PROJECT 2
+top dut
+source systemverilog "standalone.sv"
+source systemverilog "main.sv"
+initial q 0
+initial r 0
+option profile Q3A-P0-R0.9.1
+option engine pdr
+option property p_safe

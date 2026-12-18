@@ -1129,29 +1129,30 @@ fn lower_loaded_model(
 ) -> Option<TIRModule> {
     let four_state = syntax_profile == SyntaxProfile::FourStateDevelopment;
     let parsed = parse_project_sources_with_profile(&mut project, syntax_profile)?;
-    if parsed
+    let mut names = HashSet::new();
+    let mut selected = None;
+    for (source, module) in parsed
         .iter()
-        .flat_map(|source| &source.modules)
-        .any(|module| !module.body.instances.is_empty())
+        .flat_map(|source| source.modules.iter().map(move |module| (source, module)))
     {
+        if !names.insert(module.header.name.as_str()) {
+            return None;
+        }
+        if module.header.name == project.top {
+            selected = Some((source, module));
+        }
+    }
+    let (source, syntax) = selected?;
+    if !syntax.body.instances.is_empty() {
         if four_state || !project.initial_values.is_empty() || !project.parameters.is_empty() {
             return None;
         }
-        let mut model = lower_hierarchical_assignments(&project, &parsed)?;
+        let mut model = lower_hierarchical_assignments(&project, &parsed, assumption_scope)?;
         startup_reset::apply(&mut model, &project.startup_resets)?;
         qualify_product_expressions(&mut model, &project.profile)?;
         return Some(model);
     }
-    let mut modules = parsed
-        .iter()
-        .flat_map(|source| source.modules.iter().map(move |module| (source, module)));
-    let (source, syntax) = modules.next()?;
-    if modules.next().is_some()
-        || syntax.header.name != project.top
-        || !syntax.body.instances.is_empty()
-        || syntax.body.processes.len() > 1
-        || (four_state && !syntax.body.processes.is_empty())
-    {
+    if syntax.body.processes.len() > 1 || (four_state && !syntax.body.processes.is_empty()) {
         return None;
     }
     let parameter_values = resolve_integer_parameters(
@@ -2477,7 +2478,11 @@ struct HierarchicalLowering<'a> {
     driven_signals: HashSet<String>,
 }
 
-fn lower_hierarchical_assignments(project: &Project, parsed: &[ParsedSource]) -> Option<TIRModule> {
+fn lower_hierarchical_assignments(
+    project: &Project,
+    parsed: &[ParsedSource],
+    assumption_scope: AssumptionScope,
+) -> Option<TIRModule> {
     let mut modules = HashMap::<String, ParsedModuleRef<'_>>::new();
     for source in parsed {
         for syntax in &source.modules {
@@ -2490,7 +2495,7 @@ fn lower_hierarchical_assignments(project: &Project, parsed: &[ParsedSource]) ->
         }
     }
     let (top_source, top_syntax) = *modules.get(&project.top)?;
-    let top_signals = hierarchical_module_signals(top_syntax, &top_source.tokens)?;
+    let top_signals = hierarchical_module_signals(top_syntax, &top_source.tokens, true)?;
     let mut lowering = HierarchicalLowering {
         modules,
         active_modules: Vec::new(),
@@ -2529,19 +2534,38 @@ fn lower_hierarchical_assignments(project: &Project, parsed: &[ParsedSource]) ->
     {
         return None;
     }
+    lower_direct_assertions(
+        &mut lowering.model,
+        top_syntax,
+        &top_source.tokens,
+        &top_signals,
+        &HashMap::new(),
+        assumption_scope,
+    )?;
+    if !lowering.model.history_guards.is_empty()
+        || lowering.model.properties.iter().any(|property| {
+            !matches!(property.kind.as_str(), "assert" | "cover")
+                || property.consequent.is_some()
+                || !matches!(property.antecedent.terms.as_slice(), [term]
+                    if term.delay_from_previous == 0 && term.repeat_min == 1 && term.repeat_max == 1)
+        })
+    {
+        return None;
+    }
     Some(lowering.model)
 }
 
 fn hierarchical_module_signals(
     syntax: &ParsedModuleSyntax,
     tokens: &[Token],
+    is_top: bool,
 ) -> Option<Vec<TIRSignal>> {
     if syntax.header.parameter_port_list_present
         || !syntax.header.parameters.is_empty()
         || !syntax.body.localparams.is_empty()
         || !syntax.body.processes.is_empty()
         || !syntax.body.typedefs.is_empty()
-        || !syntax.body.properties.is_empty()
+        || (!is_top && !syntax.body.properties.is_empty())
     {
         return None;
     }
@@ -2673,7 +2697,7 @@ fn lower_hierarchical_module<'a>(
             return None;
         }
         let (child_source, child_syntax) = *lowering.modules.get(&instance.module_type)?;
-        let child_signals = hierarchical_module_signals(child_syntax, &child_source.tokens)?;
+        let child_signals = hierarchical_module_signals(child_syntax, &child_source.tokens, false)?;
         let connections_are_named = instance
             .port_connections
             .first()
@@ -6197,6 +6221,87 @@ mod tests {
             inspect_elaborated_project_json(&manifest).as_deref(),
             Some(expected_metadata.as_str())
         );
+    }
+
+    #[test]
+    fn lower_top_assertion_over_hierarchy_matches_frozen_cpp_tir() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-hierarchy-direct-property");
+        let manifest = fixture.join("project.q3a");
+        let expected = include_str!("../fixtures/lower-hierarchy-direct-property/reference.json")
+            .trim_end_matches(['\r', '\n']);
+        assert_eq!(
+            super::lower_pdr_project_json(&manifest).as_deref(),
+            Some(expected)
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "q3a-hierarchy-direct-property-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::copy(manifest, root.join("project.q3a")).unwrap();
+        let top = std::fs::read_to_string(fixture.join("top.sv")).unwrap();
+        let leaf = std::fs::read_to_string(fixture.join("leaf.sv")).unwrap();
+        std::fs::write(root.join("top.sv"), &top).unwrap();
+        std::fs::write(
+            root.join("leaf.sv"),
+            leaf.replace(
+                "endmodule",
+                "p_child: assert property (@(posedge i) i == o); endmodule",
+            ),
+        )
+        .unwrap();
+        assert!(super::lower_pdr_project_json(&root.join("project.q3a")).is_none());
+        std::fs::write(root.join("leaf.sv"), leaf).unwrap();
+        std::fs::write(root.join("top.sv"), top.replace("y == a", "a |=> y")).unwrap();
+        assert!(super::lower_pdr_project_json(&root.join("project.q3a")).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lower_explicit_top_among_unrelated_modules_matches_frozen_cpp() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-selected-top");
+        let manifest = fixture.join("project.q3a");
+        let expected = include_str!("../fixtures/lower-selected-top/reference.json").trim_end();
+        let model = super::lower_bmc_project_model(&manifest).expect("selected top model");
+        assert_eq!(super::serialize_tir(&model), expected);
+        assert_eq!(
+            super::lower_pdr_project_json(&manifest).as_deref(),
+            Some(expected)
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "q3a-explicit-top-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let copied = root.join("project.q3a");
+        std::fs::copy(&manifest, &copied).unwrap();
+        std::fs::copy(fixture.join("main.sv"), root.join("main.sv")).unwrap();
+        let spare = root.join("standalone.sv");
+        for source in [
+            "module dut(input logic x); endmodule\n",
+            "module unrelated(input logic x); endmodule\nmodule unrelated(input logic x); endmodule\n",
+        ] {
+            std::fs::write(&spare, source).unwrap();
+            assert!(super::lower_pdr_project_json(&copied).is_none());
+        }
+        std::fs::copy(fixture.join("standalone.sv"), spare).unwrap();
+        let missing = std::fs::read_to_string(&copied)
+            .unwrap()
+            .replace("top dut", "top absent");
+        std::fs::write(&copied, missing).unwrap();
+        assert!(super::lower_pdr_project_json(&copied).is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
