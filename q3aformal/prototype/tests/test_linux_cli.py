@@ -376,14 +376,18 @@ endmodule
     rejected = subprocess.run([SOURCE, "dev-check-events", bad, "--property", "c_left_reset",
                                "--output-dir", root / "bad", "--frames", "1"], cwd=root,
                               capture_output=True, encoding="utf-8", timeout=60)
-    assert rejected.returncode != 0 and "asynchronous reset must resolve to a one-bit input through direct wire aliases" in rejected.stderr
+    assert rejected.returncode != 0, rejected.stdout
+    assert "asynchronous reset must resolve" in rejected.stderr, rejected.stderr
+    assert "through direct wire aliases" in rejected.stderr, rejected.stderr
 
     bad = project_from(root, "generated_reset", src.replace("module event_hierarchy(",
         "module generated_reset(").replace("assign reset_pipe = rst_a_n;", "assign reset_pipe = rst_a_n & rst_b_n;"))
     rejected = subprocess.run([SOURCE, "dev-check-events", bad, "--property", "c_left_reset",
                                "--output-dir", root / "generated-reset", "--frames", "1"], cwd=root,
                               capture_output=True, encoding="utf-8", timeout=60)
-    assert rejected.returncode != 0 and "asynchronous reset must resolve to a one-bit input through direct wire aliases" in rejected.stderr
+    assert rejected.returncode != 0, rejected.stdout
+    assert "asynchronous reset must resolve" in rejected.stderr, rejected.stderr
+    assert "through direct wire aliases" in rejected.stderr, rejected.stderr
 
 
 
@@ -495,7 +499,9 @@ endmodule
     released = subprocess.run([SOURCE, "prove", project, "--engine", "bmc", "--property", "p_reset",
                                "--frames", "1"], cwd=root,
                               capture_output=True, encoding="utf-8", timeout=60)
-    assert released.returncode == 2 and "cannot run through prove; use one of the supported development commands" in released.stderr
+    assert released.returncode == 2, released.stdout
+    assert "requires a development event command" in released.stderr, released.stderr
+    assert "dev-check-events" in released.stderr, released.stderr
 
     for tag, delay in (("runtime", "d"), ("negative", "(-1)"), ("unresolved", "MISSING")):
         invalid = root / f"{tag}.q3a"

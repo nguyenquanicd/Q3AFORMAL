@@ -63,6 +63,12 @@ fn standalone_parse_matches_reference_and_keeps_unqualified_inputs_on_fallback()
         ),
         ("module m; /* unclosed", true, 1, "Q3A_LEX_ERROR"),
         (
+            "module m(x, y); input x; endmodule",
+            false,
+            1,
+            "missing direction declaration for non-ANSI port",
+        ),
+        (
             "unexpected module m; endmodule",
             false,
             1,

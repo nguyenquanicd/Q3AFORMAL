@@ -151,7 +151,7 @@ pub fn inspect_project_report(manifest_path: &Path) -> Option<String> {
 
 /// Render the successful standalone parse report for complete module-only input.
 pub fn inspect_source_report(name: &str, tokens: &[Token]) -> Option<String> {
-    let modules = parse_module_bodies(tokens, SyntaxProfile::Released).ok()?;
+    let modules = parse_modules_with_ansi_ports(tokens, SyntaxProfile::Released)?;
     if modules.is_empty() {
         return None;
     }
@@ -5148,6 +5148,25 @@ struct IncludeCache {
     files: Vec<SourceFile>,
 }
 
+fn parse_modules_with_ansi_ports(
+    tokens: &[Token],
+    profile: SyntaxProfile,
+) -> Option<Vec<ParsedModuleSyntax>> {
+    let modules = parse_module_bodies(tokens, profile).ok()?;
+    // Non-ANSI headers require reconciling body port declarations and storage.
+    // The reference parser still owns that validation.
+    modules
+        .iter()
+        .all(|module| {
+            module
+                .header
+                .ports
+                .iter()
+                .all(|port| port.direction.is_some())
+        })
+        .then_some(modules)
+}
+
 fn parse_project_sources(project: &mut Project) -> Option<Vec<ParsedSource>> {
     parse_project_sources_with_profile(project, SyntaxProfile::Released)
 }
@@ -5217,7 +5236,7 @@ fn parse_project_sources_with_profile(
         }) {
             return None;
         }
-        let modules = parse_module_bodies(&tokens, syntax_profile).ok()?;
+        let modules = parse_modules_with_ansi_ports(&tokens, syntax_profile)?;
         if modules.is_empty() {
             return None;
         }
@@ -5280,7 +5299,7 @@ fn parse_project_sources_with_profile(
             }) {
                 return None;
             }
-            let modules = parse_module_bodies(&tokens, syntax_profile).ok()?;
+            let modules = parse_modules_with_ansi_ports(&tokens, syntax_profile)?;
             if modules.is_empty()
                 || !modules
                     .iter()
