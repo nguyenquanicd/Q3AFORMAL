@@ -1260,76 +1260,79 @@ fn bounded_history_guard<'a>(
     module: &TIRModule,
     property: &'a TIRProperty,
 ) -> Result<Option<&'a str>, BmcError> {
-    fn references_match(
-        expression: &TypedExpression,
-        module: &TIRModule,
-        maximum_stage: &mut Option<usize>,
-    ) -> bool {
-        if expression.kind == "history_ref" {
-            let Some((_, stage)) = history_data_stage(&expression.value) else {
-                return false;
-            };
-            *maximum_stage = Some(maximum_stage.map_or(stage, |maximum| maximum.max(stage)));
-            return module
-                .signals
-                .iter()
-                .any(|signal| signal.role == "history_data" && signal.name == expression.value)
-                && expression.width == 1
-                && !expression.is_signed
-                && expression.operands.is_empty();
-        }
-        expression
-            .operands
-            .iter()
-            .all(|operand| references_match(operand, module, maximum_stage))
-    }
-    let mut maximum_stage = None;
-    let valid_references = property
-        .antecedent
-        .terms
-        .iter()
-        .all(|term| references_match(&term.predicate, module, &mut maximum_stage));
-    let mut consequent_stage = None;
-    let valid_consequent = property
-        .consequent
-        .iter()
-        .flat_map(|sequence| &sequence.terms)
-        .all(|term| references_match(&term.predicate, module, &mut consequent_stage))
-        && consequent_stage.is_none();
-    let name = property.history_guard_signal.as_str();
-    let delay = property.history_guard_delay;
-    if name.is_empty()
-        && delay == 0
-        && property.antecedent_history_guard_signal.is_empty()
-        && property.antecedent_history_guard_delay == 0
-        && property.consequent_history_guard_signal.is_empty()
-        && property.consequent_history_guard_delay == 0
-        && valid_references
-        && valid_consequent
-        && maximum_stage.is_none()
-    {
-        return Ok(None);
-    }
-    if (1..=256).contains(&delay)
-        && property.kind == "assert"
-        && property.split_history_guards
-        && property.antecedent_history_guard_signal == name
-        && property.antecedent_history_guard_delay == delay
-        && property.consequent_history_guard_signal.is_empty()
-        && property.consequent_history_guard_delay == 0
-        && module.history_guards.iter().any(|guard| {
-            guard.clock == property.clock && guard.delay == delay && guard.valid_signal == name
-        })
-        && valid_references
-        && valid_consequent
-        && maximum_stage == Some(delay as usize - 1)
-    {
-        Ok(Some(name))
+    let invalid =
+        || BmcError::new("property history guard is outside the Rust bounded assertion subset");
+    let (left_depth, left_warmup) =
+        sampled_sequence_requirements(module, &property.antecedent).ok_or_else(invalid)?;
+    let (right_depth, right_warmup) = if let Some(consequent) = &property.consequent {
+        sampled_sequence_requirements(module, consequent).ok_or_else(invalid)?
     } else {
-        Err(BmcError::new(
-            "property history guard is outside the Rust bounded assertion subset",
-        ))
+        (0, 0)
+    };
+    let depth = left_depth.max(right_depth);
+    if depth != 0 && (property.kind != "assert" || !property.split_history_guards) {
+        return Err(invalid());
     }
+    for (expected, delay, name) in [
+        (
+            depth,
+            property.history_guard_delay,
+            property.history_guard_signal.as_str(),
+        ),
+        (
+            left_warmup,
+            property.antecedent_history_guard_delay,
+            property.antecedent_history_guard_signal.as_str(),
+        ),
+        (
+            right_warmup,
+            property.consequent_history_guard_delay,
+            property.consequent_history_guard_signal.as_str(),
+        ),
+    ] {
+        if delay != expected
+            || (delay == 0 && !name.is_empty())
+            || (delay != 0
+                && !module.history_guards.iter().any(|guard| {
+                    guard.clock == property.clock
+                        && guard.delay == delay
+                        && guard.valid_signal == name
+                }))
+        {
+            return Err(invalid());
+        }
+    }
+    Ok((left_warmup != 0).then_some(property.antecedent_history_guard_signal.as_str()))
+}
+
+fn sampled_sequence_requirements(module: &TIRModule, sequence: &TIRSequence) -> Option<(u64, u64)> {
+    let (mut depth, mut warmup, mut earliest) = (0, 0, 0_u64);
+    for term in &sequence.terms {
+        earliest = earliest.checked_add(term.delay_from_previous)?;
+        let mut pending = vec![&term.predicate];
+        while let Some(expression) = pending.pop() {
+            if expression.kind == "history_ref" {
+                let (_, stage) = history_data_stage(&expression.value)?;
+                let delay = u64::try_from(stage).ok()?.checked_add(1)?;
+                if delay > 256
+                    || expression.width != 1
+                    || expression.is_signed
+                    || !expression.operands.is_empty()
+                    || !module.signals.iter().any(|signal| {
+                        signal.role == "history_data" && signal.name == expression.value
+                    })
+                {
+                    return None;
+                }
+                depth = depth.max(delay);
+                warmup = warmup.max(delay.saturating_sub(earliest));
+            } else {
+                pending.extend(&expression.operands);
+            }
+        }
+        earliest = earliest.checked_add(term.repeat_min.saturating_sub(1))?;
+    }
+    Some((depth, warmup))
 }
 
 fn validate_property(
@@ -1489,7 +1492,8 @@ fn validate_property_kind(
     property: &TIRProperty,
     expected_kind: &str,
 ) -> Result<(), BmcError> {
-    if bounded_history_guard(module, property)?.is_some() {
+    bounded_history_guard(module, property)?;
+    if property.history_guard_delay != 0 {
         return Err(BmcError::new(
             "sampled-history properties require bounded assertion checking",
         ));
@@ -1573,10 +1577,10 @@ fn bounded_sequence_window(
         || property.falling_edge
         || property.disable_iff.is_some()
         || !module.clocks.contains(&property.clock)
-        || bounded_history_guard(module, property)?.is_some()
     {
         return Err(unsupported_bounded_sequence());
     }
+    bounded_history_guard(module, property)?;
     let antecedent = bounded_linear_sequence_horizon(module, &property.antecedent)?;
     match (implication_delay, &property.consequent) {
         (Some(delay), Some(sequence)) => {
@@ -1651,7 +1655,7 @@ fn bounded_cover_sequence(
 
 fn unsupported_bounded_sequence() -> BmcError {
     BmcError::new(
-        "Rust bounded sequence requires one bounded linear path without history or disable iff",
+        "Rust bounded sequence requires one qualified bounded linear path without disable iff",
     )
 }
 
@@ -1660,9 +1664,7 @@ fn bounded_linear_sequence_horizon(
     sequence: &TIRSequence,
 ) -> Result<usize, BmcError> {
     fn unsupported_sample(expression: &TypedExpression) -> bool {
-        expression.is_signed
-            || expression.kind == "history_ref"
-            || expression.operands.iter().any(unsupported_sample)
+        expression.is_signed || expression.operands.iter().any(unsupported_sample)
     }
     if sequence.terms.len() > 256
         || sequence.terms.iter().any(|term| {
@@ -1775,6 +1777,8 @@ impl SequenceEncoder<'_, '_> {
         window: BoundedAssertionWindow,
     ) -> Result<Vec<BoolValue>, BmcError> {
         let mut violations = Vec::new();
+        let antecedent_guard = q3aformal_model::antecedent_history_guard(property);
+        let consequent_guard = q3aformal_model::consequent_history_guard(property);
         if let Some(consequent) = &property.consequent {
             let last_end = self
                 .frames
@@ -1791,15 +1795,34 @@ impl SequenceEncoder<'_, '_> {
                         }
                     };
                     let violation = make_and(self.builder, antecedent, consequent_match.invert())?;
+                    let violation = self.guard_violation(violation, antecedent_guard, start)?;
+                    let violation = self.guard_violation(violation, consequent_guard, sample)?;
                     violations.push(violation);
                 }
             }
         } else {
             for start in 0..self.frames.len().saturating_sub(window.horizon) {
-                violations.push(self.any_match(&property.antecedent, start)?.invert());
+                let violation = self.any_match(&property.antecedent, start)?.invert();
+                violations.push(self.guard_violation(violation, antecedent_guard, start)?);
             }
         }
         Ok(violations)
+    }
+
+    fn guard_violation(
+        &mut self,
+        violation: BoolValue,
+        guard: &str,
+        sample: usize,
+    ) -> Result<BoolValue, BmcError> {
+        if guard.is_empty() {
+            return Ok(violation);
+        }
+        make_and(
+            self.builder,
+            violation,
+            self.frames[sample][self.signals[guard].offset],
+        )
     }
 
     fn any_match(&mut self, sequence: &TIRSequence, start: usize) -> Result<BoolValue, BmcError> {

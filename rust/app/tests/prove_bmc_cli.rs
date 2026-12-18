@@ -103,6 +103,58 @@ fn comparable(mut summary: JsonValue) -> JsonValue {
 }
 
 #[test]
+fn product_bmc_preserves_split_history_activation_in_its_json_report() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../source-manager/fixtures/lower-history-implication/project.q3a");
+    let temporary = TempDir::create();
+    let native = OsStr::new(env!("CARGO_BIN_EXE_q3aformal-sourcecheck"));
+    let reference = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY");
+    for (property, frames, code, activation) in [
+        ("p_both", "1", 1, "NOT_REACHED"),
+        ("p_cons", "1", 0, "REACHED"),
+        ("p_proven", "3", 1, "REACHED"),
+    ] {
+        let output = proof(
+            native,
+            &temporary.0,
+            &fixture,
+            property,
+            frames,
+            reference.as_ref(),
+        );
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let summary = |output: &Output| {
+            q3aformal_json::parse(std::str::from_utf8(&output.stdout).unwrap().trim()).unwrap()
+        };
+        let document = summary(&output);
+        let actual = &document.at("properties").unwrap().array().unwrap()[0];
+        assert_eq!(
+            actual
+                .at("vacuity")
+                .unwrap()
+                .at("activation")
+                .unwrap()
+                .string()
+                .unwrap(),
+            activation
+        );
+        if let Some(reference) = &reference {
+            let oracle = proof(reference, &temporary.0, &fixture, property, frames, None);
+            assert_eq!(oracle.status.code(), Some(code), "{oracle:?}");
+            assert_eq!(
+                &summary(&oracle).at("properties").unwrap().array().unwrap()[0],
+                actual
+            );
+        }
+    }
+    assert!(
+        fs::read(temporary.0.join("fallback.log"))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn product_bmc_preserves_sampled_history_activation_and_replays_its_failure() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../q3aformal/prototype/pdr-pipeline.q3a");

@@ -144,6 +144,95 @@ fn run(command: &mut Command, fallback: &Path) -> Output {
 }
 
 #[test]
+fn sampled_implications_check_each_side_at_its_own_start_and_revalidate() {
+    let project = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../source-manager/fixtures/lower-history-implication/project.q3a");
+    let temp = tempfile::tempdir().unwrap();
+    let fallback = temp.path().join("fallback.log");
+    let native = env!("CARGO_BIN_EXE_q3aformal-sourcecheck");
+    let reference = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY");
+    for (property, bound, status, vacuity, candidate) in [
+        ("p_ante", "1", "BOUNDED_PASS", "VACUOUS", None),
+        ("p_ante", "2", "BOUNDED_FAIL", "NONVACUOUS", Some(2)),
+        ("p_cons", "1", "BOUNDED_FAIL", "NONVACUOUS", Some(1)),
+        ("p_both", "1", "BOUNDED_PASS", "VACUOUS", None),
+        ("p_both", "2", "BOUNDED_FAIL", "NONVACUOUS", Some(2)),
+        ("p_delayed", "4", "BOUNDED_FAIL", "NONVACUOUS", Some(2)),
+        ("p_proven", "3", "BOUNDED_PASS", "NONVACUOUS", None),
+        ("p_sequence", "2", "BOUNDED_FAIL", "NONVACUOUS", Some(0)),
+    ] {
+        let bundle = temp.path().join(format!("{property}-{bound}"));
+        let output = run(
+            Command::new(native)
+                .arg("--bmc")
+                .arg(&project)
+                .args(["--property", property, "--frames", bound, "--bundle-dir"])
+                .arg(&bundle),
+            &fallback,
+        );
+        assert!(output.status.success(), "{property}: {output:?}");
+        let actual = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            actual.contains(&format!("Q3A_BMC_STATUS {status}")),
+            "{actual}"
+        );
+        assert!(
+            actual.contains(&format!("Q3A_BMC_VACUITY {vacuity}")),
+            "{actual}"
+        );
+        if let Some(frame) = candidate {
+            assert!(
+                actual.contains(&format!("Q3A_BMC_COUNTEREXAMPLE_CANDIDATE frame={frame}")),
+                "{actual}"
+            );
+        }
+        if let Some(reference) = &reference {
+            let output = Command::new(reference)
+                .arg("--bmc")
+                .arg(&project)
+                .args(["--property", property, "--frames", bound])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let expected = String::from_utf8(output.stdout).unwrap();
+            for marker in [
+                "Q3A_BMC_STATUS ",
+                "Q3A_BMC_VACUITY ",
+                "Q3A_BMC_BOUNDARY_OBLIGATIONS ",
+            ] {
+                assert_eq!(
+                    actual.lines().find(|line| line.starts_with(marker)),
+                    expected.lines().find(|line| line.starts_with(marker)),
+                    "{property} at {bound}: {marker}"
+                );
+            }
+        }
+        let verified = run(
+            Command::new(native).arg("--verify-bundle").arg(&bundle),
+            &fallback,
+        );
+        assert!(verified.status.success(), "{verified:?}");
+        let report = String::from_utf8(verified.stdout).unwrap();
+        assert!(
+            report.contains("Q3A_BUNDLE_SOURCE_TO_TIR RECOMPILED_MATCHED"),
+            "{report}"
+        );
+        if status == "BOUNDED_PASS" {
+            assert!(
+                report.contains("Q3A_BUNDLE_DRAT_ARTIFACT ACCEPTED"),
+                "{report}"
+            );
+        } else {
+            assert!(
+                report.contains("Q3A_BUNDLE_TRACE_REPLAY VALIDATED"),
+                "{report}"
+            );
+        }
+    }
+    assert_eq!(fs::read_to_string(fallback).unwrap(), "");
+}
+
+#[test]
 fn sibling_sampled_history_matches_the_reference_and_replays_bundles() {
     let project = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../source-manager/fixtures/lower-hierarchy-child-history/project.q3a");

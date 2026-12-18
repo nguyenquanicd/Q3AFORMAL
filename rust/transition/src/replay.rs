@@ -4,7 +4,10 @@
 //! reported trace satisfies the T-IR initialization and transition equations
 //! and that the selected direct assertion fails at the reported first frame.
 
-use q3aformal_model::{TIRModule, TIRProperty, TIRSequence, TypedExpression};
+use q3aformal_model::{
+    TIRModule, TIRProperty, TIRSequence, TypedExpression, antecedent_history_guard,
+    consequent_history_guard,
+};
 use std::collections::{BTreeSet, HashMap};
 
 pub(super) fn supports_counterexample_replay(module: &TIRModule, property_name: &str) -> bool {
@@ -557,6 +560,8 @@ fn first_sequence_failure(
     trace: &[Vec<u64>],
     signals: &HashMap<&str, usize>,
 ) -> Result<Option<usize>, String> {
+    let antecedent_guard = history_guard_index(antecedent_history_guard(property), signals)?;
+    let consequent_guard = history_guard_index(consequent_history_guard(property), signals)?;
     let mut remaining = super::MAX_SEQUENCE_PREDICATE_EVALUATIONS;
     if let Some(consequent) = &property.consequent {
         let last_end = trace
@@ -564,6 +569,9 @@ fn first_sequence_failure(
             .saturating_sub(window.implication_delay + window.consequent_horizon);
         let mut checked_consequents = HashMap::new();
         for start in 0..last_end {
+            if antecedent_guard.is_some_and(|index| trace[start][index] == 0) {
+                continue;
+            }
             for end in sequence_ends(
                 &property.antecedent,
                 start,
@@ -572,6 +580,9 @@ fn first_sequence_failure(
                 &mut remaining,
             )? {
                 let sample = end + window.implication_delay;
+                if consequent_guard.is_some_and(|index| trace[sample][index] == 0) {
+                    continue;
+                }
                 let matches = match checked_consequents.entry(sample) {
                     std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                     std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
@@ -586,6 +597,9 @@ fn first_sequence_failure(
         }
     } else {
         for start in 0..trace.len().saturating_sub(window.horizon) {
+            if antecedent_guard.is_some_and(|index| trace[start][index] == 0) {
+                continue;
+            }
             if sequence_ends(&property.antecedent, start, trace, signals, &mut remaining)?
                 .is_empty()
             {
@@ -594,6 +608,20 @@ fn first_sequence_failure(
         }
     }
     Ok(None)
+}
+
+fn history_guard_index(
+    name: &str,
+    signals: &HashMap<&str, usize>,
+) -> Result<Option<usize>, String> {
+    if name.is_empty() {
+        return Ok(None);
+    }
+    signals
+        .get(name)
+        .copied()
+        .map(Some)
+        .ok_or_else(|| format!("history guard '{name}' is missing from the model"))
 }
 
 fn sequence_ends(
@@ -1014,6 +1042,45 @@ mod tests {
         assert_eq!(endpoint(1, &trace[..2]), None);
         assert_eq!(endpoint(1, &trace), Some(2));
         assert_eq!(endpoint(0, &[vec![0, 0], vec![0, 1]]), None);
+    }
+
+    #[test]
+    fn implication_replay_checks_each_guard_at_its_own_start_sample() {
+        let mut assertion = property(constant(true));
+        assertion.implication = "nonoverlapped".to_owned();
+        assertion.split_history_guards = true;
+        assertion.antecedent_history_guard_signal = "antecedent_valid".to_owned();
+        assertion.consequent_history_guard_signal = "consequent_valid".to_owned();
+        assertion.antecedent.terms[0].delay_from_previous = 1;
+        let mut consequent = property(constant(false)).antecedent;
+        consequent.terms[0].delay_from_previous = 1;
+        assertion.consequent = Some(consequent);
+        let signals = super::HashMap::from([("antecedent_valid", 0), ("consequent_valid", 1)]);
+        let first = |antecedent_start, consequent_start, frames| {
+            let trace = (0..frames)
+                .map(|frame| {
+                    vec![
+                        u64::from(frame >= antecedent_start),
+                        u64::from(frame >= consequent_start),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            super::first_sequence_failure(
+                &assertion,
+                crate::BoundedAssertionWindow {
+                    implication_delay: 1,
+                    consequent_horizon: 1,
+                    horizon: 3,
+                },
+                &trace,
+                &signals,
+            )
+            .unwrap()
+        };
+        assert_eq!(first(0, 0, 6), Some(2));
+        assert_eq!(first(1, 0, 6), Some(3));
+        assert_eq!(first(0, 4, 6), Some(4));
+        assert_eq!(first(0, 4, 5), None);
     }
 
     #[test]
