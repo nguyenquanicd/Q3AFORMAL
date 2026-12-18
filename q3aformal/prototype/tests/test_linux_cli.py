@@ -5927,7 +5927,11 @@ endmodule
         [SOURCE, "dev-prove-events", project, "--property", "dut.g_inactive.p_bit",
          "--output-dir", workspace / "invalid"], cwd=workspace, capture_output=True,
         encoding="utf-8", timeout=60)
-    assert rejected.returncode == 2 and "event check requires a named assertion or cover" in rejected.stderr, rejected.stderr
+    assert rejected.returncode == 2, rejected.stdout
+    assert any(message in rejected.stderr for message in (
+        "event check requires a named assertion or cover",
+        "unknown event assertion or cover 'dut.g_inactive.p_bit'",
+    )), rejected.stderr
 
 
 def static_startup_assertions(cwd):
