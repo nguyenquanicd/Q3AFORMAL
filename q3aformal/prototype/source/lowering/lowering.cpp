@@ -3881,6 +3881,18 @@ TypedExpression lower_dimension_pattern(const std::vector<frontend::Token>& toke
                 AggregateExpressionTypes aggregate_types;
                 auto expression = lower(source, width, true, &aggregate_types);
                 if (aggregate_default) {
+                    // A scalar enum already fills its backing bit dimension.
+                    // Shape matching a literal or conditional may omit that
+                    // dimension, but recursing would broadcast one truncated bit.
+                    if (remaining == 1 && signal.packed_members.empty() && signal.enum_type &&
+                        expression.enum_type == signal.enum_type &&
+                        std::any_of(constants.begin(), constants.end(), [&](const auto& entry) {
+                            const auto& constant = entry.second;
+                            return !constant.unpacked_array && constant.enum_type == signal.enum_type &&
+                                constant.width == width;
+                        })) {
+                        return expression;
+                    }
                     const auto end = signal.packed_dimensions.end();
                     const std::vector<frontend::PackedDimension> element_dimensions(end - remaining, end);
                     if ((!signal.enum_type || expression.enum_type == signal.enum_type) &&
