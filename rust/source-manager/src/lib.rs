@@ -2495,7 +2495,7 @@ fn lower_hierarchical_assignments(
         }
     }
     let (top_source, top_syntax) = *modules.get(&project.top)?;
-    let top_signals = hierarchical_module_signals(top_syntax, &top_source.tokens, true)?;
+    let top_signals = hierarchical_module_signals(top_syntax, &top_source.tokens)?;
     let mut lowering = HierarchicalLowering {
         modules,
         active_modules: Vec::new(),
@@ -2542,12 +2542,17 @@ fn lower_hierarchical_assignments(
         &HashMap::new(),
         assumption_scope,
     )?;
+    let mut property_names = HashSet::new();
     if !lowering.model.history_guards.is_empty()
         || lowering.model.properties.iter().any(|property| {
-            !matches!(property.kind.as_str(), "assert" | "cover")
-                || property.consequent.is_some()
-                || !matches!(property.antecedent.terms.as_slice(), [term]
-                    if term.delay_from_previous == 0 && term.repeat_min == 1 && term.repeat_max == 1)
+            !property_names.insert(property.name.as_str())
+                || !matches!(property.kind.as_str(), "assert" | "cover")
+                || (assumption_scope == AssumptionScope::Direct
+                    && !is_direct_hierarchy_property(property))
+                || std::iter::once(&property.antecedent)
+                    .chain(property.consequent.iter())
+                    .flat_map(|sequence| &sequence.terms)
+                    .any(|term| term.repeat_min != term.repeat_max)
         })
     {
         return None;
@@ -2558,14 +2563,12 @@ fn lower_hierarchical_assignments(
 fn hierarchical_module_signals(
     syntax: &ParsedModuleSyntax,
     tokens: &[Token],
-    is_top: bool,
 ) -> Option<Vec<TIRSignal>> {
     if syntax.header.parameter_port_list_present
         || !syntax.header.parameters.is_empty()
         || !syntax.body.localparams.is_empty()
         || !syntax.body.processes.is_empty()
         || !syntax.body.typedefs.is_empty()
-        || (!is_top && !syntax.body.properties.is_empty())
     {
         return None;
     }
@@ -2697,7 +2700,7 @@ fn lower_hierarchical_module<'a>(
             return None;
         }
         let (child_source, child_syntax) = *lowering.modules.get(&instance.module_type)?;
-        let child_signals = hierarchical_module_signals(child_syntax, &child_source.tokens, false)?;
+        let child_signals = hierarchical_module_signals(child_syntax, &child_source.tokens)?;
         let connections_are_named = instance
             .port_connections
             .first()
@@ -2818,7 +2821,76 @@ fn lower_hierarchical_module<'a>(
             &child_aliases,
         )?;
     }
+    if !instance_path.is_empty() && !syntax.body.properties.is_empty() {
+        lower_child_hierarchy_properties(lowering, module, instance_path, local_signals, aliases)?;
+    }
     lowering.active_modules.pop();
+    Some(())
+}
+
+fn is_direct_hierarchy_property(property: &TIRProperty) -> bool {
+    property.consequent.is_none()
+        && matches!(property.antecedent.terms.as_slice(), [term]
+            if term.delay_from_previous == 0 && term.repeat_min == 1 && term.repeat_max == 1)
+}
+
+fn lower_child_hierarchy_properties(
+    lowering: &mut HierarchicalLowering<'_>,
+    (source, syntax): ParsedModuleRef<'_>,
+    instance_path: &str,
+    local_signals: &[TIRSignal],
+    aliases: &HashMap<String, TypedExpression>,
+) -> Option<()> {
+    let mut local = TIRModule {
+        semantic_profile: lowering.model.semantic_profile.clone(),
+        signals: local_signals.to_vec(),
+        ..TIRModule::default()
+    };
+    lower_direct_assertions(
+        &mut local,
+        syntax,
+        &source.tokens,
+        local_signals,
+        &HashMap::new(),
+        AssumptionScope::None,
+    )?;
+    if !local.history_guards.is_empty() {
+        return None;
+    }
+    let [clock] = local.clocks.as_slice() else {
+        return None;
+    };
+    let clock = aliases.get(clock)?;
+    if clock.kind != "signal"
+        || !lowering
+            .model
+            .signals
+            .iter()
+            .any(|signal| signal.name == clock.value && signal.role == "input" && signal.width == 1)
+    {
+        return None;
+    }
+    match lowering.model.clocks.as_slice() {
+        [] => lowering.model.clocks.push(clock.value.clone()),
+        [previous] if previous == &clock.value => {}
+        _ => return None,
+    }
+    for mut property in local.properties {
+        if !is_direct_hierarchy_property(&property) {
+            return None;
+        }
+        property.name = format!("{instance_path}.{}", property.name);
+        property.clock.clone_from(&clock.value);
+        let term = property.antecedent.terms.first_mut()?;
+        let predicate =
+            substitute_scalar_aliases(std::mem::take(&mut term.predicate), aliases, local_signals)?;
+        term.predicate = predicate.clone();
+        let [transition] = property.antecedent.automaton.transitions.as_mut_slice() else {
+            return None;
+        };
+        transition.predicate = predicate;
+        lowering.model.properties.push(property);
+    }
     Some(())
 }
 
@@ -6261,6 +6333,20 @@ mod tests {
         std::fs::write(root.join("top.sv"), top.replace("y == a", "a |=> y")).unwrap();
         assert!(super::lower_pdr_project_json(&root.join("project.q3a")).is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lower_properties_of_repeated_child_instances_matches_frozen_cpp() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-hierarchy-child-property/project.q3a");
+        let expected =
+            include_str!("../fixtures/lower-hierarchy-child-property/reference.json").trim_end();
+        let model = super::lower_bmc_project_model(&fixture).expect("child property aliases lower");
+        assert_eq!(super::serialize_tir(&model), expected);
+        assert_eq!(
+            super::lower_pdr_project_json(&fixture).as_deref(),
+            Some(expected)
+        );
     }
 
     #[test]

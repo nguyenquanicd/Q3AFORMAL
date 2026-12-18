@@ -41,6 +41,8 @@ fn multi_source_pdr_verifies_the_explicit_top_and_combinational_hierarchy() {
     for (fixture, property) in [
         ("lower-selected-top", "p_safe"),
         ("lower-hierarchy-direct-property", "p_h"),
+        ("lower-hierarchy-child-property", "left.p_copy"),
+        ("lower-hierarchy-child-property", "right.p_copy"),
     ] {
         let temporary = TempDir::new();
         let fallback = temporary.path("fallback.jsonl");
@@ -402,6 +404,136 @@ fn fixed_sequences_match_reference_horizons_and_witness_labels() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn fixed_temporal_hierarchy_matches_reference_and_revalidates_bundles() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../source-manager/fixtures/lower-hierarchy-fixed-temporal");
+    let manifest = fixture.join("project.q3a");
+    let temporary = TempDir::new();
+    let fallback = temporary.path("fallback.jsonl");
+    let native = std::ffi::OsStr::new(env!("CARGO_BIN_EXE_q3aformal-sourcecheck"));
+    let reference = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY");
+    let lowered = Command::new(native)
+        .arg("--lower-project")
+        .arg(&manifest)
+        .env_remove("RUST_ANYTHING_MODE")
+        .env("RUST_ANYTHING_FALLBACK_LOG", &fallback)
+        .output()
+        .unwrap();
+    assert!(lowered.status.success(), "{lowered:?}");
+    assert_eq!(
+        String::from_utf8(lowered.stdout).unwrap().trim_end(),
+        fs::read_to_string(fixture.join("reference.json"))
+            .unwrap()
+            .trim_end()
+    );
+    let summary = |stdout: &[u8]| {
+        String::from_utf8_lossy(stdout)
+            .lines()
+            .filter(|line| {
+                [
+                    "Q3A_BMC_STATUS ",
+                    "Q3A_BMC_BOUNDARY_OBLIGATIONS ",
+                    "Q3A_BMC_VACUITY ",
+                    "Q3A_BMC_REPLAY ",
+                    "Q3A_BMC_COUNTEREXAMPLE_CANDIDATE ",
+                ]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    for (property, status, evidence) in [
+        ("p_hold", "BOUNDED_FAIL", "candidate_frame=5"),
+        (
+            "p_later",
+            "BOUNDED_PASS",
+            "Q3A_BUNDLE_DRAT_ARTIFACT ACCEPTED",
+        ),
+        (
+            "p_inactive",
+            "BOUNDED_PASS",
+            "Q3A_BUNDLE_DRAT_ARTIFACT ACCEPTED",
+        ),
+    ] {
+        let bundle = temporary.path(property);
+        let run = |program: &std::ffi::OsStr, bundle: Option<&std::path::Path>| {
+            let mut command = Command::new(program);
+            command
+                .arg("--bmc")
+                .arg(&manifest)
+                .args(["--property", property, "--frames", "5"])
+                .env_remove("RUST_ANYTHING_MODE")
+                .env("RUST_ANYTHING_FALLBACK_LOG", &fallback)
+                .current_dir(&temporary.0);
+            if let Some(bundle) = bundle {
+                command.arg("--bundle-dir").arg(bundle);
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{property}: {output:?}");
+            summary(&output.stdout)
+        };
+        let actual = run(native, Some(&bundle));
+        assert!(actual.contains(&format!("Q3A_BMC_STATUS {status}")));
+        assert!(actual.contains(&"Q3A_BMC_BOUNDARY_OBLIGATIONS INCOMPLETE".to_owned()));
+        if let Some(reference) = &reference {
+            assert_eq!(actual, run(reference, None), "{property}");
+        }
+        let verified = Command::new(native)
+            .arg("--verify-bundle")
+            .arg(&bundle)
+            .env_remove("RUST_ANYTHING_MODE")
+            .env("RUST_ANYTHING_FALLBACK_LOG", &fallback)
+            .output()
+            .unwrap();
+        assert!(verified.status.success(), "{property}: {verified:?}");
+        let stdout = String::from_utf8(verified.stdout).unwrap();
+        assert!(
+            stdout.contains("Q3A_BUNDLE_SOURCE_TO_TIR RECOMPILED_MATCHED"),
+            "{stdout}"
+        );
+        assert!(stdout.contains(evidence), "{stdout}");
+    }
+    let prove = |binary: &std::ffi::OsStr| {
+        let output = Command::new(binary)
+            .arg("prove")
+            .arg(&manifest)
+            .args([
+                "--engine",
+                "bmc",
+                "--property",
+                "p_inactive",
+                "--frames",
+                "5",
+            ])
+            .env_remove("RUST_ANYTHING_MODE")
+            .env("RUST_ANYTHING_FALLBACK_LOG", &fallback)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stdout = std::str::from_utf8(&output.stdout).unwrap();
+        let record = q3aformal_json::parse(stdout.trim()).unwrap();
+        assert_eq!(
+            record.at("status").unwrap().string().unwrap(),
+            "BOUNDED_PASS"
+        );
+        record.at("properties").unwrap().array().unwrap()[0]
+            .at("vacuity")
+            .unwrap()
+            .clone()
+    };
+    let vacuity = prove(native);
+    assert_eq!(
+        vacuity.at("activation").unwrap().string().unwrap(),
+        "NOT_REACHED"
+    );
+    if let Some(reference) = &reference {
+        assert_eq!(vacuity, prove(reference));
+    }
+    assert_eq!(fs::read_to_string(fallback).unwrap(), "");
 }
 
 #[test]

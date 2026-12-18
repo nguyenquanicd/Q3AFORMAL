@@ -1,12 +1,11 @@
-use q3aformal_model::{
-    TIRModule, TIRSequence, TypedExpression, parse_tir_model_for_replay, serialize_tir,
-};
+use q3aformal_model::{TIRModule, parse_tir_model_for_replay, serialize_tir};
 use q3aformal_sat::{SatStatus, SolveLimits};
 use q3aformal_transition::{
     InductionConclusion, bounded_assertion_horizon, bounded_assumptions_boundary_incomplete,
-    bounded_cover_horizon, check_bounded_environment, check_bounded_environment_with_query_cnf,
-    check_direct_assertion, check_direct_assertion_with_query_cnf, check_direct_cover,
-    check_direct_cover_with_query_cnf, check_direct_k_induction,
+    bounded_cover_horizon, check_bounded_assertion_activation, check_bounded_environment,
+    check_bounded_environment_with_query_cnf, check_direct_assertion,
+    check_direct_assertion_with_query_cnf, check_direct_cover, check_direct_cover_with_query_cnf,
+    check_direct_k_induction,
 };
 use std::ffi::OsString;
 use std::fs;
@@ -361,12 +360,7 @@ pub fn try_run_legacy_bmc(arguments: &[OsString]) -> Option<ExitCode> {
         "cover" => true,
         _ => return None,
     };
-    // Assertion bundles with temporal or history obligations still use the
-    // reference evidence format.
-    if bundle_directory.is_some()
-        && (!model.history_guards.is_empty()
-            || (!is_cover && (is_implication || is_fixed_sequence)))
-    {
+    if bundle_directory.is_some() && !model.history_guards.is_empty() {
         return None;
     }
     let horizon = if is_cover {
@@ -425,25 +419,8 @@ pub fn try_run_legacy_bmc(arguments: &[OsString]) -> Option<ExitCode> {
     let vacuity = if is_cover || !(guarded || is_implication || is_fixed_sequence) {
         SatStatus::Satisfiable
     } else {
-        let mut activation_model = model.clone();
-        let activation_property = activation_model
-            .properties
-            .iter_mut()
-            .find(|candidate| candidate.name == property)?;
-        let obligated_sequence = if is_implication {
-            activation_property.consequent.as_mut()?
-        } else {
-            &mut activation_property.antecedent
-        };
-        replace_first_predicate(obligated_sequence, constant_predicate(false))?;
-        let activation =
-            check_direct_assertion(&activation_model, property, transitions, PRODUCT_BMC_LIMITS)
-                .ok()?;
-        match activation.status {
-            SatStatus::Satisfiable => SatStatus::Satisfiable,
-            SatStatus::Unsatisfiable if activation.drat_checked => SatStatus::Unsatisfiable,
-            _ => return None,
-        }
+        check_bounded_assertion_activation(&model, property, transitions, PRODUCT_BMC_LIMITS)
+            .ok()?
     };
     let vacuity_label = if is_cover {
         "NOT_APPLICABLE"
@@ -664,24 +641,6 @@ pub(super) fn inconsistent_progress(
         "Q3A_BMC_STATUS INCONSISTENT_MODEL_OR_ASSUMPTIONS\nQ3A_BMC_PROPERTY \"{property_name}\"\nQ3A_BMC_BOUND transitions={transitions} frames={}\nQ3A_BMC_BOUNDARY_OBLIGATIONS {boundary}\n",
         transitions + 1,
     )
-}
-
-fn replace_first_predicate(sequence: &mut TIRSequence, predicate: TypedExpression) -> Option<()> {
-    let term = sequence.terms.first_mut()?;
-    term.predicate = predicate.clone();
-    if let Some(transition) = sequence.automaton.transitions.first_mut() {
-        transition.predicate = predicate;
-    }
-    Some(())
-}
-
-fn constant_predicate(value: bool) -> TypedExpression {
-    TypedExpression {
-        kind: "literal".to_owned(),
-        value: if value { "1'b1" } else { "1'b0" }.to_owned(),
-        width: 1,
-        ..TypedExpression::default()
-    }
 }
 
 fn within_product_bmc_envelope(model: &TIRModule, transitions: u64) -> bool {

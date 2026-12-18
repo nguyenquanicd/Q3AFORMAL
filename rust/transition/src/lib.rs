@@ -268,6 +268,46 @@ pub fn check_direct_assertion(
     )
 }
 
+/// Determine whether a bounded assertion has any active obligation.
+pub fn check_bounded_assertion_activation(
+    module: &TIRModule,
+    property_name: &str,
+    transitions: u64,
+    limits: SolveLimits,
+) -> Result<SatStatus, BmcError> {
+    let mut activation = module.clone();
+    let property = activation
+        .properties
+        .iter_mut()
+        .find(|property| property.name == property_name && property.kind == "assert")
+        .ok_or_else(|| BmcError::new("bounded activation requires a named assertion"))?;
+    let sequence = property
+        .consequent
+        .as_mut()
+        .unwrap_or(&mut property.antecedent);
+    let term = sequence
+        .terms
+        .first_mut()
+        .ok_or_else(|| BmcError::new("bounded activation requires a predicate"))?;
+    let predicate = TypedExpression {
+        kind: "literal".to_owned(),
+        value: "1'b0".to_owned(),
+        width: 1,
+        ..TypedExpression::default()
+    };
+    term.predicate = predicate.clone();
+    if let Some(transition) = sequence.automaton.transitions.first_mut() {
+        transition.predicate = predicate;
+    }
+    let result = check_direct_assertion(&activation, property_name, transitions, limits)?;
+    if result.status == SatStatus::Unsatisfiable && !result.drat_checked {
+        return Err(BmcError::new(
+            "bounded activation UNSAT was not independently checked",
+        ));
+    }
+    Ok(result.status)
+}
+
 /// Checks a direct assertion and retains its exact pre-solve DIMACS query.
 /// For a checked UNSAT result, it also retains the already-validated DRAT body
 /// for evidence publication. The normal path avoids both retained copies.

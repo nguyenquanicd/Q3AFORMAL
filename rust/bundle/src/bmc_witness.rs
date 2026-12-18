@@ -12,10 +12,11 @@ use q3aformal_sat::{
 };
 use q3aformal_transition::{
     bounded_assertion_horizon, bounded_assumptions_boundary_incomplete, bounded_cover_horizon,
-    check_bounded_environment, check_bounded_environment_with_query_cnf,
-    check_direct_assertion_with_query_cnf, check_direct_cover_with_query_cnf,
-    encode_bounded_cover_query, encode_direct_assertion_query, supports_bmc_counterexample_replay,
-    supports_bmc_cover_replay, validate_bmc_counterexample, validate_bmc_cover_witness,
+    check_bounded_assertion_activation, check_bounded_environment,
+    check_bounded_environment_with_query_cnf, check_direct_assertion_with_query_cnf,
+    check_direct_cover_with_query_cnf, encode_bounded_cover_query, encode_direct_assertion_query,
+    supports_bmc_counterexample_replay, supports_bmc_cover_replay, validate_bmc_counterexample,
+    validate_bmc_cover_witness,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -283,11 +284,6 @@ fn verify_bmc_unsat_query(
     }
     let contradiction = expected_property_kind.is_none();
     let expect_cover = expected_property_kind == Some("cover");
-    let expected_vacuity = if expect_cover || contradiction {
-        "NOT_APPLICABLE"
-    } else {
-        "NONVACUOUS"
-    };
     let profile = manifest.at("profile")?;
     let profile_id = string_field(profile, "id")?;
     let source_hash = string_field(profile, "source_set_sha256")?;
@@ -352,18 +348,12 @@ fn verify_bmc_unsat_query(
     };
     if !contradiction
         && !expect_cover
-        && (!is_supported_direct_property(property, &model, "assert")
+        && (!supports_bmc_counterexample_replay(&model, &property_name)
             || !antecedent_history_guard(property).is_empty())
     {
         return Err(
             "saved property is outside the Rust bounded UNSAT reexecution subset".to_owned(),
         );
-    }
-    let expected_boundary = property_boundary(&model, property, bound)?;
-    if string_field(result, "vacuity")? != expected_vacuity
-        || string_field(result, "boundary_obligations")? != expected_boundary
-    {
-        return Err("PASS bundle has unsupported vacuity or boundary claims".to_owned());
     }
     let frame_bits = model
         .signals
@@ -375,6 +365,27 @@ fn verify_bmc_unsat_query(
         .is_none_or(|bits| bits > MAX_FRAME_BITS)
     {
         return Err("saved model exceeds the Rust PASS frame-width limit".to_owned());
+    }
+    let expected_vacuity = if expect_cover || contradiction {
+        "NOT_APPLICABLE"
+    } else if is_supported_direct_property(property, &model, "assert") {
+        "NONVACUOUS"
+    } else {
+        match check_bounded_assertion_activation(&model, &property_name, bound, PRODUCT_BMC_LIMITS)
+            .map_err(|error| error.to_string())?
+        {
+            SatStatus::Satisfiable => "NONVACUOUS",
+            SatStatus::Unsatisfiable => "VACUOUS",
+            SatStatus::Unknown => {
+                return Err("bounded assertion activation was inconclusive".to_owned());
+            }
+        }
+    };
+    let expected_boundary = property_boundary(&model, property, bound)?;
+    if string_field(result, "vacuity")? != expected_vacuity
+        || string_field(result, "boundary_obligations")? != expected_boundary
+    {
+        return Err("PASS bundle has unsupported vacuity or boundary claims".to_owned());
     }
 
     let queries = manifest.at("queries")?.array()?;
@@ -958,18 +969,17 @@ fn verify_bmc_witness(
         ));
     };
     let direct_property = is_supported_direct_property(property, &model, expected_kind);
-    let expected_boundary =
-        if rust_build && direct_property || cover_goal && (rust_build || legacy_indexed) {
-            match property_boundary(&model, property, bound) {
-                Ok(boundary) => boundary,
-                Err(_) if legacy_indexed => return Ok(None),
-                Err(error) => return Err(error),
-            }
-        } else if direct_property {
-            "COMPLETE"
-        } else {
-            return Ok(None);
-        };
+    let expected_boundary = if rust_build || cover_goal && legacy_indexed {
+        match property_boundary(&model, property, bound) {
+            Ok(boundary) => boundary,
+            Err(_) if legacy_indexed => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    } else if direct_property {
+        "COMPLETE"
+    } else {
+        return Ok(None);
+    };
     let replay_supported = if cover_goal {
         supports_bmc_cover_replay(&model, &property_name)
     } else {

@@ -61,7 +61,7 @@ jobs:
             LC_ALL=C readelf -h "$binary" | grep -q "Advanced Micro Devices X86-64"
           done
 
-      - name: Verify the installed Rust bounded proof path
+      - name: Verify installed Rust BMC and hierarchical PDR
         if: ${{ !cancelled() && steps.install.outcome == 'success' && github.ref_name == 'codex/rust-port-q3aformal' }}
         run: |
           set -euo pipefail
@@ -71,6 +71,12 @@ jobs:
           "$tool" --bmc "$fixture" --property p_changes --frames 3 | tee rust-bmc.log
           grep -qx "Q3A_BMC_STATUS BOUNDED_FAIL" rust-bmc.log
           grep -qx "Q3A_BMC_REPLAY VALIDATED" rust-bmc.log
+          fixture=rust/source-manager/fixtures/lower-hierarchy-child-property/project.q3a
+          evidence="$RUNNER_TEMP/rust-child-pdr"
+          "$tool" prove "$fixture" --engine pdr --property left.p_copy --evidence-dir "$evidence" | tee rust-pdr.log
+          tail -n 1 rust-pdr.log | python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["status"] != "PROVEN")'
+          "$tool" verify-pdr "$fixture" --property left.p_copy --evidence-dir "$evidence" | grep -x "Q3A_PDR_CERTIFICATE VERIFIED"
+          "${tool}-reference" verify-pdr "$fixture" --property left.p_copy --evidence-dir "$evidence" | grep -x "Q3A_PDR_CERTIFICATE VERIFIED"
           test -f "$RUST_ANYTHING_FALLBACK_LOG"
           test ! -s "$RUST_ANYTHING_FALLBACK_LOG"
       - name: Run the installed-tool regressions

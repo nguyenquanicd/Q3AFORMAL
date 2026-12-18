@@ -1,0 +1,5 @@
+Q3AFORMAL_PROJECT 2
+top dut
+source systemverilog "top.sv"
+source systemverilog "leaf.sv"
+option profile Q3A-P0-R0.9.1

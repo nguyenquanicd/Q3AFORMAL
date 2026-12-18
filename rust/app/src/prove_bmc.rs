@@ -7,8 +7,9 @@ use q3aformal_model::{TIRModule, TIRProperty, parse_tir_model_for_replay, serial
 use q3aformal_sat::{SatStatus, SolveLimits, sha256_reader};
 use q3aformal_source_manager::{ProjectSourceSnapshot, SnapshotFile};
 use q3aformal_transition::{
-    BmcResult, bounded_assumptions_boundary_incomplete, bounded_cover_horizon,
-    check_bounded_environment, check_bounded_environment_with_query_cnf, check_direct_assertion,
+    BmcResult, bounded_assertion_horizon, bounded_assumptions_boundary_incomplete,
+    bounded_cover_horizon, check_bounded_assertion_activation, check_bounded_environment,
+    check_bounded_environment_with_query_cnf, check_direct_assertion,
     check_direct_assertion_with_query_cnf, check_direct_cover, check_direct_cover_with_query_cnf,
     encode_direct_assertion_query, supports_bmc_counterexample_replay, supports_bmc_cover_replay,
 };
@@ -61,7 +62,7 @@ pub(super) fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
     if property_name.is_empty()
         || !property_name
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.$-".contains(&byte))
         || !count.bytes().all(|byte| byte.is_ascii_digit())
     {
         return None;
@@ -75,9 +76,15 @@ pub(super) fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
     budget.check(ALLOCATION_HEADROOM).ok()?;
     let snapshot = q3aformal_source_manager::capture_project_source_snapshot(project)?;
     if snapshot.manifest_version != 2
-        || snapshot.sources.len() != 1
+        || snapshot.sources.is_empty()
         || snapshot.manifest.contents.len() > MAX_SOURCE_BYTES
-        || snapshot.sources[0].contents.len() > MAX_SOURCE_BYTES
+        || snapshot
+            .sources
+            .iter()
+            .try_fold(MAX_SOURCE_BYTES, |remaining, file| {
+                remaining.checked_sub(file.contents.len())
+            })
+            .is_none()
         || !snapshot.headers.is_empty()
         || !snapshot.filelists.is_empty()
         || !snapshot.parameters.is_empty()
@@ -91,8 +98,14 @@ pub(super) fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
     let model = parse_tir_model_for_replay(&tir).ok()?;
     let selected = eligible_property(&model, &snapshot, property_name)?;
     let cover = selected.kind == "cover";
-    let boundary_limited = bounded_assumptions_boundary_incomplete(&model, transitions).ok()?
-        || (cover && bounded_cover_horizon(&model, selected).ok()? != 0);
+    let horizon = if cover {
+        bounded_cover_horizon(&model, selected)
+    } else {
+        bounded_assertion_horizon(&model, selected)
+    }
+    .ok()?;
+    let boundary_limited =
+        bounded_assumptions_boundary_incomplete(&model, transitions).ok()? || horizon != 0;
     let check_environment = if requested_bundle.is_some() {
         check_bounded_environment_with_query_cnf
     } else {
@@ -138,6 +151,17 @@ pub(super) fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
         }
         _ => return None,
     };
+    let activation = if cover || inconsistent {
+        "NOT_APPLICABLE"
+    } else if selected.consequent.is_some() || horizon != 0 {
+        match check_bounded_assertion_activation(&model, property_name, transitions, LIMITS).ok()? {
+            SatStatus::Satisfiable => "NONVACUOUS",
+            SatStatus::Unsatisfiable => "VACUOUS",
+            SatStatus::Unknown => return None,
+        }
+    } else {
+        "NONVACUOUS"
+    };
     if q3aformal_source_manager::capture_project_source_snapshot(project).as_ref()
         != Some(&snapshot)
     {
@@ -166,11 +190,7 @@ pub(super) fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
                 serialized_model: &tir,
                 model: &model,
                 property_name,
-                vacuity: if cover || inconsistent {
-                    "NOT_APPLICABLE"
-                } else {
-                    "NONVACUOUS"
-                },
+                vacuity: activation,
                 duration_ms: u64::try_from(started.elapsed().as_millis()).ok()?,
                 result: &result,
             })
@@ -225,6 +245,10 @@ pub(super) fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
         format!(
             ",\"vacuity\":{{\"status\":\"INCOMPLETE\",\"scope\":\"BOUNDED\",\"activation\":\"NOT_CHECKED\",\"feasibility\":\"UNSAT\",\"bound\":{transitions},\"boundary_obligations\":\"{boundary}\"}}"
         )
+    } else if activation == "VACUOUS" {
+        format!(
+            ",\"vacuity\":{{\"status\":\"INCOMPLETE\",\"scope\":\"BOUNDED\",\"activation\":\"NOT_REACHED\",\"feasibility\":\"SAT\",\"bound\":{transitions},\"boundary_obligations\":\"{boundary}\"}}"
+        )
     } else {
         format!(
             ",\"vacuity\":{{\"status\":\"NOT_DETECTED_WITHIN_SCOPE\",\"scope\":\"BOUNDED\",\"activation\":\"REACHED\",\"feasibility\":\"SAT\",\"bound\":{transitions},\"boundary_obligations\":\"{boundary}\"}}"
@@ -253,6 +277,7 @@ pub(super) fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
         &result,
         bundle.as_deref(),
         boundary_limited,
+        activation,
     );
     if write_cli(&mut std::io::stderr().lock(), &progress).is_err()
         || write_cli(&mut std::io::stdout().lock(), &summary).is_err()
@@ -294,17 +319,7 @@ fn eligible_property<'a>(
         return None;
     }
     let replay_supported = match selected.kind.as_str() {
-        "assert" => {
-            let [term] = selected.antecedent.terms.as_slice() else {
-                return None;
-            };
-            matches!(selected.implication.as_str(), "" | "sequence")
-                && selected.consequent.is_none()
-                && term.delay_from_previous == 0
-                && term.repeat_min == 1
-                && term.repeat_max == 1
-                && supports_bmc_counterexample_replay(model, name)
-        }
+        "assert" => supports_bmc_counterexample_replay(model, name),
         "cover" => supports_bmc_cover_replay(model, name),
         _ => false,
     };
@@ -366,6 +381,7 @@ fn render_progress(
     result: &BmcResult,
     bundle: Option<&Path>,
     boundary_limited: bool,
+    activation: &str,
 ) -> String {
     if matches!(status, Status::Inconsistent) {
         let mut progress = format!(
@@ -410,7 +426,7 @@ fn render_progress(
             };
             writeln!(
                 progress,
-                "Q3A_BMC_VACUITY NONVACUOUS\nQ3A_BMC_BOUNDARY_OBLIGATIONS {boundary}"
+                "Q3A_BMC_VACUITY {activation}\nQ3A_BMC_BOUNDARY_OBLIGATIONS {boundary}"
             )
             .unwrap();
             result.counterexample_frame.map(|frame| {
