@@ -6559,6 +6559,36 @@ option depth 4
     }
 
     #[test]
+    fn non_ansi_clocked_output_reg_matches_frozen_cpp() {
+        let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-legacy-output-reg/project.q3a");
+        let model =
+            super::lower_bmc_project_model(&project).expect("legacy output register lowers");
+        assert_eq!(
+            super::serialize_tir(&model),
+            include_str!("../fixtures/lower-legacy-output-reg/reference.json").trim_end()
+        );
+        assert_eq!(
+            super::inspect_project_report(&project).unwrap(),
+            include_str!("../fixtures/lower-legacy-output-reg/parse.txt")
+        );
+        for source in [
+            "module m(y,clk,d); input clk; input reg d; output reg y; always_ff @(posedge clk) y <= d; endmodule",
+            "module m(y,clk,d); input clk,d; output reg signed y; always_ff @(posedge clk) y <= d; endmodule",
+            "module m(y,clk,d); input clk,d; output reg y; reg y; always_ff @(posedge clk) y <= d; endmodule",
+            "module m(y,clk,d); input clk,d; output reg y; always_ff @(posedge clk) y = d; endmodule",
+            "module m(y,clk,d); input clk,d; output reg y; always_ff @(posedge clk) y <= d; always_ff @(posedge clk) y <= d; endmodule",
+            "module m(y,clk,d); input clk,d; output reg y; assign y = d; endmodule",
+        ] {
+            let tokens = q3aformal_frontend::tokenize(source.as_bytes(), "m.sv").unwrap();
+            assert!(
+                super::inspect_source_report("m.sv", &tokens).is_none(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn product_bmc_lowers_flat_packed_member_reads_like_frozen_cpp() {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("fixtures/lower-flat-packed-struct/project.q3a");

@@ -852,26 +852,38 @@ fn sampled_input_state_updates_match_the_reference_proof_and_witness() {
         }
     }
 
-    for (label, expression) in [
-        ("not", "~data"),
-        ("and", "data & 3'd5"),
-        ("or", "3'd5 | data"),
-        ("xor", "data ^ 3'd5"),
-        ("xnor", "data ~^ 3'd5"),
-        ("xnor-alternate", "data ^~ 3'd5"),
-        ("xor-two-inputs", "data ^ other"),
-        ("add", "data + 3'd5"),
-        ("add-two-inputs", "data + other"),
-        ("subtract", "data - 3'd5"),
-        ("subtract-from-literal", "3'd5 - data"),
-        ("subtract-two-inputs", "data - other"),
+    for (label, expression, enabled) in [
+        ("not", "~data", false),
+        ("and", "data & 3'd5", false),
+        ("or", "3'd5 | data", false),
+        ("xor", "data ^ 3'd5", false),
+        ("xnor", "data ~^ 3'd5", false),
+        ("xnor-alternate", "data ^~ 3'd5", false),
+        ("xor-two-inputs", "data ^ other", false),
+        ("add", "data + 3'd5", false),
+        ("add-two-inputs", "data + other", false),
+        ("subtract", "data - 3'd5", false),
+        ("subtract-from-literal", "3'd5 - data", false),
+        ("subtract-two-inputs", "data - other", false),
+        ("add-to-state", "STATE + data", false),
+        ("add-from-state", "data + STATE", false),
+        ("subtract-from-state", "STATE - data", false),
+        ("subtract-state-from-input", "data - STATE", false),
+        ("enabled-add-to-state", "STATE + data", true),
     ] {
-        fs::write(
-            &source,
-            rtl.replace("[2:0] data,", "[2:0] data, other,")
-                .replace("<= data;", &format!("<= {expression};")),
-        )
-        .unwrap();
+        let make_update = |target: &str| {
+            let expression = expression.replace("STATE", target);
+            let guard = if enabled { "if (en) " } else { "" };
+            format!("{guard}{target} <= {expression};")
+        };
+        let mut source_text = rtl
+            .replace("[2:0] data,", "[2:0] data, other,")
+            .replace("q <= data;", &make_update("q"))
+            .replace("r <= data;", &make_update("r"));
+        if enabled {
+            source_text = source_text.replace("logic clk,", "logic clk, en,");
+        }
+        fs::write(&source, source_text).unwrap();
         let native_label = format!("native-{label}");
         let native_certificate = scratch.path(&format!("{native_label}-certificate"));
         run(native, &native_label, "PROVEN");
@@ -934,6 +946,19 @@ fn sampled_input_state_updates_match_the_reference_proof_and_witness() {
 
     fs::write(
         &source,
+        rtl.replace("logic clk,", "logic clk, en,")
+            .replace("q <= data;", "if (en) q <= q + data;")
+            .replace("r <= data;", "if (en) r <= r - data;"),
+    )
+    .unwrap();
+    run(native, "native-enabled-arithmetic-witness", "FAIL");
+    assert!(fs::read_to_string(&journal).unwrap().is_empty());
+    if let Some(reference) = &reference {
+        run(reference, "reference-enabled-arithmetic-witness", "FAIL");
+    }
+
+    fs::write(
+        &source,
         rtl.replace("[2:0] data,", "[2:0] data, other,")
             .replace("r <= data;", "r <= other;"),
     )
@@ -945,6 +970,16 @@ fn sampled_input_state_updates_match_the_reference_proof_and_witness() {
         fs::write(&source, rtl.replace("<= data;", "<= (data + 3'd1) ^ 3'd2;")).unwrap();
         run(reference, "reference-nested-arithmetic", "PROVEN");
         run(native, "delegated-nested-arithmetic", "PROVEN");
+        assert!(fs::read_to_string(&journal).unwrap().starts_with("prove "));
+        fs::write(&journal, "").unwrap();
+        fs::write(
+            &source,
+            rtl.replace("q <= data;", "q <= (q + data) ^ 3'd2;")
+                .replace("r <= data;", "r <= (r + data) ^ 3'd2;"),
+        )
+        .unwrap();
+        run(reference, "reference-nested-mixed-arithmetic", "PROVEN");
+        run(native, "delegated-nested-mixed-arithmetic", "PROVEN");
         assert!(fs::read_to_string(&journal).unwrap().starts_with("prove "));
         fs::write(&journal, "").unwrap();
         fs::write(

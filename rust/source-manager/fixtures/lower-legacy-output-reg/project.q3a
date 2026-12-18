@@ -1,0 +1,4 @@
+Q3AFORMAL_PROJECT 2
+top legacy_output_reg
+source systemverilog "legacy_output_reg.sv"
+option profile Q3A-P0-R0.9.1

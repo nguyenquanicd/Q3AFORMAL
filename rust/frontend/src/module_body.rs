@@ -287,16 +287,27 @@ pub fn parse_module_bodies(
         };
         let legacy = header.ports.iter().any(|port| port.direction.is_none());
         if legacy {
-            parser.resolve_legacy_net_ports(&mut header)?;
+            parser.resolve_legacy_ports(&mut header)?;
         }
         let body = parser.parse()?;
         if legacy {
             let port_names: HashSet<_> =
                 header.ports.iter().map(|port| port.name.as_str()).collect();
-            if !body
-                .processes
+            let mut unwritten_register_ports: HashSet<_> = header
+                .ports
                 .iter()
-                .all(|process| legacy_process_writes_local_register(process, &body.signals, tokens))
+                .filter(|port| port.storage == Some(PortStorageSyntax::Reg))
+                .map(|port| port.name.as_bytes())
+                .collect();
+            let qualified_processes = body.processes.iter().all(|process| {
+                let Some(target) = legacy_clocked_assignment_target(process, tokens) else {
+                    return false;
+                };
+                unwritten_register_ports.remove(target)
+                    || legacy_local_register(target, &body.signals)
+            });
+            if !qualified_processes
+                || !unwritten_register_ports.is_empty()
                 || body
                     .signals
                     .iter()
@@ -316,17 +327,16 @@ pub fn parse_module_bodies(
     Ok(modules)
 }
 
-fn legacy_process_writes_local_register(
+fn legacy_clocked_assignment_target<'a>(
     process: &ProcessSyntax,
-    signals: &[SignalSyntax],
-    tokens: &[Token],
-) -> bool {
+    tokens: &'a [Token],
+) -> Option<&'a [u8]> {
     if process.kind != ProcessKindSyntax::AlwaysFf
         || process.clock.is_none()
         || process.async_reset.is_some()
         || process.falling_edge
     {
-        return false;
+        return None;
     }
     let statement = match &process.body {
         StatementSyntax::Block {
@@ -341,28 +351,29 @@ fn legacy_process_writes_local_register(
         lvalue, operator, ..
     } = statement
     else {
-        return false;
+        return None;
     };
-    let Some([target]) = tokens.get(lvalue.first_token..lvalue.after_last_token) else {
-        return false;
+    let [target] = tokens.get(lvalue.first_token..lvalue.after_last_token)? else {
+        return None;
     };
+    (operator == "<=" && target.kind == TokenKind::Identifier).then_some(target.text.as_slice())
+}
+
+fn legacy_local_register(target: &[u8], signals: &[SignalSyntax]) -> bool {
     let mut declarations = signals
         .iter()
-        .filter(|signal| signal.name.as_bytes() == target.text);
-    operator == "<="
-        && target.kind == TokenKind::Identifier
-        && declarations.next().is_some_and(|signal| {
-            signal.storage != SignalStorageSyntax::Wire
-                && matches!(
-                    signal.scalar_type,
-                    Some(ScalarType::Logic | ScalarType::Bit)
-                )
-                && signal.type_name.is_none()
-                && !signal.is_signed
-                && signal.unpacked_ranges.is_empty()
-                && signal.packed_ranges.len() <= 1
-        })
-        && declarations.next().is_none()
+        .filter(|signal| signal.name.as_bytes() == target);
+    declarations.next().is_some_and(|signal| {
+        signal.storage != SignalStorageSyntax::Wire
+            && matches!(
+                signal.scalar_type,
+                Some(ScalarType::Logic | ScalarType::Bit)
+            )
+            && signal.type_name.is_none()
+            && !signal.is_signed
+            && signal.unpacked_ranges.is_empty()
+            && signal.packed_ranges.len() <= 1
+    }) && declarations.next().is_none()
 }
 
 struct ModuleBodyParser<'a> {
@@ -374,7 +385,7 @@ struct ModuleBodyParser<'a> {
 }
 
 impl ModuleBodyParser<'_> {
-    fn resolve_legacy_net_ports(
+    fn resolve_legacy_ports(
         &mut self,
         header: &mut ModuleHeaderSyntax,
     ) -> Result<(), SyntaxParseError> {
@@ -395,6 +406,8 @@ impl ModuleBodyParser<'_> {
             };
             let storage = if self.accept(b"wire") {
                 PortStorageSyntax::Wire
+            } else if direction == PortDirection::Output && self.accept(b"reg") {
+                PortStorageSyntax::Reg
             } else {
                 PortStorageSyntax::Implicit
             };
@@ -430,7 +443,7 @@ impl ModuleBodyParser<'_> {
                 port.location = token.location;
                 port.direction = Some(direction);
                 port.storage = Some(storage);
-                port.is_net = Some(true);
+                port.is_net = Some(storage != PortStorageSyntax::Reg);
                 port.scalar_type = Some(ScalarType::Logic);
                 port.packed_ranges.clone_from(&ranges);
                 if !self.accept(b",") {

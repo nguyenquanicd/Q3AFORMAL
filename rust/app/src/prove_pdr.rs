@@ -692,7 +692,8 @@ fn supported_transition_shape(model: &TIRModule) -> bool {
         (1..=64).contains(&state.target_width)
             && (supported_state_expression(&state.expression, state.target_width, model)
                 || supported_sampled_input(&state.expression, state.target_width, model)
-                || supported_sampled_operation(&state.expression, state.target_width, model))
+                || supported_sampled_operation(&state.expression, state.target_width, model)
+                || supported_mixed_arithmetic(&state.expression, state.target_width, model))
             && model.signals.iter().any(|signal| {
                 signal.name == state.target
                     && signal.role == "state"
@@ -771,6 +772,21 @@ fn supported_sampled_operation(
     }
 }
 
+fn supported_mixed_arithmetic(expression: &TypedExpression, width: u64, model: &TIRModule) -> bool {
+    let [left, right] = expression.operands.as_slice() else {
+        return false;
+    };
+    let is_state = |operand: &TypedExpression| {
+        operand.kind == "signal" && supported_state_expression(operand, width, model)
+    };
+    let is_input = |operand: &TypedExpression| supported_sampled_input(operand, width, model);
+    expression.kind == "binary"
+        && matches!(expression.value.as_str(), "+" | "-")
+        && expression.width == width
+        && !expression.is_signed
+        && ((is_state(left) && is_input(right)) || (is_input(left) && is_state(right)))
+}
+
 fn supported_state_expression(expression: &TypedExpression, width: u64, model: &TIRModule) -> bool {
     if expression.width != width || expression.is_signed {
         return false;
@@ -808,8 +824,10 @@ fn supported_state_expression(expression: &TypedExpression, width: u64, model: &
                 _ => false,
             };
             supported
-                && supported_state_expression(when_true, width, model)
-                && supported_state_expression(when_false, width, model)
+                && [when_true, when_false].into_iter().all(|branch| {
+                    supported_state_expression(branch, width, model)
+                        || supported_mixed_arithmetic(branch, width, model)
+                })
         }
         _ => false,
     }
