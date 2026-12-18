@@ -506,7 +506,6 @@ impl Preprocessor {
         output: &mut Vec<Token>,
         steps: &mut Vec<MacroExpansionStep>,
     ) -> Result<(), PreprocessError> {
-        let begin = output.len();
         if invocation.text == b"__LINE__" {
             append(
                 output,
@@ -671,9 +670,6 @@ impl Preprocessor {
         };
         state.stack.pop();
         result?;
-        if output.len() > begin {
-            output[begin].leading_space = invocation.leading_space;
-        }
         Ok(())
     }
 

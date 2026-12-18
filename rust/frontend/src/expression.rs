@@ -294,10 +294,16 @@ impl Parser<'_> {
                     .get(self.index + 1)
                     .is_some_and(|next| next.text == b"(")
             {
-                return self.fail(
-                    DiagnosticKind::Unsupported,
-                    "sized casts are outside the selected RTL expression profile",
-                );
+                if self.profile != SyntaxProfile::ExpandedReleased {
+                    return self.fail(
+                        DiagnosticKind::Unsupported,
+                        "sized casts require the expanded RTL profile",
+                    );
+                }
+                self.index += 1;
+                self.expect(b"(")?;
+                self.parse_expr(0)?;
+                self.expect(b")")?;
             }
             return Ok(());
         }
@@ -316,7 +322,25 @@ impl Parser<'_> {
         }
         if token.kind == TokenKind::Identifier {
             if token.text.first() == Some(&b'$') {
-                return self.parse_system_function();
+                self.parse_system_function()?;
+                if self.at(b"'")
+                    && self
+                        .tokens
+                        .get(self.index + 1)
+                        .is_some_and(|next| next.text == b"(")
+                {
+                    if self.profile != SyntaxProfile::ExpandedReleased {
+                        return self.fail(
+                            DiagnosticKind::Unsupported,
+                            "sized casts require the expanded RTL profile",
+                        );
+                    }
+                    self.index += 1;
+                    self.expect(b"(")?;
+                    self.parse_expr(0)?;
+                    self.expect(b")")?;
+                }
+                return Ok(());
             }
             self.index += 1;
             if self.accept(b"::") {

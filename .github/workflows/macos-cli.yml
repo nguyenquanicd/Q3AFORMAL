@@ -17,21 +17,32 @@ jobs:
           - runner: macos-15
             architecture: arm64
             package_architecture: arm64
+            rust_target: aarch64-apple-darwin
           - runner: macos-15-intel
             architecture: x86_64
             package_architecture: x64
+            rust_target: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Check Intel cross-build configuration on Apple silicon
+        if: matrix.architecture == 'arm64'
+        run: |
+          set -euo pipefail
+          cmake -S q3aformal -B build-macos-cross-x64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
+          grep -F 'rust-target/x86_64-apple-darwin/release/' build-macos-cross-x64/cmake_install.cmake
+          grep -F 'set(CPACK_PACKAGE_FILE_NAME "q3aformal-macos-x64")' build-macos-cross-x64/CPackConfig.cmake
       - name: Build and run shared formal regressions
         run: |
           set -euo pipefail
           sw_vers
           test "$(uname -m)" = "${{ matrix.architecture }}"
-          cmake -S q3aformal -B build-macos -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG"
+          rustc --version
+          cargo fetch --locked --target ${{ matrix.rust_target }} --manifest-path rust/app/Cargo.toml
+          cmake -S q3aformal -B build-macos -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=${{ matrix.architecture }} -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG"
           cmake --build build-macos --parallel 3
           ctest --test-dir build-macos --output-on-failure
       - name: Package, install and test the shipped executables
@@ -46,9 +57,21 @@ jobs:
             shasum -a 256 "$package" > INSTALL_SHA256SUMS
             python3 install.py --prefix "$RUNNER_TEMP/q3aformal"
           )
-          file "$RUNNER_TEMP/q3aformal/prototype/bin/q3aformal-sourcecheck" | grep -F "${{ matrix.architecture }}"
-          python3 q3aformal/prototype/tests/qualify_rtl_package.py "$RUNNER_TEMP/q3aformal" rtl-compatibility
-          python3 q3aformal/prototype/tests/test_linux_cli.py "$RUNNER_TEMP/q3aformal/prototype/bin/q3aformal-sourcecheck" "$RUNNER_TEMP/q3aformal/prototype/bin/q3aformal-proofcheck"
+          native="$RUNNER_TEMP/q3aformal-native"
+          installer=build-macos/rust-target/${{ matrix.rust_target }}/release/q3aformal-install
+          "$installer" --assets-dir distribution --prefix "$native"
+          if "$installer" --assets-dir distribution --prefix "$native"; then
+            echo "Rust installer accepted an existing installation directory" >&2
+            exit 1
+          fi
+          diff -r "$RUNNER_TEMP/q3aformal" "$native"
+          for tool in q3aformal-sourcecheck q3aformal-sourcecheck-reference q3aformal-proofcheck q3aformal-install; do
+            binary="$native/prototype/bin/$tool"
+            test -x "$binary"
+            test "$(lipo -archs "$binary")" = "${{ matrix.architecture }}"
+          done
+          python3 q3aformal/prototype/tests/qualify_rtl_package.py "$native" rtl-compatibility
+          python3 q3aformal/prototype/tests/test_linux_cli.py "$native/prototype/bin/q3aformal-sourcecheck" "$native/prototype/bin/q3aformal-proofcheck"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

@@ -1,9 +1,9 @@
 use q3aformal_four_state::PackedValue;
 use q3aformal_model::AsyncResetSyntax;
 use q3aformal_model::{
-    parse_tir_model_for_replay, serialize_tir, SourceLocation, TIREquation, TIRHistoryGuard,
-    TIRInitialValue, TIRModule, TIRProperty, TIRSequence, TIRSequenceAutomaton, TIRSequenceTerm,
-    TIRSequenceTransition, TIRSignal, TypedExpression,
+    SourceLocation, TIREquation, TIRHistoryGuard, TIRInitialValue, TIRModule, TIRProperty,
+    TIRSequence, TIRSequenceAutomaton, TIRSequenceTerm, TIRSequenceTransition, TIRSignal,
+    TypedExpression, parse_tir_model_for_replay, serialize_tir,
 };
 use std::sync::Arc;
 
@@ -209,6 +209,21 @@ fn mixed_edge_reset_history_wide_initial_and_json_escaping_are_preserved() {
         array_elements: Some(Arc::new(vec![packed])),
         ..q3aformal_model::TIRConstant::default()
     });
+    model.parameters.push(q3aformal_model::TIRConstant {
+        name: "NARROW_PARAM".to_owned(),
+        kind: "localparam".to_owned(),
+        value: -3,
+        width: 4,
+        is_signed: true,
+        ..q3aformal_model::TIRConstant::default()
+    });
+    model.parameters.push(q3aformal_model::TIRConstant {
+        name: "WIDE_PARAM".to_owned(),
+        kind: "parameter".to_owned(),
+        width: 96,
+        wide_value: Some(PackedValue::new(96, 0x1234).unwrap()),
+        ..q3aformal_model::TIRConstant::default()
+    });
 
     let json = serialize_tir(&model);
     assert!(json.contains("\"top_module\":\"quoted\\nname\""));
@@ -223,6 +238,8 @@ fn mixed_edge_reset_history_wide_initial_and_json_escaping_are_preserved() {
     assert!(
         json.contains("\"value\":null,\"width\":4,\"signed\":false,\"array_elements\":[\"4'ha\"]")
     );
+    assert!(json.contains("\"name\":\"NARROW_PARAM\",\"kind\":\"localparam\",\"value\":-3,"));
+    assert!(json.contains("\"name\":\"WIDE_PARAM\",\"kind\":\"parameter\",\"value\":\"4660\","));
 }
 
 #[test]

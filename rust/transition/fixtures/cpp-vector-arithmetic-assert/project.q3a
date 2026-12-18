@@ -1,0 +1,7 @@
+Q3AFORMAL_PROJECT 2
+top vector_arithmetic_assert
+source systemverilog "vector_arithmetic_assert.sv"
+initial q 0
+option profile Q3A-P0-R0.9.1
+option engine bmc
+option depth 2

@@ -1,0 +1,34 @@
+{
+  "reference_source_commit": "623b4769b870d5d82ab74eb618432b6236d8d107",
+  "lowering_command": "q3aformal-sourcecheck --lower-project project.q3a",
+  "reference_command": "q3aformal-sourcecheck --bmc project.q3a --property NAME --frames 0",
+  "runner": "run-parity.ps1",
+  "state_project": "../cpp-state-assert/project.q3a",
+  "cases": {
+    "p_tautology": {
+      "cpp_status": "BOUNDED_PASS",
+      "rust_status": "BOUNDED_PASS_DRAT_CHECKED",
+      "expected_counterexample": false
+    },
+    "p_request": {
+      "cpp_status": "BOUNDED_FAIL",
+      "rust_status": "BOUNDED_FAIL_CNF_WITNESS_VALIDATED",
+      "expected_counterexample": {"frame": 0, "req": 0}
+    }
+  },
+  "state_case": {
+    "property": "p_q_stays_low",
+    "initial_value": "q=0",
+    "cpp_status_at_0_transitions": "BOUNDED_PASS",
+    "rust_status_at_0_transitions": "BOUNDED_PASS_DRAT_CHECKED",
+    "cpp_status_at_1_transition": "BOUNDED_FAIL",
+    "rust_status_at_1_transition": "BOUNDED_FAIL_CNF_WITNESS_VALIDATED",
+    "expected_counterexample": {"frame": 1, "q": 1}
+  },
+  "scope": "single-clock, unsigned one-bit direct assertions; state case is a one-bit toggle with explicit initial q=0; no assumptions, reset, or temporal operators",
+  "notes": [
+    "Rust lowers both RTL projects to byte-identical Q3A-TIR-0.5, then its experimental BMC agrees with C++ on bounded classifications and the one-bit frame-1 state witness.",
+    "DIMACS variable and clause counts differ because the bit-blasters allocate gates differently.",
+    "This fixture checks one simple state transition, but does not establish general state/reset, temporal SVA, product bundle, or broad RTL-to-CNF parity."
+  ]
+}

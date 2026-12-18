@@ -12,3 +12,12 @@ pub fn run(manifest: &OsStr) -> Option<ExitCode> {
     let _ = std::io::stdout().lock().write_all(output.as_bytes());
     Some(ExitCode::SUCCESS)
 }
+
+/// Native Rust path for the legacy `properties MANIFEST` output shape.
+pub fn run_text(manifest: &OsStr) -> Option<ExitCode> {
+    let output = q3aformal_source_manager::inspect_properties_legacy_json(Path::new(manifest))?;
+    #[cfg(windows)]
+    let output = output.replace('\n', "\r\n");
+    let _ = std::io::stdout().lock().write_all(output.as_bytes());
+    Some(ExitCode::SUCCESS)
+}

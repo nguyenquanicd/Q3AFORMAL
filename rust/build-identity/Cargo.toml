@@ -1,0 +1,9 @@
+[package]
+name = "q3aformal-build-identity"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Rust implementation of Q3AFORMAL Unix build identity generation"
+
+[dependencies]
+q3aformal-sat = { path = "../sat" }

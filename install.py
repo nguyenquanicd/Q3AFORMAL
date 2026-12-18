@@ -87,6 +87,11 @@ def extract(archive, filename, destination, system):
             raise ValueError(f"Missing executable {executable.name}")
         if system != "Windows":
             executable.chmod(0o755)
+    if system != "Windows":
+        for name in ("q3aformal-sourcecheck-reference", "q3aformal-install"):
+            executable = destination / "prototype/bin" / name
+            if executable.is_file():
+                executable.chmod(0o755)
 
 
 def install(system, filename, assets, destination):

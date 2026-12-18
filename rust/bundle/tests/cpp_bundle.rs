@@ -5,6 +5,7 @@ use q3aformal_bundle::{
 use q3aformal_json::parse;
 use q3aformal_source_manager::capture_project_source_snapshot;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
 
 struct TemporaryDirectory(PathBuf);
@@ -27,6 +28,245 @@ impl TemporaryDirectory {
 impl Drop for TemporaryDirectory {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn rewrite_equal_size_artifact(bundle: &std::path::Path, path: &str, old: &str, new: &str) {
+    assert_eq!(old.len(), new.len());
+    assert_ne!(old, new);
+    std::fs::write(bundle.join(path), new).expect("write forged artifact");
+    let manifest_file = bundle.join("manifest.json");
+    let manifest = std::fs::read_to_string(&manifest_file).expect("read manifest");
+    let forged_manifest = manifest.replace(
+        &q3aformal_sat::sha256_hex(old.as_bytes()).expect("hash original artifact"),
+        &q3aformal_sat::sha256_hex(new.as_bytes()).expect("hash forged artifact"),
+    );
+    assert_ne!(forged_manifest, manifest);
+    std::fs::write(manifest_file, &forged_manifest).expect("repair manifest");
+    std::fs::write(
+        bundle.join("manifest.sha256"),
+        format!(
+            "{}\n",
+            q3aformal_sat::sha256_hex(forged_manifest.as_bytes()).expect("hash forged manifest")
+        ),
+    )
+    .expect("repair manifest sidecar");
+    verify_integrity(bundle).expect("mutated bundle has coherent hashes");
+}
+
+#[test]
+fn verifies_cpp_indexed_bmc_failures_with_matching_cnf() {
+    let Some(reference) = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY") else {
+        eprintln!("set Q3AFORMAL_REFERENCE_BINARY to exercise C++ indexed BMC bundles");
+        return;
+    };
+    let temporary = TemporaryDirectory::new();
+    let project = temporary.0.join("project.q3a");
+    std::fs::write(
+        &project,
+        "Q3AFORMAL_PROJECT 1\ntop simple\nsource simple.sv\n",
+    )
+    .expect("write reference fixture manifest");
+    std::fs::write(
+        temporary.0.join("simple.sv"),
+        "module simple(input logic clk, input logic req, input logic [0:3] data);\n\
+         p_bad: assert property (@(posedge clk) req);\nendmodule\n",
+    )
+    .expect("write reference fixture RTL");
+
+    let cases: [(u64, Option<&[&str]>); 4] = [
+        (2, None),
+        (8, None),
+        (2, Some(&["--trace-all"])),
+        (8, Some(&["--trace-signal", "data"])),
+    ];
+    for (bound, capture_options) in cases {
+        let wave = capture_options.is_some();
+        let bundle = temporary.0.join(format!("bmc-{bound}-wave-{wave}"));
+        let mut command = Command::new(&reference);
+        command
+            .current_dir(&temporary.0)
+            .arg("prove")
+            .arg(&project)
+            .args(["--engine", "bmc", "--property", "p_bad", "--frames"])
+            .arg(bound.to_string())
+            .arg("--bundle-dir")
+            .arg(&bundle);
+        if let Some(options) = capture_options {
+            command
+                .arg("--vcd")
+                .arg(temporary.0.join(format!("witness-{bound}.vcd")))
+                .args(options);
+        }
+        let output = command.output().expect("run frozen C++ solver");
+        assert!(
+            output.status.success(),
+            "C++ solver failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = Command::new(&reference)
+            .args(["--verify-bundle"])
+            .arg(&bundle)
+            .output()
+            .expect("run frozen C++ bundle verifier");
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .contains("Q3A_BUNDLE_INDEXED_TRACE VERIFIED"),
+            "C++ indexed bundle failed verification: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let verified = q3aformal_bundle::verify_bmc_failure_bundle(&bundle)
+            .expect("matching legacy BMC query is in scope")
+            .expect("verify legacy witness natively");
+        assert!(verified.source_tir_recompiled);
+        assert!(verified.query_cnf_regenerated);
+        assert!(verified.indexed_attachments_verified);
+        assert_eq!(verified.vcd_verified, wave);
+        assert_eq!(verified.bound, bound);
+        let session = verified
+            .debug_session
+            .expect("verified indexed session identity");
+        let envelope = verify_integrity(&bundle).expect("verified bundle envelope");
+        assert_eq!(session.bundle_sha256, envelope.manifest_sha256());
+        assert_eq!(
+            session.indexed_trace.path,
+            "properties/p_bad/trace.q3atrace"
+        );
+        assert_eq!(
+            session.indexed_trace.sha256,
+            envelope.artifacts()[&session.indexed_trace.path].sha256,
+        );
+        assert_eq!(session.default_source.file, "simple.sv");
+        assert_eq!(session.default_source.line, 2);
+        assert!(session.known_sources.contains("simple.sv"));
+        assert!(session.known_signals.contains("req"));
+        assert_eq!(session.default_groups["Clocks and resets"], ["clk"]);
+        if capture_options.is_some_and(|options| options[0] == "--trace-signal") {
+            assert_eq!(session.indexed_trace.default_signals[0], "data");
+        }
+
+        if wave {
+            let path = "trace/p_bad.vcd";
+            let vcd = std::fs::read_to_string(bundle.join(path)).expect("read saved VCD");
+            assert!(vcd.contains("[0:3]"));
+            let mutation = if bound == 2 {
+                vcd.replacen("\n1v1\n", "\n0v1\n", 1)
+            } else {
+                vcd.replacen("[0:3]", "[3:0]", 1)
+            };
+            rewrite_equal_size_artifact(&bundle, path, &vcd, &mutation);
+            let error = q3aformal_bundle::verify_bmc_failure_bundle(&bundle)
+                .expect("legacy VCD archive is still in scope")
+                .expect_err("forged VCD values or source ranges must fail verification");
+            assert!(
+                error.contains("VCD differs from the replay witness"),
+                "{error}"
+            );
+            let output = Command::new(&reference)
+                .arg("--verify-bundle")
+                .arg(&bundle)
+                .output()
+                .expect("run reference verifier on forged VCD");
+            assert!(!output.status.success());
+            continue;
+        }
+
+        let path = "trace/capture.json";
+        let capture = std::fs::read_to_string(bundle.join(path)).expect("read capture");
+        let forged_capture = capture.replacen("\"width\":1", "\"width\":2", 1);
+        rewrite_equal_size_artifact(&bundle, path, &capture, &forged_capture);
+        let error = q3aformal_bundle::verify_bmc_failure_bundle(&bundle)
+            .expect("legacy archive is still within scope")
+            .expect_err("forged capture width must fail semantic verification");
+        assert!(
+            error.contains("waveform capture differs from the model signal selection"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn verifies_cpp_contradictions_with_exact_query_and_regenerated_drat() {
+    let Some(reference) = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY") else {
+        eprintln!("set Q3AFORMAL_REFERENCE_BINARY to exercise C++ feasibility bundles");
+        return;
+    };
+    let temporary = TemporaryDirectory::new();
+    let root = &temporary.0;
+    let project = root.join("project.q3a");
+    std::fs::write(
+        &project,
+        "Q3AFORMAL_PROJECT 2\ntop m\nsource systemverilog \"m.sv\"\ninitial q 0\noption profile Q3A-P0-R0.9.1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("m.sv"),
+        "module m(input logic clk,a);\nlogic q;\nalways_ff @(posedge clk) q <= a;\n\
+         hold: assume property (@(posedge clk) q);\ngoal: assert property (@(posedge clk) q);\nendmodule\n",
+    )
+    .unwrap();
+    for (mode, bound, exact) in [
+        ("--bmc", "0", true),
+        ("--bmc", "1", true),
+        ("--bmc", "8", false),
+        ("prove", "1", true),
+    ] {
+        let bundle = root.join(format!("{mode}-{bound}"));
+        let mut command = Command::new(&reference);
+        command.arg(mode).arg(&project);
+        if mode == "prove" {
+            command.args(["--engine", "bmc"]);
+        }
+        let output = command
+            .args(["--property", "goal", "--frames", bound, "--bundle-dir"])
+            .arg(&bundle)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(mode == "prove")),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result = q3aformal_bundle::verify_bmc_contradiction_bundle(&bundle);
+        if exact {
+            let verified = result.expect("native C++ query parity").unwrap();
+            assert!(verified.query_cnf_regenerated);
+            assert!(!verified.archived_drat_verified);
+            assert!(verified.drat_records > 0);
+            if mode == "prove" {
+                let path = "reports/run-configuration.json";
+                let config = std::fs::read_to_string(bundle.join(path)).unwrap();
+                assert_eq!(
+                    verified.run_configuration_sha256.as_deref(),
+                    Some(
+                        q3aformal_sat::sha256_hex(config.as_bytes())
+                            .unwrap()
+                            .as_str()
+                    )
+                );
+                let forged = config.replacen("\"transition_count\":1", "\"transition_count\":2", 1);
+                rewrite_equal_size_artifact(&bundle, path, &config, &forged);
+                assert!(q3aformal_bundle::verify_bmc_contradiction_bundle(&bundle).is_none());
+                let rejected = Command::new(&reference)
+                    .arg("--verify-bundle")
+                    .arg(&bundle)
+                    .output()
+                    .unwrap();
+                assert!(
+                    !rejected.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&rejected.stdout)
+                );
+            } else {
+                assert!(verified.run_configuration_sha256.is_none());
+            }
+        } else {
+            assert!(result.is_none(), "different CNF must use the reference");
+        }
     }
 }
 

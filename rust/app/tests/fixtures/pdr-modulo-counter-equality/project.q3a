@@ -1,0 +1,8 @@
+Q3AFORMAL_PROJECT 2
+top pdr_modulo_counter_equality
+source systemverilog "source.sv"
+initial q 0
+initial r 0
+option profile Q3A-P0-R0.9.1
+option engine pdr
+option property p_safe

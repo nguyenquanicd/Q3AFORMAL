@@ -1,0 +1,4 @@
+Q3AFORMAL_PROJECT 2
+top temporal_cover
+source systemverilog "source.sv"
+option profile Q3A-P0-R0.9.1

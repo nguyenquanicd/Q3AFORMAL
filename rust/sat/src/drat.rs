@@ -5,7 +5,7 @@
 //! clause database and builds fresh two-watched-literal propagation lists for
 //! each RUP query, matching the product checker's proof semantics.
 
-use crate::Literal;
+use crate::{Cnf, Literal};
 use std::collections::VecDeque;
 use std::mem::size_of;
 
@@ -23,6 +23,9 @@ pub struct DratLimits {
     /// Cap on checker-owned working storage; zero means no fixed cap.
     /// Caller-owned input slices are not included in this estimate.
     pub maximum_memory_bytes: u64,
+    /// Preserve the externally configured budget in diagnostics when the
+    /// checker temporarily reserves part of it for its current proof line.
+    pub reported_memory_limit_bytes: u64,
 }
 
 impl Default for DratLimits {
@@ -35,6 +38,7 @@ impl Default for DratLimits {
             maximum_proof_literals: 10_000_000,
             maximum_line_bytes: DEFAULT_MAX_LINE_BYTES,
             maximum_memory_bytes: 0,
+            reported_memory_limit_bytes: 0,
         }
     }
 }
@@ -159,9 +163,32 @@ fn normalized_line(line: &[u8]) -> &[u8] {
 
 fn checked_memory(limits: DratLimits, required: u64) -> Result<(), CheckError> {
     if limits.maximum_memory_bytes != 0 && required > limits.maximum_memory_bytes {
+        let reported_limit = if limits.reported_memory_limit_bytes == 0 {
+            limits.maximum_memory_bytes
+        } else {
+            limits.reported_memory_limit_bytes
+        };
         return Err(CheckError::limit(format!(
-            "DRAT checker memory limit exceeded (requires about {required} bytes)"
+            "DRAT checker memory limit exceeded: DRAT checker memory budget: pending={required} limit={} bytes",
+            reported_limit
         )));
+    }
+    Ok(())
+}
+
+type MemoryCheck<'a> = Option<&'a mut dyn FnMut(u64) -> Result<(), String>>;
+
+fn check_pending_memory(
+    memory_check: &mut MemoryCheck<'_>,
+    pending: u64,
+) -> Result<(), CheckError> {
+    if pending == 0 {
+        return Ok(());
+    }
+    if let Some(check) = memory_check.as_deref_mut() {
+        check(pending).map_err(|message| {
+            CheckError::limit(format!("DRAT checker memory budget: {message}"))
+        })?;
     }
     Ok(())
 }
@@ -215,6 +242,25 @@ fn capacity_bytes(capacity: usize, element_size: usize) -> Option<u64> {
 fn literal_capacity_bytes(capacity: usize) -> Result<u64, CheckError> {
     capacity_bytes(capacity, size_of::<Literal>())
         .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))
+}
+
+fn projected_growth<T>(
+    length: usize,
+    capacity: usize,
+    additional: usize,
+) -> Result<(u64, u64), CheckError> {
+    let needed = length
+        .checked_add(additional)
+        .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
+    let projected = needed.max(capacity);
+    let current_bytes = capacity_bytes(capacity, size_of::<T>())
+        .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
+    let projected_bytes = capacity_bytes(projected, size_of::<T>())
+        .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
+    Ok((
+        projected_bytes,
+        projected_bytes.saturating_sub(current_bytes),
+    ))
 }
 
 fn checked_sum(left: u64, right: u64) -> Result<u64, CheckError> {
@@ -428,6 +474,7 @@ fn rup(
     candidate: &[Literal],
     active_candidate_bytes: u64,
     limits: DratLimits,
+    memory_check: &mut MemoryCheck<'_>,
 ) -> Result<bool, CheckError> {
     if formula.clauses.len() > (NO_WATCH as usize) / 2 {
         return Err(CheckError::limit("DRAT checker watch index limit exceeded"));
@@ -455,6 +502,7 @@ fn rup(
         .and_then(|value| value.checked_add(active_candidate_bytes))
         .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
     checked_memory(limits, required)?;
+    check_pending_memory(memory_check, workspace)?;
 
     let mut assignment = try_filled_vec(variable_slots, -1_i8)?;
     let mut queue = VecDeque::new();
@@ -563,6 +611,7 @@ fn rat(
     candidate: &[Literal],
     candidate_storage_bytes: u64,
     limits: DratLimits,
+    memory_check: &mut MemoryCheck<'_>,
 ) -> Result<bool, CheckError> {
     if candidate.is_empty() {
         return Ok(false);
@@ -586,6 +635,7 @@ fn rat(
                 .and_then(|value| value.checked_add(resolvent_bytes))
                 .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
             checked_memory(limits, required)?;
+            check_pending_memory(memory_check, resolvent_bytes)?;
             let mut resolvent = Vec::new();
             try_reserve(&mut resolvent, resolvent_capacity)?;
             resolvent.extend(candidate.iter().copied().filter(|literal| literal != pivot));
@@ -599,7 +649,9 @@ fn rat(
             let active_bytes = candidate_storage_bytes
                 .checked_add(literal_capacity_bytes(resolvent.capacity())?)
                 .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
-            if !is_tautological(&resolvent) && !rup(formula, &resolvent, active_bytes, limits)? {
+            if !is_tautological(&resolvent)
+                && !rup(formula, &resolvent, active_bytes, limits, memory_check)?
+            {
                 pivot_valid = false;
                 break;
             }
@@ -618,6 +670,7 @@ fn parse_proof_record(
     total_literals: &mut u64,
     base_storage_bytes: u64,
     limits: DratLimits,
+    memory_check: &mut MemoryCheck<'_>,
 ) -> Result<(bool, Vec<Literal>), CheckError> {
     let mut tokens = AsciiTokens::new(line);
     let Some(mut token) = tokens.next() else {
@@ -660,6 +713,13 @@ fn parse_proof_record(
             ));
         }
         *total_literals += 1;
+        let (projected_clause_bytes, pending_clause_bytes) =
+            projected_growth::<Literal>(clause.len(), clause.capacity(), 1)?;
+        check_pending_memory(memory_check, pending_clause_bytes)?;
+        checked_memory(
+            limits,
+            checked_sum(base_storage_bytes, projected_clause_bytes)?,
+        )?;
         try_reserve(&mut clause, 1)?;
         clause.push(value as Literal);
         checked_memory(
@@ -687,7 +747,7 @@ fn verify<F>(
     input: &[u8],
     limits: DratLimits,
     declared_records: Option<u64>,
-    mut next_line: F,
+    next_line: F,
 ) -> Result<u64, CheckError>
 where
     F: FnMut(&mut Vec<u8>) -> Result<bool, CheckError>,
@@ -697,7 +757,32 @@ where
             "artifact requires at least one proof record",
         ));
     }
-    let mut formula = parse_dimacs(input, limits)?;
+    let formula = parse_dimacs(input, limits)?;
+    let mut memory_check = None;
+    verify_formula(
+        formula,
+        limits,
+        declared_records,
+        next_line,
+        &mut memory_check,
+    )
+}
+
+fn verify_formula<F>(
+    mut formula: Formula,
+    limits: DratLimits,
+    declared_records: Option<u64>,
+    mut next_line: F,
+    memory_check: &mut MemoryCheck<'_>,
+) -> Result<u64, CheckError>
+where
+    F: FnMut(&mut Vec<u8>) -> Result<bool, CheckError>,
+{
+    if declared_records == Some(0) {
+        return Err(CheckError::invalid(
+            "artifact requires at least one proof record",
+        ));
+    }
     checked_memory(limits, formula_storage_bytes(&formula)?)?;
     let mut checked_records = 0_u64;
     let mut proof_literals = 0_u64;
@@ -754,6 +839,7 @@ where
             &mut proof_literals,
             formula_storage_bytes(&formula)?,
             proof_limits,
+            memory_check,
         )?;
         checked_records += 1;
         if deletion {
@@ -770,12 +856,30 @@ where
             continue;
         }
         let clause_storage_bytes = literal_capacity_bytes(clause.capacity())?;
-        if !rup(&formula, &clause, clause_storage_bytes, proof_limits)?
-            && !rat(&formula, &clause, clause_storage_bytes, proof_limits)?
-        {
+        if !rup(
+            &formula,
+            &clause,
+            clause_storage_bytes,
+            proof_limits,
+            memory_check,
+        )? && !rat(
+            &formula,
+            &clause,
+            clause_storage_bytes,
+            proof_limits,
+            memory_check,
+        )? {
             return Err(CheckError::invalid("added clause is neither RUP nor RAT"));
         }
         derived_empty = clause.is_empty();
+        let (_, pending_headers) =
+            projected_growth::<Vec<Literal>>(formula.clauses.len(), formula.clauses.capacity(), 1)?;
+        let preflight = formula_storage_bytes(&formula)?
+            .checked_add(literal_capacity_bytes(clause.capacity())?)
+            .and_then(|bytes| bytes.checked_add(pending_headers))
+            .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
+        checked_memory(proof_limits, preflight)?;
+        check_pending_memory(memory_check, pending_headers)?;
         try_reserve(&mut formula.clauses, 1)?;
         formula.clauses.push(clause);
         checked_memory(
@@ -812,6 +916,71 @@ where
 pub fn verify_drat(cnf: &[u8], proof: &[u8], limits: DratLimits) -> DratCheckResult {
     let mut lines = proof.split(|byte| *byte == b'\n');
     verify_drat_with_lines(cnf, limits, None, || Ok(lines.next()))
+}
+
+/// Verify a textual DRAT proof directly against the solver's normalized CNF.
+/// The checker copies clauses into its own database and does not invoke CDCL.
+pub fn verify_drat_cnf(cnf: &Cnf, proof: &[u8], limits: DratLimits) -> DratCheckResult {
+    let mut lines = proof.split(|byte| *byte == b'\n');
+    verify_drat_cnf_with_line_buffer(cnf, limits, None, |buffer| {
+        let Some(line) = lines.next() else {
+            return Ok(false);
+        };
+        buffer.extend_from_slice(line);
+        Ok(true)
+    })
+}
+
+fn formula_from_cnf(
+    cnf: &Cnf,
+    limits: DratLimits,
+    memory_check: &mut MemoryCheck<'_>,
+) -> Result<Formula, CheckError> {
+    if cnf.variable_count() > limits.maximum_variables {
+        return Err(CheckError::limit(
+            "DRAT checker variable limit exceeded in CNF",
+        ));
+    }
+    if cnf.clause_count() as u64 > limits.maximum_cnf_clauses {
+        return Err(CheckError::limit(
+            "DRAT checker clause limit exceeded in CNF",
+        ));
+    }
+    let mut formula = Formula {
+        variables: cnf.variable_count(),
+        clauses: Vec::new(),
+    };
+    let (projected_headers, pending_headers) =
+        projected_growth::<Vec<Literal>>(0, formula.clauses.capacity(), cnf.clause_count())?;
+    check_pending_memory(memory_check, pending_headers)?;
+    checked_memory(limits, projected_headers)?;
+    try_reserve(&mut formula.clauses, cnf.clause_count())?;
+    let mut total_literals = 0_u64;
+    for index in 0..cnf.clause_count() {
+        let clause = cnf
+            .clause(index)
+            .ok_or_else(|| CheckError::invalid("normalized CNF clause disappeared"))?;
+        total_literals = total_literals
+            .checked_add(clause.len() as u64)
+            .ok_or_else(|| CheckError::limit("DRAT CNF literal count overflow"))?;
+        if total_literals > limits.maximum_cnf_literals {
+            return Err(CheckError::limit(
+                "DRAT checker literal limit exceeded in CNF",
+            ));
+        }
+        let mut owned = Vec::new();
+        let clause_storage_bytes = literal_capacity_bytes(clause.len())?;
+        let projected_formula_bytes = formula_storage_bytes(&formula)?
+            .checked_add(clause_storage_bytes)
+            .ok_or_else(|| CheckError::limit("DRAT checker memory size overflow"))?;
+        checked_memory(limits, projected_formula_bytes)?;
+        check_pending_memory(memory_check, literal_capacity_bytes(clause.len())?)?;
+        try_reserve(&mut owned, clause.len())?;
+        owned.extend_from_slice(clause);
+        formula.clauses.push(owned);
+        checked_memory(limits, formula_storage_bytes(&formula)?)?;
+    }
+    Ok(formula)
 }
 
 pub(crate) fn verify_drat_with_lines<'a, F>(
@@ -863,12 +1032,106 @@ where
     }
 }
 
+pub(crate) fn verify_drat_cnf_with_line_buffer<F>(
+    cnf: &Cnf,
+    limits: DratLimits,
+    declared_records: Option<u64>,
+    next_line: F,
+) -> DratCheckResult
+where
+    F: FnMut(&mut Vec<u8>) -> Result<bool, (String, bool)>,
+{
+    let mut memory_check = None;
+    verify_drat_cnf_with_line_buffer_inner(
+        cnf,
+        limits,
+        declared_records,
+        next_line,
+        &mut memory_check,
+    )
+}
+
+pub(crate) fn verify_drat_cnf_with_line_buffer_memory<F, M>(
+    cnf: &Cnf,
+    limits: DratLimits,
+    declared_records: Option<u64>,
+    next_line: F,
+    mut check_memory: M,
+) -> DratCheckResult
+where
+    F: FnMut(&mut Vec<u8>) -> Result<bool, (String, bool)>,
+    M: FnMut(u64) -> Result<(), String>,
+{
+    let mut memory_check = Some(&mut check_memory as &mut dyn FnMut(u64) -> Result<(), String>);
+    verify_drat_cnf_with_line_buffer_inner(
+        cnf,
+        limits,
+        declared_records,
+        next_line,
+        &mut memory_check,
+    )
+}
+
+fn verify_drat_cnf_with_line_buffer_inner<F>(
+    cnf: &Cnf,
+    limits: DratLimits,
+    declared_records: Option<u64>,
+    mut next_line: F,
+    memory_check: &mut MemoryCheck<'_>,
+) -> DratCheckResult
+where
+    F: FnMut(&mut Vec<u8>) -> Result<bool, (String, bool)>,
+{
+    let mut read = |buffer: &mut Vec<u8>| {
+        next_line(buffer).map_err(|(message, resource_limited)| CheckError {
+            message,
+            resource_limited,
+        })
+    };
+    let result = formula_from_cnf(cnf, limits, memory_check).and_then(|formula| {
+        verify_formula(formula, limits, declared_records, &mut read, memory_check)
+    });
+    match result {
+        Ok(proof_records) => DratCheckResult {
+            accepted: true,
+            proof_records,
+            message: "DRAT proof accepted".to_owned(),
+            resource_limited: false,
+        },
+        Err(error) => DratCheckResult {
+            accepted: false,
+            proof_records: 0,
+            message: error.message,
+            resource_limited: error.resource_limited,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DratLimits, Formula, rat, rup, verify_drat};
+    use super::{DratLimits, Formula, rat, rup, verify_drat, verify_drat_cnf};
+    use crate::{CnfBuilder, SatStatus, SolveLimits, solve_cnf_with_drat};
 
     fn check(cnf: &[u8], proof: &[u8]) -> super::DratCheckResult {
         verify_drat(cnf, proof, DratLimits::default())
+    }
+
+    #[test]
+    fn independently_checks_a_proof_against_native_flat_cnf() {
+        let mut builder = CnfBuilder::new();
+        let variable = builder.new_variable().unwrap();
+        builder.add_clause(&[variable]).unwrap();
+        builder.add_clause(&[-variable]).unwrap();
+        let cnf = builder.finish();
+        let mut proof = Vec::new();
+        let solve =
+            solve_cnf_with_drat(&cnf, SolveLimits::default(), &[], 100, &mut proof).unwrap();
+        assert_eq!(solve.status, SatStatus::Unsatisfiable);
+        let checked = verify_drat_cnf(&cnf, &proof, DratLimits::default());
+        assert!(checked.accepted, "{}", checked.message);
+        assert_eq!(checked.proof_records, solve.proof_record_count);
+        let rejected = verify_drat_cnf(&cnf, b"1 0\n", DratLimits::default());
+        assert!(!rejected.accepted);
     }
 
     fn naive_rup(formula: &[Vec<i32>], variables: usize, candidate: &[i32]) -> bool {
@@ -1001,13 +1264,28 @@ mod tests {
                 clauses: clauses.clone(),
             };
             for candidate in &candidates {
+                let mut no_memory_check = None;
                 assert_eq!(
-                    rup(&formula, candidate, 0, DratLimits::default()).unwrap(),
+                    rup(
+                        &formula,
+                        candidate,
+                        0,
+                        DratLimits::default(),
+                        &mut no_memory_check,
+                    )
+                    .unwrap(),
                     naive_rup(&clauses, 2, candidate),
                     "RUP mismatch: formula={clauses:?}, candidate={candidate:?}"
                 );
                 assert_eq!(
-                    rat(&formula, candidate, 0, DratLimits::default()).unwrap(),
+                    rat(
+                        &formula,
+                        candidate,
+                        0,
+                        DratLimits::default(),
+                        &mut no_memory_check,
+                    )
+                    .unwrap(),
                     naive_rat(&clauses, 2, candidate),
                     "RAT mismatch: formula={clauses:?}, candidate={candidate:?}"
                 );
@@ -1029,8 +1307,27 @@ mod tests {
     fn accepts_a_rat_only_addition_then_rup_refutation() {
         let cnf = b"p cnf 3 4\n1 2 0\n1 -2 0\n-1 2 0\n-1 -2 0\n";
         let formula = super::parse_dimacs(cnf, DratLimits::default()).unwrap();
-        assert!(!rup(&formula, &[3], 0, DratLimits::default()).unwrap());
-        assert!(rat(&formula, &[3], 0, DratLimits::default()).unwrap());
+        let mut no_memory_check = None;
+        assert!(
+            !rup(
+                &formula,
+                &[3],
+                0,
+                DratLimits::default(),
+                &mut no_memory_check,
+            )
+            .unwrap()
+        );
+        assert!(
+            rat(
+                &formula,
+                &[3],
+                0,
+                DratLimits::default(),
+                &mut no_memory_check,
+            )
+            .unwrap()
+        );
         let result = check(cnf, b"3 0\n1 0\n-1 0\n0\n");
         assert!(result.accepted, "{}", result.message);
         assert_eq!(result.proof_records, 4);

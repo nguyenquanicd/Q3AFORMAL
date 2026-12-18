@@ -1,6 +1,8 @@
 # Q3AFormal Windows x64 development preview
 
-This ZIP contains a Windows development build for evaluation. Its manifest records the `development-preview` channel and exact build flags. The output of `--version` identifies which profiles are included. The ZIP also contains the standalone proof checker, an ordinary one-clock project, a batch plan, and the compiler runtime notices.
+This ZIP contains a Windows development build for evaluation. Its manifest records the `development-preview` channel and exact build flags. The output of `--version` identifies which profiles are included. The ZIP also contains the Rust sourcecheck front door, its adjacent C++ reference for unported commands, the standalone Rust proof checker and archive verifier, an ordinary one-clock project, a batch plan, and the compiler runtime notices. Keep `q3aformal-sourcecheck-reference.exe` beside `q3aformal-sourcecheck.exe`.
+
+Run `.\prototype\bin\q3aformal-install.exe --verify-only --assets-dir <release-assets-directory>` to check the Windows ZIP against the release checksum. Use the Python installer to extract and install the release.
 
 Run these commands from the extracted directory in PowerShell.
 

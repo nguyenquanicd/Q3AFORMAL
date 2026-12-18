@@ -4,19 +4,24 @@ param(
     [string]$PrototypeDirectory = (Split-Path -Parent $PSScriptRoot),
     [switch]$PackageProfile,
     [switch]$BatchProfile,
-    [switch]$CurrentProductProfile
+    [switch]$CurrentProductProfile,
+    [string]$ArchiveVerifierAssetsDirectory
 )
 
 $ErrorActionPreference = 'Stop'
 if (($BatchProfile -or $CurrentProductProfile) -and !$PackageProfile) {
     throw 'BatchProfile and CurrentProductProfile require PackageProfile.'
 }
+$archiveVerifierAssets = if ($ArchiveVerifierAssetsDirectory) {
+    (Resolve-Path -LiteralPath $ArchiveVerifierAssetsDirectory).ProviderPath
+}
 $prototypeRoot = (Resolve-Path -LiteralPath $PrototypeDirectory).ProviderPath
 $windowsPath = [Environment]::GetFolderPath('Windows')
 $systemPath = [Environment]::SystemDirectory
 $objdumpPath = (Get-Command $Objdump -CommandType Application).Source
 $allowedImports = @(
-    'bcrypt.dll', 'kernel32.dll', 'ucrtbase.dll',
+    'bcrypt.dll', 'bcryptprimitives.dll', 'kernel32.dll', 'ntdll.dll',
+    'api-ms-win-core-synch-l1-2-0.dll', 'ucrtbase.dll',
     'api-ms-win-crt-convert-l1-1-0.dll', 'api-ms-win-crt-filesystem-l1-1-0.dll',
     'api-ms-win-crt-environment-l1-1-0.dll', 'api-ms-win-crt-heap-l1-1-0.dll',
     'api-ms-win-crt-locale-l1-1-0.dll', 'api-ms-win-crt-math-l1-1-0.dll',
@@ -62,7 +67,9 @@ function Invoke-Isolated([string]$Name, [string]$Arguments, [int]$ExpectedExit =
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('q3a-runtime-audit-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $scratch | Out-Null
 try {
-    $inventory = foreach ($name in @('q3aformal-sourcecheck.exe', 'q3aformal-proofcheck.exe')) {
+    $executables = @('q3aformal-sourcecheck.exe', 'q3aformal-sourcecheck-reference.exe', 'q3aformal-proofcheck.exe')
+    if ($archiveVerifierAssets) { $executables += 'q3aformal-install.exe' }
+    $inventory = foreach ($name in $executables) {
         $copy = Join-Path $scratch $name
         Copy-Item -LiteralPath (Join-Path $prototypeRoot "bin/$name") -Destination $copy
         $dump = (& $objdumpPath -p $copy) -join [Environment]::NewLine
@@ -73,8 +80,9 @@ try {
         $imports = @([regex]::Matches($dump, '(?im)^\s*DLL Name:\s*(\S+)') |
             ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() } | Sort-Object -Unique)
         $allowedForExecutable = $allowedImports
-        if ($name -ceq 'q3aformal-sourcecheck.exe') {
+        if ($name -cin 'q3aformal-sourcecheck.exe', 'q3aformal-sourcecheck-reference.exe') {
             $allowedForExecutable += $nativeGuiImports + $folderPickerImports + $projectTreeImports
+            if ($name -ceq 'q3aformal-sourcecheck.exe') { $allowedForExecutable += 'combase.dll' }
             $guiImports = @($imports | Where-Object { $_ -cin $nativeGuiImports })
             if ($guiImports.Count -gt 0 -and $guiImports.Count -ne $nativeGuiImports.Count) {
                 throw 'The native debug client has an incomplete Windows interface dependency set.'
@@ -226,7 +234,8 @@ bZ A
         throw "Standalone DRAT smoke test did not report creation and acceptance. $created $checked"
     }
 
-    $nativeGui = @($inventory[0].direct_imports | Where-Object { $_ -cin $nativeGuiImports }).Count -eq $nativeGuiImports.Count
+    $referenceInventory = $inventory | Where-Object name -CEQ 'q3aformal-sourcecheck-reference.exe'
+    $nativeGui = @($referenceInventory.direct_imports | Where-Object { $_ -cin $nativeGuiImports }).Count -eq $nativeGuiImports.Count
     if ($nativeGui -and $BatchProfile) {
         [void](Invoke-Isolated 'q3aformal-sourcecheck.exe' '--qualify-native-gui batch/job-find-failure/bundle gui-session.json')
         if (!(Test-Path -LiteralPath (Join-Path $scratch 'gui-session.json') -PathType Leaf)) {
@@ -266,9 +275,30 @@ bZ A
     }
     if ($nativeGui -and $BatchProfile) {
         $result['native_debug_gui'] = 'VERIFIED_WINDOW_EVENTS_WITH_SESSION_ROUNDTRIP'
-        $result['native_debug_system_imports'] = @($inventory[0].direct_imports | Where-Object {
+        $result['native_debug_system_imports'] = @($referenceInventory.direct_imports | Where-Object {
             $_ -cin ($nativeGuiImports + $folderPickerImports + $projectTreeImports)
         })
+    }
+    if ($archiveVerifierAssets) {
+        $verified = Invoke-Isolated 'q3aformal-install.exe' "--verify-only --assets-dir `"$archiveVerifierAssets`""
+        if ($verified.Trim() -cne 'Verified q3aformal-windows-x64.zip') {
+            throw "The packaged Rust archive verifier did not verify its ZIP. $verified"
+        }
+        $result['rust_archive_verifier'] = 'VERIFIED_PACKAGE_SHA256'
+        $installArguments = "--assets-dir `"$archiveVerifierAssets`" --prefix native-install"
+        $installed = Invoke-Isolated 'q3aformal-install.exe' $installArguments
+        if ($installed -notmatch '(?m)^Installed q3aformal-windows-x64\.zip\s*$') {
+            throw "The packaged Rust installer did not install its ZIP. $installed"
+        }
+        $null = Invoke-Isolated 'q3aformal-install.exe' $installArguments 1
+        foreach ($name in $executables) {
+            $original = Join-Path $prototypeRoot "bin/$name"
+            $copy = Join-Path $scratch "native-install/prototype/bin/$name"
+            if ((Get-FileHash -LiteralPath $copy).Hash -cne (Get-FileHash -LiteralPath $original).Hash) {
+                throw "The installed executable differs from the staged ZIP for $name."
+            }
+        }
+        $result['rust_archive_install'] = 'INSTALLED_AND_MATCHED_PAYLOAD'
     }
     $result = $result | ConvertTo-Json -Depth 5
     if ($Output) {

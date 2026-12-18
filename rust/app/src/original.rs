@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 
 const ROOT: &str = match option_env!("RUST_ANYTHING_REPO") {
@@ -15,12 +15,32 @@ const REFERENCE_BINARY_RELATIVE: &str =
 const REFERENCE_BINARY_RELATIVE: &str = "q3aformal/build/rust-port-baseline/q3aformal-sourcecheck";
 const FALLBACK_LOG: &str = "RUST_ANYTHING_FALLBACK_LOG";
 
+pub fn has_reference_override() -> bool {
+    std::env::var_os(REFERENCE_BINARY_ENV).is_some()
+}
+
 fn reference_binary() -> OsString {
-    std::env::var_os(REFERENCE_BINARY_ENV).unwrap_or_else(|| {
-        Path::new(ROOT)
-            .join(REFERENCE_BINARY_RELATIVE)
-            .into_os_string()
-    })
+    if let Some(path) = std::env::var_os(REFERENCE_BINARY_ENV) {
+        return path;
+    }
+    sibling_reference_binary()
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| Path::new(ROOT).join(REFERENCE_BINARY_RELATIVE))
+        .into_os_string()
+}
+
+/// Packaged builds keep the reference beside the Rust front door. This also
+/// supports custom output names such as `q3aformal-preview.exe`.
+fn sibling_reference_binary() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let parent = executable.parent()?;
+    let mut name = executable.file_stem()?.to_os_string();
+    name.push("-reference");
+    if let Some(extension) = executable.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    Some(parent.join(name))
 }
 
 fn log() -> Option<std::fs::File> {
@@ -50,7 +70,34 @@ pub fn run_with_stdin(args: &[OsString], input: &[u8]) -> ExitCode {
     run_with(args, Some(input))
 }
 
-fn run_with(args: &[OsString], input: Option<&[u8]>) -> ExitCode {
+#[cfg(windows)]
+pub fn open_gui_bundle(manifest: &Path) -> Result<(), String> {
+    if manifest
+        .file_name()
+        .is_none_or(|name| name != "manifest.json")
+        || !manifest.is_file()
+    {
+        return Err("Select the manifest.json file of a Q3AFORMAL bundle".into());
+    }
+    let directory = manifest
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let args = [OsString::from("gui"), directory.as_os_str().to_owned()];
+    let child = Command::new(reference_binary())
+        .args(&args)
+        .env_remove(journal::ENV)
+        .spawn()
+        .map_err(|error| {
+            format!("Cannot open the selected bundle in the reference debugger: {error}")
+        })?;
+    record_fallback(&args);
+    // Dropping a Windows process handle does not terminate the debugger.
+    drop(child);
+    Ok(())
+}
+
+fn record_fallback(args: &[OsString]) {
     if let Some(mut file) = log() {
         let line: Vec<String> = args
             .iter()
@@ -58,6 +105,10 @@ fn run_with(args: &[OsString], input: Option<&[u8]>) -> ExitCode {
             .collect();
         let _ = writeln!(file, "{}", line.join(" "));
     }
+}
+
+fn run_with(args: &[OsString], input: Option<&[u8]>) -> ExitCode {
+    record_fallback(args);
     let code = run_original(args, input);
     journal::record_cli(args, input, code);
     ExitCode::from(code)

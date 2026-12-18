@@ -295,6 +295,8 @@ Chọn **Full screen** trên thanh công cụ, **View → Full Screen** hoặc n
 
 Chọn tín hiệu để mở dòng RTL tương ứng, hoặc chọn dòng RTL rồi bấm **Show signal**. **Prev change** và **Next change** duyệt các lần đổi giá trị. **Radix** chuyển giữa hệ thập lục phân, nhị phân và thập phân không dấu. Dùng **Mark/clear** và **Next marker** để tạo hoặc duyệt marker, cùng **Save group** và **Use group** để lưu hoặc áp dụng nhóm tín hiệu. **Save session** và **Open session** lưu hoặc mở lại trạng thái JSON của cùng bundle.
 
+**Nhánh Rust / Rust branch.** Lệnh `gui` mở cửa sổ Rust trống. Chọn **Open bundle** và chọn tệp `manifest.json`. Witness được xác minh sẽ nạp vào cửa sổ này. Các bundle còn lại mở trong GUI tham chiếu. Bố cục tham chiếu được mô tả ở phần còn lại của mục này. / The `gui` command opens an empty Rust window. Select **Open bundle** and choose `manifest.json`. Qualified witnesses load into that window. Other bundles open in the reference debugger. The rest of this section describes the reference layout.
+
 **English.** Run `q3aformal-sourcecheck.exe gui` on Windows to open the debugger. Select **Open bundle** to verify and display a witness waveform and its RTL source, or launch `gui <bundle-directory>` to open it directly. **Project folder** opens the project tree with read-only file previews.
 
 Drag the vertical splitter to resize the two columns. On the left, two horizontal splitters separate the project tree, signal list, and run details. On the right, the horizontal splitter separates the waveform and source panels.
@@ -303,9 +305,13 @@ Select **Full screen** on the toolbar, choose **View → Full Screen**, or press
 
 Select a signal to navigate to its RTL line, or select an RTL line and click **Show signal**. Use **Prev change** and **Next change** to visit signal transitions or **Radix** to change value display. **Mark/clear** and **Next marker** manage sample markers. **Save group** and **Use group** save and apply signal groups. **Save session** and **Open session** save or reopen the JSON state for the same bundle.
 
+**Clock trong waveform / Clock display.** Dòng `[sampled]` của proof một clock vẽ một xung minh họa cho mỗi mẫu. Cạnh lên nằm tại đầu mẫu và cạnh xuống nằm ở giữa mẫu. Khi thu nhỏ, dải màu biểu thị hoạt động clock. Khoảng giữa hai mẫu là quy ước hiển thị, vì trace chỉ ghi cạnh lấy mẫu. Với Event Mask, dòng `[edge]` đánh dấu các cạnh theo lịch đã phát lại. GUI hiển thị trực tiếp mức logic của clock nếu trace có lưu. **Prev change** và **Next change** trên dòng clock lấy mẫu hoặc dòng cạnh sẽ chuyển giữa các sự kiện lấy mẫu.
+
+The `[sampled]` lane for single-clock proofs draws an illustrative pulse per sample. The rising edge aligns with the sample and the falling edge appears halfway through the sample interval. At overview zoom, a band represents clock activity. Timing between samples is a display convention because the trace records only sampling edges. Event Mask `[edge]` lanes mark the replayed schedule. The GUI displays recorded logic levels directly when the trace includes them. **Prev change** and **Next change** on a sampled-clock or event lane move between sampling events.
+
 ![Giao diện tím của Q3AFORMAL với cây project và waveform trên Windows](docs/images/native-debug-gui-vlsit.png)
 
-*Ảnh chụp bản Windows build từ mã nguồn hiện tại, hiển thị cây project và phản ví dụ startup reset tại transition 8. / Screenshot of the current Windows source build with its project tree and a startup-reset counterexample at transition 8.*
+*Giao diện tham chiếu trên Windows hiển thị cây project và phản ví dụ startup reset tại transition 8. / The Windows reference debugger showing its project tree and a startup-reset counterexample at transition 8.*
 
 Khởi chạy GUI rỗng bằng lệnh dưới đây; sau đó bấm **Open bundle** trong cửa sổ và chọn thư mục bundle. Kéo các thanh chia để điều chỉnh bố cục. Dùng `F11` để bật hoặc tắt toàn màn hình và `Esc` để thoát.
 
@@ -446,7 +452,7 @@ Workflow tải lại gói R17 Preview công khai, cài vào thư mục mới tr�
 
 ### Build từ mã nguồn
 
-Use PowerShell 7 and an x64 MinGW-w64 C++17 compiler on Windows. Add `g++`, `windres`, and `objdump` to `PATH`. If needed, pass `-Compiler '<path-to-g++.exe>'` to the build scripts. Run the following from the repository root. / Trên Windows, dùng PowerShell 7 và trình biên dịch MinGW-w64 x64 hỗ trợ C++17. Thêm `g++`, `windres` và `objdump` vào `PATH`. Nếu cần, truyền `-Compiler '<path-to-g++.exe>'` vào script. Chạy từ thư mục gốc của repo.
+Use PowerShell 7, an x64 MinGW-w64 C++17 compiler, and the Rust stable toolchain with Cargo on Windows. The source-manager build creates the Rust `q3aformal-sourcecheck.exe` front door and places the full C++ implementation beside it as `q3aformal-sourcecheck-reference.exe`; commands without a verified native Rust route run through that reference. The checker script builds the standalone Rust proof checker offline from the committed lockfile, so crate dependencies must already be cached. The Rust executables use static C runtime linking and do not add UCRT or VCRUNTIME package dependencies. Add `g++`, `windres`, `objdump`, and `cargo` to `PATH`. Pass `-Compiler '<path-to-g++.exe>'` if needed. Run these commands from the repository root. / Trên Windows, cần PowerShell 7, trình biên dịch MinGW-w64 x64 hỗ trợ C++17 và bộ Rust stable có Cargo. Script source manager tạo front door `q3aformal-sourcecheck.exe` bằng Rust và đặt toàn bộ bản C++ bên cạnh dưới tên `q3aformal-sourcecheck-reference.exe`; lệnh chưa có đường chạy Rust đã kiểm chứng sẽ được chuyển sang bản tham chiếu này. Script checker build proof checker Rust độc lập ở chế độ offline theo lockfile đã commit, vì vậy dependencies phải có sẵn trong cache. Các executable Rust liên kết tĩnh C runtime và không làm tăng yêu cầu đóng gói UCRT hay VCRUNTIME. Thêm `g++`, `windres`, `objdump` và `cargo` vào `PATH`. Nếu cần, truyền `-Compiler '<path-to-g++.exe>'`. Chạy các lệnh sau từ thư mục gốc của repo.
 
 ~~~powershell
 Set-Location q3aformal
@@ -464,7 +470,7 @@ Use a separate executable for a build that enables the development profiles. The
     -EnableDevelopmentLiveness -EnableDevelopmentFourState
 ~~~
 
-A source build has its own build identity. Ubuntu and macOS use CMake 3.20 or later, a C++17 compiler and Python 3. / Bản tự build có định danh riêng. Trên Ubuntu và macOS, dùng CMake 3.20 trở lên, trình biên dịch C++17 và Python 3. [Ubuntu build / Build trên Ubuntu](docs/linux.md#build-and-validate) · [macOS build / Build trên macOS](docs/macos.md#build-and-package) · [AXI2TLUL example / Ví dụ AXI2TLUL](../example/README.md)
+A source build has its own build identity. Ubuntu and macOS use CMake 3.20 or later, a C++17 compiler, and Rust/Cargo; Python 3 is optional for the Python-authored CTest checks. / Bản tự build có định danh riêng. Trên Ubuntu và macOS, cần CMake 3.20 trở lên, trình biên dịch C++17 và Rust/Cargo; Python 3 là tùy chọn để đăng ký các bài kiểm tra CTest viết bằng Python. [Ubuntu build / Build trên Ubuntu](docs/linux.md#build-and-validate) · [macOS build / Build trên macOS](docs/macos.md#build-and-package) · [AXI2TLUL example / Ví dụ AXI2TLUL](../example/README.md)
 
 ### R151 Windows source provenance / Nguồn build R151 trên Windows
 

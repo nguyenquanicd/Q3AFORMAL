@@ -1,0 +1,21 @@
+{
+  "reference_source_commit": "623b4769b870d5d82ab74eb618432b6236d8d107",
+  "lowering_command": "q3aformal-sourcecheck --lower-project project.q3a",
+  "reference_command": "q3aformal-sourcecheck --bmc project.q3a --property p_reset_keeps_q_zero --frames N",
+  "runner": "run-parity.ps1",
+  "case": {
+    "property": "p_reset_keeps_q_zero",
+    "reset": "synchronous, active-low, held active by an internal constant",
+    "initial_value": "q=0",
+    "input_d": "unconstrained at every frame",
+    "transitions": 3,
+    "cpp_status": "BOUNDED_PASS",
+    "rust_status": "BOUNDED_PASS_DRAT_CHECKED",
+    "scope": "single-bit state and constant-active synchronous reset branch only; no reset release, external reset timing, asynchronous reset, vector state, temporal implication, or product command"
+  },
+  "notes": [
+    "Rust RTL lowering must match the pinned C++ Q3A-TIR-0.5 output byte-for-byte.",
+    "The unconstrained data input exercises that the selected reset branch forces q to zero.",
+    "A bounded pass over three transitions is not an unbounded proof and does not establish general reset support."
+  ]
+}

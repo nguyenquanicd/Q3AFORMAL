@@ -1,0 +1,451 @@
+use q3aformal_json::JsonValue;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn create() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "q3aformal-product-bmc-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory).unwrap();
+        Self(directory)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn proof(
+    program: &OsStr,
+    root: &Path,
+    project: &Path,
+    property: &str,
+    frames: &str,
+    reference: Option<&OsString>,
+) -> Output {
+    let mut command = Command::new(program);
+    command
+        .arg("prove")
+        .arg(project)
+        .args([
+            "--engine",
+            "bmc",
+            "--property",
+            property,
+            "--frames",
+            frames,
+        ])
+        .env_remove("RUST_ANYTHING_MODE")
+        .env_remove("Q3A_MEMORY_LIMIT_MIB")
+        .env_remove("Q3A_MEMORY_RESERVE_MIB")
+        .env("RUST_ANYTHING_FALLBACK_LOG", root.join("fallback.log"))
+        .current_dir(root);
+    if let Some(reference) = reference {
+        command.env("Q3AFORMAL_REFERENCE_BINARY", reference);
+    }
+    command.output().unwrap()
+}
+
+fn comparable(mut summary: JsonValue) -> JsonValue {
+    let JsonValue::Object(record) = &mut summary else {
+        panic!("expected summary object")
+    };
+    record.remove("elapsed_ms");
+    record.remove("bundle_dir");
+    let JsonValue::Object(configuration) = record.get_mut("run_configuration").unwrap() else {
+        panic!("expected run configuration");
+    };
+    let build = configuration.remove("build_id").unwrap();
+    assert_eq!(build.string().unwrap().len(), 64);
+    // These fields describe the running solver, rather than the fixture.
+    for field in [
+        "search_private_limit_bytes",
+        "search_configured_private_limit_bytes",
+        "search_host_private_limit_bytes",
+        "search_private_baseline_bytes",
+        "search_available_at_start_bytes",
+        "search_physical_reserve_bytes",
+        "process_peak_resident_memory_bytes",
+    ] {
+        assert!(
+            configuration.remove(field).unwrap().number().is_ok(),
+            "{field}"
+        );
+    }
+    assert!(
+        configuration
+            .remove("search_available_memory_source")
+            .unwrap()
+            .string()
+            .is_ok()
+    );
+    assert!(
+        configuration
+            .remove("process_peak_resident_memory_measured")
+            .unwrap()
+            .boolean()
+            .is_ok()
+    );
+    summary
+}
+
+fn replace_artifact(bundle: &Path, artifact: &Path, contents: &[u8]) {
+    let previous = q3aformal_sat::sha256_hex(&fs::read(artifact).unwrap()).unwrap();
+    let modified = q3aformal_sat::sha256_hex(contents).unwrap();
+    let manifest_path = bundle.join("manifest.json");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    assert_eq!(manifest.matches(&previous).count(), 1);
+    let manifest = manifest.replace(&previous, &modified);
+    fs::write(artifact, contents).unwrap();
+    fs::write(manifest_path, &manifest).unwrap();
+    let hash = q3aformal_sat::sha256_hex(manifest.as_bytes()).unwrap();
+    fs::write(bundle.join("manifest.sha256"), format!("{hash}\n")).unwrap();
+}
+
+#[test]
+fn packed_power_matches_reference_and_replays_without_delegation() {
+    let temporary = TempDir::create();
+    let dir = &temporary.0;
+    let rust = OsStr::new(env!("CARGO_BIN_EXE_q3aformal-sourcecheck"));
+    let reference = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY");
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../source-manager/fixtures/lower-packed-power/project.q3a");
+    for (property, expected) in [
+        ("p_zero", "BOUNDED_PASS"),
+        ("p_wrap", "BOUNDED_PASS"),
+        ("p_square", "BOUNDED_PASS"),
+        ("p_false", "BOUNDED_FAIL"),
+    ] {
+        for program in [Some(rust), reference.as_deref()].into_iter().flatten() {
+            let mut command = Command::new(program);
+            command
+                .arg("--bmc")
+                .arg(&project)
+                .args([
+                    "--property",
+                    property,
+                    "--frames",
+                    if property == "p_false" { "0" } else { "1" },
+                ])
+                .env_remove("RUST_ANYTHING_MODE")
+                .env("RUST_ANYTHING_FALLBACK_LOG", dir.join("fallback.log"))
+                .current_dir(dir);
+            if let Some(reference) = &reference {
+                command.env("Q3AFORMAL_REFERENCE_BINARY", reference);
+            }
+            let output = command.output().unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(output.status.success(), "{stdout} {:?}", output.stderr);
+            assert!(
+                stdout.contains(&format!("Q3A_BMC_STATUS {expected}")),
+                "{stdout}"
+            );
+            if expected == "BOUNDED_FAIL" {
+                assert!(stdout.contains("Q3A_BMC_REPLAY VALIDATED"), "{stdout}");
+                assert!(
+                    stdout.contains("Q3A_BMC_COUNTEREXAMPLE_CANDIDATE frame=0"),
+                    "{stdout}"
+                );
+            }
+        }
+    }
+    assert!(
+        fs::read_to_string(dir.join("fallback.log"))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn runtime_packed_shift_bundles_match_reference_outcomes_and_verify_natively() {
+    let temporary = TempDir::create();
+    let dir = &temporary.0;
+    let rust = OsStr::new(env!("CARGO_BIN_EXE_q3aformal-sourcecheck"));
+    let reference = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY");
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../source-manager/fixtures/lower-packed-runtime-shift");
+    let project = fixture.join("project.q3a");
+    let journal = dir.join("fallback.log");
+    let run = |program: &OsStr, argv: &[&OsStr]| {
+        let mut command = Command::new(program);
+        command.args(argv).current_dir(dir);
+        command.env_remove("RUST_ANYTHING_MODE");
+        command.env("RUST_ANYTHING_FALLBACK_LOG", &journal);
+        if let Some(reference) = &reference {
+            command.env("Q3AFORMAL_REFERENCE_BINARY", reference);
+        }
+        let output = command.output().unwrap();
+        let mut text = String::from_utf8(output.stdout).unwrap();
+        text.push_str(&String::from_utf8(output.stderr).unwrap());
+        (output.status.code(), text)
+    };
+    for property in [
+        "p_zero",
+        "p_left",
+        "p_right",
+        "p_left_arith",
+        "p_right_arith",
+        "p_overflow",
+        "p_changes",
+    ] {
+        let fail = property == "p_changes";
+        let status = if fail { "BOUNDED_FAIL" } else { "BOUNDED_PASS" };
+        for (program, suffix) in [(Some(rust), "rust"), (reference.as_deref(), "cpp")] {
+            let Some(program) = program else {
+                continue;
+            };
+            let bundle = dir.join(format!("{property}-{suffix}"));
+            let (code, output) = run(
+                program,
+                &[
+                    OsStr::new("--bmc"),
+                    project.as_os_str(),
+                    OsStr::new("--property"),
+                    OsStr::new(property),
+                    OsStr::new("--frames"),
+                    OsStr::new("3"),
+                    OsStr::new("--bundle-dir"),
+                    bundle.as_os_str(),
+                ],
+            );
+            assert_eq!(code, Some(0), "{output}");
+            assert!(
+                output.contains(&format!("Q3A_BMC_STATUS {status}")),
+                "{output}"
+            );
+            if fail {
+                assert!(output.contains("Q3A_BMC_REPLAY VALIDATED"), "{output}");
+                assert!(
+                    output.contains("Q3A_BMC_COUNTEREXAMPLE_CANDIDATE frame=0"),
+                    "{output}"
+                );
+            }
+            let (code, output) = run(
+                program,
+                &[OsStr::new("--verify-bundle"), bundle.as_os_str()],
+            );
+            assert_eq!(code, Some(0), "{output}");
+        }
+    }
+    assert!(fs::read_to_string(journal).unwrap().is_empty());
+}
+
+#[test]
+fn product_bmc_matches_reference_summary_exit_and_replay() {
+    let temporary = TempDir::create();
+    let dir = &temporary.0;
+    let rust = OsStr::new(env!("CARGO_BIN_EXE_q3aformal-sourcecheck"));
+    let reference = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY");
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/pdr-casez-state-priority/project.q3a");
+    let markers = |output: &Output| {
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter(|line| {
+                !line.starts_with("Q3A_BMC_STATS") && !line.starts_with("Q3A_BUNDLE_CREATED")
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    for (property, frames, status, exit) in [
+        ("p_safe", "1", "BOUNDED_PASS", 1),
+        ("p_initial", "0", "COVERED", 0),
+        ("p_reached", "1", "BOUNDED_COVER_MISS", 1),
+        ("p_reached", "2", "COVERED", 0),
+    ] {
+        let output = proof(rust, dir, &project, property, frames, reference.as_ref());
+        assert_eq!(
+            output.status.code(),
+            Some(exit),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(fs::read(dir.join("fallback.log")).unwrap().is_empty());
+        assert!(!dir.join("q3aformal-results").exists());
+        let summary =
+            q3aformal_json::parse(std::str::from_utf8(&output.stdout).unwrap().trim()).unwrap();
+        assert_eq!(summary.at("status").unwrap().string().unwrap(), status);
+        assert_eq!(
+            summary.at("exit_code").unwrap().number().unwrap(),
+            exit as u64
+        );
+        if status == "COVERED" {
+            assert!(
+                markers(&output)
+                    .iter()
+                    .any(|line| line == "Q3A_BMC_REPLAY VALIDATED")
+            );
+        }
+        if let Some(reference) = &reference {
+            let expected = proof(reference, dir, &project, property, frames, None);
+            assert_eq!(output.status, expected.status);
+            let expected_summary =
+                q3aformal_json::parse(std::str::from_utf8(&expected.stdout).unwrap().trim())
+                    .unwrap();
+            assert_eq!(comparable(summary), comparable(expected_summary));
+            assert_eq!(markers(&output), markers(&expected));
+        }
+    }
+    let failure = proof(rust, dir, &project, "p_bad", "2", reference.as_ref());
+    assert_eq!(
+        failure.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&failure.stderr)
+    );
+    let document =
+        q3aformal_json::parse(std::str::from_utf8(&failure.stdout).unwrap().trim()).unwrap();
+    assert_eq!(
+        document.at("status").unwrap().string().unwrap(),
+        "BOUNDED_FAIL"
+    );
+    let bundle = PathBuf::from(document.at("bundle_dir").unwrap().string().unwrap());
+    assert_eq!(
+        bundle.parent(),
+        Some(dir.join("q3aformal-results").as_path())
+    );
+    assert!(
+        bundle
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("witness-")
+    );
+    let index = bundle.join("properties/p_bad/trace.q3atrace");
+    assert!(index.is_file());
+    assert!(bundle.join("trace/capture.json").is_file());
+    assert!(bundle.join("properties/p_bad/trace.json").is_file());
+    assert!(fs::read(dir.join("fallback.log")).unwrap().is_empty());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("Q3A_BUNDLE_CREATED"));
+
+    let verify_native = || {
+        Command::new(rust)
+            .arg("--verify-bundle")
+            .arg(&bundle)
+            .env("RUST_ANYTHING_FALLBACK_LOG", dir.join("fallback.log"))
+            .env_remove("RUST_ANYTHING_MODE")
+            .output()
+            .unwrap()
+    };
+    let verified_native = verify_native();
+    let native_output = String::from_utf8_lossy(&verified_native.stdout);
+    assert!(
+        verified_native.status.success(),
+        "{native_output}\n{}",
+        String::from_utf8_lossy(&verified_native.stderr)
+    );
+    assert!(native_output.contains("Q3A_BUNDLE_WAVEFORM_CAPTURE VERIFIED"));
+    assert!(native_output.contains("Q3A_BUNDLE_INDEXED_TRACE VERIFIED"));
+    assert!(native_output.contains("Q3A_BUNDLE_BMC_WITNESS_QUERY REGENERATED_MATCHED"));
+    assert!(fs::read(dir.join("fallback.log")).unwrap().is_empty());
+
+    if let Some(reference) = &reference {
+        let expected = proof(reference, dir, &project, "p_bad", "2", None);
+        assert_eq!(failure.status, expected.status);
+        let expected_document =
+            q3aformal_json::parse(std::str::from_utf8(&expected.stdout).unwrap().trim()).unwrap();
+        let expected_bundle = PathBuf::from(
+            expected_document
+                .at("bundle_dir")
+                .unwrap()
+                .string()
+                .unwrap(),
+        );
+        assert_eq!(comparable(document), comparable(expected_document));
+        assert_eq!(markers(&failure), markers(&expected));
+        assert_eq!(
+            fs::read(&index).unwrap(),
+            fs::read(expected_bundle.join("properties/p_bad/trace.q3atrace")).unwrap(),
+        );
+        assert_eq!(
+            fs::read(bundle.join("trace/capture.json")).unwrap(),
+            fs::read(expected_bundle.join("trace/capture.json")).unwrap(),
+        );
+        let verify = || {
+            Command::new(reference)
+                .arg("--verify-bundle")
+                .arg(&bundle)
+                .output()
+                .unwrap()
+        };
+        let verified = verify();
+        let verification = String::from_utf8_lossy(&verified.stdout);
+        assert!(
+            verified.status.success(),
+            "{verification}\n{}",
+            String::from_utf8_lossy(&verified.stderr)
+        );
+        assert!(verification.contains("Q3A_BUNDLE_WAVEFORM_CAPTURE VERIFIED"));
+        assert!(verification.contains("Q3A_BUNDLE_INDEXED_TRACE VERIFIED"));
+        assert!(
+            verification.contains("Q3A_BUNDLE_TRACE_REPLAY VALIDATED frames=3 candidate_frame=2")
+        );
+        // Recomputed digests must not hide a mismatched clock in the index.
+        let original_index = fs::read(&index).unwrap();
+        let mut binary = original_index.clone();
+        let footer = binary.len() - 16;
+        let block = u64::from_le_bytes(binary[footer..footer + 8].try_into().unwrap()) as usize;
+        binary[block + 4] ^= 1;
+        replace_artifact(&bundle, &index, &binary);
+        for rejected in [verify(), verify_native()] {
+            assert!(!rejected.status.success());
+            assert!(
+                String::from_utf8_lossy(&rejected.stderr)
+                    .contains("indexed witness differs from replay-validated JSON values")
+            );
+        }
+        replace_artifact(&bundle, &index, &original_index);
+
+        let capture_path = bundle.join("trace/capture.json");
+        let original_capture = fs::read_to_string(&capture_path).unwrap();
+        let divergent = original_capture.replace(r#""width":2"#, r#""width":1"#);
+        assert_ne!(original_capture, divergent);
+        replace_artifact(&bundle, &capture_path, divergent.as_bytes());
+        for rejected in [verify(), verify_native()] {
+            assert!(!rejected.status.success());
+            assert!(
+                String::from_utf8_lossy(&rejected.stderr)
+                    .contains("waveform capture differs from the model signal selection")
+            );
+        }
+        assert!(fs::read(dir.join("fallback.log")).unwrap().is_empty());
+        replace_artifact(&bundle, &capture_path, original_capture.as_bytes());
+        assert!(verify_native().status.success());
+        let manifest_path = bundle.join("manifest.json");
+        let original_manifest = fs::read_to_string(&manifest_path).unwrap();
+        let wrong_role = original_manifest.replace("\"waveform_capture\"", "\"metadata\"");
+        assert_ne!(original_manifest, wrong_role);
+        fs::write(&manifest_path, &wrong_role).unwrap();
+        let digest = q3aformal_sat::sha256_hex(wrong_role.as_bytes()).unwrap();
+        fs::write(bundle.join("manifest.sha256"), format!("{digest}\n")).unwrap();
+        let failure = verify_native();
+        assert!(!failure.status.success());
+        assert!(
+            String::from_utf8_lossy(&failure.stderr)
+                .contains("BMC waveform capture artifact identity is invalid")
+        );
+        assert!(fs::read(dir.join("fallback.log")).unwrap().is_empty());
+
+        let temporal = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../q3aformal/prototype/pdr-pipeline.q3a");
+        let pending = proof(rust, dir, &temporal, "p_temporal", "0", Some(reference));
+        let expected = proof(reference, dir, &temporal, "p_temporal", "0", None);
+        assert_eq!(pending.status, expected.status);
+        assert_eq!(markers(&pending), markers(&expected));
+        let journal = fs::read_to_string(dir.join("fallback.log")).unwrap();
+        assert!(journal.contains("--property p_temporal --frames 0"));
+    }
+}

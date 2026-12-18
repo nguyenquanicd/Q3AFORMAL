@@ -1,0 +1,8 @@
+Q3AFORMAL_PROJECT 2
+top pdr_packed_bitwise_equality
+source systemverilog "source.sv"
+initial q 9
+initial r 9
+option profile Q3A-P0-R0.9.1
+option engine pdr
+option property p_safe

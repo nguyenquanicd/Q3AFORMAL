@@ -2,9 +2,11 @@
 //!
 //! The initial port includes watched propagation, 1-UIP learning, standalone
 //! DRAT streaming, assumptions for ordinary SAT queries, and bounded search.
-//! Incremental learning, memory callbacks, compact/clipped proof buffering,
-//! and spill-to-disk support are not implemented. The solver is not wired into
-//! the product CLI until those behaviors and proof integration are gated.
+//! Incremental learning, complete capacity-aware memory accounting, and
+//! spill-to-disk solver-state support remain open. The proof-recording entry
+//! point can poll a host memory callback before initial solver state, conflict
+//! analysis, and selected learned-clause vector growth; it does not intercept
+//! every individual allocation.
 
 use crate::{Cnf, Literal};
 use std::collections::HashMap;
@@ -56,6 +58,8 @@ pub enum SolverError {
     ClauseWidthLimit,
     ProofAssumptionsUnsupported,
     ProofOutputFailed(String),
+    MemoryBudget(String),
+    AllocationFailed(&'static str),
     SearchInvariant(&'static str),
 }
 
@@ -79,6 +83,8 @@ impl std::fmt::Display for SolverError {
             Self::ProofOutputFailed(message) => {
                 write!(formatter, "DRAT proof output failed: {message}")
             }
+            Self::MemoryBudget(message) => formatter.write_str(message),
+            Self::AllocationFailed(message) => formatter.write_str(message),
             Self::SearchInvariant(message) => formatter.write_str(message),
         }
     }
@@ -104,16 +110,27 @@ impl WatchPositions {
         self.compact.len()
     }
 
-    fn add(&mut self, second: usize) {
+    fn add(&mut self, second: usize) -> Result<(), SolverError> {
         let clause = self.compact.len();
         let mut positions = [0, 0];
         if second >= usize::from(WATCH_POSITION_OVERFLOW) {
             positions[1] = WATCH_POSITION_OVERFLOW;
+            self.overflow.try_reserve(1).map_err(|_| {
+                SolverError::AllocationFailed("SAT watch-position map allocation failed")
+            })?;
             self.overflow.insert(clause * 2 + 1, second as u32);
         } else {
             positions[1] = second as u8;
         }
+        self.compact
+            .try_reserve_exact(1)
+            .map_err(|_| SolverError::AllocationFailed("SAT watch-position allocation failed"))?;
         self.compact.push(positions);
+        Ok(())
+    }
+
+    fn pending_add_bytes(&self) -> u64 {
+        capacity_growth_bytes(&self.compact, 1)
     }
 
     fn get(&self, clause: usize, slot: usize) -> usize {
@@ -251,7 +268,7 @@ pub fn solve_cnf(
     limits: SolveLimits,
     assumptions: &[Literal],
 ) -> Result<SolveResult, SolverError> {
-    solve_cnf_internal(cnf, limits, assumptions, None, 0)
+    solve_cnf_internal(cnf, limits, assumptions, None, 0, None)
 }
 
 /// Solve a standalone CNF and stream a DRAT refutation as textual records.
@@ -271,7 +288,41 @@ pub fn solve_cnf_with_drat<W: Write>(
     if !assumptions.is_empty() {
         return Err(SolverError::ProofAssumptionsUnsupported);
     }
-    solve_cnf_internal(cnf, limits, assumptions, Some(output), proof_record_limit)
+    solve_cnf_internal(
+        cnf,
+        limits,
+        assumptions,
+        Some(output),
+        proof_record_limit,
+        None,
+    )
+}
+
+/// Solve a standalone CNF and stream DRAT while checking memory headroom at
+/// initialization and before conflict-analysis and learned-clause growth.
+pub fn solve_cnf_with_drat_memory<W, F>(
+    cnf: &Cnf,
+    limits: SolveLimits,
+    assumptions: &[Literal],
+    proof_record_limit: u64,
+    output: &mut W,
+    mut memory_check: F,
+) -> Result<SolveResult, SolverError>
+where
+    W: Write,
+    F: FnMut(u64) -> Result<(), String>,
+{
+    if !assumptions.is_empty() {
+        return Err(SolverError::ProofAssumptionsUnsupported);
+    }
+    solve_cnf_internal(
+        cnf,
+        limits,
+        assumptions,
+        Some(output),
+        proof_record_limit,
+        Some(&mut memory_check),
+    )
 }
 
 fn solve_cnf_internal(
@@ -280,6 +331,7 @@ fn solve_cnf_internal(
     assumptions: &[Literal],
     proof_output: Option<&mut dyn Write>,
     proof_record_limit: u64,
+    mut memory_check: Option<&mut dyn FnMut(u64) -> Result<(), String>>,
 ) -> Result<SolveResult, SolverError> {
     let mut proof = proof_output.map(|output| DratRecorder {
         output,
@@ -301,6 +353,7 @@ fn solve_cnf_internal(
         return Err(SolverError::ClauseIndexLimit);
     }
 
+    checkpoint_memory(&mut memory_check, estimated_solver_bytes(cnf))?;
     let variable_slots = cnf.variable_count as usize + 1;
     let base_clause_count = cnf.clause_count();
     let mut watch_positions = WatchPositions::with_capacity(base_clause_count);
@@ -314,7 +367,7 @@ fn solve_cnf_internal(
         if clause.len() > u32::MAX as usize {
             return Err(SolverError::ClauseWidthLimit);
         }
-        watch_positions.add(usize::from(clause.len() > 1));
+        watch_positions.add(usize::from(clause.len() > 1))?;
         if clause.len() > 1 {
             attach(
                 &mut watch_heads,
@@ -408,6 +461,12 @@ fn solve_cnf_internal(
                     finish_unsat(&mut proof, &mut engine.result)?;
                     return Ok(engine.finish());
                 }
+                checkpoint_memory(
+                    &mut memory_check,
+                    u64::from(cnf.variable_count)
+                        .saturating_add(1)
+                        .saturating_mul(std::mem::size_of::<Literal>() as u64),
+                )?;
                 let (learned, target_level) =
                     engine.analyze_conflict(conflict_clause, &mut seen)?;
                 let current_level = engine.trail_limits.len();
@@ -418,6 +477,8 @@ fn solve_cnf_internal(
                     }
                 }
                 engine.backtrack(target_level)?;
+                let learned_pending = engine.learned_append_pending_bytes(&learned);
+                checkpoint_memory(&mut memory_check, learned_pending)?;
                 let learned_clause = engine.append_learned(&learned)?;
                 engine.result.learned_clauses += 1;
                 if !record_drat_clause(&mut proof, &mut engine.result, &learned)? {
@@ -481,6 +542,41 @@ fn solve_cnf_internal(
             ));
         }
     }
+}
+
+fn checkpoint_memory(
+    checker: &mut Option<&mut dyn FnMut(u64) -> Result<(), String>>,
+    pending: u64,
+) -> Result<(), SolverError> {
+    if let Some(checker) = checker.as_deref_mut() {
+        checker(pending).map_err(SolverError::MemoryBudget)?;
+    }
+    Ok(())
+}
+
+fn estimated_solver_bytes(cnf: &Cnf) -> u64 {
+    let variables = u64::from(cnf.variable_count).saturating_add(1);
+    let clauses = cnf.clause_count() as u64;
+    let literals = (0..cnf.clause_count()).fold(0_u64, |total, index| {
+        total.saturating_add(cnf.clause(index).map_or(0, |clause| clause.len() as u64))
+    });
+    variables
+        .saturating_mul(32)
+        .saturating_add(clauses.saturating_mul(48))
+        .saturating_add(literals.saturating_mul(16))
+}
+
+fn capacity_growth_bytes<T>(values: &Vec<T>, additional: usize) -> u64 {
+    let needed = values.len().saturating_add(additional);
+    needed
+        .saturating_sub(values.capacity())
+        .saturating_mul(std::mem::size_of::<T>()) as u64
+}
+
+fn reserve_exact<T>(values: &mut Vec<T>, additional: usize) -> Result<(), SolverError> {
+    values
+        .try_reserve_exact(additional)
+        .map_err(|_| SolverError::AllocationFailed("SAT solver vector allocation failed"))
 }
 
 fn attach(heads: &mut [u32], next: &mut [u32], clause: usize, slot: usize, literal: Literal) {
@@ -766,10 +862,15 @@ impl Engine<'_> {
         if clause.len() > u32::MAX as usize {
             return Err(SolverError::ClauseWidthLimit);
         }
+        let required_watch_links = (clause_index + 1).saturating_mul(2);
+        let watch_links_to_add = required_watch_links.saturating_sub(self.watch_next.len());
+        reserve_exact(&mut self.learned_offsets, 1)?;
+        reserve_exact(&mut self.learned_literals, clause.len())?;
+        reserve_exact(&mut self.watch_next, watch_links_to_add)?;
         self.learned_offsets.push(self.learned_literals.len());
         self.learned_literals.extend_from_slice(clause);
-        self.watch_positions.add(usize::from(clause.len() > 1));
-        self.watch_next.resize((clause_index + 1) * 2, NO_LINK);
+        self.watch_positions.add(usize::from(clause.len() > 1))?;
+        self.watch_next.resize(required_watch_links, NO_LINK);
         if clause.len() > 1 {
             attach(
                 &mut self.watch_heads,
@@ -787,6 +888,19 @@ impl Engine<'_> {
             );
         }
         Ok(clause_index)
+    }
+
+    fn learned_append_pending_bytes(&self, clause: &[Literal]) -> u64 {
+        let clause_index = self.base_clause_count + self.learned_offsets.len();
+        capacity_growth_bytes(&self.learned_offsets, 1)
+            .saturating_add(capacity_growth_bytes(&self.learned_literals, clause.len()))
+            .saturating_add(capacity_growth_bytes(
+                &self.watch_next,
+                (clause_index + 1)
+                    .saturating_mul(2)
+                    .saturating_sub(self.watch_next.len()),
+            ))
+            .saturating_add(self.watch_positions.pending_add_bytes())
     }
 
     fn model_satisfies(&self, assumptions: &[Literal]) -> bool {

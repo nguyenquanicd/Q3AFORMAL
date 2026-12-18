@@ -1,7 +1,13 @@
 //! Schema-2 identity and framing for independently checked DRAT artifacts.
 
-use crate::drat::verify_drat_with_line_buffer;
-use crate::{DratCheckResult, DratLimits, HashError, sha256_reader};
+use crate::drat::{
+    verify_drat_cnf_with_line_buffer, verify_drat_cnf_with_line_buffer_memory,
+    verify_drat_with_line_buffer,
+};
+use crate::{
+    Cnf, DratCheckResult, DratLimits, HashError, read_dimacs_reader,
+    read_dimacs_reader_with_memory, sha256_reader,
+};
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 
 pub const CHECKER_ID: &str = "q3a-drat-checker-0.2";
@@ -178,6 +184,7 @@ fn read_artifact_line<R: BufRead>(
     reader: &mut R,
     line: &mut Vec<u8>,
     limits: DratLimits,
+    memory_check: Option<&dyn Fn(u64) -> Result<(), String>>,
 ) -> Result<bool, ArtifactResult> {
     line.clear();
     loop {
@@ -204,6 +211,18 @@ fn read_artifact_line<R: BufRead>(
             return Err(resource_limit(
                 "DRAT checker memory limit exceeded in proof artifact line buffer",
             ));
+        }
+        let requested_capacity = line
+            .len()
+            .checked_add(bytes_to_consume)
+            .ok_or_else(|| resource_limit("DRAT checker memory size overflow"))?;
+        let pending_bytes = requested_capacity.saturating_sub(line.capacity()) as u64;
+        if pending_bytes != 0
+            && let Some(check) = memory_check
+        {
+            check(pending_bytes).map_err(|message| {
+                resource_limit(format!("DRAT checker memory budget: {message}"))
+            })?;
         }
         line.try_reserve_exact(bytes_to_consume)
             .map_err(|_| resource_limit("DRAT checker proof artifact line allocation failed"))?;
@@ -268,41 +287,77 @@ fn parse_stream_metadata_field<R: BufRead>(
     line: &mut Vec<u8>,
     expected_name: &str,
     limits: DratLimits,
+    memory_check: Option<&dyn Fn(u64) -> Result<(), String>>,
 ) -> Result<String, ArtifactResult> {
-    if !read_artifact_line(reader, line, limits)? {
+    if !read_artifact_line(reader, line, limits, memory_check)? {
         return Err(invalid("truncated proof artifact metadata"));
     }
     field_value(normalized(line), expected_name)
 }
 
-/// Validate schema, metadata identity, declared record count and DRAT body
-/// from a reader. Only one bounded line of the artifact is buffered at a time.
-pub fn verify_drat_artifact_from_reader<R: Read>(
-    cnf: &[u8],
+fn verify_artifact_with_checker<R: Read, F>(
     artifact: R,
     expected_metadata: &ArtifactMetadata,
     limits: DratLimits,
-) -> ArtifactResult {
+    checker: F,
+) -> ArtifactResult
+where
+    F: FnOnce(u64, &mut dyn FnMut(&mut Vec<u8>) -> Result<bool, (String, bool)>) -> DratCheckResult,
+{
+    let memory_check: Option<&dyn Fn(u64) -> Result<(), String>> = None;
+    verify_artifact_with_checker_memory(
+        artifact,
+        expected_metadata,
+        limits,
+        memory_check,
+        |records, next_line, _| checker(records, next_line),
+    )
+}
+
+fn verify_artifact_with_checker_memory<R: Read, F>(
+    artifact: R,
+    expected_metadata: &ArtifactMetadata,
+    limits: DratLimits,
+    memory_check: Option<&dyn Fn(u64) -> Result<(), String>>,
+    checker: F,
+) -> ArtifactResult
+where
+    F: FnOnce(
+        u64,
+        &mut dyn FnMut(&mut Vec<u8>) -> Result<bool, (String, bool)>,
+        Option<&dyn Fn(u64) -> Result<(), String>>,
+    ) -> DratCheckResult,
+{
     if let Err(message) = validate_metadata(expected_metadata) {
         return invalid(message);
     }
     let mut reader = BufReader::new(artifact);
     let mut line = Vec::new();
     let expected_schema = format!("Q3A_DRAT_ARTIFACT {ARTIFACT_SCHEMA}");
-    match read_artifact_line(&mut reader, &mut line, limits) {
+    match read_artifact_line(&mut reader, &mut line, limits, memory_check) {
         Ok(true) if normalized(&line) == expected_schema.as_bytes() => {}
         Err(error) => return error,
         _ => return invalid("unsupported or missing Q3A DRAT artifact schema"),
     }
 
     let actual = ArtifactMetadata {
-        query_kind: match parse_stream_metadata_field(&mut reader, &mut line, "query_kind", limits)
-        {
+        query_kind: match parse_stream_metadata_field(
+            &mut reader,
+            &mut line,
+            "query_kind",
+            limits,
+            memory_check,
+        ) {
             Ok(value) => value,
             Err(error) => return error,
         },
-        checker_id: match parse_stream_metadata_field(&mut reader, &mut line, "checker_id", limits)
-        {
+        checker_id: match parse_stream_metadata_field(
+            &mut reader,
+            &mut line,
+            "checker_id",
+            limits,
+            memory_check,
+        ) {
             Ok(value) => value,
             Err(error) => return error,
         },
@@ -311,6 +366,7 @@ pub fn verify_drat_artifact_from_reader<R: Read>(
             &mut line,
             "model_sha256",
             limits,
+            memory_check,
         ) {
             Ok(value) => value,
             Err(error) => return error,
@@ -320,16 +376,22 @@ pub fn verify_drat_artifact_from_reader<R: Read>(
             &mut line,
             "query_sha256",
             limits,
+            memory_check,
         ) {
             Ok(value) => value,
             Err(error) => return error,
         },
     };
-    let count_text =
-        match parse_stream_metadata_field(&mut reader, &mut line, "proof_records", limits) {
-            Ok(value) => value,
-            Err(error) => return error,
-        };
+    let count_text = match parse_stream_metadata_field(
+        &mut reader,
+        &mut line,
+        "proof_records",
+        limits,
+        memory_check,
+    ) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
     let declared_records = match parse_record_count(&count_text) {
         Ok(value) => value,
         Err(error) => return error,
@@ -353,7 +415,7 @@ pub fn verify_drat_artifact_from_reader<R: Read>(
         return invalid("proof query hash does not match the exact CNF query");
     }
 
-    match read_artifact_line(&mut reader, &mut line, limits) {
+    match read_artifact_line(&mut reader, &mut line, limits, memory_check) {
         Err(error) => return error,
         Ok(false) => return invalid("proof artifact is missing proof_begin"),
         Ok(true) if normalized(&line) == b"proof_begin" => {}
@@ -361,15 +423,15 @@ pub fn verify_drat_artifact_from_reader<R: Read>(
     }
 
     let mut proof_end_seen = false;
-    let result = verify_drat_with_line_buffer(cnf, limits, Some(declared_records), |proof_line| {
-        if !read_artifact_line(&mut reader, proof_line, limits)
+    let mut next_line = |proof_line: &mut Vec<u8>| {
+        if !read_artifact_line(&mut reader, proof_line, limits, memory_check)
             .map_err(|error| (error.message, error.resource_limited))?
         {
             return Err(("proof artifact is missing proof_end".to_owned(), false));
         }
         if normalized(proof_line) == b"proof_end" {
             proof_end_seen = true;
-            while read_artifact_line(&mut reader, proof_line, limits)
+            while read_artifact_line(&mut reader, proof_line, limits, memory_check)
                 .map_err(|error| (error.message, error.resource_limited))?
             {
                 if !normalized(proof_line).is_empty() {
@@ -379,7 +441,8 @@ pub fn verify_drat_artifact_from_reader<R: Read>(
             return Ok(false);
         }
         Ok(true)
-    });
+    };
+    let result = checker(declared_records, &mut next_line, memory_check);
     if result.accepted && !proof_end_seen {
         return invalid("DRAT proof rejected: proof artifact is missing proof_end");
     }
@@ -402,6 +465,90 @@ pub fn verify_drat_artifact_from_reader<R: Read>(
             message: format!("{prefix}{}", result.message),
             resource_limited: result.resource_limited,
         }
+    }
+}
+
+/// Validate schema, metadata identity, declared record count and DRAT body
+/// from a reader. Only one bounded line of the artifact is buffered at a time.
+pub fn verify_drat_artifact_from_reader<R: Read>(
+    cnf: &[u8],
+    artifact: R,
+    expected_metadata: &ArtifactMetadata,
+    limits: DratLimits,
+) -> ArtifactResult {
+    verify_artifact_with_checker(artifact, expected_metadata, limits, |records, next_line| {
+        verify_drat_with_line_buffer(cnf, limits, Some(records), next_line)
+    })
+}
+
+/// Parse DIMACS incrementally and verify a streamed schema-2 artifact against
+/// the resulting normalized formula. This avoids retaining the input CNF bytes
+/// after parsing, which matters for comment-heavy queries and memory limits.
+pub fn verify_drat_artifact_with_cnf_reader<C: BufRead, A: Read>(
+    query_cnf: C,
+    artifact: A,
+    expected_metadata: &ArtifactMetadata,
+    limits: DratLimits,
+) -> ArtifactResult {
+    let cnf: Cnf = match read_dimacs_reader(query_cnf) {
+        Ok(cnf) => cnf,
+        Err(error) => return dimacs_error(error),
+    };
+    verify_drat_artifact_with_cnf(expected_metadata, limits, artifact, cnf)
+}
+
+/// Parse DIMACS with a host-memory checkpoint at parser and CNF growth points,
+/// then validate the streamed schema-2 proof against the normalized formula.
+pub fn verify_drat_artifact_with_cnf_reader_memory<C, A, F>(
+    query_cnf: C,
+    artifact: A,
+    expected_metadata: &ArtifactMetadata,
+    limits: DratLimits,
+    memory_check: F,
+) -> ArtifactResult
+where
+    C: BufRead,
+    A: Read,
+    F: Fn(u64) -> Result<(), String>,
+{
+    let cnf = match read_dimacs_reader_with_memory(query_cnf, &memory_check) {
+        Ok(cnf) => cnf,
+        Err(error) => return dimacs_error(error),
+    };
+    verify_artifact_with_checker_memory(
+        artifact,
+        expected_metadata,
+        limits,
+        Some(&memory_check),
+        |records, next_line, memory_check| {
+            verify_drat_cnf_with_line_buffer_memory(
+                &cnf,
+                limits,
+                Some(records),
+                next_line,
+                |pending| memory_check.map_or(Ok(()), |check| check(pending)),
+            )
+        },
+    )
+}
+
+fn verify_drat_artifact_with_cnf<A: Read>(
+    expected_metadata: &ArtifactMetadata,
+    limits: DratLimits,
+    artifact: A,
+    cnf: Cnf,
+) -> ArtifactResult {
+    verify_artifact_with_checker(artifact, expected_metadata, limits, |records, next_line| {
+        verify_drat_cnf_with_line_buffer(&cnf, limits, Some(records), next_line)
+    })
+}
+
+fn dimacs_error(error: crate::DimacsError) -> ArtifactResult {
+    ArtifactResult {
+        accepted: false,
+        proof_records: 0,
+        message: format!("invalid CNF: {error}"),
+        resource_limited: error.resource_limited(),
     }
 }
 

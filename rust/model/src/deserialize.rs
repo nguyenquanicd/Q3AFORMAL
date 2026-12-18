@@ -55,6 +55,14 @@ pub fn parse_tir_model_for_replay(content: &str) -> Result<TIRModule, String> {
             valid_signal: field(guard_value, "valid_signal")?.string()?.to_owned(),
             ..TIRHistoryGuard::default()
         };
+        if schema_version == "Q3A-TIR-0.5"
+            && (field(guard_value, "initially_valid")?.boolean()?
+                || field(guard_value, "state_chain_initial_value")?.string()? != "0"
+                || field(guard_value, "valid_after_samples")?.number()? != guard.delay
+                || field(guard_value, "reset_behavior")?.string()? != "retains_across_reset")
+        {
+            return Err("unsupported sampled-history initialization or reset metadata".to_owned());
+        }
         for state in field(guard_value, "state_chain")?.array()? {
             guard.state_chain.push(state.string()?.to_owned());
         }

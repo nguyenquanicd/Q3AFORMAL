@@ -10,17 +10,19 @@ use std::io::BufRead;
 mod solver;
 pub use solver::{
     SatStatus, SolveLimits, SolveResult, SolverError, solve_cnf, solve_cnf_with_drat,
+    solve_cnf_with_drat_memory,
 };
 
 mod drat;
-pub use drat::{DratCheckResult, DratLimits, verify_drat};
+pub use drat::{DratCheckResult, DratLimits, verify_drat, verify_drat_cnf};
 
 mod artifact;
 pub use artifact::{
     ARTIFACT_SCHEMA, ArtifactMetadata, ArtifactResult, CHECKER_ID, artifact_checker_limits,
     artifact_metadata_for_inputs, verify_drat_artifact, verify_drat_artifact_for_inputs,
-    verify_drat_artifact_from_reader, verify_drat_artifact_stream_for_inputs, write_drat_artifact,
-    write_drat_artifact_stream,
+    verify_drat_artifact_from_reader, verify_drat_artifact_stream_for_inputs,
+    verify_drat_artifact_with_cnf_reader, verify_drat_artifact_with_cnf_reader_memory,
+    write_drat_artifact, write_drat_artifact_stream,
 };
 
 mod sha256;
@@ -29,6 +31,9 @@ pub use sha256::{
 };
 
 pub type Literal = i32;
+
+mod cnf_builder;
+pub use cnf_builder::{CnfBuildError, CnfBuilder};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Cnf {
@@ -53,6 +58,30 @@ impl Cnf {
         self.contains_empty_clause
     }
 
+    /// Checks a complete one-based model against every normalized clause.
+    pub fn satisfies_assignment(&self, assignment: &[i8]) -> bool {
+        if assignment.len() <= self.variable_count as usize {
+            return false;
+        }
+        if assignment
+            .iter()
+            .skip(1)
+            .take(self.variable_count as usize)
+            .any(|value| !matches!(value, 0 | 1))
+        {
+            return false;
+        }
+        (0..self.clause_count()).all(|index| {
+            self.clause(index).is_some_and(|clause| {
+                clause.iter().any(|literal| {
+                    let variable = literal.unsigned_abs() as usize;
+                    let value = assignment[variable];
+                    (value == 1 && *literal > 0) || (value == 0 && *literal < 0)
+                })
+            })
+        })
+    }
+
     /// Read a normalized clause. A single empty clause, when present, follows
     /// all stored nonempty clauses, matching the solver's compact arena view.
     pub fn clause(&self, index: usize) -> Option<&[Literal]> {
@@ -71,10 +100,48 @@ impl Cnf {
         Some(&self.literals[begin..end])
     }
 
-    fn add_clause(&mut self, clause: &mut Vec<Literal>) {
+    /// Serialize the normalized permanent query clauses in the same DIMACS
+    /// form used by the C++ solver's `write_dimacs` method.
+    pub fn to_dimacs(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut output = String::new();
+        let estimated = self
+            .literals
+            .len()
+            .saturating_mul(12)
+            .saturating_add(self.clause_count().saturating_mul(2))
+            .saturating_add(48);
+        output.reserve(estimated);
+        let _ = writeln!(
+            output,
+            "p cnf {} {}",
+            self.variable_count(),
+            self.clause_count()
+        );
+        for index in 0..self.clause_count() {
+            if let Some(clause) = self.clause(index) {
+                for literal in clause {
+                    let _ = write!(output, "{literal} ");
+                }
+                output.push_str("0\n");
+            }
+        }
+        output
+    }
+
+    fn add_clause(&mut self, clause: &mut Vec<Literal>) -> Result<(), String> {
+        self.add_clause_with_memory(clause, &mut None)
+    }
+
+    fn add_clause_with_memory(
+        &mut self,
+        clause: &mut Vec<Literal>,
+        memory_check: &mut Option<&mut dyn FnMut(u64) -> Result<(), String>>,
+    ) -> Result<(), String> {
         if clause.is_empty() {
             self.contains_empty_clause = true;
-            return;
+            return Ok(());
         }
         clause.sort_unstable_by(|left, right| {
             left.unsigned_abs()
@@ -86,11 +153,33 @@ impl Cnf {
             .windows(2)
             .any(|pair| i64::from(pair[0]) == -i64::from(pair[1]))
         {
-            return;
+            return Ok(());
         }
+        let pending = vector_growth_bytes(&self.clause_offsets, 1)
+            .saturating_add(vector_growth_bytes(&self.literals, clause.len()));
+        if pending != 0
+            && let Some(check) = memory_check.as_deref_mut()
+        {
+            check(pending).map_err(|error| format!("memory budget exceeded: {error}"))?;
+        }
+        self.clause_offsets
+            .try_reserve_exact(1)
+            .map_err(|_| "DIMACS memory allocation failed for clause offsets".to_owned())?;
+        self.literals
+            .try_reserve_exact(clause.len())
+            .map_err(|_| "DIMACS memory allocation failed for clause literals".to_owned())?;
         self.clause_offsets.push(self.literals.len());
         self.literals.extend_from_slice(clause);
+        Ok(())
     }
+}
+
+fn vector_growth_bytes<T>(values: &Vec<T>, additional: usize) -> u64 {
+    values
+        .len()
+        .saturating_add(additional)
+        .saturating_sub(values.capacity())
+        .saturating_mul(std::mem::size_of::<T>()) as u64
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -103,6 +192,13 @@ impl fmt::Display for DimacsError {
 }
 
 impl std::error::Error for DimacsError {}
+
+impl DimacsError {
+    pub fn resource_limited(&self) -> bool {
+        self.0.starts_with("memory budget exceeded:")
+            || self.0.starts_with("DIMACS memory allocation failed")
+    }
+}
 
 fn token_display(token: &[u8]) -> String {
     String::from_utf8_lossy(token).into_owned()
@@ -225,7 +321,12 @@ impl DimacsParser {
         }
     }
 
-    fn parse_line(&mut self, row: &[u8], line: usize) -> Result<(), DimacsError> {
+    fn parse_line(
+        &mut self,
+        row: &[u8],
+        line: usize,
+        memory_check: &mut Option<&mut dyn FnMut(u64) -> Result<(), String>>,
+    ) -> Result<(), DimacsError> {
         let mut tokens = row_tokens(row);
         let Some(first) = tokens.next() else {
             return Ok(());
@@ -278,7 +379,9 @@ impl DimacsParser {
         for token in std::iter::once(first).chain(tokens) {
             let value = parse_integer(token, line)?;
             if value == 0 {
-                self.cnf.add_clause(&mut self.pending_clause);
+                self.cnf
+                    .add_clause_with_memory(&mut self.pending_clause, memory_check)
+                    .map_err(DimacsError)?;
                 self.pending_clause.clear();
                 self.completed_clauses += 1;
                 if self.completed_clauses > self.declared_clauses {
@@ -303,6 +406,16 @@ impl DimacsParser {
                 return Err(DimacsError(format!(
                     "line {line}: clause literal exceeds the supported range"
                 )));
+            }
+            let pending = vector_growth_bytes(&self.pending_clause, 1);
+            if pending != 0 {
+                if let Some(check) = memory_check.as_deref_mut() {
+                    check(pending)
+                        .map_err(|error| DimacsError(format!("memory budget exceeded: {error}")))?;
+                }
+                self.pending_clause.try_reserve_exact(1).map_err(|_| {
+                    DimacsError("DIMACS memory allocation failed for clause input".to_owned())
+                })?;
             }
             self.pending_clause.push(value as Literal);
         }
@@ -331,32 +444,58 @@ impl DimacsParser {
 /// This convenience API shares validation behavior with [`read_dimacs_reader`].
 pub fn read_dimacs(input: &[u8]) -> Result<Cnf, DimacsError> {
     let mut parser = DimacsParser::new();
+    let mut memory_check = None;
     for (line_index, row) in input.split(|byte| *byte == b'\n').enumerate() {
-        parser.parse_line(row, line_index + 1)?;
+        parser.parse_line(row, line_index + 1, &mut memory_check)?;
     }
     parser.finish()
 }
 
 /// Parse DIMACS incrementally from a buffered reader, retaining only the
 /// current input line plus the normalized CNF storage.
-pub fn read_dimacs_reader<R: BufRead>(mut input: R) -> Result<Cnf, DimacsError> {
+pub fn read_dimacs_reader<R: BufRead>(input: R) -> Result<Cnf, DimacsError> {
+    read_dimacs_reader_internal(input, &mut None)
+}
+
+/// Parse DIMACS incrementally while invoking a memory checkpoint before each
+/// input-line, pending-clause, or normalized-CNF capacity increase.
+pub fn read_dimacs_reader_with_memory<R, F>(
+    input: R,
+    mut memory_check: F,
+) -> Result<Cnf, DimacsError>
+where
+    R: BufRead,
+    F: FnMut(u64) -> Result<(), String>,
+{
+    let mut checker: Option<&mut dyn FnMut(u64) -> Result<(), String>> = Some(&mut memory_check);
+    read_dimacs_reader_internal(input, &mut checker)
+}
+
+fn read_dimacs_reader_internal<R: BufRead>(
+    mut input: R,
+    memory_check: &mut Option<&mut dyn FnMut(u64) -> Result<(), String>>,
+) -> Result<Cnf, DimacsError> {
     let mut parser = DimacsParser::new();
     let mut row = Vec::new();
     let mut line_index = 0_usize;
     loop {
         row.clear();
-        if !read_dimacs_line(&mut input, &mut row)? {
+        if !read_dimacs_line(&mut input, &mut row, memory_check)? {
             break;
         }
         line_index = line_index.checked_add(1).ok_or_else(|| {
             DimacsError("DIMACS input line count exceeds the supported range".to_owned())
         })?;
-        parser.parse_line(&row, line_index)?;
+        parser.parse_line(&row, line_index, memory_check)?;
     }
     parser.finish()
 }
 
-fn read_dimacs_line<R: BufRead>(input: &mut R, row: &mut Vec<u8>) -> Result<bool, DimacsError> {
+fn read_dimacs_line<R: BufRead>(
+    input: &mut R,
+    row: &mut Vec<u8>,
+    memory_check: &mut Option<&mut dyn FnMut(u64) -> Result<(), String>>,
+) -> Result<bool, DimacsError> {
     loop {
         let available = input
             .fill_buf()
@@ -366,8 +505,16 @@ fn read_dimacs_line<R: BufRead>(input: &mut R, row: &mut Vec<u8>) -> Result<bool
         }
         let newline = available.iter().position(|byte| *byte == b'\n');
         let bytes_to_consume = newline.map_or(available.len(), |index| index + 1);
-        row.try_reserve_exact(bytes_to_consume)
-            .map_err(|_| DimacsError("DIMACS input line allocation failed".to_owned()))?;
+        let pending = vector_growth_bytes(row, bytes_to_consume);
+        if pending != 0
+            && let Some(check) = memory_check.as_deref_mut()
+        {
+            check(pending)
+                .map_err(|error| DimacsError(format!("memory budget exceeded: {error}")))?;
+        }
+        row.try_reserve_exact(bytes_to_consume).map_err(|_| {
+            DimacsError("DIMACS memory allocation failed for input line".to_owned())
+        })?;
         row.extend_from_slice(&available[..bytes_to_consume]);
         input.consume(bytes_to_consume);
         if newline.is_some() {
@@ -410,6 +557,12 @@ mod tests {
         assert_eq!(cnf.variable_count(), 3);
         assert_eq!(cnf.clause_count(), 2);
         assert_eq!(cnf.clause(1), Some([-1].as_slice()));
+    }
+
+    #[test]
+    fn serializes_normalized_dimacs_like_the_cpp_solver() {
+        let cnf = read_dimacs(b"c sample\np cnf 3 3\n1 -2 0\n3 0\n0\n").unwrap();
+        assert_eq!(cnf.to_dimacs(), "p cnf 3 3\n1 -2 0\n3 0\n0\n");
     }
 
     #[test]

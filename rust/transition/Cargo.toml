@@ -1,0 +1,15 @@
+[package]
+name = "q3aformal-transition"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Bounded packed T-IR transition encoding for Q3AFORMAL"
+
+[lib]
+name = "q3aformal_transition"
+path = "src/lib.rs"
+
+[dependencies]
+q3aformal-four-state = { path = "../four-state" }
+q3aformal-model = { path = "../model" }
+q3aformal-sat = { path = "../sat" }

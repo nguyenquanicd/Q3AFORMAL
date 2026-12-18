@@ -1,6 +1,6 @@
 # Q3AFormal Proof Artifact Prototype
 
-This directory contains an experimental Q3A-owned proof-search utility, a separately implemented DRAT checker, and a versioned proof-artifact wrapper. The standalone `q3aformal-proofcheck --create-drat` command uses bounded deterministic DPLL. Integrated k-induction records Reverse Unit Propagation (RUP) additions from the production CDCL SAT query and passes them to the independent checker. The checker is separate from the bounded RTL/SVA query pipeline.
+This directory documents the standalone Q3A proof-search utility, a separately implemented DRAT checker, and a versioned proof-artifact wrapper. The packaged `q3aformal-proofcheck` executable is built from Rust in `rust/app`; the C++ checker implementation remains linked into the C++-backed sourcecheck engine while that engine is being ported. The standalone `--create-drat` command uses bounded deterministic DPLL. Integrated k-induction records Reverse Unit Propagation (RUP) additions from the production CDCL SAT query and passes them to the independent checker. The standalone checker is separate from the bounded RTL/SVA query pipeline.
 
 `--check-drat` reads the artifact from disk one line at a time. The checker applies each record to the active clause database, verifies the declared record count and trailer, and publishes acceptance only after the complete artifact has been consumed. Integrated induction records learned clauses directly into a staging file. The solver and checker still keep their active clause databases in memory.
 
@@ -16,7 +16,7 @@ From the repository root in PowerShell:
 .\prototype\checker\build.ps1
 ```
 
-The build creates `prototype/bin/q3aformal-proofcheck.exe`. It uses C++17 and Windows CNG for SHA-256. No external SAT solver or proof checker is linked. To select a compiler, pass `-Compiler '<path-to-g++.exe>'`.
+The build creates `prototype/bin/q3aformal-proofcheck.exe`. It requires Rust stable and Cargo, and builds offline from the committed lockfile, so crate dependencies must already be cached. The Windows script enables static C runtime linking; the resulting executable imports only Windows system DLLs and does not require UCRT or VCRUNTIME DLLs to be packaged. No external SAT solver or proof checker is linked. To choose another output path, pass `-Output '<path-to-q3aformal-proofcheck.exe>'`.
 
 ## Commands
 

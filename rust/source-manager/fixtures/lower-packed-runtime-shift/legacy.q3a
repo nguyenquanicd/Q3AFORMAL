@@ -1,0 +1,4 @@
+Q3AFORMAL_PROJECT 2
+top shift_legacy
+source systemverilog "shift_legacy.sv"
+option profile Q3A-P0-R0.9.1

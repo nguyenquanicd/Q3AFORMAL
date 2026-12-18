@@ -1,0 +1,4 @@
+Q3AFORMAL_PROJECT 2
+top packed_power
+source systemverilog "power.sv"
+option profile Q3A-P0-R0.9.1

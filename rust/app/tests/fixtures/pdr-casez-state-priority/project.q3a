@@ -1,0 +1,7 @@
+Q3AFORMAL_PROJECT 2
+top pdr_casez_state_priority
+source systemverilog "source.sv"
+initial state_q 0
+option profile Q3A-P0-R0.9.1
+option engine pdr
+option property p_safe

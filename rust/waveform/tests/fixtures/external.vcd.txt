@@ -1,0 +1,34 @@
+$date 2026-12-19 $end
+$version simulator fixture $end
+$timescale 10 ps $end
+$scope module \top.fixt $end
+$var wire 1 ! clk [5] $end
+$scope module u_data $end
+$var wire 4 A \bus.data [-1:-4] $end
+$var reg 4 A alias [0:3] $end
+$var wire 70 W wide_i [69:0] $end
+$var event 1 E edge $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+$dumpvars
+0!
+bX A
+b1 W
+1E
+$end
+#3
+b01 A
+#3
+BZ W
+#9
+#12
+$dumpoff
+x!
+bz1 A
+$end
+#20
+$dumpon
+1!
+1E
+$end

@@ -17,6 +17,10 @@ $manifestName = 'package-manifest.json'
 $legacyPackageSchema = 'Q3AFORMAL-WINDOWS-PACKAGE-1'
 $packageSchema = 'Q3AFORMAL-WINDOWS-PACKAGE-2'
 $fourStatePackageSchema = 'Q3AFORMAL-WINDOWS-PACKAGE-3'
+$rustFrontDoorPackageSchema = 'Q3AFORMAL-WINDOWS-PACKAGE-4'
+$rustFrontDoorFourStatePackageSchema = 'Q3AFORMAL-WINDOWS-PACKAGE-5'
+$rustArchiveVerifierPackageSchema = 'Q3AFORMAL-WINDOWS-PACKAGE-6'
+$rustArchiveVerifierFourStatePackageSchema = 'Q3AFORMAL-WINDOWS-PACKAGE-7'
 $maxPayloadBytes = 32MB
 $licenseFiles = @(
     'libstdc++/COPYING3', 'libstdc++/COPYING.RUNTIME',
@@ -38,6 +42,10 @@ $fourStatePayloads = $payloads + @(
     'prototype/four-state-cover.q3a',
     'prototype/corpus/source-model-vectors/four_state_cover.sv'
 )
+$rustFrontDoorPayloads = $payloads + 'prototype/bin/q3aformal-sourcecheck-reference.exe'
+$rustFrontDoorFourStatePayloads = $fourStatePayloads + 'prototype/bin/q3aformal-sourcecheck-reference.exe'
+$rustArchiveVerifierPayloads = $rustFrontDoorPayloads + 'prototype/bin/q3aformal-install.exe'
+$rustArchiveVerifierFourStatePayloads = $rustFrontDoorFourStatePayloads + 'prototype/bin/q3aformal-install.exe'
 
 function Test-FourStateBuild([string]$BuildConfiguration) {
     return $BuildConfiguration -cmatch '(?:^|\s)-DQ3A_ENABLE_DEVELOPMENT_FOUR_STATE(?:=[^\s]+)?(?:$|\s)'
@@ -92,7 +100,7 @@ function Verify-Package([IO.Compression.ZipArchive]$zip) {
     foreach ($entry in $zip.Entries) {
         $unixType = ($entry.ExternalAttributes -shr 16) -band 0xF000
         $nonFileAttributes = ($entry.ExternalAttributes -band 0x410) -ne 0
-        if (($entry.FullName -cnotin $fourStatePayloads -and $entry.FullName -cne $manifestName) -or
+        if (($entry.FullName -cnotin $rustArchiveVerifierFourStatePayloads -and $entry.FullName -cne $manifestName) -or
             $unixType -notin 0, 0x8000 -or $nonFileAttributes -or
             !$entries.TryAdd($entry.FullName, $entry) -or $entry.Length -le 0) {
             throw 'Unexpected, unsafe, empty, or duplicate ZIP member.'
@@ -110,6 +118,20 @@ function Verify-Package([IO.Compression.ZipArchive]$zip) {
                 throw 'The four-state package roster requires the four-state build capability.'
             }
             $fourStatePayloads
+        }
+        $rustFrontDoorPackageSchema { $rustFrontDoorPayloads }
+        $rustFrontDoorFourStatePackageSchema {
+            if (!(Test-FourStateBuild $manifest.build_configuration)) {
+                throw 'The Rust front-door four-state roster requires the four-state build capability.'
+            }
+            $rustFrontDoorFourStatePayloads
+        }
+        $rustArchiveVerifierPackageSchema { $rustArchiveVerifierPayloads }
+        $rustArchiveVerifierFourStatePackageSchema {
+            if (!(Test-FourStateBuild $manifest.build_configuration)) {
+                throw 'The Rust archive verifier four-state roster requires the four-state build capability.'
+            }
+            $rustArchiveVerifierFourStatePayloads
         }
         default { throw 'Unsupported Windows package manifest version.' }
     }
@@ -192,8 +214,8 @@ if (!(Test-Path -LiteralPath $parent -PathType Container) -or (Test-Path -Litera
     throw 'The archive destination requires an existing directory and an unused filename.'
 }
 $includeFourState = Test-FourStateBuild $configuration
-$selectedSchema = if ($includeFourState) { $fourStatePackageSchema } else { $packageSchema }
-$selectedPayloads = if ($includeFourState) { $fourStatePayloads } else { $payloads }
+$selectedSchema = if ($includeFourState) { $rustArchiveVerifierFourStatePackageSchema } else { $rustArchiveVerifierPackageSchema }
+$selectedPayloads = if ($includeFourState) { $rustArchiveVerifierFourStatePayloads } else { $rustArchiveVerifierPayloads }
 $sortedPayloads = [string[]]$selectedPayloads.Clone()
 [Array]::Sort($sortedPayloads, [StringComparer]::Ordinal)
 $rootPath = Join-Path $parent ('.q3a-package-' + [guid]::NewGuid().ToString('N'))
@@ -210,6 +232,10 @@ try {
             Join-Path $sourceBuild 'q3aformal-sourcecheck.exe'
         } elseif ($path -ceq 'prototype/bin/q3aformal-proofcheck.exe') {
             $proofChecker
+        } elseif ($path -ceq 'prototype/bin/q3aformal-sourcecheck-reference.exe') {
+            Join-Path $sourceBuild 'q3aformal-sourcecheck-reference.exe'
+        } elseif ($path -ceq 'prototype/bin/q3aformal-install.exe') {
+            Join-Path $sourceBuild 'q3aformal-install.exe'
         } else {
             Join-Path $repo $path
         }
@@ -235,7 +261,7 @@ try {
         files = @($files)
     } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $staged $manifestName) -Encoding utf8NoBOM
 
-    $temporaryArchive = Join-Path $rootPath 'candidate.zip'
+    $temporaryArchive = Join-Path $rootPath 'q3aformal-windows-x64.zip'
     [IO.Compression.ZipFile]::CreateFromDirectory($staged, $temporaryArchive)
     $extracted = Join-Path $rootPath 'extracted candidate'
     $zip = [IO.Compression.ZipFile]::OpenRead($temporaryArchive)
@@ -249,7 +275,9 @@ try {
     }
     $auditScript = Join-Path $repo 'prototype/benchmark/audit_windows_runtime.ps1'
     $extractedPrototype = Join-Path $extracted 'prototype'
-    $audit = & $auditScript -Objdump $Objdump -PrototypeDirectory $extractedPrototype -PackageProfile -BatchProfile -CurrentProductProfile |
+    $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $temporaryArchive).Hash.ToLowerInvariant()
+    "$digest  q3aformal-windows-x64.zip" | Set-Content -LiteralPath (Join-Path $rootPath 'INSTALL_SHA256SUMS') -Encoding ascii
+    $audit = & $auditScript -Objdump $Objdump -PrototypeDirectory $extractedPrototype -PackageProfile -BatchProfile -CurrentProductProfile -ArchiveVerifierAssetsDirectory $rootPath |
         ConvertFrom-Json
     if ($audit.source_build_id -cne $manifest.source_build_id) {
         throw 'The running executable build did not match the packaged build record.'
@@ -262,7 +290,6 @@ try {
         $entry = $manifest.files | Where-Object path -CEQ "prototype/bin/$($exe.name)"
         if ($entry.sha256 -cne $exe.sha256) { throw "Extracted runtime audit mismatch for $($exe.name)." }
     }
-    $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $temporaryArchive).Hash.ToLowerInvariant()
     [IO.File]::Move($temporaryArchive, $archivePath)
     [ordered]@{
         status = if ($DevelopmentPreview) { 'DEVELOPMENT_PREVIEW_VERIFIED' } else { 'INTERNAL_CANDIDATE_VERIFIED' }

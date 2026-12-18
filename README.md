@@ -12,11 +12,11 @@ Q3AFORMAL là công cụ formal verification cho thiết kế RTL ASIC viết b�
 
 ![Q3AFORMAL native Windows debugger showing the purple toolbar, expanded project tree, startup-reset waveform and linked RTL source](q3aformal/docs/images/native-debug-gui-vlsit.png)
 
-*The current Windows source build displaying a startup-reset counterexample at transition 8. / Bản Windows build từ mã nguồn hiện tại đang hiển thị phản ví dụ startup reset tại transition 8.*
+*The Windows reference debugger displaying a startup-reset counterexample at transition 8. / Giao diện tham chiếu trên Windows hiển thị phản ví dụ startup reset tại transition 8.*
 
-Run `q3aformal-sourcecheck.exe gui` to start the debugger. Select **Open bundle** to load a verified witness, or **Project folder** to browse project files in a read-only preview. The toolbar has two rows of eight controls. Drag the dividers to resize the panels and use `F11` for full screen.
+Run `q3aformal-sourcecheck.exe gui` to start the debugger. Select **Open bundle** to load a verified witness, or **Project folder** to browse project files in a read-only preview. The reference debugger shown above has two rows of eight controls. Drag the dividers to resize the panels and use `F11` for full screen.
 
-Chạy `q3aformal-sourcecheck.exe gui` để mở GUI. Chọn **Open bundle** để nạp witness đã xác minh, hoặc **Project folder** để duyệt và xem tệp ở chế độ chỉ đọc. Thanh công cụ có hai hàng, mỗi hàng tám nút. Kéo vạch chia để đổi kích thước các khung và nhấn `F11` để mở toàn màn hình. [Hướng dẫn debug / Debug instructions](q3aformal/USER_GUIDE.md#mở-giao-diện-debug-native)
+Chạy `q3aformal-sourcecheck.exe gui` để mở GUI. Chọn **Open bundle** để nạp witness đã xác minh, hoặc **Project folder** để duyệt và xem tệp ở chế độ chỉ đọc. Giao diện tham chiếu trong hình có hai hàng công cụ, mỗi hàng tám nút. Kéo vạch chia để đổi kích thước các khung và nhấn `F11` để mở toàn màn hình. [Hướng dẫn debug / Debug instructions](q3aformal/USER_GUIDE.md#mở-giao-diện-debug-native)
 
 ## Version and documentation / Phiên bản và tài liệu
 
@@ -24,6 +24,12 @@ Chạy `q3aformal-sourcecheck.exe gui` để mở GUI. Chọn **Open bundle** đ
   The verified R151 build used a local source snapshot. An exact rebuild requires that snapshot. / Bản R151 đã kiểm chứng dùng snapshot mã nguồn cục bộ. Cần đúng snapshot đó để tái tạo bản build. [R151 build provenance / Nguồn build R151](q3aformal/USER_GUIDE.md#r151-windows-source-provenance--nguồn-build-r151-trên-windows)
 - **R17 Preview** is the packaged Windows and Ubuntu release listed below. The macOS downloads are development artifacts from GitHub Actions. The platform and resource measurements apply to the builds identified in each row. / R17 Preview là bản đóng gói cho Windows và Ubuntu trong bảng bên dưới. Gói macOS là artifact phát triển từ GitHub Actions. Kết quả theo nền tảng và số đo tài nguyên áp dụng cho bản build được ghi ở từng dòng.
 - **User Guide / Hướng dẫn sử dụng** covers installation, source builds, command options, proof and witness revalidation, waveform debugging, and result interpretation. / Hướng dẫn gồm cài đặt, build từ mã nguồn, tùy chọn lệnh, xác minh lại proof và witness, debug waveform và đọc kết quả. [User Guide / Hướng dẫn sử dụng](q3aformal/USER_GUIDE.md)
+
+### Active Rust migration / Đang chuyển đổi sang Rust
+
+The separate branch `codex/rust-port-q3aformal` is migrating Q3AFORMAL in small, checked slices. In that branch, source builds produce a Rust `q3aformal-sourcecheck` front door and a colocated `q3aformal-sourcecheck-reference` C++ executable. Commands already ported and checked run in Rust; remaining commands are delegated to the reference so the migration branch can preserve existing behavior while Rust coverage grows. The standalone `q3aformal-proofcheck` is also built from Rust. This is a development build with no change to the published R17 Preview assets. On Windows, `gui` opens the Rust debugger empty, then **Open bundle** loads a supported witness from its manifest. Other bundles open in the reference debugger. [Rust migration status](rust/PORT_PLAN.md)
+
+Nhánh riêng `codex/rust-port-q3aformal` đang chuyển Q3AFORMAL sang Rust theo từng phần nhỏ có kiểm chứng. Bản build của nhánh này tạo front door `q3aformal-sourcecheck` bằng Rust và executable C++ tham chiếu `q3aformal-sourcecheck-reference` đặt cạnh nó. Lệnh đã được port và kiểm tra sẽ chạy bằng Rust; các lệnh còn lại được chuyển sang bản tham chiếu để giữ hành vi hiện tại trong khi mở rộng phạm vi Rust. `q3aformal-proofcheck` độc lập cũng được build bằng Rust. Đây là bản phát triển và không thay đổi các gói R17 Preview đã phát hành. Trên Windows, `gui` mở cửa sổ Rust trống. Chọn **Open bundle** để nạp witness được hỗ trợ từ manifest. Các bundle còn lại mở trong GUI tham chiếu. [Tiến độ chuyển sang Rust](rust/PORT_PLAN.md)
 
 ## Platforms and downloads / Nền tảng và gói tải
 

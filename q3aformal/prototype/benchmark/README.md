@@ -66,7 +66,7 @@ Build both executables from source and run the audit with the GNU `objdump.exe` 
 
 ```powershell
 .\prototype\source\source_manager\build.ps1 -Compiler '<path-to-g++.exe>'
-.\prototype\checker\build.ps1 -Compiler '<path-to-g++.exe>'
+.\prototype\checker\build.ps1
 .\prototype\benchmark\audit_windows_runtime.ps1 -Objdump '<path-to-objdump.exe>' -Output '.\windows-runtime.json'
 ```
 

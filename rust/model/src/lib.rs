@@ -18,7 +18,10 @@ pub use deserialize::parse_tir_model_for_replay;
 pub use expression::TypedExpression;
 pub use serialize::{serialize_tir, serialize_tir_with_encoding};
 pub use tir::{
-    InitialValueError, TIRConstant, TIREquation, TIRHistoryGuard, TIRInitialValue, TIRModule,
-    TIRProperty, TIRSequence, TIRSequenceAutomaton, TIRSequencePath, TIRSequenceTerm,
-    TIRSequenceTransition, TIRSignal, UnpackedMemoryShape,
+    antecedent_history_guard, bounded_induction_property_horizon, bounded_scalar_sequence_horizon,
+    consequent_history_guard, cover_window, expression_semantic_key, fixed_sequence_horizon,
+    is_same_sample_sequence, sequence_maximum_offset, sequence_paths, InitialValueError,
+    PropertySignalIndex, SequenceShapeError, TIRConstant, TIRCoverWindow, TIREquation,
+    TIRHistoryGuard, TIRInitialValue, TIRModule, TIRProperty, TIRSequence, TIRSequenceAutomaton,
+    TIRSequencePath, TIRSequenceTerm, TIRSequenceTransition, TIRSignal, UnpackedMemoryShape,
 };

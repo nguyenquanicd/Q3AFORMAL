@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Integrity-only reader for the portable Q3AFORMAL result-bundle envelope.
+//! Reader and bounded BMC-witness revalidator for Q3AFORMAL result bundles.
 //!
-//! This crate verifies the manifest sidecar and every artifact's path, type,
-//! length, and SHA-256. It deliberately does not claim semantic proof or trace
-//! verification; those checks are separate migration units.
+//! It verifies the manifest sidecar and artifact inventory, then replays
+//! eligible BMC assertion failures or cover witnesses against serialized
+//! T-IR. Separate paths also reexecute a narrow Rust-authored PASS bundle.
 
 use q3aformal_json::{JsonValue, parse};
 use q3aformal_sat::{sha256_hex, sha256_reader_exact};
@@ -20,7 +20,13 @@ const SIDECAR_LIMIT: u64 = 1024;
 const ARTIFACT_LIMIT: u64 = 1024 * 1024 * 1024;
 const BUNDLE_SCHEMA: &str = "Q3A-RUN-BUNDLE-1";
 
+mod bmc_witness;
 mod writer;
+pub use bmc_witness::{
+    ReexecutedBmcPass, ReplayedBmcDebugSession, ReplayedBmcWitness, ReplayedIndexedTrace,
+    verify_bmc_contradiction_bundle, verify_bmc_cover_bundle, verify_bmc_cover_miss_bundle,
+    verify_bmc_failure_bundle, verify_bmc_indexed_debug_witness, verify_bmc_pass_bundle,
+};
 pub use writer::{BundleWriteRequest, write_result_bundle};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,12 +48,17 @@ pub struct ArtifactPayload {
 pub struct VerifiedBundle {
     root: PathBuf,
     manifest: JsonValue,
+    manifest_sha256: String,
     artifacts: BTreeMap<String, ArtifactRecord>,
 }
 
 impl VerifiedBundle {
     pub fn manifest(&self) -> &JsonValue {
         &self.manifest
+    }
+
+    pub fn manifest_sha256(&self) -> &str {
+        &self.manifest_sha256
     }
 
     pub fn artifacts(&self) -> &BTreeMap<String, ArtifactRecord> {
@@ -76,6 +87,34 @@ impl VerifiedBundle {
             ));
         }
         Ok(bytes)
+    }
+
+    /// Return a bounded prefix after checking those exact bytes and the rest
+    /// of the opened artifact against the digest in the verified inventory.
+    pub fn read_artifact_prefix(&self, path: &str, maximum_bytes: u64) -> Result<Vec<u8>, String> {
+        let record = self
+            .artifacts
+            .get(path)
+            .ok_or_else(|| format!("bundle artifact is not listed: {path}"))?;
+        let native_path = checked_artifact_path(&self.root, path)?;
+        let mut input =
+            File::open(native_path).map_err(|_| format!("cannot open bundle artifact: {path}"))?;
+        let length = usize::try_from(record.size_bytes.min(maximum_bytes))
+            .map_err(|_| "bundle artifact prefix size does not fit memory".to_owned())?;
+        let mut prefix = Vec::new();
+        prefix
+            .try_reserve_exact(length)
+            .map_err(|_| "cannot allocate memory for bundle artifact prefix".to_owned())?;
+        prefix.resize(length, 0);
+
+        let changed = || format!("bundle artifact changed after integrity verification: {path}");
+        input.read_exact(&mut prefix).map_err(|_| changed())?;
+        let hash = sha256_reader_exact(prefix.as_slice().chain(input), record.size_bytes)
+            .map_err(|_| changed())?;
+        if hash != record.sha256 {
+            return Err(changed());
+        }
+        Ok(prefix)
     }
 }
 
@@ -152,6 +191,7 @@ pub fn verify_integrity(bundle_directory: &Path) -> Result<VerifiedBundle, Strin
     Ok(VerifiedBundle {
         root,
         manifest,
+        manifest_sha256: actual_hash,
         artifacts,
     })
 }

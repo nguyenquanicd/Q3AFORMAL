@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>External VCD waveform</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6f8;color:#192334;font:15px system-ui,sans-serif}
+header,main{max-width:1120px;margin:auto;padding:24px}header{padding-bottom:0}
+h1{font-size:26px;margin:0 0 8px}p{margin:0 0 12px}button,input,select{font:inherit;padding:7px 10px}
+main{display:grid;grid-template-columns:minmax(220px,1fr) minmax(0,3fr);gap:16px}
+section{background:white;border:1px solid #cdd5e0;border-radius:8px;padding:16px;min-width:0}
+label{display:block;margin-bottom:8px}input[type=search],select{width:100%}
+.controls{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:12px}.controls label{margin:0}
+#sample{width:8em}#status{font-weight:600}#value{display:block;overflow-wrap:anywhere;margin-bottom:12px}
+#wave{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(70px,1fr);overflow:auto;padding-bottom:8px}
+.tick{text-align:center;padding:6px;border:1px solid #d9e0e9;min-height:72px;overflow:hidden}
+.tick.selected{background:#ebf3ff;border-color:#1b5eb2}.tick span{display:block}.bits{font-family:monospace;overflow:hidden;text-overflow:ellipsis}
+.high{border-top:3px solid #1b5eb2}.low{border-bottom:3px solid #1b5eb2}.unknown{border-top:3px dotted #a44417}
+#comparison{overflow:auto;margin-top:16px}#comparison table{border-collapse:collapse;width:100%;text-align:center}
+#comparison th,#comparison td{padding:7px;border:1px solid #d9e0e9}
+#comparison th[scope=row]{text-align:left;overflow-wrap:anywhere;min-width:150px}
+#comparison td{font-family:monospace;max-width:150px;overflow:hidden;text-overflow:ellipsis}
+#comparison .selected{background:#ebf3ff;color:#174376}
+@media(max-width:650px){main{grid-template-columns:1fr}}
+</style>
+<header>
+<h1>External VCD waveform</h1>
+<p>Display only. Values come from the imported trace.</p>
+<p id="source-info"></p>
+</header>
+<main>
+<section aria-label="Signals">
+<label for="search">Find signal</label>
+<input type="search" id="search">
+<p id="matches" aria-live="polite"></p>
+<label for="signals">Signal</label>
+<select id="signals" size="12"></select>
+<button id="pin" type="button" aria-pressed="false">Pin signal</button>
+</section>
+<section aria-label="Waveform">
+<div class="controls">
+<button id="previous-change" type="button">Previous change</button>
+<button id="next-change" type="button">Next change</button>
+<button id="previous" type="button">Previous sample</button>
+<button id="next" type="button">Next sample</button>
+<label>Sample <input id="sample" type="number" min="0" step="1"></label>
+</div>
+<p id="status" aria-live="polite"></p>
+<output id="value"></output>
+<div id="wave" aria-label="Values near current sample"></div>
+<div id="comparison"></div>
+</section>
+</main>
+<script type="application/json" id="trace-data">
+@Q3A_VCD_DATA@
+</script>
+<script>
+"use strict";
+const data = JSON.parse(document.getElementById("trace-data").textContent);
+const get = id => document.getElementById(id);
+const sampleInput = get("sample");
+const signalList = get("signals");
+const search = get("search");
+const wave = get("wave");
+const fullName = signal => signal.scope.concat([signal.name]).join(".") + (signal.range ? " " + signal.range : "");
+const names = data.signals.map(fullName);
+let selected = -1;
+let sample = 0;
+let history = [];
+const pinned = new Map();
+get("source-info").textContent = data.timescale + " · " + data.samples.length + " samples · " +
+    data.signals.length + " signals · " + (data.four_state ? "4-state values" : "2-state values");
+sampleInput.max = String(data.samples.length - 1);
+
+function selectSignal(id) {
+    if (id === selected) return;
+    selected = id;
+    history = id < 0 ? [] : pinned.get(id) || buildHistory(id);
+}
+
+function buildHistory(id) {
+    const changes = [];
+    const isEvent = data.signals[id].type === "event";
+    for (let frame = 0; frame < data.samples.length; ++frame) {
+        let finalBits;
+        for (const [changeId, bits] of data.samples[frame].changes) {
+            if (changeId === id) finalBits = bits;
+        }
+        const last = changes[changes.length - 1];
+        if (finalBits !== undefined && (isEvent || !last || last.bits !== finalBits)) {
+            changes.push({frame, bits: finalBits});
+        }
+    }
+    return changes;
+}
+
+function filterSignals() {
+    const needle = search.value.toLowerCase();
+    const options = [];
+    let matches = 0;
+    for (let id = 0; id < names.length; ++id) {
+        if (!names[id].toLowerCase().includes(needle)) continue;
+        ++matches;
+        if (options.length >= 250) continue;
+        const option = document.createElement("option");
+        option.value = String(id);
+        option.textContent = names[id];
+        options.push(option);
+    }
+    signalList.replaceChildren(...options);
+    get("matches").textContent = matches > options.length ?
+        options.length + " of " + matches + " matches. Refine the search." : matches + " matches";
+    if (!options.some(option => Number(option.value) === selected)) {
+        selectSignal(options.length ? Number(options[0].value) : -1);
+    }
+    signalList.value = selected < 0 ? "" : String(selected);
+    render();
+}
+
+function firstAfter(frame, entries = history) {
+    let first = 0;
+    let last = entries.length;
+    while (first < last) {
+        const mid = first + Math.floor((last - first) / 2);
+        if (entries[mid].frame <= frame) first = mid + 1;
+        else last = mid;
+    }
+    return first;
+}
+
+function displayed(frame, id = selected, entries = history) {
+    if (id < 0) return "—";
+    const entry = entries[firstAfter(frame, entries) - 1];
+    if (data.signals[id].type === "event") {
+        return entry && entry.frame === frame ? "Event " + entry.bits : "—";
+    }
+    return entry ? entry.bits : "—";
+}
+
+function renderComparison(first, last) {
+    const container = get("comparison");
+    if (!pinned.size) {
+        container.replaceChildren();
+        return;
+    }
+    const table = document.createElement("table");
+    const caption = document.createElement("caption");
+    caption.textContent = "Pinned signals";
+    const head = document.createElement("thead");
+    const headings = document.createElement("tr");
+    const corner = document.createElement("th");
+    corner.scope = "col";
+    corner.textContent = "Signal";
+    headings.append(corner);
+    for (let frame = first; frame <= last; ++frame) {
+        const timestamp = document.createElement("th");
+        timestamp.scope = "col";
+        timestamp.textContent = data.samples[frame].timestamp;
+        if (frame === sample) timestamp.className = "selected";
+        headings.append(timestamp);
+    }
+    head.append(headings);
+    const body = document.createElement("tbody");
+    for (const [id, entries] of pinned) {
+        const row = document.createElement("tr");
+        const label = document.createElement("th");
+        label.scope = "row";
+        label.textContent = names[id];
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.textContent = "Remove";
+        remove.setAttribute("aria-label", "Remove " + names[id]);
+        remove.addEventListener("click", () => {
+            pinned.delete(id);
+            render();
+        });
+        label.append(" ", remove);
+        row.append(label);
+        for (let frame = first; frame <= last; ++frame) {
+            const value = document.createElement("td");
+            value.textContent = displayed(frame, id, entries);
+            value.title = value.textContent;
+            if (frame === sample) value.className = "selected";
+            row.append(value);
+        }
+        body.append(row);
+    }
+    table.append(caption, head, body);
+    container.replaceChildren(table);
+}
+
+function render() {
+    sampleInput.value = String(sample);
+    const current = data.samples[sample];
+    const signal = data.signals[selected];
+    get("status").textContent = "Sample " + sample + " · Timestamp " + current.timestamp;
+    get("value").textContent = signal ?
+        names[selected] + " · " + signal.width + " bit · " + displayed(sample) : "No signal selected";
+    const cells = [];
+    const first = Math.max(0, sample - 4);
+    const last = Math.min(data.samples.length - 1, sample + 4);
+    for (let i = first; i <= last; ++i) {
+        const cell = document.createElement("div");
+        const value = document.createElement("span");
+        const timestamp = document.createElement("span");
+        const bits = displayed(i);
+        cell.className = "tick" + (i === sample ? " selected" : "");
+        timestamp.textContent = data.samples[i].timestamp;
+        timestamp.title = timestamp.textContent;
+        value.className = "bits" + (bits === "1" ? " high" : bits === "0" ? " low" : /[xz]/.test(bits) ? " unknown" : "");
+        value.textContent = bits;
+        value.title = bits;
+        cell.append(timestamp, value);
+        cells.push(cell);
+    }
+    wave.replaceChildren(...cells);
+    const pin = get("pin");
+    pin.disabled = selected < 0;
+    pin.textContent = pinned.has(selected) ? "Unpin signal" : "Pin signal";
+    pin.setAttribute("aria-pressed", String(pinned.has(selected)));
+    renderComparison(first, last);
+    const prior = firstAfter(sample - 1);
+    const after = firstAfter(sample);
+    get("previous").disabled = sample === 0;
+    get("next").disabled = sample === data.samples.length - 1;
+    get("previous-change").disabled = prior === 0;
+    get("next-change").disabled = after === history.length;
+}
+
+function move(frame) {
+    if (!Number.isInteger(frame)) return;
+    sample = Math.min(data.samples.length - 1, Math.max(0, frame));
+    render();
+}
+
+get("pin").addEventListener("click", () => {
+    if (selected < 0) return;
+    if (pinned.has(selected)) pinned.delete(selected);
+    else pinned.set(selected, history);
+    render();
+});
+search.addEventListener("input", filterSignals);
+signalList.addEventListener("change", () => { selectSignal(Number(signalList.value)); render(); });
+sampleInput.addEventListener("change", () => move(sampleInput.valueAsNumber));
+get("previous").addEventListener("click", () => move(sample - 1));
+get("next").addEventListener("click", () => move(sample + 1));
+get("previous-change").addEventListener("click", () => {
+    const index = firstAfter(sample - 1) - 1;
+    if (index >= 0) move(history[index].frame);
+});
+get("next-change").addEventListener("click", () => {
+    const index = firstAfter(sample);
+    if (index < history.length) move(history[index].frame);
+});
+selectSignal(0);
+filterSignals();
+</script>
+</html>

@@ -24,6 +24,8 @@ jobs:
           set -euo pipefail
           uname -a
           lscpu
+          rustc --version
+          cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path rust/app/Cargo.toml
           cmake -S q3aformal -B q3aformal/build/linux -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG"
           cmake --build q3aformal/build/linux --parallel 3
           ctest --test-dir q3aformal/build/linux --output-on-failure
@@ -40,12 +42,25 @@ jobs:
           )
           cp install.py candidate/
           python3 candidate/install.py --prefix "$RUNNER_TEMP/q3aformal"
-          python3 q3aformal/prototype/tests/qualify_rtl_package.py "$RUNNER_TEMP/q3aformal" rtl-compatibility
-          python3 q3aformal/prototype/tests/test_linux_cli.py "$RUNNER_TEMP/q3aformal/prototype/bin/q3aformal-sourcecheck" "$RUNNER_TEMP/q3aformal/prototype/bin/q3aformal-proofcheck"
+          native="$RUNNER_TEMP/q3aformal-native"
+          installer=q3aformal/build/linux/rust-target/x86_64-unknown-linux-gnu/release/q3aformal-install
+          "$installer" --assets-dir candidate --prefix "$native"
+          if "$installer" --assets-dir candidate --prefix "$native"; then
+            echo "Rust installer accepted an existing installation directory" >&2
+            exit 1
+          fi
+          diff -r "$RUNNER_TEMP/q3aformal" "$native"
+          for tool in q3aformal-sourcecheck q3aformal-sourcecheck-reference q3aformal-proofcheck q3aformal-install; do
+            binary="$native/prototype/bin/$tool"
+            test -x "$binary"
+            LC_ALL=C readelf -h "$binary" | grep -q "Advanced Micro Devices X86-64"
+          done
+          python3 q3aformal/prototype/tests/qualify_rtl_package.py "$native" rtl-compatibility
+          python3 q3aformal/prototype/tests/test_linux_cli.py "$native/prototype/bin/q3aformal-sourcecheck" "$native/prototype/bin/q3aformal-proofcheck"
       - name: Benchmark the installed binary
         run: |
           set -euo pipefail
-          python3 q3aformal/prototype/benchmark/run_linux_subsystem_benchmark.py "$RUNNER_TEMP/q3aformal/prototype/bin/q3aformal-sourcecheck" evidence
+          python3 q3aformal/prototype/benchmark/run_linux_subsystem_benchmark.py "$RUNNER_TEMP/q3aformal-native/prototype/bin/q3aformal-sourcecheck" evidence
           cp evidence/verdict.json candidate/linux-x86-64-verdict.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()

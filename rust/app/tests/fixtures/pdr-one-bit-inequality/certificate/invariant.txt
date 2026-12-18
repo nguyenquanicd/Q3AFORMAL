@@ -1,0 +1,4 @@
+Q3A_PDR_INVARIANT 3
+5ac1a739822b1bca6fb6da26ac9f14f475dac784a80802ba951da9b727d7905c
+p_safe
+property-cone-v1

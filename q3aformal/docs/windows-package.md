@@ -1,6 +1,6 @@
 # Q3AFormal Windows x64 candidate
 
-This package contains the Phase 1 command-line executables, two example projects, a batch plan, the package manifest, and compiler-runtime notices. It is an internal candidate for verification. The tools run directly from the extracted directory.
+This package contains the Rust command-line front door, the adjacent C++ reference used for commands not yet ported, the standalone Rust proof checker, the Rust archive verifier, two example projects, a batch plan, the package manifest, and compiler-runtime notices. It is an internal candidate for verification. Keep `q3aformal-sourcecheck-reference.exe` beside `q3aformal-sourcecheck.exe`; the front door launches it automatically for commands outside the verified Rust subset.
 
 Open PowerShell in the directory containing this file. Use `--help` for product command syntax and `--version` for the machine-readable build identity.
 
@@ -65,3 +65,22 @@ Use the version 2 project manifest to inspect the ordered token stream and macro
 For each unit, the report includes the tokens, invocation positions and visited macro definitions. Expansion ranges are half-open indexes into the reported tokens. Compare the source-set digest with that of a proof run using the same settings.
 
 The local Windows runtime provides the operating-system interfaces, including Universal C Runtime (UCRT). The compiler's runtime support is linked statically. The runtime audit permits the known Windows system dependencies for each executable. The native source checker may also import both Shell and Component Object Model (COM) system libraries for the bundle folder picker. The project tree uses the Windows Common Controls system library. The `licenses` directory preserves the installed toolchain's notice files used for this package inventory. `package-manifest.json` records the source build identifier, compiler configuration, and Secure Hash Algorithm 256-bit (SHA-256) digest of every payload file.
+
+## Verify and install a Windows archive
+
+The Windows sourcecheck build and the current ZIP place `q3aformal-install.exe` beside the front door. Use it to check a Windows release archive against `INSTALL_SHA256SUMS`.
+
+```powershell
+.\q3aformal\prototype\bin\q3aformal-install.exe --verify-only --assets-dir .\q3aformal\dist
+```
+
+From an extracted package, use `.\prototype\bin\q3aformal-install.exe --verify-only --assets-dir <release-assets-directory>` instead.
+
+Use `--prefix` to install a verified Windows x64 ZIP into a new directory.
+
+```powershell
+.\q3aformal\prototype\bin\q3aformal-install.exe --assets-dir .\q3aformal\dist --prefix .\Q3AFORMAL
+.\Q3AFORMAL\prototype\bin\q3aformal-sourcecheck.exe --version
+```
+
+The native installer accepts the current Windows release ZIP or the compatible R16 Preview filename, with the matching checksum file. It publishes the installation after checking the archive, extracting into a sibling staging directory, and validating file sizes, CRC checksums and required executables. An existing installation directory is preserved. The Python installer also supports Windows and remains the installer for Linux and macOS.

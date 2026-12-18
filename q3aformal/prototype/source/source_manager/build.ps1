@@ -21,6 +21,13 @@ if (($EnableDevelopmentMemory -or $EnableDevelopmentEventMask -or $EnableDevelop
 }
 $outputRoot = Split-Path -Parent $outputPath
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
+$outputName = [IO.Path]::GetFileNameWithoutExtension($outputPath)
+$outputExtension = [IO.Path]::GetExtension($outputPath)
+$referenceOutputPath = Join-Path $outputRoot ($outputName + '-reference' + $outputExtension)
+$archiveVerifierOutputPath = Join-Path $outputRoot 'q3aformal-install.exe'
+if ([string]::Equals($outputPath, $archiveVerifierOutputPath, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'The sourcecheck output path is reserved for the archive verifier.'
+}
 
 $frontendRoot = Join-Path $prototypeRoot 'prototype\source\frontend'
 $elaboratorRoot = Join-Path $prototypeRoot 'prototype\source\elaborator'
@@ -128,9 +135,58 @@ $bundleSource = Join-Path $prototypeRoot 'prototype/source/bundle'
 $guiResource = Join-Path $outputRoot 'q3aformal-gui-resource.o'
 & $ResourceCompiler --include-dir $bundleSource --input (Join-Path $bundleSource 'native_debug_win32.rc') --output $guiResource --output-format coff
 if ($LASTEXITCODE -ne 0) { throw "Windows resource compiler failed with exit code $LASTEXITCODE" }
-& $Compiler @buildFlags @livenessSources @fourStateSources (Join-Path $sourceRoot 'equivalence.cpp') (Join-Path $sourceRoot 'proof_composition.cpp') (Join-Path $sourceRoot 'memory_proof.cpp') (Join-Path $sourceRoot 'batch_worker.cpp') (Join-Path $sourceRoot 'platform_support.cpp') (Join-Path $sourceRoot 'source_manager.cpp') (Join-Path $frontendRoot 'lexer.cpp') (Join-Path $frontendRoot 'parser.cpp') (Join-Path $frontendRoot 'preprocessor.cpp') (Join-Path $elaboratorRoot 'elaborator.cpp') (Join-Path $loweringRoot 'lowering.cpp') (Join-Path $loweringRoot 'horizon.cpp') (Join-Path $loweringRoot 'state_transition.cpp') (Join-Path $loweringRoot 'exact_memory_source.cpp') (Join-Path $loweringRoot 'event_mask_source.cpp') (Join-Path $loweringRoot 'sequence_monitor.cpp') (Join-Path $satRoot 'sat_solver.cpp') (Join-Path $satRoot 'dimacs.cpp') (Join-Path $satRoot 'tir_bit_blaster.cpp') (Join-Path $satRoot 'transition_encoder.cpp') (Join-Path $satRoot 'event_window.cpp') (Join-Path $satRoot 'pdr.cpp') (Join-Path $replayRoot 'property_replay.cpp') (Join-Path $checkerRoot 'drat_checker.cpp') (Join-Path $checkerRoot 'drat_prover.cpp') (Join-Path $checkerRoot 'proof_artifact.cpp') (Join-Path $cacheRoot 'proof_cache.cpp') (Join-Path $sourceRoot 'main.cpp') (Join-Path $sourceRoot 'vcd_import.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\run_bundle.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\verify_bundle.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\indexed_trace.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\event_witness.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\event_debug.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\memory_debug.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\trace_capture.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\debug_view.cpp') -I $sourceRoot -I $frontendRoot -I $elaboratorRoot -I $loweringRoot -I $satRoot -I $cacheRoot -I $replayRoot -I $checkerRoot -I (Join-Path $prototypeRoot 'prototype\source\bundle') -I $outputRoot (Join-Path $prototypeRoot 'prototype/source/bundle/waveform_win32.cpp') (Join-Path $prototypeRoot 'prototype/source/bundle/native_debug_win32.cpp') $guiResource -lbcrypt -luser32 -lgdi32 -lcomdlg32 -lshell32 -lole32 -lcomctl32 -o $outputPath
+& $Compiler @buildFlags @livenessSources @fourStateSources (Join-Path $sourceRoot 'equivalence.cpp') (Join-Path $sourceRoot 'proof_composition.cpp') (Join-Path $sourceRoot 'memory_proof.cpp') (Join-Path $sourceRoot 'batch_worker.cpp') (Join-Path $sourceRoot 'platform_support.cpp') (Join-Path $sourceRoot 'source_manager.cpp') (Join-Path $frontendRoot 'lexer.cpp') (Join-Path $frontendRoot 'parser.cpp') (Join-Path $frontendRoot 'preprocessor.cpp') (Join-Path $elaboratorRoot 'elaborator.cpp') (Join-Path $loweringRoot 'lowering.cpp') (Join-Path $loweringRoot 'horizon.cpp') (Join-Path $loweringRoot 'state_transition.cpp') (Join-Path $loweringRoot 'exact_memory_source.cpp') (Join-Path $loweringRoot 'event_mask_source.cpp') (Join-Path $loweringRoot 'sequence_monitor.cpp') (Join-Path $satRoot 'sat_solver.cpp') (Join-Path $satRoot 'dimacs.cpp') (Join-Path $satRoot 'tir_bit_blaster.cpp') (Join-Path $satRoot 'transition_encoder.cpp') (Join-Path $satRoot 'event_window.cpp') (Join-Path $satRoot 'pdr.cpp') (Join-Path $replayRoot 'property_replay.cpp') (Join-Path $checkerRoot 'drat_checker.cpp') (Join-Path $checkerRoot 'drat_prover.cpp') (Join-Path $checkerRoot 'proof_artifact.cpp') (Join-Path $cacheRoot 'proof_cache.cpp') (Join-Path $sourceRoot 'main.cpp') (Join-Path $sourceRoot 'vcd_import.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\run_bundle.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\verify_bundle.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\indexed_trace.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\event_witness.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\event_debug.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\memory_debug.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\trace_capture.cpp') (Join-Path $prototypeRoot 'prototype\source\bundle\debug_view.cpp') -I $sourceRoot -I $frontendRoot -I $elaboratorRoot -I $loweringRoot -I $satRoot -I $cacheRoot -I $replayRoot -I $checkerRoot -I (Join-Path $prototypeRoot 'prototype\source\bundle') -I $outputRoot (Join-Path $prototypeRoot 'prototype/source/bundle/waveform_win32.cpp') (Join-Path $prototypeRoot 'prototype/source/bundle/native_debug_win32.cpp') $guiResource -lbcrypt -luser32 -lgdi32 -lcomdlg32 -lshell32 -lole32 -lcomctl32 -o $referenceOutputPath
 if ($LASTEXITCODE -ne 0) {
     throw "C++ compiler failed with exit code $LASTEXITCODE"
 }
 
+$cargoCommand = Get-Command cargo -CommandType Application -ErrorAction Stop
+$repositoryRoot = [System.IO.Path]::GetFullPath((Join-Path $prototypeRoot '..'))
+$rustManifest = Join-Path $repositoryRoot 'rust\app\Cargo.toml'
+$rustTargetDirectory = Join-Path $prototypeRoot 'build\rust-sourcecheck-target'
+$rustSourcecheck = Join-Path $rustTargetDirectory 'release\q3aformal-sourcecheck.exe'
+$rustArchiveVerifier = Join-Path $rustTargetDirectory 'release\q3aformal-install.exe'
+$previousCargoTarget = $env:CARGO_TARGET_DIR
+$previousRustFlags = $env:RUSTFLAGS
+$previousBuildReference = $env:Q3AFORMAL_BUILD_REFERENCE_BINARY
+$env:CARGO_TARGET_DIR = $rustTargetDirectory
+$env:Q3AFORMAL_BUILD_REFERENCE_BINARY = $referenceOutputPath
+if ([string]::IsNullOrWhiteSpace($previousRustFlags)) {
+    $env:RUSTFLAGS = '-C target-feature=+crt-static'
+} else {
+    $env:RUSTFLAGS = "$previousRustFlags -C target-feature=+crt-static"
+}
+Push-Location $repositoryRoot
+try {
+    & $cargoCommand.Source build --locked --offline --release --manifest-path $rustManifest --bin q3aformal-sourcecheck --bin q3aformal-install
+    if ($LASTEXITCODE -ne 0) {
+        throw "Rust sourcecheck and archive verifier build failed with exit code $LASTEXITCODE"
+    }
+} finally {
+    Pop-Location
+    if ($null -eq $previousCargoTarget) {
+        Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+    } else {
+        $env:CARGO_TARGET_DIR = $previousCargoTarget
+    }
+    if ($null -eq $previousRustFlags) {
+        Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+    } else {
+        $env:RUSTFLAGS = $previousRustFlags
+    }
+    if ($null -eq $previousBuildReference) {
+        Remove-Item Env:Q3AFORMAL_BUILD_REFERENCE_BINARY -ErrorAction SilentlyContinue
+    } else {
+        $env:Q3AFORMAL_BUILD_REFERENCE_BINARY = $previousBuildReference
+    }
+}
+if ([IO.Path]::GetFullPath($rustSourcecheck) -cne [IO.Path]::GetFullPath($outputPath)) {
+    Copy-Item -LiteralPath $rustSourcecheck -Destination $outputPath -Force
+}
+if (![string]::Equals([IO.Path]::GetFullPath($rustArchiveVerifier), [IO.Path]::GetFullPath($archiveVerifierOutputPath), [StringComparison]::OrdinalIgnoreCase)) {
+    Copy-Item -LiteralPath $rustArchiveVerifier -Destination $archiveVerifierOutputPath -Force
+}
+
 Write-Output "Built $outputPath"
+Write-Output "Built C++ reference $referenceOutputPath"
+Write-Output "Built Rust archive verifier $archiveVerifierOutputPath"

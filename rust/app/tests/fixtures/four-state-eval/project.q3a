@@ -1,0 +1,4 @@
+Q3AFORMAL_PROJECT 2
+top evaluated
+source systemverilog "source.sv"
+option profile Q3A-FOUR-STATE-DEVELOPMENT

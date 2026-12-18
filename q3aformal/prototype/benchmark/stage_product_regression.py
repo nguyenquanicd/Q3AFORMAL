@@ -7,10 +7,11 @@ import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-EXECUTABLES = {
+REQUIRED_EXECUTABLES = {
     "prototype/bin/q3aformal-sourcecheck.exe",
     "prototype/bin/q3aformal-proofcheck.exe",
 }
+OPTIONAL_EXECUTABLES = {"prototype/bin/q3aformal-sourcecheck-reference.exe"}
 HISTORICAL_FIXTURES = (
     "known-pass", "known-fail", "checker-corpus",
     "release/run-control-timeout-2026-11-24.json",
@@ -49,9 +50,17 @@ def stage_regression(archive, build_header, stage, record):
 
     with zipfile.ZipFile(archive) as package:
         manifest = json.loads(package.read("package-manifest.json"))
-        executable_records = [item for item in manifest["files"] if item["path"] in EXECUTABLES]
-        if len(executable_records) != len(EXECUTABLES) or {item["path"] for item in executable_records} != EXECUTABLES:
-            raise ValueError("the package does not contain exactly the required executable records")
+        executable_paths = {
+            item["path"]
+            for item in manifest["files"]
+            if item["path"].lower().endswith(".exe")
+        }
+        selected = executable_paths & (REQUIRED_EXECUTABLES | OPTIONAL_EXECUTABLES)
+        if not REQUIRED_EXECUTABLES <= selected or executable_paths != selected:
+            raise ValueError("the package executable roster is incomplete or contains an unknown executable")
+        executable_records = [item for item in manifest["files"] if item["path"] in selected]
+        if len(executable_records) != len(selected) or {item["path"] for item in executable_records} != selected:
+            raise ValueError("the package manifest has duplicate executable records")
         binaries = {}
         for item in executable_records:
             data = package.read(item["path"])
@@ -96,7 +105,12 @@ def stage_regression(archive, build_header, stage, record):
             "suites": roster,
         }, output, indent=2)
         output.write("\n")
-    print(f"Staged {len(roster)} regression suites with the package executable pair.")
+    runtime = (
+        "Rust front door and C++ reference"
+        if OPTIONAL_EXECUTABLES <= selected
+        else "legacy C++ sourcecheck"
+    )
+    print(f"Staged {len(roster)} regression suites with {runtime} and the proof checker.")
 
 
 def main():

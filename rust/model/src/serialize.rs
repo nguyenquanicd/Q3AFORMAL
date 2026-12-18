@@ -64,15 +64,17 @@ pub fn serialize_tir_with_encoding(module: &TIRModule, cnf_encoding: &str) -> St
         output.push_str(",\"value\":");
         if parameter.array_elements.is_some() {
             output.push_str("null");
-        } else {
+        } else if let Some(wide) = &parameter.wide_value {
             append_json_string(
                 &mut output,
-                &integral_value_text(
-                    parameter.value,
-                    parameter.is_signed,
-                    parameter.wide_value.as_ref(),
-                ),
+                &integral_value_text(parameter.value, parameter.is_signed, Some(wide)),
             );
+        } else {
+            output.push_str(&integral_value_text(
+                parameter.value,
+                parameter.is_signed,
+                None,
+            ));
         }
         output.push_str(",\"width\":");
         output.push_str(&parameter.width.to_string());

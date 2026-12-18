@@ -111,7 +111,128 @@ pub struct PropertySyntax {
     pub kind: PropertyKindSyntax,
     pub clock_edge: String,
     pub clock: String,
+    pub disable_iff: Option<ExpressionSpan>,
     pub expression: ExpressionSpan,
+}
+
+pub struct BoundedSequenceTermSyntax {
+    pub delay: u64,
+    pub repeat_min: u64,
+    pub repeat_max: u64,
+    pub expression: Option<ExpressionSpan>,
+    pub location: SourceLocation,
+}
+
+/// Split a linear property sequence with bounded delays and repetitions.
+/// A delay range becomes an implicit true term with multiple legal endpoints.
+pub fn bounded_sequence_terms(
+    tokens: &[Token],
+    span: ExpressionSpan,
+) -> Option<Vec<BoundedSequenceTermSyntax>> {
+    let end = span.after_last_token;
+    let mut first = span.first_token;
+    let mut terms = Vec::new();
+    let mut delay = 0;
+    let mut horizon = 0_u64;
+    let read_decimal = |index| {
+        let token: &Token = tokens.get(index)?;
+        if index >= end || token.kind != TokenKind::Number {
+            return None;
+        }
+        let spelling = std::str::from_utf8(&token.text).ok()?;
+        if spelling.bytes().all(|byte| byte.is_ascii_digit()) {
+            spelling.parse::<u64>().ok()
+        } else {
+            None
+        }
+    };
+    let read_delay =
+        |operator: usize, terms: &mut Vec<BoundedSequenceTermSyntax>, horizon: &mut u64| {
+            if tokens.get(operator + 1)?.text != b"[" {
+                return Some((read_decimal(operator + 1)?, operator + 2));
+            }
+            if operator + 5 >= end
+                || tokens[operator + 3].text != b":"
+                || tokens[operator + 5].text != b"]"
+            {
+                return None;
+            }
+            let minimum = read_decimal(operator + 2)?;
+            let maximum = read_decimal(operator + 4)?;
+            let span = maximum.checked_sub(minimum)?;
+            if span == 0 {
+                return Some((minimum, operator + 6));
+            }
+            *horizon = horizon
+                .checked_add(maximum)
+                .filter(|total| *total <= 10_000)?;
+            terms.push(BoundedSequenceTermSyntax {
+                delay: minimum,
+                repeat_min: 1,
+                repeat_max: span + 1,
+                expression: None,
+                location: tokens[operator].location.clone(),
+            });
+            Some((0, operator + 6))
+        };
+    if tokens.get(first)?.text == b"##" {
+        terms.push(BoundedSequenceTermSyntax {
+            delay: 0,
+            repeat_min: 1,
+            repeat_max: 1,
+            expression: None,
+            location: tokens[first].location.clone(),
+        });
+        (delay, first) = read_delay(first, &mut terms, &mut horizon)?;
+    }
+    loop {
+        if first >= end || terms.len() >= 256 {
+            return None;
+        }
+        let next = tokens
+            .get(first..end)?
+            .iter()
+            .position(|token| token.text == b"##")
+            .map_or(end, |index| first + index);
+        if first == next {
+            return None;
+        }
+        let (predicate_end, repeat_min, repeat_max) = if next - first >= 6
+            && tokens[next - 5].text == b"[*"
+            && tokens[next - 3].text == b":"
+            && tokens[next - 1].text == b"]"
+        {
+            let min = read_decimal(next - 4).filter(|count| *count > 0)?;
+            let max = read_decimal(next - 2).filter(|count| *count >= min)?;
+            (next - 5, min, max)
+        } else if next - first >= 4
+            && tokens[next - 3].text == b"[*"
+            && tokens[next - 1].text == b"]"
+        {
+            let repeat = read_decimal(next - 2).filter(|count| *count > 0)?;
+            (next - 3, repeat, repeat)
+        } else {
+            (next, 1, 1)
+        };
+        horizon = horizon
+            .checked_add(delay)
+            .and_then(|end| end.checked_add(repeat_max - 1))
+            .filter(|total| *total <= 10_000)?;
+        terms.push(BoundedSequenceTermSyntax {
+            delay,
+            repeat_min,
+            repeat_max,
+            expression: Some(ExpressionSpan {
+                first_token: first,
+                after_last_token: predicate_end,
+            }),
+            location: tokens[first].location.clone(),
+        });
+        if next == end {
+            return Some(terms);
+        }
+        (delay, first) = read_delay(next, &mut terms, &mut horizon)?;
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -857,6 +978,21 @@ impl ModuleBodyParser<'_> {
         }
         let clock = self.expect_identifier("property clock")?;
         self.expect(b")")?;
+        let disable_iff = if self.accept(b"disable") {
+            if self.profile != SyntaxProfile::FourStateDevelopment {
+                return self.fail(
+                    ParseDiagnosticKind::Unsupported,
+                    "disable iff requires four-state lowering",
+                );
+            }
+            self.expect(b"iff")?;
+            self.expect(b"(")?;
+            let guard = self.parse_expression(false)?;
+            self.expect(b")")?;
+            Some(guard)
+        } else {
+            None
+        };
         let expression_start = self.index;
         let expression_end = self.find_property_expression_end()?;
         if expression_start == expression_end {
@@ -875,6 +1011,7 @@ impl ModuleBodyParser<'_> {
             kind,
             clock_edge: display(&edge.text),
             clock: display(&clock.text),
+            disable_iff,
             expression: ExpressionSpan {
                 first_token: expression_start,
                 after_last_token: expression_end,
@@ -935,12 +1072,10 @@ impl ModuleBodyParser<'_> {
                         );
                     }
                 }
-                b"##" | b"[*" | b"[->" | b"[="
-                    if parentheses == 0 && brackets == 0 && braces == 0 =>
-                {
+                b"[->" | b"[=" if parentheses == 0 && brackets == 0 && braces == 0 => {
                     return self.fail(
                         ParseDiagnosticKind::Unsupported,
-                        "delay and repetition sequences are outside this property parser stage",
+                        "nonconsecutive repetition is outside this property parser stage",
                     );
                 }
                 _ => {}
@@ -960,22 +1095,36 @@ impl ModuleBodyParser<'_> {
             spans.push((start, end));
         }
         for (first, last) in spans {
-            let mut cursor = first;
-            let parsed = parse_expression(
+            let Some(terms) = bounded_sequence_terms(
                 self.tokens,
-                &mut cursor,
-                last,
-                self.profile,
-                ExpressionContext {
-                    in_sva: true,
-                    ..ExpressionContext::default()
+                ExpressionSpan {
+                    first_token: first,
+                    after_last_token: last,
                 },
-            )?;
-            if parsed.first_token != first || cursor != last {
+            ) else {
                 return self.fail(
                     ParseDiagnosticKind::Unsupported,
-                    "property sequence syntax is outside this parser stage",
+                    "property sequence requires finite decimal cycle delays and positive bounded repetition counts",
                 );
+            };
+            for span in terms.into_iter().filter_map(|term| term.expression) {
+                let mut cursor = span.first_token;
+                parse_expression(
+                    self.tokens,
+                    &mut cursor,
+                    span.after_last_token,
+                    self.profile,
+                    ExpressionContext {
+                        in_sva: true,
+                        ..ExpressionContext::default()
+                    },
+                )?;
+                if cursor != span.after_last_token {
+                    return self.fail(
+                        ParseDiagnosticKind::Unsupported,
+                        "property sequence syntax is outside this parser stage",
+                    );
+                }
             }
         }
         Ok(())
@@ -1478,10 +1627,10 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_property_delay_as_explicit_gap() {
-        let source = "module m(input logic clk, input logic a); p_delay: assert property (@(posedge clk) a |-> ##1 a); endmodule";
+        let source = "module m(input logic clk, input logic a); p_delay: assert property (@(posedge clk) a |-> ##[1:$] a); endmodule";
         let tokens = tokenize(source.as_bytes(), "property_delay.sv").unwrap();
         let error = parse_module_bodies(&tokens, SyntaxProfile::Released).unwrap_err();
         assert_eq!(error.kind, ParseDiagnosticKind::Unsupported);
-        assert!(error.message.contains("delay and repetition"));
+        assert!(error.message.contains("decimal cycle delays"));
     }
 }

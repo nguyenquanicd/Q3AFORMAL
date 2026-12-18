@@ -4,13 +4,14 @@
 
 The initial Linux build targets Ubuntu 24.04 x86-64. It reuses the SystemVerilog frontend, transition model, formal engines, Deletion Resolution Asymmetric Tautology (DRAT) checker, trace formats, and accepted R16 source fixtures. Linux build identities include the compiler and source digests. Source-required verification is the appropriate way to reopen a compatible archived result.
 
-The Linux executable provides the proof and replay command line and offline Hypertext Markup Language (HTML) debugging. The graphical Windows workbench stays available with the Windows package. Linux uses kernel SHA-256 through the kernel cryptographic socket interface (`AF_ALG`), a mounted proc filesystem for executable identity and memory accounting, and an output filesystem that supports atomic no-replace rename. Worker memory limits use address-space limits and process data accounting, and the worker peak metric is resident memory.
+The installed `q3aformal-sourcecheck` is the Rust command-line front door. Commands with a verified Rust implementation run natively; other commands are delegated to the adjacent `q3aformal-sourcecheck-reference` C++ executable while the migration is in progress. `q3aformal-proofcheck` is Rust. Offline Hypertext Markup Language (HTML) debugging remains available, and the graphical Windows workbench stays in the Windows package. Linux uses kernel SHA-256 through the kernel cryptographic socket interface (`AF_ALG`), a mounted proc filesystem for executable identity and memory accounting, and an output filesystem that supports atomic no-replace rename. Worker memory limits use address-space limits and process data accounting, and the worker peak metric is resident memory.
 
 ## Build and validate
 
-Use CMake 3.20 or later, a C++17 compiler, and Python 3 to build. Run these commands from the repository root.
+Use CMake 3.20 or later, a C++17 compiler, and the Rust stable toolchain with Cargo. The Rust front door and proof checker build offline from the committed lockfile, so their crate dependencies must already be cached. CMake also builds the C++ reference binary and places it beside the Rust front door. Python 3 is optional and registers the Python-authored CTest checks when present. Run these commands from the repository root.
 
 ~~~sh
+cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path rust/app/Cargo.toml
 cmake -S q3aformal -B q3aformal/build/linux -DCMAKE_BUILD_TYPE=Release
 cmake --build q3aformal/build/linux --parallel 2
 ctest --test-dir q3aformal/build/linux --output-on-failure
@@ -24,10 +25,12 @@ To prepare an offline installer directory for both platforms, place the accepted
   cd q3aformal/dist
   sha256sum q3aformal-linux-x64.tar.gz q3aformal-windows-x64-development-preview-r16.zip > INSTALL_SHA256SUMS
 )
-python3 install.py --prefix "$HOME/.local/opt/q3aformal"
+./q3aformal/build/linux/rust-target/x86_64-unknown-linux-gnu/release/q3aformal-install --verify-only --assets-dir q3aformal/dist
+./q3aformal/build/linux/rust-target/x86_64-unknown-linux-gnu/release/q3aformal-install \
+  --assets-dir q3aformal/dist --prefix "$HOME/.local/opt/q3aformal"
 ~~~
 
-The package includes both executables and the existing RTL and project examples. Targets with other CPU architectures or older system libraries need qualification before distribution. The prebuilt package uses the GNU C and C++ runtimes.
+The Rust installer selects the Linux x86-64 archive, checks its digest against `INSTALL_SHA256SUMS`, and installs it into a new directory. Run `cargo fetch` while online to prepare the dependency cache for later offline builds. The Python installer remains available for older release files and accepts the same `--prefix` option. The package includes the Rust front door, its C++ reference fallback, the Rust proof checker and installer, and the existing RTL and project examples. Keep the reference executable beside the front door. Targets with other CPU architectures or older system libraries need qualification before distribution. The prebuilt package uses the GNU C and C++ runtimes for the reference executable.
 
 ## Run a proof
 
@@ -56,7 +59,7 @@ Open the generated HTML file in a browser for offline waveform and source inspec
 
 ## Validation
 
-The initial build passed the command-line regression on Ubuntu 24.04 x86-64 under Windows Subsystem for Linux (WSL), using GNU Compiler Collection (GCC) 13.3.0 and `-O1 -DNDEBUG`. The regression exercises Property Directed Reachability (PDR), standalone proof checking, source replay, waveform export, cancellation, memory reserve, all five frozen subsystem workloads, and representative exact-memory, multi-clock, four-state and liveness cases.
+The earlier C++ baseline build passed the command-line regression on Ubuntu 24.04 x86-64 under Windows Subsystem for Linux (WSL), using GNU Compiler Collection (GCC) 13.3.0 and `-O1 -DNDEBUG`. The regression exercises Property Directed Reachability (PDR), standalone proof checking, source replay, waveform export, cancellation, memory reserve, all five frozen subsystem workloads, and representative exact-memory, multi-clock, four-state and liveness cases. The Rust front door now preserves this command surface through native routes plus the adjacent C++ reference; full Rust semantic coverage is still in progress.
 
 The installer selected and installed the correct package on Windows and Linux. For the bundled pipeline, the three PDR query files in Conjunctive Normal Form (CNF) matched the Windows R16 output byte for byte. Linux also recompiled the archived source and replayed a cover witness produced on Windows.
 

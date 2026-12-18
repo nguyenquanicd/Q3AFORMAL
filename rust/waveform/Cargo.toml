@@ -1,0 +1,13 @@
+[package]
+name = "q3aformal-waveform"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Q3AFORMAL waveform serialization"
+
+[dependencies]
+q3aformal-model = { path = "../model" }
+q3aformal-four-state = { path = "../four-state" }
+
+[dev-dependencies]
+q3aformal-json = { path = "../json" }

@@ -1,0 +1,6 @@
+Q3AFORMAL_PROJECT 2
+top startup_reset
+source systemverilog "source.sv"
+reset rst_n active_low cycles 2
+reset clear active_high cycles 1
+option profile Q3A-P0-R0.9.1
