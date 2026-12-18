@@ -352,7 +352,7 @@ fn open_write_locked(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     file.try_lock_shared().map_err(|error| {
         std::io::Error::new(
-            error.kind(),
+            std::io::Error::from(error).kind(),
             format!(
                 "cannot open input for reading with writes denied: {}",
                 path.display()

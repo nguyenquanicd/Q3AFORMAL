@@ -429,10 +429,8 @@ fn linux_available() -> (Option<u64>, &'static str) {
 
 #[cfg(target_os = "linux")]
 fn cgroup_v2_available() -> Option<u64> {
-    let cgroup = fs::read_to_string("/proc/self/cgroup")
-        .ok()?
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))?;
+    let cgroups = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let cgroup = cgroups.lines().find_map(|line| line.strip_prefix("0::"))?;
     let mountinfo = fs::read_to_string("/proc/self/mountinfo").ok()?;
     for line in mountinfo.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
