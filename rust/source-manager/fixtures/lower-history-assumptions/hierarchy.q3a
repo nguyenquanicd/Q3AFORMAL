@@ -1,0 +1,5 @@
+Q3AFORMAL_PROJECT 2
+top history_hierarchy
+source systemverilog "hierarchy.sv"
+source systemverilog "history_leaf.sv"
+option profile Q3A-P0-R0.9.1

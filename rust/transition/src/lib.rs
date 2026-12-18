@@ -523,13 +523,14 @@ fn encode_direct_goal<'a>(
     transitions: u64,
     mode: QueryMode,
 ) -> Result<EncodedQuery<'a>, BmcError> {
-    let allow_history = matches!(
-        mode,
-        QueryMode::Bounded { cover_goal: false } | QueryMode::BoundedEnvironment
-    );
-    let allow_startup_image = mode.accepts_bounded_environment();
-    validate_model(module, transitions, allow_history, allow_startup_image)?;
-    if !mode.accepts_bounded_environment()
+    let bounded_environment = mode.accepts_bounded_environment();
+    validate_model(
+        module,
+        transitions,
+        bounded_environment,
+        bounded_environment,
+    )?;
+    if !bounded_environment
         && module
             .properties
             .iter()
@@ -549,7 +550,7 @@ fn encode_direct_goal<'a>(
         })
         .transpose()?;
     let (history_guard, sequence_goal) = if let Some(property) = property {
-        if allow_history {
+        if matches!(mode, QueryMode::Bounded { cover_goal: false }) {
             let guard = bounded_history_guard(module, property)?;
             let sequence_window = bounded_sequence_window(module, property)?;
             if sequence_window.is_none() {
@@ -557,7 +558,10 @@ fn encode_direct_goal<'a>(
             }
             (guard, sequence_window.map(BoundedSequenceGoal::Assertion))
         } else if mode.cover_goal() {
-            (None, bounded_cover_sequence(module, property)?)
+            (
+                bounded_history_guard(module, property)?,
+                bounded_cover_sequence(module, property)?,
+            )
         } else {
             validate_property_kind(module, property, "assert")?;
             (None, None)
@@ -1270,7 +1274,10 @@ fn bounded_history_guard<'a>(
         (0, 0)
     };
     let depth = left_depth.max(right_depth);
-    if depth != 0 && (property.kind != "assert" || !property.split_history_guards) {
+    if depth != 0
+        && (!matches!(property.kind.as_str(), "assert" | "assume" | "cover")
+            || !property.split_history_guards)
+    {
         return Err(invalid());
     }
     for (expected, delay, name) in [
@@ -1410,10 +1417,10 @@ fn bounded_assumption_window(
         || property.falling_edge
         || property.disable_iff.is_some()
         || !module.clocks.contains(&property.clock)
-        || bounded_history_guard(module, property)?.is_some()
     {
         return Err(unsupported_bounded_sequence());
     }
+    bounded_history_guard(module, property)?;
     for term in property.antecedent.terms.iter().chain(
         property
             .consequent
@@ -1458,8 +1465,7 @@ fn bounded_assumption_reads_rtl(expression: &TypedExpression, module: &TIRModule
                 )
                 && !module.clocks.contains(&signal.name)
         });
-    // The sequence validator separately checks expression kinds and widths,
-    // rejecting history reads and unsupported logic before encoding.
+    // History references are checked separately against the signal chain and its guards.
     ordinary_signal
         && expression
             .operands
@@ -1616,18 +1622,18 @@ fn cover_implication_delay(property: &TIRProperty) -> Option<usize> {
 pub fn bounded_cover_horizon(module: &TIRModule, property: &TIRProperty) -> Result<u64, BmcError> {
     let implication_delay = cover_implication_delay(property);
     if implication_delay.is_none() && single_sample_predicate(&property.antecedent).is_some() {
-        validate_property_kind(module, property, "cover")?;
+        validate_direct_property_kind(module, property, "cover")?;
+        bounded_history_guard(module, property)?;
         return Ok(0);
     }
     if property.kind != "cover"
         || property.falling_edge
         || property.disable_iff.is_some()
         || !module.clocks.contains(&property.clock)
-        || !module.history_guards.is_empty()
-        || bounded_history_guard(module, property)?.is_some()
     {
         return Err(unsupported_bounded_sequence());
     }
+    bounded_history_guard(module, property)?;
     let antecedent = bounded_linear_sequence_horizon(module, &property.antecedent)?;
     let horizon = match (implication_delay, &property.consequent) {
         (Some(delay), Some(sequence)) => {
@@ -1703,6 +1709,8 @@ impl SequenceEncoder<'_, '_> {
         property: &TIRProperty,
         window: BoundedAssertionWindow,
     ) -> Result<(), BmcError> {
+        let antecedent_guard = q3aformal_model::antecedent_history_guard(property);
+        let consequent_guard = q3aformal_model::consequent_history_guard(property);
         if let Some(consequent) = &property.consequent {
             let valid_end = self
                 .frames
@@ -1718,13 +1726,20 @@ impl SequenceEncoder<'_, '_> {
                             *entry.insert(self.any_match(consequent, sample)?)
                         }
                     };
-                    add_clause_values(self.builder, &[antecedent.invert(), consequent_match])?;
+                    let active = self.guard_goal(antecedent, antecedent_guard, start)?;
+                    let active = self.guard_goal(active, consequent_guard, sample)?;
+                    add_clause_values(self.builder, &[active.invert(), consequent_match])?;
                 }
             }
         } else {
             for start in 0..self.frames.len().saturating_sub(window.horizon) {
                 let requirement = self.any_match(&property.antecedent, start)?;
-                add_unit(self.builder, requirement, true)?;
+                if antecedent_guard.is_empty() {
+                    add_unit(self.builder, requirement, true)?;
+                } else {
+                    let ready = self.frames[start][self.signals[antecedent_guard].offset];
+                    add_clause_values(self.builder, &[ready.invert(), requirement])?;
+                }
             }
         }
         Ok(())
@@ -1735,6 +1750,8 @@ impl SequenceEncoder<'_, '_> {
         let mut consequent_matches = HashMap::new();
         let delay = cover_implication_delay(property).unwrap_or(0);
         let last_end = self.frames.len() - delay;
+        let antecedent_guard = q3aformal_model::antecedent_history_guard(property);
+        let consequent_guard = q3aformal_model::consequent_history_guard(property);
         // A cover can succeed on any complete path, including paths belonging
         // to attempts whose longest endpoint would lie beyond this bound.
         for start in 0..last_end {
@@ -1752,6 +1769,7 @@ impl SequenceEncoder<'_, '_> {
                         }
                     };
                     let path = make_and(self.builder, antecedent, consequent_match)?;
+                    let path = self.guard_goal(path, consequent_guard, sample)?;
                     hit = make_or(self.builder, hit, path)?;
                     if hit == BoolValue::Constant(true) {
                         break;
@@ -1761,6 +1779,7 @@ impl SequenceEncoder<'_, '_> {
             } else {
                 self.any_match(&property.antecedent, start)?
             };
+            let hit = self.guard_goal(hit, antecedent_guard, start)?;
             if hit == BoolValue::Constant(true) {
                 return Ok(vec![hit]);
             }
@@ -1795,21 +1814,21 @@ impl SequenceEncoder<'_, '_> {
                         }
                     };
                     let violation = make_and(self.builder, antecedent, consequent_match.invert())?;
-                    let violation = self.guard_violation(violation, antecedent_guard, start)?;
-                    let violation = self.guard_violation(violation, consequent_guard, sample)?;
+                    let violation = self.guard_goal(violation, antecedent_guard, start)?;
+                    let violation = self.guard_goal(violation, consequent_guard, sample)?;
                     violations.push(violation);
                 }
             }
         } else {
             for start in 0..self.frames.len().saturating_sub(window.horizon) {
                 let violation = self.any_match(&property.antecedent, start)?.invert();
-                violations.push(self.guard_violation(violation, antecedent_guard, start)?);
+                violations.push(self.guard_goal(violation, antecedent_guard, start)?);
             }
         }
         Ok(violations)
     }
 
-    fn guard_violation(
+    fn guard_goal(
         &mut self,
         violation: BoolValue,
         guard: &str,

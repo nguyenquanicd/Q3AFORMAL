@@ -93,6 +93,12 @@ jobs:
           tail -n 1 rust-pdr.log | python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["status"] != "PROVEN")'
           "$tool" verify-pdr "$fixture" --property left.p_copy --evidence-dir "$evidence" | grep -x "Q3A_PDR_CERTIFICATE VERIFIED"
           "${tool}-reference" verify-pdr "$fixture" --property left.p_copy --evidence-dir "$evidence" | grep -x "Q3A_PDR_CERTIFICATE VERIFIED"
+           fixture=rust/source-manager/fixtures/lower-history-assumptions/hierarchy.q3a
+           bundle="$RUNNER_TEMP/rust-history-assumptions"
+           "$tool" --bmc "$fixture" --property p_link --frames 2 --bundle-dir "$bundle" > rust-history-assumptions.log
+           grep -qx "Q3A_BMC_STATUS BOUNDED_PASS" rust-history-assumptions.log
+           grep -qx "Q3A_BMC_VACUITY NONVACUOUS" rust-history-assumptions.log
+           "$tool" --verify-bundle "$bundle" | grep -x "Q3A_BUNDLE_SOURCE_TO_TIR RECOMPILED_MATCHED"
           test -f "$RUST_ANYTHING_FALLBACK_LOG"
           test ! -s "$RUST_ANYTHING_FALLBACK_LOG"
       - name: Run the installed-tool regressions

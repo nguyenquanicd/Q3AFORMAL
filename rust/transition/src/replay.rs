@@ -351,8 +351,11 @@ pub(super) fn validate_bounded_environment<'a>(
         };
         let failure = if let Some(expression) = direct {
             let mut failure = None;
+            let guard = history_guard_index(antecedent_history_guard(assumption), &signal_indices)?;
             for (sample, frame) in trace.iter().enumerate() {
-                if evaluate(expression, frame, &signal_indices)? == 0 {
+                if !guard.is_some_and(|index| frame[index] == 0)
+                    && evaluate(expression, frame, &signal_indices)? == 0
+                {
                     failure = Some(sample);
                     break;
                 }
@@ -493,16 +496,14 @@ pub(super) fn first_sequence_goal(
             if let Some(consequent) = &property.consequent {
                 let delay = super::cover_implication_delay(property)
                     .ok_or_else(|| "invalid implication cover".to_owned())?;
-                return first_implication_cover(
-                    &property.antecedent,
-                    consequent,
-                    delay,
-                    trace,
-                    signals,
-                );
+                return first_implication_cover(property, consequent, delay, trace, signals);
             }
+            let guard = history_guard_index(antecedent_history_guard(property), signals)?;
             let mut remaining = super::MAX_SEQUENCE_PREDICATE_EVALUATIONS;
             for start in 0..trace.len() {
+                if guard.is_some_and(|index| trace[start][index] == 0) {
+                    continue;
+                }
                 // Keep attempt order even when a later attempt could finish
                 // first. The reported sample is the matching attempt's end.
                 if let Some(&end) =
@@ -518,24 +519,32 @@ pub(super) fn first_sequence_goal(
 }
 
 fn first_implication_cover(
-    antecedent: &TIRSequence,
+    property: &TIRProperty,
     consequent: &TIRSequence,
     delay: usize,
     trace: &[Vec<u64>],
     signals: &HashMap<&str, usize>,
 ) -> Result<Option<usize>, String> {
+    let antecedent_guard = history_guard_index(antecedent_history_guard(property), signals)?;
+    let consequent_guard = history_guard_index(consequent_history_guard(property), signals)?;
     let mut remaining = super::MAX_SEQUENCE_PREDICATE_EVALUATIONS;
     let mut consequent_endpoints = HashMap::new();
     let last_start = trace.len().saturating_sub(delay);
     for start in 0..last_start {
+        if antecedent_guard.is_some_and(|index| trace[start][index] == 0) {
+            continue;
+        }
         for antecedent_end in sequence_ends(
-            antecedent,
+            &property.antecedent,
             start,
             &trace[..last_start],
             signals,
             &mut remaining,
         )? {
             let consequent_start = antecedent_end + delay;
+            if consequent_guard.is_some_and(|index| trace[consequent_start][index] == 0) {
+                continue;
+            }
             // One consequent can belong to several antecedent attempts. Its
             // earliest complete match is the same for each of those attempts.
             let end = match consequent_endpoints.entry(consequent_start) {
@@ -1016,7 +1025,7 @@ mod tests {
 
     #[test]
     fn cover_implication_requires_a_real_match_within_the_trace() {
-        let antecedent = property(signal_expression("req")).antecedent;
+        let cover = property(signal_expression("req"));
         let consequent = TIRSequence {
             terms: vec![
                 TIRSequenceTerm {
@@ -1035,8 +1044,7 @@ mod tests {
         let signals = super::HashMap::from([("req", 0), ("ack", 1)]);
         let trace = [vec![1, 0], vec![0, 1], vec![0, 1]];
         let endpoint = |delta, trace: &[Vec<u64>]| {
-            super::first_implication_cover(&antecedent, &consequent, delta, trace, &signals)
-                .unwrap()
+            super::first_implication_cover(&cover, &consequent, delta, trace, &signals).unwrap()
         };
         assert_eq!(endpoint(0, &trace[..2]), Some(1));
         assert_eq!(endpoint(1, &trace[..2]), None);
@@ -1141,6 +1149,42 @@ mod tests {
         assert!(error.contains("is false at frame 0"));
         let satisfied = [vec![0, 1, 0], vec![0, 0, 0]];
         assert!(super::validate_bounded_environment(&module, &satisfied).is_ok());
+    }
+
+    #[test]
+    fn sampled_assumptions_check_only_valid_and_complete_attempts() {
+        let implication =
+            include_str!("../../source-manager/fixtures/lower-history-implication/reference.json");
+        let direct = include_str!("../../source-manager/fixtures/pdr-pipeline-tir.json");
+        for (serialized, name, frame) in [
+            (direct, "p_bad", 2),
+            (implication, "p_ante", 2),
+            (implication, "p_cons", 1),
+            (implication, "p_sequence", 0),
+        ] {
+            let mut module = q3aformal_model::parse_tir_model_for_replay(serialized).unwrap();
+            let bound = if name == "p_sequence" { 2 } else { frame };
+            let result =
+                super::super::check_direct_assertion(&module, name, bound, Default::default())
+                    .unwrap();
+            assert_eq!(result.counterexample_frame, Some(frame), "{name}");
+            let trace = result.counterexample_trace;
+            module
+                .properties
+                .iter_mut()
+                .find(|property| property.name == name)
+                .unwrap()
+                .kind = "assume".to_owned();
+            assert!(
+                super::validate_bounded_environment(&module, &trace[..bound as usize]).is_ok(),
+                "{name}"
+            );
+            let error = super::validate_bounded_environment(&module, &trace).unwrap_err();
+            assert!(
+                error.contains(&format!("assumption '{name}' is false at frame {frame}")),
+                "{error}"
+            );
+        }
     }
 
     #[test]

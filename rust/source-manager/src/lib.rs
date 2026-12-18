@@ -1953,8 +1953,11 @@ fn lower_direct_assertions(
             .iter()
             .enumerate()
             .filter(|(_, token)| matches!(token.text.as_slice(), b"|->" | b"|=>"));
-        let allow_history = property.kind == PropertyKindSyntax::Assert
-            && model.semantic_profile == DEFAULT_PROFILE;
+        let allow_history = model.semantic_profile == DEFAULT_PROFILE
+            && (matches!(
+                property.kind,
+                PropertyKindSyntax::Assert | PropertyKindSyntax::Cover
+            ) || (assumption && assumption_scope == AssumptionScope::Bounded));
         let lower = |part| {
             lower_bounded_sequence(
                 part,
@@ -2634,6 +2637,7 @@ struct HierarchicalLowering<'a> {
     active_modules: Vec<String>,
     model: TIRModule,
     driven_signals: HashSet<String>,
+    assumption_scope: AssumptionScope,
 }
 
 fn lower_hierarchical_assignments(
@@ -2664,6 +2668,7 @@ fn lower_hierarchical_assignments(
             ..TIRModule::default()
         },
         driven_signals: HashSet::new(),
+        assumption_scope,
     };
     let mut aliases = HashMap::new();
     for signal in &top_signals {
@@ -2703,7 +2708,8 @@ fn lower_hierarchical_assignments(
     let mut property_names = HashSet::new();
     if lowering.model.properties.iter().any(|property| {
         !property_names.insert(property.name.as_str())
-            || !matches!(property.kind.as_str(), "assert" | "cover")
+            || !(matches!(property.kind.as_str(), "assert" | "cover")
+                || (property.kind == "assume" && assumption_scope == AssumptionScope::Bounded))
             || (assumption_scope == AssumptionScope::Direct
                 && (property.history_guard_delay != 0 || !is_direct_hierarchy_property(property)))
             || std::iter::once(&property.antecedent)
@@ -3009,7 +3015,11 @@ fn lower_child_hierarchy_properties(
         &source.tokens,
         local_signals,
         &HashMap::new(),
-        AssumptionScope::None,
+        if lowering.assumption_scope == AssumptionScope::Bounded {
+            AssumptionScope::Bounded
+        } else {
+            AssumptionScope::None
+        },
     )?;
     if (instance_path.contains('.') || !syntax.body.instances.is_empty())
         && local
@@ -6398,6 +6408,53 @@ mod tests {
             super::lower_bmc_source_snapshot_model(&snapshot.manifest.contents, &snapshot.sources)
                 .unwrap();
         assert_eq!(q3aformal_model::serialize_tir(&rebuilt), expected);
+    }
+
+    #[test]
+    fn bmc_sampled_assumptions_match_frozen_cpp_and_recompile_from_snapshot() {
+        let fixtures =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/lower-history-assumptions");
+        for (name, expected) in [
+            (
+                "direct",
+                include_str!("../fixtures/lower-history-assumptions/direct.tir.json"),
+            ),
+            (
+                "implication",
+                include_str!("../fixtures/lower-history-assumptions/implication.tir.json"),
+            ),
+            (
+                "feasible",
+                include_str!("../fixtures/lower-history-assumptions/feasible.tir.json"),
+            ),
+            (
+                "hierarchy",
+                include_str!("../fixtures/lower-history-assumptions/hierarchy.tir.json"),
+            ),
+        ] {
+            let manifest = fixtures.join(format!("{name}.q3a"));
+            let model =
+                super::lower_bmc_project_model(&manifest).expect("sampled assumptions lower");
+            assert_eq!(
+                q3aformal_model::serialize_tir(&model),
+                expected.trim_end(),
+                "{name}"
+            );
+            assert!(super::lower_pdr_project_json(&manifest).is_none());
+            assert!(lower_scalar_assignments_json(&manifest).is_none());
+
+            let snapshot = super::capture_project_source_snapshot(&manifest).unwrap();
+            let rebuilt = super::lower_bmc_source_snapshot_model(
+                &snapshot.manifest.contents,
+                &snapshot.sources,
+            )
+            .unwrap();
+            assert_eq!(
+                q3aformal_model::serialize_tir(&rebuilt),
+                expected.trim_end(),
+                "{name}"
+            );
+        }
     }
 
     #[test]

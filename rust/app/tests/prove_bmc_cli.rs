@@ -155,6 +155,90 @@ fn product_bmc_preserves_split_history_activation_in_its_json_report() {
 }
 
 #[test]
+fn product_bmc_reports_feasibility_under_sampled_assumptions() {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../source-manager/fixtures/lower-history-assumptions");
+    let temp = TempDir::create();
+    let fallback = temp.0.join("fallback.log");
+    let native = OsStr::new(env!("CARGO_BIN_EXE_q3aformal-sourcecheck"));
+    let reference = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY");
+    for (fixture, property, frames, code, expected) in [
+        (
+            "direct",
+            "p_false",
+            "2",
+            1,
+            "INCONSISTENT_MODEL_OR_ASSUMPTIONS",
+        ),
+        ("implication", "p_false", "1", 0, "BOUNDED_FAIL"),
+        ("hierarchy", "p_link", "2", 1, "BOUNDED_PASS"),
+    ] {
+        let project = fixtures.join(format!("{fixture}.q3a"));
+        let bundle = temp.0.join(format!("{fixture}-bundle"));
+        let output = Command::new(native)
+            .arg("prove")
+            .arg(&project)
+            .args([
+                "--engine",
+                "bmc",
+                "--property",
+                property,
+                "--frames",
+                frames,
+                "--bundle-dir",
+            ])
+            .arg(&bundle)
+            .env_remove("RUST_ANYTHING_MODE")
+            .env("RUST_ANYTHING_FALLBACK_LOG", &fallback)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let summary = |output: &Output| {
+            q3aformal_json::parse(std::str::from_utf8(&output.stdout).unwrap().trim()).unwrap()
+        };
+        let native_summary = summary(&output);
+        assert_eq!(
+            native_summary.at("status").unwrap().string().unwrap(),
+            expected
+        );
+        if let Some(reference) = &reference {
+            let oracle = proof(reference, &temp.0, &project, property, frames, None);
+            assert_eq!(oracle.status.code(), Some(code), "{oracle:?}");
+            let oracle_summary = summary(&oracle);
+            assert_eq!(
+                native_summary.at("properties").unwrap(),
+                oracle_summary.at("properties").unwrap()
+            );
+        }
+        let verified = Command::new(native)
+            .arg("--verify-bundle")
+            .arg(&bundle)
+            .env_remove("RUST_ANYTHING_MODE")
+            .env("RUST_ANYTHING_FALLBACK_LOG", &fallback)
+            .output()
+            .unwrap();
+        assert!(verified.status.success(), "{verified:?}");
+        let stdout = String::from_utf8_lossy(&verified.stdout);
+        assert!(
+            stdout.contains("Q3A_BUNDLE_SOURCE_TO_TIR RECOMPILED_MATCHED"),
+            "{stdout}"
+        );
+        if code == 1 {
+            assert!(
+                stdout.contains("Q3A_BUNDLE_DRAT_ARTIFACT ACCEPTED"),
+                "{stdout}"
+            );
+        } else {
+            assert!(
+                stdout.contains("Q3A_BUNDLE_TRACE_REPLAY VALIDATED"),
+                "{stdout}"
+            );
+        }
+    }
+    assert!(fs::read(fallback).unwrap().is_empty());
+}
+
+#[test]
 fn product_bmc_preserves_sampled_history_activation_and_replays_its_failure() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../q3aformal/prototype/pdr-pipeline.q3a");

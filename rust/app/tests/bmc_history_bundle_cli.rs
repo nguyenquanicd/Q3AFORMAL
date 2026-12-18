@@ -144,6 +144,162 @@ fn run(command: &mut Command, fallback: &Path) -> Output {
 }
 
 #[test]
+fn sampled_assumption_bundles_distinguish_pending_feasible_and_inconsistent_traces() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../source-manager/fixtures/lower-history-assumptions");
+    let temp = tempfile::tempdir().unwrap();
+    let fallback = temp.path().join("fallback.log");
+    let native = env!("CARGO_BIN_EXE_q3aformal-sourcecheck");
+    let reference = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY");
+    let markers = |stdout: &[u8]| {
+        String::from_utf8_lossy(stdout)
+            .lines()
+            .filter(|line| {
+                [
+                    "Q3A_BMC_STATUS ",
+                    "Q3A_BMC_VACUITY ",
+                    "Q3A_BMC_BOUNDARY_OBLIGATIONS ",
+                    "Q3A_BMC_COUNTEREXAMPLE_CANDIDATE ",
+                ]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    for (fixture, property) in [
+        ("direct", "p_false"),
+        ("implication", "p_false"),
+        ("feasible", "p_link"),
+        ("hierarchy", "p_link"),
+    ] {
+        let project = fixtures.join(format!("{fixture}.q3a"));
+        for bound in ["0", "1", "2"] {
+            let bundle = temp.path().join(format!("{fixture}-{bound}"));
+            let output = run(
+                Command::new(native)
+                    .arg("--bmc")
+                    .arg(&project)
+                    .args(["--property", property, "--frames", bound, "--bundle-dir"])
+                    .arg(&bundle),
+                &fallback,
+            );
+            assert!(output.status.success(), "{fixture} at {bound}: {output:?}");
+            let status = if matches!(fixture, "feasible" | "hierarchy") {
+                "BOUNDED_PASS"
+            } else if bound == "2" {
+                "INCONSISTENT_MODEL_OR_ASSUMPTIONS"
+            } else {
+                "BOUNDED_FAIL"
+            };
+            let actual = markers(&output.stdout);
+            assert!(
+                actual.contains(&format!("Q3A_BMC_STATUS {status}")),
+                "{actual:?}"
+            );
+            if let Some(reference) = &reference {
+                let oracle = Command::new(reference)
+                    .arg("--bmc")
+                    .arg(&project)
+                    .args(["--property", property, "--frames", bound])
+                    .output()
+                    .unwrap();
+                assert!(oracle.status.success(), "{oracle:?}");
+                assert_eq!(actual, markers(&oracle.stdout), "{fixture} at {bound}");
+            }
+            let checked = run(
+                Command::new(native).arg("--verify-bundle").arg(&bundle),
+                &fallback,
+            );
+            assert!(
+                checked.status.success(),
+                "{fixture} at {bound}: {checked:?}"
+            );
+            let report = String::from_utf8_lossy(&checked.stdout);
+            assert!(
+                report.contains("Q3A_BUNDLE_SOURCE_TO_TIR RECOMPILED_MATCHED"),
+                "{report}"
+            );
+            let evidence = if status == "BOUNDED_FAIL" {
+                "Q3A_BUNDLE_TRACE_REPLAY VALIDATED"
+            } else {
+                "Q3A_BUNDLE_DRAT_ARTIFACT ACCEPTED"
+            };
+            assert!(report.contains(evidence), "{report}");
+        }
+    }
+    assert_eq!(fs::read_to_string(fallback).unwrap(), "");
+}
+
+#[test]
+fn sampled_cover_replays_hits_and_proves_misses_under_sampled_assumptions() {
+    let project = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../source-manager/fixtures/lower-history-assumptions/feasible.q3a");
+    let temp = tempfile::tempdir().unwrap();
+    let fallback = temp.path().join("fallback.log");
+    let native = env!("CARGO_BIN_EXE_q3aformal-sourcecheck");
+    let reference = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY");
+    for (property, bound, covered) in [
+        ("c_allowed", "2", true),
+        ("c_excluded", "2", false),
+        ("c_direct", "1", false),
+        ("c_direct", "2", true),
+        ("c_implication", "1", false),
+        ("c_implication", "2", true),
+        ("c_sequence", "1", false),
+        ("c_sequence", "2", true),
+    ] {
+        let (status, result, evidence) = if covered {
+            ("COVERED", "WITNESS_FOUND", "candidate_frame=2")
+        } else {
+            (
+                "UNKNOWN",
+                "NOT_FOUND_WITHIN_BOUND",
+                "Q3A_BUNDLE_DRAT_ARTIFACT ACCEPTED",
+            )
+        };
+        let bundle = temp.path().join(format!("{property}-{bound}"));
+        let execute = |tool: &std::ffi::OsStr, output_directory: Option<&Path>| {
+            let mut command = Command::new(tool);
+            command
+                .arg("--bmc")
+                .arg(&project)
+                .args(["--property", property, "--frames", bound]);
+            if let Some(directory) = output_directory {
+                command.arg("--bundle-dir").arg(directory);
+            }
+            let output = run(&mut command, &fallback);
+            assert!(output.status.success(), "{property}: {output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                stdout.contains(&format!("Q3A_BMC_STATUS {status}")),
+                "{stdout}"
+            );
+            assert!(
+                stdout.contains(&format!("Q3A_BMC_COVER_RESULT {result}")),
+                "{stdout}"
+            );
+        };
+        execute(std::ffi::OsStr::new(native), Some(&bundle));
+        if let Some(reference) = &reference {
+            execute(reference, None);
+        }
+        let checked = run(
+            Command::new(native).arg("--verify-bundle").arg(&bundle),
+            &fallback,
+        );
+        assert!(checked.status.success(), "{property}: {checked:?}");
+        let report = String::from_utf8_lossy(&checked.stdout);
+        assert!(
+            report.contains("Q3A_BUNDLE_SOURCE_TO_TIR RECOMPILED_MATCHED"),
+            "{report}"
+        );
+        assert!(report.contains(evidence), "{report}");
+    }
+    assert!(fs::read(fallback).unwrap().is_empty());
+}
+
+#[test]
 fn sampled_implications_check_each_side_at_its_own_start_and_revalidate() {
     let project = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../source-manager/fixtures/lower-history-implication/project.q3a");
