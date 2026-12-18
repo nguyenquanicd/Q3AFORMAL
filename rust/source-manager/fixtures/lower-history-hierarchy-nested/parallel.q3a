@@ -1,0 +1,5 @@
+Q3AFORMAL_PROJECT 2
+top dut
+source systemverilog "parallel.sv"
+source systemverilog "child.sv"
+option profile Q3A-P0-R0.9.1

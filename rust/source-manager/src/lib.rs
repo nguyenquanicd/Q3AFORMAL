@@ -2454,15 +2454,11 @@ fn finalize_sampled_history(
     model: &mut TIRModule,
     parameters: &HashMap<String, i64>,
 ) -> Option<()> {
-    let Some(maximum_delay) = model
-        .properties
-        .iter()
-        .map(|property| property.history_guard_delay as usize)
-        .filter(|&delay| delay != 0)
-        .max()
-    else {
+    if !model.properties.iter().any(|property| {
+        property.history_guard_delay != 0 && property.history_guard_signal.is_empty()
+    }) {
         return Some(());
-    };
+    }
     let [clock] = model.clocks.as_slice() else {
         return None;
     };
@@ -2481,10 +2477,9 @@ fn finalize_sampled_history(
         .chain(parameters.keys().cloned())
         .collect();
     let mut chains = HashMap::new();
-    let mut guards = HashSet::new();
     let mut properties = std::mem::take(&mut model.properties);
     for property in &mut properties {
-        if property.history_guard_delay == 0 {
+        if property.history_guard_delay == 0 || !property.history_guard_signal.is_empty() {
             continue;
         }
         let delay = property.history_guard_delay as usize;
@@ -2550,36 +2545,15 @@ fn finalize_sampled_history(
                 transition.predicate = term.predicate.clone();
             }
         }
-        for (delay, signal) in [
-            (
-                property.history_guard_delay,
-                &mut property.history_guard_signal,
-            ),
-            (
-                property.antecedent_history_guard_delay,
-                &mut property.antecedent_history_guard_signal,
-            ),
-            (
-                property.consequent_history_guard_delay,
-                &mut property.consequent_history_guard_signal,
-            ),
-        ] {
-            if delay == 0 {
-                continue;
-            }
-            let delay = delay as usize;
-            *signal = history_valid_name(delay - 1);
-            if guards.insert(delay) {
-                model.history_guards.push(TIRHistoryGuard {
-                    clock: clock.clone(),
-                    delay: delay as u64,
-                    valid_signal: signal.clone(),
-                    state_chain: (0..delay).map(history_valid_name).collect(),
-                });
-            }
-        }
+        reserve_history_guards(&mut model.history_guards, property);
     }
-    model.properties = properties;
+    let maximum_delay = model
+        .history_guards
+        .iter()
+        .filter(|guard| guard.valid_signal.is_empty())
+        .map(|guard| guard.delay as usize)
+        .max()
+        .unwrap_or_default();
     let mut previous = TypedExpression {
         kind: "literal".to_owned(),
         value: "1'b1".to_owned(),
@@ -2597,7 +2571,62 @@ fn finalize_sampled_history(
             previous,
         )?;
     }
+    for guard in &mut model.history_guards {
+        if guard.valid_signal.is_empty() {
+            let delay = guard.delay as usize;
+            guard.state_chain = (0..delay).map(history_valid_name).collect();
+            guard.valid_signal = guard.state_chain.last()?.clone();
+        }
+    }
+    for property in &mut properties {
+        for (delay, signal) in [
+            (
+                property.history_guard_delay,
+                &mut property.history_guard_signal,
+            ),
+            (
+                property.antecedent_history_guard_delay,
+                &mut property.antecedent_history_guard_signal,
+            ),
+            (
+                property.consequent_history_guard_delay,
+                &mut property.consequent_history_guard_signal,
+            ),
+        ] {
+            if delay != 0 && signal.is_empty() {
+                signal.clone_from(
+                    &model
+                        .history_guards
+                        .iter()
+                        .find(|guard| guard.clock == property.clock && guard.delay == delay)?
+                        .valid_signal,
+                );
+            }
+        }
+    }
+    model.properties = properties;
     Some(())
+}
+
+fn reserve_history_guards(guards: &mut Vec<TIRHistoryGuard>, property: &TIRProperty) {
+    for delay in [
+        property.history_guard_delay,
+        property.antecedent_history_guard_delay,
+        property.consequent_history_guard_delay,
+    ] {
+        if delay != 0
+            && !guards
+                .iter()
+                .any(|guard| guard.clock == property.clock && guard.delay == delay)
+        {
+            guards.push(TIRHistoryGuard {
+                clock: property.clock.clone(),
+                delay,
+                valid_signal: String::new(),
+                state_chain: Vec::new(),
+            });
+        }
+    }
 }
 
 fn append_history_stage(
@@ -2633,7 +2662,7 @@ fn append_history_stage(
 type ParsedModuleRef<'a> = (&'a ParsedSource, &'a ParsedModuleSyntax);
 
 struct HierarchicalLowering<'a> {
-    modules: HashMap<String, ParsedModuleRef<'a>>,
+    modules: &'a HashMap<String, ParsedModuleRef<'a>>,
     active_modules: Vec<String>,
     model: TIRModule,
     driven_signals: HashSet<String>,
@@ -2656,10 +2685,10 @@ fn lower_hierarchical_assignments(
             }
         }
     }
-    let (top_source, top_syntax) = *modules.get(&project.top)?;
-    let top_signals = hierarchical_module_signals(top_syntax, &top_source.tokens)?;
+    let top = *modules.get(&project.top)?;
+    let top_signals = hierarchical_module_signals(top.1, &top.0.tokens)?;
     let mut lowering = HierarchicalLowering {
-        modules,
+        modules: &modules,
         active_modules: Vec::new(),
         model: TIRModule {
             semantic_profile: project.profile.clone(),
@@ -2670,20 +2699,23 @@ fn lower_hierarchical_assignments(
         driven_signals: HashSet::new(),
         assumption_scope,
     };
+    lower_hierarchy_region(&mut lowering, top, &top_signals)?;
+    Some(lowering.model)
+}
+
+fn lower_hierarchy_region<'a>(
+    lowering: &mut HierarchicalLowering<'a>,
+    (source, syntax): ParsedModuleRef<'a>,
+    local_signals: &[TIRSignal],
+) -> Option<()> {
     let mut aliases = HashMap::new();
-    for signal in &top_signals {
+    for signal in local_signals {
         let expression = scalar_signal_reference(&signal.name, signal, signal.location.clone());
         aliases.insert(signal.name.clone(), expression);
         lowering.model.signals.push(signal.clone());
     }
 
-    lower_hierarchical_module(
-        &mut lowering,
-        (top_source, top_syntax),
-        "",
-        &top_signals,
-        &aliases,
-    )?;
+    lower_hierarchical_module(lowering, (source, syntax), "", local_signals, &aliases)?;
 
     if lowering
         .model
@@ -2699,12 +2731,13 @@ fn lower_hierarchical_assignments(
     }
     lower_direct_assertions(
         &mut lowering.model,
-        top_syntax,
-        &top_source.tokens,
-        &top_signals,
+        syntax,
+        &source.tokens,
+        local_signals,
         &HashMap::new(),
-        assumption_scope,
+        lowering.assumption_scope,
     )?;
+    let assumption_scope = lowering.assumption_scope;
     let mut property_names = HashSet::new();
     if lowering.model.properties.iter().any(|property| {
         !property_names.insert(property.name.as_str())
@@ -2720,7 +2753,7 @@ fn lower_hierarchical_assignments(
         return None;
     }
     finalize_sampled_history(&mut lowering.model, &HashMap::new())?;
-    Some(lowering.model)
+    Some(())
 }
 
 fn hierarchical_module_signals(
@@ -2949,6 +2982,22 @@ fn lower_hierarchical_module<'a>(
             child_aliases.insert(port.name.clone(), actual);
         }
 
+        if !child_syntax.body.instances.is_empty() {
+            let mut region = HierarchicalLowering {
+                modules: lowering.modules,
+                active_modules: lowering.active_modules.clone(),
+                model: TIRModule {
+                    semantic_profile: lowering.model.semantic_profile.clone(),
+                    ..TIRModule::default()
+                },
+                driven_signals: HashSet::new(),
+                assumption_scope: lowering.assumption_scope,
+            };
+            lower_hierarchy_region(&mut region, (child_source, child_syntax), &child_signals)?;
+            import_hierarchy_region(lowering, region.model, &child_path, &child_aliases)?;
+            continue;
+        }
+
         let port_names: HashSet<&str> = child_syntax
             .header
             .ports
@@ -2997,6 +3046,175 @@ fn is_direct_hierarchy_property(property: &TIRProperty) -> bool {
             if term.delay_from_previous == 0 && term.repeat_min == 1 && term.repeat_max == 1)
 }
 
+fn import_hierarchy_region(
+    parent: &mut HierarchicalLowering<'_>,
+    mut child: TIRModule,
+    path: &str,
+    ports: &HashMap<String, TypedExpression>,
+) -> Option<()> {
+    let inputs: HashSet<_> = child
+        .signals
+        .iter()
+        .filter(|signal| signal.role == "input")
+        .map(|signal| signal.name.clone())
+        .collect();
+    let qualified = |name: &str| format!("{path}.{name}");
+    let target = |name: &str| {
+        ports
+            .get(name)
+            .map_or_else(|| qualified(name), |port| port.value.clone())
+    };
+    let rewrite = |expression: &mut TypedExpression| {
+        rewrite_imported_expression(expression, path, ports, &inputs);
+        Some(())
+    };
+    // History data is qualified only when its first stage samples a top-level input.
+    for equation in &child.next_state_equations {
+        if equation.expression.kind == "signal" && inputs.contains(&equation.expression.value) {
+            let actual = ports.get(&equation.expression.value)?;
+            if actual.kind != "signal"
+                || !parent.model.signals.iter().any(|signal| {
+                    signal.name == actual.value && signal.role == "input" && signal.width == 1
+                })
+                || child.clocks.iter().any(|clock| {
+                    ports
+                        .get(clock)
+                        .is_some_and(|port| port.value == actual.value)
+                })
+            {
+                return None;
+            }
+        }
+    }
+    for mut signal in child.signals.drain(..) {
+        if ports.contains_key(&signal.name) {
+            continue;
+        }
+        signal.name = qualified(&signal.name);
+        if parent
+            .model
+            .signals
+            .iter()
+            .any(|other| other.name == signal.name)
+        {
+            return None;
+        }
+        parent.model.signals.push(signal);
+    }
+    for (equations, destination) in [
+        (
+            child.combinational_equations,
+            &mut parent.model.combinational_equations,
+        ),
+        (
+            child.next_state_equations,
+            &mut parent.model.next_state_equations,
+        ),
+    ] {
+        for mut equation in equations {
+            equation.target = target(&equation.target);
+            if !parent.driven_signals.insert(equation.target.clone()) {
+                return None;
+            }
+            rewrite(&mut equation.expression)?;
+            destination.push(equation);
+        }
+    }
+    for clock in &child.clocks {
+        let actual = ports.get(clock)?;
+        register_hierarchy_clock(&mut parent.model, actual)?;
+    }
+    for mut property in child.properties {
+        property.name = qualified(&property.name);
+        property
+            .clock
+            .clone_from(&ports.get(&property.clock)?.value);
+        rewrite_hierarchy_property(&mut property, rewrite)?;
+        for signal in [
+            &mut property.history_guard_signal,
+            &mut property.antecedent_history_guard_signal,
+            &mut property.consequent_history_guard_signal,
+        ] {
+            if !signal.is_empty() {
+                *signal = qualified(signal);
+            }
+        }
+        parent.model.properties.push(property);
+    }
+    for mut guard in child.history_guards {
+        guard.clock.clone_from(&ports.get(&guard.clock)?.value);
+        guard.valid_signal = qualified(&guard.valid_signal);
+        for state in &mut guard.state_chain {
+            *state = qualified(state);
+        }
+        parent.model.history_guards.push(guard);
+    }
+    Some(())
+}
+
+fn rewrite_imported_expression(
+    expression: &mut TypedExpression,
+    path: &str,
+    ports: &HashMap<String, TypedExpression>,
+    inputs: &HashSet<String>,
+) {
+    if expression.kind == "signal" {
+        if let Some(port) = ports.get(&expression.value) {
+            if inputs.contains(&expression.value) {
+                *expression = port.clone();
+            } else {
+                expression.value.clone_from(&port.value);
+            }
+            return;
+        }
+    }
+    if matches!(expression.kind.as_str(), "signal" | "history_ref") {
+        expression.value = format!("{path}.{}", expression.value);
+    }
+    for operand in &mut expression.operands {
+        rewrite_imported_expression(operand, path, ports, inputs);
+    }
+}
+
+fn rewrite_hierarchy_property(
+    property: &mut TIRProperty,
+    rewrite: impl Fn(&mut TypedExpression) -> Option<()>,
+) -> Option<()> {
+    for sequence in std::iter::once(&mut property.antecedent).chain(&mut property.consequent) {
+        for predicate in sequence
+            .terms
+            .iter_mut()
+            .map(|term| &mut term.predicate)
+            .chain(
+                sequence
+                    .automaton
+                    .transitions
+                    .iter_mut()
+                    .map(|transition| &mut transition.predicate),
+            )
+        {
+            rewrite(predicate)?;
+        }
+    }
+    Some(())
+}
+
+fn register_hierarchy_clock(model: &mut TIRModule, actual: &TypedExpression) -> Option<()> {
+    if actual.kind != "signal"
+        || !model.signals.iter().any(|signal| {
+            signal.name == actual.value && signal.role == "input" && signal.width == 1
+        })
+    {
+        return None;
+    }
+    match model.clocks.as_slice() {
+        [] => model.clocks.push(actual.value.clone()),
+        [previous] if previous == &actual.value => {}
+        _ => return None,
+    }
+    Some(())
+}
+
 fn lower_child_hierarchy_properties(
     lowering: &mut HierarchicalLowering<'_>,
     (source, syntax): ParsedModuleRef<'_>,
@@ -3021,52 +3239,20 @@ fn lower_child_hierarchy_properties(
             AssumptionScope::None
         },
     )?;
-    if (instance_path.contains('.') || !syntax.body.instances.is_empty())
-        && local
-            .properties
-            .iter()
-            .any(|property| property.history_guard_delay != 0)
-    {
-        return None;
-    }
     let [clock] = local.clocks.as_slice() else {
         return None;
     };
     let clock = aliases.get(clock)?;
-    if clock.kind != "signal"
-        || !lowering
-            .model
-            .signals
-            .iter()
-            .any(|signal| signal.name == clock.value && signal.role == "input" && signal.width == 1)
-    {
-        return None;
-    }
-    match lowering.model.clocks.as_slice() {
-        [] => lowering.model.clocks.push(clock.value.clone()),
-        [previous] if previous == &clock.value => {}
-        _ => return None,
-    }
+    register_hierarchy_clock(&mut lowering.model, clock)?;
     for mut property in local.properties {
         property.name = format!("{instance_path}.{}", property.name);
         property.clock.clone_from(&clock.value);
-        for sequence in std::iter::once(&mut property.antecedent).chain(&mut property.consequent) {
-            for predicate in sequence
-                .terms
-                .iter_mut()
-                .map(|term| &mut term.predicate)
-                .chain(
-                    sequence
-                        .automaton
-                        .transitions
-                        .iter_mut()
-                        .map(|transition| &mut transition.predicate),
-                )
-            {
-                *predicate =
-                    substitute_scalar_aliases(std::mem::take(predicate), aliases, local_signals)?;
-            }
-        }
+        rewrite_hierarchy_property(&mut property, |predicate| {
+            *predicate =
+                substitute_scalar_aliases(std::mem::take(predicate), aliases, local_signals)?;
+            Some(())
+        })?;
+        reserve_history_guards(&mut lowering.model.history_guards, &property);
         lowering.model.properties.push(property);
     }
     Some(())
@@ -6630,16 +6816,45 @@ mod tests {
         assert_eq!(model.history_guards.len(), 2);
         assert_eq!(model.next_state_equations.len(), 6);
         assert!(super::lower_pdr_project_json(&fixture).is_none());
+    }
+
+    #[test]
+    fn nested_history_guards_match_frozen_cpp_and_snapshot_recompilation() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-history-hierarchy-nested");
+        for project in ["deep", "parallel"] {
+            let manifest = fixture.join(format!("{project}.q3a"));
+            let expected =
+                std::fs::read_to_string(fixture.join(format!("{project}-tir.json"))).unwrap();
+            let model =
+                super::lower_bmc_project_model(&manifest).expect("nested sampled history lowers");
+            assert_eq!(super::serialize_tir(&model), expected.trim_end());
+            let snapshot = capture_project_source_snapshot(&manifest).unwrap();
+            let rebuilt = super::lower_bmc_source_snapshot_model(
+                &snapshot.manifest.contents,
+                &snapshot.sources,
+            )
+            .unwrap();
+            assert_eq!(super::serialize_tir(&rebuilt), expected.trim_end());
+            assert!(super::lower_pdr_project_json(&manifest).is_none());
+        }
 
         let root = super::create_snapshot_temp_root(&std::sync::atomic::AtomicU64::new(0)).unwrap();
-        let project = root.join("project.q3a");
-        std::fs::copy(&fixture, &project).unwrap();
-        std::fs::copy(fixture.with_file_name("child.sv"), root.join("child.sv")).unwrap();
-        let top = std::fs::read_to_string(fixture.with_file_name("top.sv")).unwrap();
-        let nested = top.replace("child first", "wrapper first")
-            + "module wrapper(input logic clk, d, e, output logic x); child nested(clk,d,e,x); endmodule\n";
-        std::fs::write(root.join("top.sv"), nested).unwrap();
-        assert!(super::lower_bmc_project_model(&project).is_none());
+        let manifest = root.join("deep.q3a");
+        std::fs::copy(fixture.join("deep.q3a"), &manifest).unwrap();
+        std::fs::copy(fixture.join("child.sv"), root.join("child.sv")).unwrap();
+        let source = std::fs::read_to_string(fixture.join("deep.sv")).unwrap();
+        for actual in ["~a", "clk"] {
+            std::fs::write(
+                root.join("deep.sv"),
+                source.replacen(".d(a)", &format!(".d({actual})"), 1),
+            )
+            .unwrap();
+            assert!(
+                super::lower_bmc_project_model(&manifest).is_none(),
+                "{actual}"
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -1200,10 +1200,11 @@ fn validate_history_chain(module: &TIRModule) -> Result<(), BmcError> {
         }
         Ok(expression)
     };
-    let mut delays = HashSet::new();
+    let mut bank_delays = HashSet::new();
     for guard in &module.history_guards {
+        let (namespace, _) = history_path(&guard.valid_signal).ok_or_else(invalid)?;
         if !(1..=256).contains(&guard.delay)
-            || !delays.insert(guard.delay)
+            || !bank_delays.insert((namespace, guard.clock.as_str(), guard.delay))
             || guard.state_chain.len() as u64 != guard.delay
             || module.clocks.first() != Some(&guard.clock)
             || guard.state_chain.last() != Some(&guard.valid_signal)
@@ -1211,7 +1212,7 @@ fn validate_history_chain(module: &TIRModule) -> Result<(), BmcError> {
             return Err(invalid());
         }
         for (index, state) in guard.state_chain.iter().enumerate() {
-            if *state != format!("__q3a_history_valid_stage_{index}") {
+            if *state != format!("{namespace}__q3a_history_valid_stage_{index}") {
                 return Err(invalid());
             }
             let expression = stage_expression(state, "history_valid")?;
@@ -1230,7 +1231,7 @@ fn validate_history_chain(module: &TIRModule) -> Result<(), BmcError> {
         .iter()
         .filter(|signal| signal.role == "history_data")
     {
-        let (chain, stage) = history_data_stage(&signal.name).ok_or_else(invalid)?;
+        let (namespace, chain, stage) = history_data_stage(&signal.name).ok_or_else(invalid)?;
         let expression = stage_expression(&signal.name, "history_data")?;
         let predecessor_matches = if stage == 0 {
             module.clocks.first() != Some(&expression.value)
@@ -1238,7 +1239,7 @@ fn validate_history_chain(module: &TIRModule) -> Result<(), BmcError> {
                     input.role == "input" && input.width == 1 && !input.is_signed
                 })
         } else {
-            let previous = format!("__q3a_history_data_{chain}_stage_{}", stage - 1);
+            let previous = format!("{namespace}__q3a_history_data_{chain}_stage_{}", stage - 1);
             expression.value == previous
                 && signals
                     .get(previous.as_str())
@@ -1251,13 +1252,28 @@ fn validate_history_chain(module: &TIRModule) -> Result<(), BmcError> {
     Ok(())
 }
 
-fn history_data_stage(name: &str) -> Option<(usize, usize)> {
-    let (chain, stage) = name
+fn history_path(name: &str) -> Option<(&str, &str)> {
+    let (namespace, local) = name
+        .rfind('.')
+        .map_or(("", name), |dot| name.split_at(dot + 1));
+    if namespace
+        .strip_suffix('.')
+        .is_some_and(|path| path.split('.').any(str::is_empty))
+    {
+        return None;
+    }
+    Some((namespace, local))
+}
+
+fn history_data_stage(name: &str) -> Option<(&str, usize, usize)> {
+    let (namespace, local) = history_path(name)?;
+    let (chain, stage) = local
         .strip_prefix("__q3a_history_data_")?
         .split_once("_stage_")?;
     let chain = chain.parse().ok()?;
     let stage = stage.parse().ok()?;
-    (name == format!("__q3a_history_data_{chain}_stage_{stage}")).then_some((chain, stage))
+    (local == format!("__q3a_history_data_{chain}_stage_{stage}"))
+        .then_some((namespace, chain, stage))
 }
 
 fn bounded_history_guard<'a>(
@@ -1319,7 +1335,7 @@ fn sampled_sequence_requirements(module: &TIRModule, sequence: &TIRSequence) -> 
         let mut pending = vec![&term.predicate];
         while let Some(expression) = pending.pop() {
             if expression.kind == "history_ref" {
-                let (_, stage) = history_data_stage(&expression.value)?;
+                let (_, _, stage) = history_data_stage(&expression.value)?;
                 let delay = u64::try_from(stage).ok()?.checked_add(1)?;
                 if delay > 256
                     || expression.width != 1
@@ -3816,6 +3832,63 @@ mod tests {
         check.history_guard_signal = "__q3a_history_valid_stage_0".to_owned();
         check.antecedent_history_guard_signal = check.history_guard_signal.clone();
         assert!(check_direct_assertion(&early_guard, property, 2, SolveLimits::default()).is_err());
+    }
+
+    #[test]
+    fn bounded_history_supports_namespaced_banks_and_imported_guards() {
+        let serialized = include_str!(
+            "../../source-manager/fixtures/lower-hierarchy-child-history/reference.json"
+        );
+        let flat = q3aformal_model::parse_tir_model_for_replay(serialized).unwrap();
+        let nested = serialized.replace(r#""__q3a_history_"#, r#""outer.inner.__q3a_history_"#);
+        let mut mixed = q3aformal_model::parse_tir_model_for_replay(&nested).unwrap();
+        mixed.signals.extend(
+            flat.signals
+                .into_iter()
+                .filter(|signal| matches!(signal.role.as_str(), "history_data" | "history_valid")),
+        );
+        mixed.next_state_equations.extend(flat.next_state_equations);
+        mixed.history_guards.extend(flat.history_guards);
+        let property_name = "second.p_mixed";
+        let property = mixed
+            .properties
+            .iter_mut()
+            .find(|property| property.name == property_name)
+            .unwrap();
+        property.antecedent = flat
+            .properties
+            .into_iter()
+            .find(|property| property.name == property_name)
+            .unwrap()
+            .antecedent;
+        let result = check_direct_assertion(&mixed, property_name, 2, SolveLimits::default())
+            .expect("local history data can use an imported validity chain");
+        assert_eq!(result.counterexample_frame, Some(2));
+
+        for (target, replacement) in [
+            (
+                "outer.inner.__q3a_history_data_1_stage_1",
+                "__q3a_history_data_1_stage_0",
+            ),
+            (
+                "outer.inner.__q3a_history_valid_stage_1",
+                "__q3a_history_valid_stage_0",
+            ),
+        ] {
+            let mut corrupted = mixed.clone();
+            corrupted
+                .next_state_equations
+                .iter_mut()
+                .find(|equation| equation.target == target)
+                .unwrap()
+                .expression
+                .value = replacement.to_owned();
+            assert!(
+                check_direct_assertion(&corrupted, property_name, 2, SolveLimits::default())
+                    .is_err(),
+                "{target}"
+            );
+        }
     }
 
     #[test]

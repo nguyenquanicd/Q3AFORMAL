@@ -99,6 +99,11 @@ jobs:
            grep -qx "Q3A_BMC_STATUS BOUNDED_PASS" rust-history-assumptions.log
            grep -qx "Q3A_BMC_VACUITY NONVACUOUS" rust-history-assumptions.log
            "$tool" --verify-bundle "$bundle" | grep -x "Q3A_BUNDLE_SOURCE_TO_TIR RECOMPILED_MATCHED"
+          fixture=rust/source-manager/fixtures/lower-history-hierarchy-nested/parallel.q3a
+          bundle="$RUNNER_TEMP/rust-nested-history"
+          "$tool" --bmc "$fixture" --property p_top --frames 3 --bundle-dir "$bundle" > rust-nested-history.log
+          grep -qx "Q3A_BMC_COUNTEREXAMPLE_CANDIDATE frame=3" rust-nested-history.log
+          "$tool" --verify-bundle "$bundle" | grep -x "Q3A_BUNDLE_TRACE_REPLAY VALIDATED frames=4 candidate_frame=3"
           test -f "$RUST_ANYTHING_FALLBACK_LOG"
           test ! -s "$RUST_ANYTHING_FALLBACK_LOG"
       - name: Run the installed-tool regressions
