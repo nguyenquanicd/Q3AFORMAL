@@ -573,7 +573,11 @@ endmodule
     result = subprocess.run([SOURCE, "dev-check-events", invalid, "--property", "p_check",
                              "--output-dir", root / "invalid", "--frames", "1"], cwd=root,
                             capture_output=True, encoding="utf-8", timeout=60)
-    assert result.returncode == 2 and "continuous assignment cannot drive an unpacked memory" in result.stderr
+    assert result.returncode == 2, result.stdout
+    assert any(message in result.stderr for message in (
+        "continuous assignment cannot drive an unpacked memory",
+        "continuous unpacked memory driver requires a single constant element index",
+    )), result.stderr
 
 
 

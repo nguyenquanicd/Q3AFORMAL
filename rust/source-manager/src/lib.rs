@@ -898,6 +898,16 @@ fn resolve_one_integer_parameter(
     Some(())
 }
 
+/// Restrict static expressions to signed decimal arithmetic and known integer parameters.
+fn is_static_parameter_expression(tokens: &[Token], values: &HashMap<String, i64>) -> bool {
+    tokens.iter().all(|token| {
+        matches!(token.text.as_slice(), b"+" | b"-" | b"(" | b")")
+            || token.kind == TokenKind::Number && token.text.iter().all(u8::is_ascii_digit)
+            || token.kind == TokenKind::Identifier
+                && std::str::from_utf8(&token.text).is_ok_and(|name| values.contains_key(name))
+    })
+}
+
 /// Qualify signed integer dimensions without using them as runtime operands.
 fn qualify_static_width_parameters(
     syntax: &ParsedModuleSyntax,
@@ -906,15 +916,7 @@ fn qualify_static_width_parameters(
     values: &HashMap<String, i64>,
 ) -> Option<Vec<TIRConstant>> {
     let supported_expression = |span: ExpressionSpan| {
-        tokens[span.first_token..span.after_last_token]
-            .iter()
-            .all(|token| {
-                matches!(token.text.as_slice(), b"+" | b"-" | b"(" | b")")
-                    || token.kind == TokenKind::Number && token.text.iter().all(u8::is_ascii_digit)
-                    || token.kind == TokenKind::Identifier
-                        && std::str::from_utf8(&token.text)
-                            .is_ok_and(|name| values.contains_key(name))
-            })
+        is_static_parameter_expression(&tokens[span.first_token..span.after_last_token], values)
     };
     if overrides
         .values()
@@ -1542,7 +1544,18 @@ fn lower_loaded_model(
             &expression_signals,
             &expression_constants,
             four_state,
-        )?;
+        )
+        .or_else(|| {
+            if developer_lowering || model.parameters.is_empty() || parameter_values.is_empty() {
+                return None;
+            }
+            lower_static_parameter_select(
+                assignment.expression,
+                &source.tokens,
+                &expression_signals,
+                &parameter_values,
+            )
+        })?;
         if !developer_lowering && target.enum_type.is_some() {
             if expression.enum_type != target.enum_type
                 || expression.width != target.width
@@ -4055,6 +4068,77 @@ fn four_state_binary_literal_width(text: &str) -> Option<u64> {
     .then_some(width)
 }
 
+/// Lower a complete packed RHS select using only elaboration-time bounds.
+fn lower_static_parameter_select(
+    span: ExpressionSpan,
+    tokens: &[Token],
+    signals: &[TIRSignal],
+    parameters: &HashMap<String, i64>,
+) -> Option<TypedExpression> {
+    let end = span.after_last_token;
+    let (base, bracket) = packed_signal_expression(span.first_token, end, tokens, signals)?;
+    if base.kind != "signal"
+        || base.enum_type.is_some()
+        || tokens.get(bracket)?.text != b"["
+        || tokens.get(end.checked_sub(1)?)?.text != b"]"
+    {
+        return None;
+    }
+    let signal = signals.iter().find(|signal| signal.name == base.value)?;
+    if signal.packed_right_index != Some(0)
+        || signal.packed_left_index != i64::try_from(base.width.checked_sub(1)?).ok()
+    {
+        return None;
+    }
+    let start = bracket + 1;
+    let stop = end - 1;
+    let parts = tokens.get(start..stop)?;
+    if !parts
+        .iter()
+        .any(|token| token.kind == TokenKind::Identifier)
+    {
+        return None;
+    }
+    let evaluate = |first, last| {
+        if !is_static_parameter_expression(tokens.get(first..last)?, parameters) {
+            return None;
+        }
+        let span = ExpressionSpan {
+            first_token: first,
+            after_last_token: last,
+        };
+        u64::try_from(simple_decimal_index(span, tokens, parameters)?).ok()
+    };
+    let (kind, low, width) = if let Some(split) = parts.iter().position(|token| token.text == b":")
+    {
+        let split = start + split;
+        let high = evaluate(start, split)?;
+        let low = evaluate(split + 1, stop)?;
+        ("part", low, high.checked_sub(low)?.checked_add(1)?)
+    } else {
+        ("bit", evaluate(start, stop)?, 1)
+    };
+    if width == 0 || low.checked_add(width)? > base.width {
+        return None;
+    }
+    let location = tokens[bracket].location.clone();
+    let offset = TypedExpression {
+        kind: "constant".to_owned(),
+        value: low.to_string(),
+        width: 32,
+        location: location.clone(),
+        ..TypedExpression::default()
+    };
+    Some(TypedExpression {
+        kind: "select".to_owned(),
+        value: kind.to_owned(),
+        width,
+        location,
+        operands: vec![base, offset],
+        ..TypedExpression::default()
+    })
+}
+
 fn packed_signal_expression(
     token_index: usize,
     end: usize,
@@ -6461,6 +6545,27 @@ option depth 4
             assert_eq!(q3aformal_model::serialize_tir(&model), reference.trim_end());
         }
         assert!(super::lower_bmc_project_model(&fixture.join("expression-override.q3a")).is_none());
+    }
+
+    #[test]
+    fn parameterized_packed_selects_match_frozen_cpp_tir() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-static-parameter-select");
+        for (file, reference) in [
+            (
+                "defaults.q3a",
+                include_str!("../fixtures/lower-static-parameter-select/defaults.json"),
+            ),
+            (
+                "override.q3a",
+                include_str!("../fixtures/lower-static-parameter-select/override.json"),
+            ),
+        ] {
+            let model = super::lower_bmc_project_model(&fixture.join(file))
+                .expect("static packed select lowers");
+            assert_eq!(q3aformal_model::serialize_tir(&model), reference.trim_end());
+        }
+        assert!(super::lower_bmc_project_model(&fixture.join("out-of-range.q3a")).is_none());
     }
 
     #[test]

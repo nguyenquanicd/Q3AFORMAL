@@ -691,7 +691,8 @@ fn supported_transition_shape(model: &TIRModule) -> bool {
     if !states.iter().all(|state| {
         (1..=64).contains(&state.target_width)
             && (supported_state_expression(&state.expression, state.target_width, model)
-                || supported_sampled_input(&state.expression, state.target_width, model))
+                || supported_sampled_input(&state.expression, state.target_width, model)
+                || supported_sampled_bitwise(&state.expression, state.target_width, model))
             && model.signals.iter().any(|signal| {
                 signal.name == state.target
                     && signal.role == "state"
@@ -739,6 +740,31 @@ fn supported_sampled_input(expression: &TypedExpression, width: u64, model: &TIR
                 && signal.width == width
                 && !signal.is_signed
         })
+}
+
+fn supported_sampled_bitwise(expression: &TypedExpression, width: u64, model: &TIRModule) -> bool {
+    if expression.width != width || expression.is_signed {
+        return false;
+    }
+    let is_input = |operand: &TypedExpression| supported_sampled_input(operand, width, model);
+    let is_constant = |operand: &TypedExpression| {
+        matches!(operand.kind.as_str(), "literal" | "constant")
+            && operand.operands.is_empty()
+            && operand.width == width
+            && !operand.is_signed
+    };
+    match (
+        expression.kind.as_str(),
+        expression.value.as_str(),
+        expression.operands.as_slice(),
+    ) {
+        ("unary", "~", [operand]) => is_input(operand),
+        ("binary", "&" | "|" | "^" | "~^" | "^~", [left, right]) => {
+            (is_input(left) && (is_input(right) || is_constant(right)))
+                || (is_constant(left) && is_input(right))
+        }
+        _ => false,
+    }
 }
 
 fn supported_state_expression(expression: &TypedExpression, width: u64, model: &TIRModule) -> bool {

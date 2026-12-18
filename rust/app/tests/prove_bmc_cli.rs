@@ -244,6 +244,91 @@ fn runtime_packed_shift_bundles_match_reference_outcomes_and_verify_natively() {
 }
 
 #[test]
+fn transition_cnf_exports_packed_copies_and_initial_state_in_reference_order() {
+    let temporary = TempDir::create();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rust = OsStr::new(env!("CARGO_BIN_EXE_q3aformal-sourcecheck"));
+    let reference = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY");
+    let log = temporary.0.join("fallback.log");
+    for (fixture, frames, native) in [
+        (
+            "../source-manager/fixtures/lower-vector-copy/project.q3a",
+            "0",
+            true,
+        ),
+        (
+            "../source-manager/fixtures/lower-vector-copy/project.q3a",
+            "4",
+            true,
+        ),
+        (
+            "tests/fixtures/pdr-sampled-input-equality/project.q3a",
+            "0",
+            true,
+        ),
+        (
+            "tests/fixtures/pdr-sampled-input-equality/project.q3a",
+            "4",
+            true,
+        ),
+        (
+            "../source-manager/fixtures/lower-static-width-parameters/override.q3a",
+            "2",
+            true,
+        ),
+        (
+            "../source-manager/fixtures/lower-packed-power/project.q3a",
+            "2",
+            false,
+        ),
+    ] {
+        if !native && reference.is_none() {
+            continue;
+        }
+        fs::write(&log, "").unwrap();
+        let project = root.join(fixture);
+        let run = |program: &OsStr| {
+            let mut command = Command::new(program);
+            command
+                .arg("--transition-cnf")
+                .arg(&project)
+                .args(["--frames", frames])
+                .env_remove("RUST_ANYTHING_MODE")
+                .env_remove("Q3A_MEMORY_LIMIT_MIB")
+                .env_remove("Q3A_MEMORY_RESERVE_MIB")
+                .env("RUST_ANYTHING_FALLBACK_LOG", &log)
+                .current_dir(&temporary.0);
+            if let Some(reference) = &reference {
+                command.env("Q3AFORMAL_REFERENCE_BINARY", reference);
+            }
+            command.output().unwrap()
+        };
+        let actual = run(rust);
+        assert!(
+            actual.status.success(),
+            "{}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
+        let stdout = std::str::from_utf8(&actual.stdout).unwrap();
+        assert!(stdout.starts_with("c q3a_transition_cnf schema=Q3A-TIR-0.5"));
+        assert!(stdout.contains(&format!(" transitions={frames} ")));
+        assert!(
+            q3aformal_sat::read_dimacs(&actual.stdout)
+                .unwrap()
+                .variable_count()
+                > 0
+        );
+        assert_eq!(fs::read_to_string(&log).unwrap().is_empty(), native);
+        if let Some(reference) = &reference {
+            let expected = run(reference);
+            assert_eq!(actual.status, expected.status, "{fixture}");
+            assert_eq!(actual.stdout, expected.stdout, "{fixture}");
+            assert_eq!(actual.stderr, expected.stderr, "{fixture}");
+        }
+    }
+}
+
+#[test]
 fn product_bmc_matches_reference_summary_exit_and_replay() {
     let temporary = TempDir::create();
     let dir = &temporary.0;

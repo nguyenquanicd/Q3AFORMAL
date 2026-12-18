@@ -1,0 +1,5 @@
+Q3AFORMAL_PROJECT 2
+top static_select
+source systemverilog "static_select.sv"
+option profile Q3A-P0-R0.10
+parameter START 2

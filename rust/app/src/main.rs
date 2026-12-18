@@ -23,6 +23,7 @@ mod rust_pdr_candidate;
 mod sat_dimacs;
 mod trace_display;
 mod trace_window;
+mod transition_export;
 mod units;
 mod verify_pdr;
 mod version;
@@ -148,6 +149,14 @@ fn main() -> ExitCode {
         && argv.len() == 3
         && argv[1] == "--parse"
         && let Some(code) = project_parse::run_source(&argv[2])
+    {
+        return code;
+    }
+    if rust_enabled
+        && let [_, command, path, flag, count] = argv.as_slice()
+        && command == "--transition-cnf"
+        && flag == "--frames"
+        && let Some(code) = transition_export::try_run(path, count)
     {
         return code;
     }

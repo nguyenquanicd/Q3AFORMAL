@@ -21,6 +21,9 @@ use std::io::{self, Write};
 
 mod pdr;
 mod replay;
+mod transition_export;
+
+pub use transition_export::export_transition_cnf;
 
 pub use pdr::{
     PdrCertificateEvidence, PdrCertificationConclusion, PdrCertificationResult, PdrConclusion,

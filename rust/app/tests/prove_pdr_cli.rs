@@ -852,6 +852,69 @@ fn sampled_input_state_updates_match_the_reference_proof_and_witness() {
         }
     }
 
+    for (label, expression) in [
+        ("not", "~data"),
+        ("and", "data & 3'd5"),
+        ("or", "3'd5 | data"),
+        ("xor", "data ^ 3'd5"),
+        ("xnor", "data ~^ 3'd5"),
+        ("xnor-alternate", "data ^~ 3'd5"),
+        ("xor-two-inputs", "data ^ other"),
+    ] {
+        fs::write(
+            &source,
+            rtl.replace("[2:0] data,", "[2:0] data, other,")
+                .replace("<= data;", &format!("<= {expression};")),
+        )
+        .unwrap();
+        let native_label = format!("native-{label}");
+        let native_certificate = scratch.path(&format!("{native_label}-certificate"));
+        run(native, &native_label, "PROVEN");
+        assert!(fs::read_to_string(&journal).unwrap().is_empty(), "{label}");
+        if let Some(reference) = &reference {
+            run(reference, &format!("reference-{label}"), "PROVEN");
+            for name in ["initiation.cnf", "consecution.cnf", "safety.cnf"] {
+                assert_eq!(
+                    fs::read(native_certificate.join(name)).unwrap(),
+                    fs::read(
+                        scratch
+                            .path(&format!("reference-{label}-certificate"))
+                            .join(name)
+                    )
+                    .unwrap(),
+                    "{label} {name}",
+                );
+            }
+            let checked = Command::new(reference)
+                .arg("verify-pdr")
+                .arg(&manifest)
+                .args(["--property", "p_safe", "--evidence-dir"])
+                .arg(&native_certificate)
+                .output()
+                .unwrap();
+            assert!(
+                checked.status.success()
+                    && String::from_utf8_lossy(&checked.stdout)
+                        .contains("Q3A_PDR_CERTIFICATE VERIFIED"),
+                "{label}: {}\n{}",
+                String::from_utf8_lossy(&checked.stdout),
+                String::from_utf8_lossy(&checked.stderr),
+            );
+        }
+    }
+
+    fs::write(
+        &source,
+        rtl.replace("q <= data;", "q <= data ^ 3'd1;")
+            .replace("r <= data;", "r <= data ^ 3'd2;"),
+    )
+    .unwrap();
+    run(native, "native-xor-witness", "FAIL");
+    assert!(fs::read_to_string(&journal).unwrap().is_empty());
+    if let Some(reference) = &reference {
+        run(reference, "reference-xor-witness", "FAIL");
+    }
+
     fs::write(
         &source,
         rtl.replace("[2:0] data,", "[2:0] data, other,")
@@ -862,6 +925,11 @@ fn sampled_input_state_updates_match_the_reference_proof_and_witness() {
     assert!(fs::read_to_string(&journal).unwrap().is_empty());
     if let Some(reference) = &reference {
         run(reference, "reference-witness", "FAIL");
+        fs::write(&source, rtl.replace("<= data;", "<= data + 3'd1;")).unwrap();
+        run(reference, "reference-arithmetic", "PROVEN");
+        run(native, "delegated-arithmetic", "PROVEN");
+        assert!(fs::read_to_string(&journal).unwrap().starts_with("prove "));
+        fs::write(&journal, "").unwrap();
         fs::write(
             &source,
             rtl.replace("[2:0]", "").replace("q <= data;", "q <= clk;"),
