@@ -3,7 +3,9 @@ name: macOS CLI qualification
 on:
   workflow_dispatch:
   push:
-    branches: [codex/macos-support]
+    branches:
+      - codex/macos-support
+      - codex/rust-port-q3aformal
 
 permissions:
   contents: read
@@ -72,6 +74,19 @@ jobs:
           done
           python3 q3aformal/prototype/tests/qualify_rtl_package.py "$native" rtl-compatibility
           python3 q3aformal/prototype/tests/test_linux_cli.py "$native/prototype/bin/q3aformal-sourcecheck" "$native/prototype/bin/q3aformal-proofcheck"
+
+      - name: Verify the installed Rust bounded proof path
+        if: github.ref_name == 'codex/rust-port-q3aformal'
+        run: |
+          set -euo pipefail
+          export RUST_ANYTHING_FALLBACK_LOG="$RUNNER_TEMP/rust-fallback.log"
+          tool="$RUNNER_TEMP/q3aformal-native/prototype/bin/q3aformal-sourcecheck"
+          fixture=rust/source-manager/fixtures/lower-packed-runtime-shift/project.q3a
+          "$tool" --bmc "$fixture" --property p_changes --frames 3 | tee rust-bmc.log
+          grep -qx "Q3A_BMC_STATUS BOUNDED_FAIL" rust-bmc.log
+          grep -qx "Q3A_BMC_REPLAY VALIDATED" rust-bmc.log
+          test -f "$RUST_ANYTHING_FALLBACK_LOG"
+          test ! -s "$RUST_ANYTHING_FALLBACK_LOG"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
