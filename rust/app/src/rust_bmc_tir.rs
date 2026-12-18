@@ -360,9 +360,6 @@ pub fn try_run_legacy_bmc(arguments: &[OsString]) -> Option<ExitCode> {
         "cover" => true,
         _ => return None,
     };
-    if bundle_directory.is_some() && !model.history_guards.is_empty() {
-        return None;
-    }
     let horizon = if is_cover {
         bounded_cover_horizon(&model, selected).ok()?
     } else {

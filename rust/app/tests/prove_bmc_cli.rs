@@ -102,6 +102,72 @@ fn comparable(mut summary: JsonValue) -> JsonValue {
     summary
 }
 
+#[test]
+fn product_bmc_preserves_sampled_history_activation_and_replays_its_failure() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../q3aformal/prototype/pdr-pipeline.q3a");
+    let temporary = TempDir::create();
+    let native = OsStr::new(env!("CARGO_BIN_EXE_q3aformal-sourcecheck"));
+    let reference = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY");
+    for (frames, status, code, activation) in [
+        ("1", "BOUNDED_PASS", 1, "NOT_REACHED"),
+        ("5", "BOUNDED_FAIL", 0, "REACHED"),
+    ] {
+        let output = proof(
+            native,
+            &temporary.0,
+            &fixture,
+            "p_bad",
+            frames,
+            reference.as_ref(),
+        );
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let summary =
+            q3aformal_json::parse(std::str::from_utf8(&output.stdout).unwrap().trim()).unwrap();
+        assert_eq!(summary.at("status").unwrap().string().unwrap(), status);
+        let property = &summary.at("properties").unwrap().array().unwrap()[0];
+        let vacuity = property.at("vacuity").unwrap();
+        assert_eq!(
+            vacuity.at("activation").unwrap().string().unwrap(),
+            activation
+        );
+        if let Some(reference) = &reference {
+            let expected = proof(reference, &temporary.0, &fixture, "p_bad", frames, None);
+            assert_eq!(expected.status.code(), Some(code), "{expected:?}");
+            let expected =
+                q3aformal_json::parse(std::str::from_utf8(&expected.stdout).unwrap().trim())
+                    .unwrap();
+            assert_eq!(
+                &expected.at("properties").unwrap().array().unwrap()[0],
+                property
+            );
+        }
+        if status == "BOUNDED_FAIL" {
+            let verified = Command::new(native)
+                .arg("--verify-bundle")
+                .arg(summary.at("bundle_dir").unwrap().string().unwrap())
+                .env_remove("RUST_ANYTHING_MODE")
+                .env(
+                    "RUST_ANYTHING_FALLBACK_LOG",
+                    temporary.0.join("fallback.log"),
+                )
+                .output()
+                .unwrap();
+            assert!(verified.status.success(), "{verified:?}");
+            let stdout = String::from_utf8(verified.stdout).unwrap();
+            assert!(stdout.contains("candidate_frame=2"), "{stdout}");
+            assert!(
+                stdout.contains("Q3A_BUNDLE_SOURCE_TO_TIR RECOMPILED_MATCHED"),
+                "{stdout}"
+            );
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(temporary.0.join("fallback.log")).unwrap(),
+        ""
+    );
+}
+
 fn replace_artifact(bundle: &Path, artifact: &Path, contents: &[u8]) {
     let previous = q3aformal_sat::sha256_hex(&fs::read(artifact).unwrap()).unwrap();
     let modified = q3aformal_sat::sha256_hex(contents).unwrap();
@@ -593,11 +659,17 @@ fn product_bmc_matches_reference_summary_exit_and_replay() {
 
         let temporal = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../q3aformal/prototype/pdr-pipeline.q3a");
-        let pending = proof(rust, dir, &temporal, "p_temporal", "0", Some(reference));
+        let actual = proof(rust, dir, &temporal, "p_temporal", "0", Some(reference));
         let expected = proof(reference, dir, &temporal, "p_temporal", "0", None);
-        assert_eq!(pending.status, expected.status);
-        assert_eq!(markers(&pending), markers(&expected));
-        let journal = fs::read_to_string(dir.join("fallback.log")).unwrap();
-        assert!(journal.contains("--property p_temporal --frames 0"));
+        assert_eq!(actual.status, expected.status);
+        assert_eq!(markers(&actual), markers(&expected));
+        let result = |output: &Output| {
+            q3aformal_json::parse(std::str::from_utf8(&output.stdout).unwrap().trim()).unwrap()
+        };
+        assert_eq!(
+            result(&actual).at("properties").unwrap(),
+            result(&expected).at("properties").unwrap()
+        );
+        assert!(fs::read(dir.join("fallback.log")).unwrap().is_empty());
     }
 }

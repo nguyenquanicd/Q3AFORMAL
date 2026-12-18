@@ -2876,19 +2876,25 @@ fn lower_child_hierarchy_properties(
         _ => return None,
     }
     for mut property in local.properties {
-        if !is_direct_hierarchy_property(&property) {
-            return None;
-        }
         property.name = format!("{instance_path}.{}", property.name);
         property.clock.clone_from(&clock.value);
-        let term = property.antecedent.terms.first_mut()?;
-        let predicate =
-            substitute_scalar_aliases(std::mem::take(&mut term.predicate), aliases, local_signals)?;
-        term.predicate = predicate.clone();
-        let [transition] = property.antecedent.automaton.transitions.as_mut_slice() else {
-            return None;
-        };
-        transition.predicate = predicate;
+        for sequence in std::iter::once(&mut property.antecedent).chain(&mut property.consequent) {
+            for predicate in sequence
+                .terms
+                .iter_mut()
+                .map(|term| &mut term.predicate)
+                .chain(
+                    sequence
+                        .automaton
+                        .transitions
+                        .iter_mut()
+                        .map(|transition| &mut transition.predicate),
+                )
+            {
+                *predicate =
+                    substitute_scalar_aliases(std::mem::take(predicate), aliases, local_signals)?;
+            }
+        }
         lowering.model.properties.push(property);
     }
     Some(())
@@ -2940,7 +2946,7 @@ fn substitute_scalar_aliases(
         let mut replacement = aliases.get(&expression.value)?.clone();
         if local_signals
             .iter()
-            .any(|signal| signal.name == expression.value && signal.role == "internal")
+            .any(|signal| signal.name == expression.value && signal.role != "input")
         {
             replacement.location = expression.location;
         }
@@ -6347,6 +6353,18 @@ mod tests {
             super::lower_pdr_project_json(&fixture).as_deref(),
             Some(expected)
         );
+    }
+
+    #[test]
+    fn lower_fixed_child_temporal_properties_matches_frozen_cpp_for_bmc_only() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/lower-hierarchy-child-temporal/project.q3a");
+        let expected =
+            include_str!("../fixtures/lower-hierarchy-child-temporal/reference.json").trim_end();
+        let model =
+            super::lower_bmc_project_model(&fixture).expect("child temporal properties lower");
+        assert_eq!(super::serialize_tir(&model), expected);
+        assert!(super::lower_pdr_project_json(&fixture).is_none());
     }
 
     #[test]

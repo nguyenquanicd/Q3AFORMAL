@@ -1,0 +1,177 @@
+use q3aformal_json::{JsonValue, parse};
+use q3aformal_sat::sha256_hex;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+#[test]
+fn sampled_history_bundles_recompile_and_revalidate_without_fallback() {
+    let manifest =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../q3aformal/prototype/pdr-pipeline.q3a");
+    let temporary = tempfile::tempdir().unwrap();
+    let fallback = temporary.path().join("fallback.log");
+    let native = env!("CARGO_BIN_EXE_q3aformal-sourcecheck");
+    let reference = std::env::var_os("Q3AFORMAL_REFERENCE_BINARY");
+
+    for (property, frames, status, vacuity, evidence) in [
+        (
+            "p_bad",
+            "1",
+            "BOUNDED_PASS",
+            "VACUOUS",
+            "Q3A_BUNDLE_DRAT_ARTIFACT ACCEPTED",
+        ),
+        (
+            "p_bad",
+            "5",
+            "BOUNDED_FAIL",
+            "NONVACUOUS",
+            "candidate_frame=2",
+        ),
+        (
+            "p_safe",
+            "5",
+            "BOUNDED_PASS",
+            "NONVACUOUS",
+            "Q3A_BUNDLE_DRAT_ARTIFACT ACCEPTED",
+        ),
+    ] {
+        let bundle = temporary.path().join(format!("{property}-{frames}"));
+        let mut command = Command::new(native);
+        command
+            .arg("--bmc")
+            .arg(&manifest)
+            .args(["--property", property, "--frames", frames]);
+        let result = run(command.arg("--bundle-dir").arg(&bundle), &fallback);
+        assert!(result.status.success(), "{result:?}");
+        let output = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            output.contains(&format!("Q3A_BMC_STATUS {status}")),
+            "{output}"
+        );
+        assert!(
+            output.contains(&format!("Q3A_BMC_VACUITY {vacuity}")),
+            "{output}"
+        );
+        if let Some(reference) = &reference {
+            let expected = Command::new(reference)
+                .arg("--bmc")
+                .arg(&manifest)
+                .args(["--property", property, "--frames", frames])
+                .output()
+                .unwrap();
+            assert!(expected.status.success(), "{expected:?}");
+            let expected = String::from_utf8(expected.stdout).unwrap();
+            for marker in [
+                "Q3A_BMC_STATUS ",
+                "Q3A_BMC_VACUITY ",
+                "Q3A_BMC_BOUNDARY_OBLIGATIONS ",
+                "Q3A_BMC_COUNTEREXAMPLE_CANDIDATE ",
+            ] {
+                assert_eq!(
+                    output.lines().find(|line| line.starts_with(marker)),
+                    expected.lines().find(|line| line.starts_with(marker)),
+                    "{property} at {frames}: {marker}"
+                );
+            }
+        }
+        let verified = run(
+            Command::new(native).arg("--verify-bundle").arg(&bundle),
+            &fallback,
+        );
+        assert!(verified.status.success(), "{verified:?}");
+        let verified = String::from_utf8(verified.stdout).unwrap();
+        assert!(verified.contains("Q3A_BUNDLE_SOURCE_TO_TIR RECOMPILED_MATCHED"));
+        assert!(verified.contains(evidence), "{verified}");
+
+        let report_path = format!("properties/{property}/property.json");
+        let mut report = parse(&fs::read_to_string(bundle.join(&report_path)).unwrap()).unwrap();
+        let signals = report.at("signals").unwrap();
+        let rtl_names = signals.at("rtl").unwrap().clone();
+        assert_eq!(
+            rtl_names,
+            JsonValue::Array(
+                ["a", "clk", "q2"]
+                    .map(|name| JsonValue::String(name.into()))
+                    .to_vec()
+            )
+        );
+        let modeled = signals.at("model").unwrap().array().unwrap();
+        for name in [
+            "__q3a_history_data_0_stage_1",
+            "__q3a_history_valid_stage_1",
+            "clk",
+            "q2",
+        ] {
+            assert!(
+                modeled
+                    .iter()
+                    .any(|value| value.string().ok() == Some(name)),
+                "{modeled:?}"
+            );
+        }
+        if status == "BOUNDED_FAIL" {
+            let JsonValue::Object(fields) = &mut report else {
+                unreachable!()
+            };
+            let JsonValue::Object(signals) = fields.get_mut("signals").unwrap() else {
+                unreachable!()
+            };
+            signals.insert("model".to_owned(), rtl_names);
+            let report = q3aformal_bundle::serialize_property_result(&report).unwrap();
+            fs::write(bundle.join(&report_path), &report).unwrap();
+            repair_report_integrity(&bundle, &report_path, &report);
+            let rejected = run(
+                Command::new(native).arg("--verify-bundle").arg(&bundle),
+                &fallback,
+            );
+            assert!(!rejected.status.success(), "{rejected:?}");
+            assert!(
+                String::from_utf8_lossy(&rejected.stderr)
+                    .contains("bundle model property signals differ")
+            );
+        }
+    }
+    assert_eq!(fs::read_to_string(fallback).unwrap(), "");
+}
+
+fn run(command: &mut Command, fallback: &Path) -> Output {
+    command
+        .env_remove("RUST_ANYTHING_MODE")
+        .env("RUST_ANYTHING_FALLBACK_LOG", fallback)
+        .output()
+        .unwrap()
+}
+
+fn repair_report_integrity(bundle: &Path, report_path: &str, report: &str) {
+    let path = bundle.join("manifest.json");
+    let mut manifest = parse(&fs::read_to_string(&path).unwrap()).unwrap();
+    let JsonValue::Object(fields) = &mut manifest else {
+        unreachable!()
+    };
+    let JsonValue::Array(artifacts) = fields.get_mut("artifacts").unwrap() else {
+        unreachable!()
+    };
+    let artifact = artifacts
+        .iter_mut()
+        .find(|item| item.at("path").unwrap().string().unwrap() == report_path)
+        .unwrap();
+    let JsonValue::Object(fields) = artifact else {
+        unreachable!()
+    };
+    fields.insert(
+        "sha256".into(),
+        JsonValue::String(sha256_hex(report.as_bytes()).unwrap()),
+    );
+    fields.insert(
+        "size_bytes".into(),
+        JsonValue::Unsigned(report.len() as u64),
+    );
+    let bytes = q3aformal_bundle::serialize_manifest(&manifest).unwrap();
+    fs::write(path, &bytes).unwrap();
+    fs::write(
+        bundle.join("manifest.sha256"),
+        sha256_hex(bytes.as_bytes()).unwrap(),
+    )
+    .unwrap();
+}

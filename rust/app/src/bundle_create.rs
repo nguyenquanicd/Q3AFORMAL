@@ -255,9 +255,6 @@ fn write_bmc_bundle(
     let (rtl_signals, model_signals) = PropertySignalIndex::new(model)
         .for_property(property)
         .ok_or_else(|| "property references a signal missing from the lowered model".to_owned())?;
-    if rtl_signals != model_signals {
-        return Err("history-based properties are outside Rust BMC bundle creation".to_owned());
-    }
     let query_record = object([
         ("id", text(query_id)),
         ("kind", text(query_kind)),

@@ -408,8 +408,14 @@ fn fixed_sequences_match_reference_horizons_and_witness_labels() {
 
 #[test]
 fn fixed_temporal_hierarchy_matches_reference_and_revalidates_bundles() {
+    check_temporal_hierarchy("lower-hierarchy-fixed-temporal", "");
+    check_temporal_hierarchy("lower-hierarchy-child-temporal", "check_a.");
+}
+
+fn check_temporal_hierarchy(fixture_name: &str, instance_prefix: &str) {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../source-manager/fixtures/lower-hierarchy-fixed-temporal");
+        .join("../source-manager/fixtures")
+        .join(fixture_name);
     let manifest = fixture.join("project.q3a");
     let temporary = TempDir::new();
     let fallback = temporary.path("fallback.jsonl");
@@ -459,13 +465,14 @@ fn fixed_temporal_hierarchy_matches_reference_and_revalidates_bundles() {
             "Q3A_BUNDLE_DRAT_ARTIFACT ACCEPTED",
         ),
     ] {
-        let bundle = temporary.path(property);
+        let property = format!("{instance_prefix}{property}");
+        let bundle = temporary.path(&property);
         let run = |program: &std::ffi::OsStr, bundle: Option<&std::path::Path>| {
             let mut command = Command::new(program);
             command
                 .arg("--bmc")
                 .arg(&manifest)
-                .args(["--property", property, "--frames", "5"])
+                .args(["--property", &property, "--frames", "5"])
                 .env_remove("RUST_ANYTHING_MODE")
                 .env("RUST_ANYTHING_FALLBACK_LOG", &fallback)
                 .current_dir(&temporary.0);
@@ -505,7 +512,7 @@ fn fixed_temporal_hierarchy_matches_reference_and_revalidates_bundles() {
                 "--engine",
                 "bmc",
                 "--property",
-                "p_inactive",
+                &format!("{instance_prefix}p_inactive"),
                 "--frames",
                 "5",
             ])

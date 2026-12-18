@@ -3,8 +3,8 @@
 use crate::{VerifiedBundle, verify_integrity};
 use q3aformal_json::{JsonValue, parse};
 use q3aformal_model::{
-    SourceLocation, TIRModule, TIRProperty, antecedent_history_guard, parse_tir_model_for_replay,
-    serialize_tir,
+    PropertySignalIndex, SourceLocation, TIRModule, TIRProperty, antecedent_history_guard,
+    parse_tir_model_for_replay, serialize_tir,
 };
 use q3aformal_sat::{
     ARTIFACT_SCHEMA, CHECKER_ID, SatStatus, SolveLimits, artifact_checker_limits, sha256_hex,
@@ -348,8 +348,7 @@ fn verify_bmc_unsat_query(
     };
     if !contradiction
         && !expect_cover
-        && (!supports_bmc_counterexample_replay(&model, &property_name)
-            || !antecedent_history_guard(property).is_empty())
+        && !supports_bmc_counterexample_replay(&model, &property_name)
     {
         return Err(
             "saved property is outside the Rust bounded UNSAT reexecution subset".to_owned(),
@@ -368,7 +367,9 @@ fn verify_bmc_unsat_query(
     }
     let expected_vacuity = if expect_cover || contradiction {
         "NOT_APPLICABLE"
-    } else if is_supported_direct_property(property, &model, "assert") {
+    } else if is_supported_direct_property(property, &model, "assert")
+        && antecedent_history_guard(property).is_empty()
+    {
         "NONVACUOUS"
     } else {
         match check_bounded_assertion_activation(&model, &property_name, bound, PRODUCT_BMC_LIMITS)
@@ -446,6 +447,9 @@ fn verify_bmc_unsat_query(
         algorithm,
         &assumptions,
     )?;
+    if !legacy_contradiction {
+        validate_property_signals(&property_report, &model, property)?;
+    }
     validate_property_query(
         &property_report,
         query_id,
@@ -493,8 +497,7 @@ fn verify_bmc_unsat_query(
         return Err("bundle sampling context disagrees with the saved assertion".to_owned());
     }
 
-    // A feasible execution always activates the accepted single-sample,
-    // unguarded assertion at sample zero, regardless of its predicate value.
+    // A vacuous assertion still requires a feasible bounded execution.
     if !contradiction {
         let feasibility = check_bounded_environment(&model, bound, PRODUCT_BMC_LIMITS)
             .map_err(|error| format!("cannot check BMC feasibility: {error}"))?;
@@ -1095,6 +1098,9 @@ fn verify_bmc_witness(
         algorithm,
         &assumptions,
     )?;
+    if rust_build {
+        validate_property_signals(&property_report, &model, property)?;
+    }
     validate_property_query(
         &property_report,
         query_id,
@@ -1408,6 +1414,31 @@ fn validate_assumption_names(saved: &[JsonValue], expected: &[&str]) -> Result<(
             .any(|(actual, expected)| actual.string().ok() != Some(*expected))
     {
         return Err("bundle assumption list does not match the saved transition model".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_property_signals(
+    document: &JsonValue,
+    model: &TIRModule,
+    property: &TIRProperty,
+) -> Result<(), String> {
+    let (rtl, modeled) = PropertySignalIndex::new(model)
+        .for_property(property)
+        .ok_or_else(|| "saved property refers to an unknown transition signal".to_owned())?;
+    let signals = document.at("signals")?;
+    for (key, expected) in [("rtl", rtl), ("model", modeled)] {
+        let saved = signals.at(key)?.array()?;
+        if saved.len() != expected.len()
+            || saved
+                .iter()
+                .zip(&expected)
+                .any(|(item, expected)| item.string().ok() != Some(expected.as_str()))
+        {
+            return Err(format!(
+                "bundle {key} property signals differ from the saved transition model"
+            ));
+        }
     }
     Ok(())
 }

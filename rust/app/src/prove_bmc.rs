@@ -3,7 +3,9 @@ use crate::bundle_create::{
     write_indexed_bmc_witness_bundle, write_replayed_bmc_bundle,
 };
 use crate::memory_budget::{MemoryBudget, MemoryTelemetry};
-use q3aformal_model::{TIRModule, TIRProperty, parse_tir_model_for_replay, serialize_tir};
+use q3aformal_model::{
+    TIRModule, TIRProperty, antecedent_history_guard, parse_tir_model_for_replay, serialize_tir,
+};
 use q3aformal_sat::{SatStatus, SolveLimits, sha256_reader};
 use q3aformal_source_manager::{ProjectSourceSnapshot, SnapshotFile};
 use q3aformal_transition::{
@@ -153,7 +155,10 @@ pub(super) fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
     };
     let activation = if cover || inconsistent {
         "NOT_APPLICABLE"
-    } else if selected.consequent.is_some() || horizon != 0 {
+    } else if selected.consequent.is_some()
+        || horizon != 0
+        || !antecedent_history_guard(selected).is_empty()
+    {
         match check_bounded_assertion_activation(&model, property_name, transitions, LIMITS).ok()? {
             SatStatus::Satisfiable => "NONVACUOUS",
             SatStatus::Unsatisfiable => "VACUOUS",
@@ -303,7 +308,6 @@ fn eligible_property<'a>(
             .try_fold(0_u64, |total, signal| total.checked_add(signal.width))?
             > 128
         || model.next_state_equations.len() + model.combinational_equations.len() > 64
-        || !model.history_guards.is_empty()
         || model
             .signals
             .iter()
