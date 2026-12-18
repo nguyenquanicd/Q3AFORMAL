@@ -155,23 +155,48 @@ impl Cnf {
         {
             return Ok(());
         }
-        let pending = vector_growth_bytes(&self.clause_offsets, 1)
-            .saturating_add(vector_growth_bytes(&self.literals, clause.len()));
+        let mut offsets = dimacs_append_reserve(&self.clause_offsets, 1);
+        let mut literals = dimacs_append_reserve(&self.literals, clause.len());
+        let pending = vector_growth_bytes(&self.clause_offsets, offsets)
+            .saturating_add(vector_growth_bytes(&self.literals, literals));
         if pending != 0
             && let Some(check) = memory_check.as_deref_mut()
+            && let Err(error) = check(pending)
         {
-            check(pending).map_err(|error| format!("memory budget exceeded: {error}"))?;
+            // Allow the smallest necessary growth if the budget cannot fit spare capacity.
+            offsets = 1;
+            literals = clause.len();
+            let required = vector_growth_bytes(&self.clause_offsets, offsets)
+                .saturating_add(vector_growth_bytes(&self.literals, literals));
+            if required == pending {
+                return Err(format!("memory budget exceeded: {error}"));
+            }
+            check(required).map_err(|error| format!("memory budget exceeded: {error}"))?;
         }
         self.clause_offsets
-            .try_reserve_exact(1)
+            .try_reserve_exact(offsets)
             .map_err(|_| "DIMACS memory allocation failed for clause offsets".to_owned())?;
         self.literals
-            .try_reserve_exact(clause.len())
+            .try_reserve_exact(literals)
             .map_err(|_| "DIMACS memory allocation failed for clause literals".to_owned())?;
         self.clause_offsets.push(self.literals.len());
         self.literals.extend_from_slice(clause);
         Ok(())
     }
+}
+
+fn dimacs_append_reserve<T>(values: &Vec<T>, additional: usize) -> usize {
+    const MAX_SPARE_BYTES: usize = 256 * 1024;
+    let required = values.len().saturating_add(additional);
+    if required <= values.capacity() {
+        return additional;
+    }
+    let spare = values
+        .capacity()
+        .min(MAX_SPARE_BYTES / size_of::<T>().max(1));
+    required
+        .max(values.capacity().saturating_add(spare))
+        .saturating_sub(values.len())
 }
 
 fn vector_growth_bytes<T>(values: &Vec<T>, additional: usize) -> u64 {
@@ -526,8 +551,44 @@ fn read_dimacs_line<R: BufRead>(
 
 #[cfg(test)]
 mod tests {
-    use super::{read_dimacs, read_dimacs_reader};
+    use super::{read_dimacs, read_dimacs_reader, read_dimacs_reader_with_memory};
     use std::io::{BufReader, Cursor};
+
+    #[test]
+    fn streamed_dimacs_memory_checks_follow_buffer_growth() {
+        let input = format!("p cnf 3 4096\n{}", "1 -2 3 0\n".repeat(4096));
+        let mut checkpoints = 0;
+        let parsed = read_dimacs_reader_with_memory(Cursor::new(&input), |_| {
+            checkpoints += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(parsed, read_dimacs(input.as_bytes()).unwrap());
+        assert!(checkpoints > 0 && checkpoints < 64, "{checkpoints}");
+    }
+
+    #[test]
+    fn streamed_dimacs_retries_exact_growth_under_a_tight_budget() {
+        let input = format!("p cnf 3 10\n{}", "1 2 3 0\n".repeat(10));
+        let mut rejected = 0;
+        let parsed = read_dimacs_reader_with_memory(Cursor::new(&input), |pending| {
+            if pending > (size_of::<usize>() + 3 * size_of::<i32>()) as u64 {
+                rejected += 1;
+                return Err("reserve threshold".into());
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(parsed, read_dimacs(input.as_bytes()).unwrap());
+        assert!(rejected > 0);
+        let error =
+            read_dimacs_reader_with_memory(
+                Cursor::new(&input),
+                |_| Err("reserve threshold".into()),
+            )
+            .unwrap_err();
+        assert!(error.resource_limited());
+    }
 
     #[test]
     fn buffered_reader_matches_slice_parser_across_chunk_boundaries() {

@@ -7439,9 +7439,12 @@ endmodule
                      "--evidence-dir", proof, cwd=workspace)["status"] == "PROOF_REVALIDATED"
     rtl = workspace / "type_width.sv"
     source = rtl.read_text(encoding="utf-8")
-    for replacement, diagnostic in (
-        ("$bits(missing_signal)", "$bits expression must name a supported packed module signal or port"),
-        ("$bits(mode_t)", "enum assignment requires a value of the same enum type"),
+    for replacement, diagnostics in (
+        ("$bits(missing_signal)", (
+            "$bits expression must name a supported packed module signal or port",
+            "$bits expression must name a supported packed value or selected fixed-array element",
+        )),
+        ("$bits(mode_t)", ("enum assignment requires a value of the same enum type",)),
     ):
         injected = source.replace("    logic captured;", "    logic captured;\n"
             f"    mode_t probe;\n    assign probe = {replacement};")
@@ -7449,7 +7452,8 @@ endmodule
         rejected = subprocess.run([SOURCE, "dev-prove-events", project, "--property", "p_values",
                                    "--output-dir", workspace / "invalid"], cwd=workspace,
                                   capture_output=True, encoding="utf-8", timeout=60)
-        assert rejected.returncode == 2 and diagnostic in rejected.stderr, rejected.stderr
+        assert rejected.returncode == 2, rejected.stderr
+        assert any(diagnostic in rejected.stderr for diagnostic in diagnostics), rejected.stderr
 
 
 def packed_expression_width_queries(cwd):
@@ -7834,8 +7838,20 @@ endmodule
     assert claim("dev-verify-events", project, "--property", "p_injected", "--evidence-dir", witness,
                  cwd=workspace)["status"] == "REVALIDATED"
     rtl = workspace / "indexed_parts.sv"
+    dynamic_source = source.replace("BASE + 1 +: 3", "runtime_index +: 3").replace(
+        "    p_injected:", """    p_runtime: assert property (@(posedge clk)
+        (runtime_index != 4'd0 || from_up == up[0:2])
+        && (runtime_index != 4'd3 || from_up == up[3:5])
+        && (runtime_index != 4'd13 || from_up == up[13:15]));
+    p_injected:""")
+    rtl.write_text(dynamic_source, encoding="utf-8")
+    dynamic_proof = workspace / "dynamic-proof"
+    assert claim("dev-prove-events", project, "--property", "p_runtime", "--output-dir", dynamic_proof,
+                 cwd=workspace)["status"] == "PROVEN"
+    assert claim("dev-verify-event-proof", project, "--property", "p_runtime", "--evidence-dir",
+                 dynamic_proof, cwd=workspace)["status"] == "PROOF_REVALIDATED"
+
     for index, diagnostic in (
-        ("runtime_index +: 3", "bounds must be supported constant expressions"),
         ("1 +: 0", "indexed part-select width must be 1.."),
         ("15 +: 3", "index is outside the declared packed range"),
         ("64'sh7fffffffffffffff +: 3", "exceeds the signed 64-bit index range"),
