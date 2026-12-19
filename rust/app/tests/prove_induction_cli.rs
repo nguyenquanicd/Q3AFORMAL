@@ -276,32 +276,4 @@ fn sampled_history_induction_matches_reference_obligations_and_vacuity() {
         }
     }
     assert!(fs::read_to_string(&fallback).unwrap().is_empty());
-
-    let assumed = root.join("../source-manager/fixtures/lower-history-assumptions/hierarchy.q3a");
-    let run_assumed = |program: &OsStr, prefix: &str| {
-        Command::new(program)
-            .current_dir(scratch.path())
-            .arg("prove")
-            .arg(&assumed)
-            .args(["--engine", "induction", "--property", "p_link", "--k", "2"])
-            .arg("--output-prefix")
-            .arg(scratch.path().join(prefix))
-            .env("RUST_ANYTHING_FALLBACK_LOG", &fallback)
-            .output()
-            .unwrap()
-    };
-    let output = run_assumed(native, "assumed");
-    assert!(!fs::read_to_string(&fallback).unwrap().is_empty());
-    if let Some(reference) = &reference {
-        let expected = run_assumed(reference, "assumed-reference");
-        assert_eq!(output.status.code(), expected.status.code());
-        let result = |bytes: &[u8]| {
-            q3aformal_json::parse(std::str::from_utf8(bytes).unwrap().trim())
-                .unwrap()
-                .at("properties")
-                .unwrap()
-                .clone()
-        };
-        assert_eq!(result(&output.stdout), result(&expected.stdout));
-    }
 }

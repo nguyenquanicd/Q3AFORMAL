@@ -205,8 +205,15 @@ impl QueryMode {
         matches!(self, Self::Bounded { cover_goal: true })
     }
 
-    fn accepts_bounded_environment(self) -> bool {
+    fn allows_startup_predicates(self) -> bool {
         matches!(self, Self::Bounded { .. } | Self::BoundedEnvironment)
+    }
+
+    fn requires_complete_assumption_attempts(self) -> bool {
+        matches!(
+            self,
+            Self::InductionBase { .. } | Self::InductionStep { .. }
+        )
     }
 }
 
@@ -403,10 +410,20 @@ pub fn check_direct_k_induction(
         .ok_or_else(|| {
             BmcError::new("induction depth and assertion horizon exceed the Rust limit")
         })?;
+    // Feasibility must include at least one full attempt of every assumption.
+    // Base and step keep their own assertion horizons and omit open assumptions.
+    let feasibility_bound = module
+        .properties
+        .iter()
+        .filter(|property| property.kind == "assume")
+        .try_fold(bound, |maximum, property| {
+            let window = bounded_assumption_window(module, property)?;
+            Ok::<_, BmcError>(maximum.max(window.horizon as u64))
+        })?;
     let initial_feasibility = check_direct_goal_internal(
         module,
         property_name,
-        bound,
+        feasibility_bound,
         limits,
         QueryMode::InitialFeasibility,
         true,
@@ -521,18 +538,7 @@ fn encode_direct_goal<'a>(
     transitions: u64,
     mode: QueryMode,
 ) -> Result<EncodedQuery<'a>, BmcError> {
-    let bounded_environment = mode.accepts_bounded_environment();
-    validate_model(module, transitions, true, bounded_environment)?;
-    if !bounded_environment
-        && module
-            .properties
-            .iter()
-            .any(|property| property.kind == "assume")
-    {
-        return Err(BmcError::new(
-            "assumptions are outside the Rust induction subset",
-        ));
-    }
+    validate_model(module, transitions, true, mode.allows_startup_predicates())?;
     let property = property_name
         .map(|name| {
             module
@@ -663,21 +669,23 @@ fn encode_direct_goal<'a>(
         }
     }
 
-    if mode.accepts_bounded_environment() {
-        for assumption in module
-            .properties
-            .iter()
-            .filter(|item| item.kind == "assume")
-        {
-            let window = bounded_assumption_window(module, assumption)?;
-            SequenceEncoder {
-                frames: &frames,
-                signals: &signal_layouts,
-                builder: &mut builder,
-                remaining: MAX_SEQUENCE_PREDICATE_EVALUATIONS,
-            }
-            .constrain_assumption(assumption, window)?;
+    for assumption in module
+        .properties
+        .iter()
+        .filter(|item| item.kind == "assume")
+    {
+        let window = bounded_assumption_window(module, assumption)?;
+        SequenceEncoder {
+            frames: &frames,
+            signals: &signal_layouts,
+            builder: &mut builder,
+            remaining: MAX_SEQUENCE_PREDICATE_EVALUATIONS,
         }
+        .constrain_assumption(
+            assumption,
+            window,
+            mode.requires_complete_assumption_attempts(),
+        )?;
     }
 
     match mode {
@@ -812,7 +820,13 @@ fn check_direct_goal_internal(
                     ))
                 })?;
             record_counterexample(&mut result, module, start, trace);
-        } else if !matches!(mode, QueryMode::InitialFeasibility) {
+        } else if matches!(mode, QueryMode::InitialFeasibility) {
+            replay::validate_bounded_environment(module, &trace).map_err(|message| {
+                BmcError::new(format!(
+                    "independent induction feasibility replay failed: {message}"
+                ))
+            })?;
+        } else {
             let property = property.ok_or_else(|| BmcError::new("replay property is missing"))?;
             let signal_indices: HashMap<_, _> = module
                 .signals
@@ -1748,6 +1762,7 @@ impl SequenceEncoder<'_, '_> {
         &mut self,
         property: &TIRProperty,
         window: BoundedAssertionWindow,
+        complete_attempts: bool,
     ) -> Result<(), BmcError> {
         let antecedent_guard = q3aformal_model::antecedent_history_guard(property);
         let consequent_guard = q3aformal_model::consequent_history_guard(property);
@@ -1757,7 +1772,12 @@ impl SequenceEncoder<'_, '_> {
                 .len()
                 .saturating_sub(window.implication_delay + window.consequent_horizon);
             let mut consequent_matches = HashMap::new();
-            for start in 0..valid_end {
+            let valid_start = if complete_attempts {
+                self.frames.len().saturating_sub(window.horizon)
+            } else {
+                valid_end
+            };
+            for start in 0..valid_start {
                 for (end, antecedent) in self.ends(&property.antecedent, start, valid_end)? {
                     let sample = end + window.implication_delay;
                     let consequent_match = match consequent_matches.entry(sample) {

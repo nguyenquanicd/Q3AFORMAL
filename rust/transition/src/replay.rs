@@ -278,13 +278,6 @@ fn first_induction_failure(
     depth: u64,
     base: bool,
 ) -> Result<Option<u64>, String> {
-    if module
-        .properties
-        .iter()
-        .any(|property| property.kind == "assume")
-    {
-        return Err("assumptions are outside the Rust induction replay subset".to_owned());
-    }
     let property = module
         .properties
         .iter()
@@ -299,12 +292,49 @@ fn first_induction_failure(
     if depth == 0 || attempts.checked_add(horizon as usize) != Some(trace.len()) {
         return Err("induction trace has an invalid frame count".to_owned());
     }
+    let signals = validate_induction_environment(module, trace, base)?;
+    first_complete_sequence_failure(property, attempts, trace, &signals)
+        .map(|frame| frame.map(|start| start as u64))
+}
+
+fn validate_induction_environment<'a>(
+    module: &'a TIRModule,
+    trace: &[Vec<u64>],
+    base: bool,
+) -> Result<HashMap<&'a str, usize>, String> {
     let signals = validate_trace_model(module, trace, base)?;
     if !base {
         super::validate_history_chain(module).map_err(|error| error.to_string())?;
     }
-    let antecedent_guard = history_guard_index(antecedent_history_guard(property), &signals)?;
-    let consequent_guard = history_guard_index(consequent_history_guard(property), &signals)?;
+    for assumption in module
+        .properties
+        .iter()
+        .filter(|item| item.kind == "assume")
+    {
+        let window = super::bounded_assumption_window(module, assumption)
+            .map_err(|error| error.to_string())?;
+        // Induction only starts assumptions whose maximum horizon fits.
+        // BMC also constrains a short match in an otherwise open attempt.
+        let attempts = trace.len().saturating_sub(window.horizon);
+        if let Some(start) = first_complete_sequence_failure(assumption, attempts, trace, &signals)?
+        {
+            return Err(format!(
+                "assumption '{}' is false at frame {start}",
+                assumption.name
+            ));
+        }
+    }
+    Ok(signals)
+}
+
+fn first_complete_sequence_failure(
+    property: &TIRProperty,
+    attempts: usize,
+    trace: &[Vec<u64>],
+    signals: &HashMap<&str, usize>,
+) -> Result<Option<usize>, String> {
+    let antecedent_guard = history_guard_index(antecedent_history_guard(property), signals)?;
+    let consequent_guard = history_guard_index(consequent_history_guard(property), signals)?;
     let delay = usize::from(property.implication == "nonoverlapped");
     let mut remaining = super::MAX_SEQUENCE_PREDICATE_EVALUATIONS;
     for start in 0..attempts {
@@ -312,19 +342,19 @@ fn first_induction_failure(
             continue;
         }
         let antecedent =
-            sequence_ends(&property.antecedent, start, trace, &signals, &mut remaining)?;
+            sequence_ends(&property.antecedent, start, trace, signals, &mut remaining)?;
         if let Some(consequent) = &property.consequent {
             for end in antecedent {
                 let sample = end + delay;
                 if consequent_guard.is_some_and(|guard| trace[sample][guard] == 0) {
                     continue;
                 }
-                if sequence_ends(consequent, sample, trace, &signals, &mut remaining)?.is_empty() {
-                    return Ok(Some(start as u64));
+                if sequence_ends(consequent, sample, trace, signals, &mut remaining)?.is_empty() {
+                    return Ok(Some(start));
                 }
             }
         } else if antecedent.is_empty() {
-            return Ok(Some(start as u64));
+            return Ok(Some(start));
         }
     }
     Ok(None)
@@ -1187,6 +1217,15 @@ mod tests {
         let failed = [vec![0, 1, 0], vec![0, 1, 0]];
         let error = super::validate_bounded_environment(&module, &failed).unwrap_err();
         assert!(error.contains("assumption 'ack_follows_req' is false at frame 1"));
+        // Induction leaves this whole attempt open until both possible
+        // consequent starts are in the trace, unlike ordinary BMC.
+        let closed = [failed[0].clone(), failed[1].clone(), vec![0, 0, 1]];
+        for initialized in [true, false] {
+            assert!(super::validate_induction_environment(&module, &failed, initialized).is_ok());
+            let error =
+                super::validate_induction_environment(&module, &closed, initialized).unwrap_err();
+            assert!(error.contains("assumption 'ack_follows_req' is false at frame 0"));
+        }
         let matched = [vec![0, 1, 0], vec![0, 1, 1]];
         assert!(super::validate_bounded_environment(&module, &matched).is_ok());
 

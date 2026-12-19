@@ -114,6 +114,10 @@ jobs:
           induction="$RUNNER_TEMP/rust-temporal-induction"
           "$tool" prove "$fixture" --engine induction --property p_later --k 1 --output-prefix "$induction" > rust-temporal-induction.json 2> rust-temporal-induction.log
           grep -qx "Q3A_INDUCTION_CERTIFICATE INDUCTIVE_PROOF_ACCEPTED" rust-temporal-induction.log
+          fixture=rust/source-manager/fixtures/lower-history-assumptions/hierarchy.q3a
+          induction="$RUNNER_TEMP/rust-assumed-induction"
+          "$tool" prove "$fixture" --engine induction --property p_link --k 2 --output-prefix "$induction" > rust-assumed-induction.json 2> rust-assumed-induction.log
+          grep -qx "Q3A_INDUCTION_CERTIFICATE INDUCTIVE_PROOF_ACCEPTED" rust-assumed-induction.log
           test -f "$RUST_ANYTHING_FALLBACK_LOG"
           test ! -s "$RUST_ANYTHING_FALLBACK_LOG"
       - name: Run the installed-tool regressions

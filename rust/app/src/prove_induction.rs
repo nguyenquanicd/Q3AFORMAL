@@ -1,12 +1,12 @@
-use q3aformal_model::{TIRModule, TypedExpression, parse_tir_model_for_replay};
+use q3aformal_model::{TIRModule, TypedExpression, serialize_tir};
 use q3aformal_sat::{
     CHECKER_ID, DratLimits, SatStatus, artifact_metadata_for_inputs, sha256_hex, sha256_reader,
     verify_drat_artifact_for_inputs, write_drat_artifact,
 };
 use q3aformal_source_manager::ProjectSourceSnapshot;
 use q3aformal_transition::{
-    InductionConclusion, KInductionResult, check_bounded_assertion_activation,
-    check_direct_k_induction,
+    InductionConclusion, KInductionResult, bounded_assumptions_boundary_incomplete,
+    check_bounded_assertion_activation, check_direct_k_induction, induction_assertion_horizon,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -110,8 +110,8 @@ pub fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
 
     let started = Instant::now();
     let snapshot = q3aformal_source_manager::capture_project_source_snapshot(project)?;
-    let serialized_model = q3aformal_source_manager::lower_scalar_assignments_json(project)?;
-    let model = parse_tir_model_for_replay(&serialized_model).ok()?;
+    let model = q3aformal_source_manager::lower_bmc_project_model(project)?;
+    let serialized_model = serialize_tir(&model);
     if !eligible_model(&model, &snapshot, property_name) {
         return None;
     }
@@ -119,6 +119,12 @@ pub fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
     let result = check_direct_k_induction(&model, property_name, depth, PROVE_LIMITS).ok()?;
     let feasibility_status = result.initial_feasibility.status;
     let feasibility_bound = result.initial_feasibility.transitions;
+    let selected = model
+        .properties
+        .iter()
+        .find(|item| item.name == property_name)?;
+    let incomplete_boundary = induction_assertion_horizon(&model, selected).ok()? != 0
+        || bounded_assumptions_boundary_incomplete(&model, feasibility_bound).ok()?;
     let activation = if feasibility_status == SatStatus::Satisfiable {
         check_bounded_assertion_activation(&model, property_name, feasibility_bound, PROVE_LIMITS)
             .ok()?
@@ -168,6 +174,7 @@ pub fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
             exit_code,
             feasibility_status,
             feasibility_bound,
+            incomplete_boundary,
             activation,
             elapsed_ms,
             decisions,
@@ -199,6 +206,9 @@ pub fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
     print_artifact_path(&files, "step.cnf", "Q3A_INDUCTION_CNF_STEP");
     print_artifact_path(&files, "initial.cnf", "Q3A_INDUCTION_CNF_INITIAL");
     eprintln!("Q3A_INDUCTION_STATUS {status}");
+    if result.conclusion == InductionConclusion::InconsistentModel {
+        eprintln!("Q3A_INDUCTION_FEASIBILITY_BOUND {feasibility_bound}");
+    }
     if result.conclusion == InductionConclusion::Proven {
         eprintln!("Q3A_INDUCTION_CERTIFICATE INDUCTIVE_PROOF_ACCEPTED");
     }
@@ -305,12 +315,14 @@ fn eligible_model(module: &TIRModule, snapshot: &ProjectSourceSnapshot, property
             .try_fold(0_u64, |total, signal| total.checked_add(signal.width))
             .is_some_and(|total| total <= MAX_TOTAL_SIGNAL_BITS)
         && module.combinational_equations.len() + module.next_state_equations.len() <= MAX_EQUATIONS
+        && selected.kind == "assert"
         && module
             .properties
             .iter()
-            .all(|candidate| candidate.kind != "assume")
-        && selected.kind == "assert"
-        && expression_node_count_property(selected) <= MAX_EXPRESSION_NODES
+            .filter(|item| item.kind == "assume" || item.name == property)
+            .map(expression_node_count_property)
+            .sum::<usize>()
+            <= MAX_EXPRESSION_NODES
         && module
             .combinational_equations
             .iter()
@@ -655,6 +667,7 @@ struct ResultSummary<'a> {
     exit_code: u8,
     feasibility_status: SatStatus,
     feasibility_bound: u64,
+    incomplete_boundary: bool,
     activation: SatStatus,
     elapsed_ms: u64,
     decisions: u64,
@@ -674,6 +687,7 @@ fn render_result_json(
         exit_code,
         feasibility_status,
         feasibility_bound,
+        incomplete_boundary,
         activation,
         elapsed_ms,
         decisions,
@@ -734,9 +748,18 @@ fn render_result_json(
         ",\"timeout_ms\":0,\"parameters\":{},\"macros\":{},\"include_dirs\":[],\"sources\":[",
     );
     output.push_str(&source_records);
-    output.push_str("],\"headers\":[],\"assumptions\":[],\"resource_policy\":");
+    let assumptions = model
+        .properties
+        .iter()
+        .filter(|item| item.kind == "assume")
+        .map(|item| json_string(&item.name))
+        .collect::<Vec<_>>()
+        .join(",");
+    output.push_str("],\"headers\":[],\"assumptions\":[");
+    output.push_str(&assumptions);
+    output.push_str("],\"resource_policy\":");
     output.push_str(&json_string(&format!(
-        "Rust direct k-induction envelope: depth <= {MAX_DEPTH}, signals <= {MAX_SIGNALS}, total signal width <= {MAX_TOTAL_SIGNAL_BITS}, decisions <= {}, propagations <= {}; host working-set telemetry not collected",
+        "Rust k-induction envelope: depth <= {MAX_DEPTH}, signals <= {MAX_SIGNALS}, total signal width <= {MAX_TOTAL_SIGNAL_BITS}, decisions <= {}, propagations <= {}; host working-set telemetry not collected",
         PROVE_LIMITS.decisions, PROVE_LIMITS.propagations
     )));
     output.push_str(",\"resource_telemetry\":\"NOT_MEASURED\"},\"elapsed_ms\":");
@@ -763,22 +786,21 @@ fn render_result_json(
         SatStatus::Satisfiable if activation == SatStatus::Satisfiable => {
             "NOT_DETECTED_WITHIN_SCOPE"
         }
-        SatStatus::Satisfiable => "INCOMPLETE",
-        _ => "NOT_APPLICABLE_IN_INCONSISTENT_OR_UNKNOWN_ENVIRONMENT",
+        _ => "INCOMPLETE",
     }));
     output.push_str(",\"scope\":\"BOUNDED\",\"activation\":");
     output.push_str(&json_string(match feasibility_status {
         SatStatus::Satisfiable if activation == SatStatus::Satisfiable => "REACHED",
         SatStatus::Satisfiable if activation == SatStatus::Unsatisfiable => "NOT_REACHED",
         SatStatus::Satisfiable => "UNKNOWN",
-        _ => "NOT_ESTABLISHED",
+        _ => "NOT_CHECKED",
     }));
     output.push_str(",\"feasibility\":");
     output.push_str(&json_string(feasibility_label));
     output.push_str(",\"bound\":");
     output.push_str(&feasibility_bound.to_string());
     output.push_str(",\"boundary_obligations\":");
-    output.push_str(if feasibility_bound > depth {
+    output.push_str(if incomplete_boundary {
         "\"INCOMPLETE\""
     } else {
         "\"COMPLETE\""
