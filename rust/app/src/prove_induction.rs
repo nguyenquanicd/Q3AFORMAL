@@ -1,5 +1,6 @@
 use crate::bundle_create::{
-    InductionBundle, InductionEvidence, InductionObligation, write_induction_bundle,
+    InductionBundle, InductionEvidence, InductionObligation, ReplayedBmcBundleRequest,
+    write_induction_bundle, write_induction_contradiction_bundle,
 };
 use q3aformal_bundle::{
     INDUCTION_BUNDLE_LIMITS as PROVE_LIMITS, InductionWitnessText, induction_query_kind,
@@ -80,7 +81,7 @@ fn parse_arguments(arguments: &[OsString]) -> Option<InductionInvocation<'_>> {
     let mut bundle_directory = None;
     let mut trace_all = false;
     let mut trace_signals = Vec::new();
-    while !remaining.is_empty() && !auto {
+    while !remaining.is_empty() {
         remaining = match remaining {
             [key, directory, rest @ ..] if key == "--bundle-dir" && bundle_directory.is_none() => {
                 let directory = directory.to_str()?;
@@ -101,9 +102,7 @@ fn parse_arguments(arguments: &[OsString]) -> Option<InductionInvocation<'_>> {
             _ => return None,
         };
     }
-    if !remaining.is_empty()
-        || (bundle_directory.is_none() && (trace_all || !trace_signals.is_empty()))
-    {
+    if bundle_directory.is_none() && (trace_all || !trace_signals.is_empty()) {
         return None;
     }
     let depth = if let Some(depth) = depth {
@@ -183,7 +182,9 @@ pub fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
         return None;
     }
     let drafts = prepare_induction_artifacts(&serialized_model, &model, property_name, &result)?;
-    let bundle_obligations = if bundle_directory.is_some() {
+    let bundle_obligations = if bundle_directory.is_some()
+        && result.conclusion != InductionConclusion::InconsistentModel
+    {
         Some(induction_bundle_obligations(&drafts, &result)?)
     } else {
         None
@@ -191,23 +192,40 @@ pub fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
     let files = publish_induction_artifacts(output_prefix, &drafts)?;
     let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     let run_configuration = render_run_configuration(&snapshot, &model, property_name, depth);
-    if let (Some(directory), Some(obligations)) = (bundle_directory, bundle_obligations) {
-        let exported = write_induction_bundle(InductionBundle {
-            output_directory: directory,
-            snapshot: &snapshot,
-            serialized_model: &serialized_model,
-            model: &model,
-            property: selected,
-            run_configuration: &run_configuration,
-            depth,
-            duration_ms: elapsed_ms,
-            incomplete_boundary,
-            limits: PROVE_LIMITS,
-            trace_all,
-            trace_signals: &trace_signals,
-            conclusion: result.conclusion,
-            obligations,
-        });
+    if let Some(directory) = bundle_directory {
+        let exported = if let Some(obligations) = bundle_obligations {
+            write_induction_bundle(InductionBundle {
+                output_directory: directory,
+                snapshot: &snapshot,
+                serialized_model: &serialized_model,
+                model: &model,
+                property: selected,
+                run_configuration: &run_configuration,
+                depth,
+                duration_ms: elapsed_ms,
+                incomplete_boundary,
+                limits: PROVE_LIMITS,
+                trace_all,
+                trace_signals: &trace_signals,
+                conclusion: result.conclusion,
+                obligations,
+            })
+        } else {
+            write_induction_contradiction_bundle(
+                ReplayedBmcBundleRequest {
+                    output_directory: directory,
+                    snapshot: &snapshot,
+                    serialized_model: &serialized_model,
+                    model: &model,
+                    property_name,
+                    vacuity: "NOT_APPLICABLE",
+                    duration_ms: elapsed_ms,
+                    result: &result.initial_feasibility,
+                },
+                &run_configuration,
+            )
+            .map(|_| ())
+        };
         if let Err(error) = exported {
             eprintln!("Q3A_INDUCTION_ERROR {error}");
             return Some(ExitCode::from(3));

@@ -410,34 +410,13 @@ pub fn check_direct_k_induction(
     depth: u64,
     limits: SolveLimits,
 ) -> Result<KInductionResult, BmcError> {
-    if depth == 0 || depth > MAX_TRANSITIONS {
-        return Err(BmcError::new(format!(
-            "induction depth must be between 1 and {MAX_TRANSITIONS}"
-        )));
-    }
-
     let property = module
         .properties
         .iter()
         .find(|property| property.name == property_name)
         .ok_or_else(|| BmcError::new("induction target is missing"))?;
-    let horizon = induction_assertion_horizon(module, property)?;
-    let bound = depth
-        .checked_add(horizon)
-        .filter(|&value| value <= MAX_TRANSITIONS)
-        .ok_or_else(|| {
-            BmcError::new("induction depth and assertion horizon exceed the Rust limit")
-        })?;
-    // Feasibility must include at least one full attempt of every assumption.
-    // Base and step keep their own assertion horizons and omit open assumptions.
-    let feasibility_bound = module
-        .properties
-        .iter()
-        .filter(|property| property.kind == "assume")
-        .try_fold(bound, |maximum, property| {
-            let window = bounded_assumption_window(module, property)?;
-            Ok::<_, BmcError>(maximum.max(window.horizon as u64))
-        })?;
+    let bound = induction_step_bound(module, property, depth)?;
+    let feasibility_bound = complete_assumptions_bound(module, bound)?;
     let initial_feasibility = check_direct_goal_internal(
         module,
         property_name,
@@ -510,6 +489,44 @@ pub fn check_direct_k_induction(
         base: Some(base),
         step: Some(step),
     })
+}
+
+/// Determine the initialized induction feasibility bound for the selected
+/// assertion. It includes at least one complete attempt of every assumption.
+pub fn induction_feasibility_bound(
+    module: &TIRModule,
+    property: &TIRProperty,
+    depth: u64,
+) -> Result<u64, BmcError> {
+    complete_assumptions_bound(module, induction_step_bound(module, property, depth)?)
+}
+
+fn induction_step_bound(
+    module: &TIRModule,
+    property: &TIRProperty,
+    depth: u64,
+) -> Result<u64, BmcError> {
+    if depth == 0 || depth > MAX_TRANSITIONS {
+        return Err(BmcError::new(format!(
+            "induction depth must be between 1 and {MAX_TRANSITIONS}"
+        )));
+    }
+    let horizon = induction_assertion_horizon(module, property)?;
+    depth
+        .checked_add(horizon)
+        .filter(|&value| value <= MAX_TRANSITIONS)
+        .ok_or_else(|| BmcError::new("induction depth and assertion horizon exceed the Rust limit"))
+}
+
+fn complete_assumptions_bound(module: &TIRModule, bound: u64) -> Result<u64, BmcError> {
+    module
+        .properties
+        .iter()
+        .filter(|item| item.kind == "assume")
+        .try_fold(bound, |maximum, property| {
+            let window = bounded_assumption_window(module, property)?;
+            Ok(maximum.max(window.horizon as u64))
+        })
 }
 
 struct EncodedQuery<'a> {

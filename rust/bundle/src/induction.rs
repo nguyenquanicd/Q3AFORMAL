@@ -612,6 +612,17 @@ fn verify_run_configuration(
         "reports/run-configuration.json",
         "run_configuration",
     )?;
+    validate_run_configuration(bundle, &config, property, clock, depth, assumptions)
+}
+
+pub(super) fn validate_run_configuration(
+    bundle: &VerifiedBundle,
+    config: &JsonValue,
+    property: &str,
+    clock: &str,
+    depth: u64,
+    assumptions: &[&str],
+) -> Result<(), String> {
     let manifest = bundle.manifest();
     let project = manifest.at("project")?;
     let profile = manifest.at("profile")?;
@@ -634,9 +645,9 @@ fn verify_run_configuration(
             string(manifest, "reset_initial_policy")?,
         ),
     ] {
-        require_string(&config, key, expected)?;
+        require_string(config, key, expected)?;
     }
-    let build_id = string(&config, "build_id")?;
+    let build_id = string(config, "build_id")?;
     if build_id != string(build, "id")? && build_id != string(build, "executable_sha256")? {
         return Err("bundle induction run configuration has a different build identity".to_owned());
     }

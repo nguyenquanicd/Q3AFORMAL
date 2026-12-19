@@ -125,6 +125,14 @@ jobs:
           induction="$RUNNER_TEMP/rust-assumed-induction"
           "$tool" prove "$fixture" --engine induction --property p_link --k 2 --output-prefix "$induction" > rust-assumed-induction.json 2> rust-assumed-induction.log
           grep -qx "Q3A_INDUCTION_CERTIFICATE INDUCTIVE_PROOF_ACCEPTED" rust-assumed-induction.log
+          fixture=rust/source-manager/fixtures/lower-history-assumptions/direct.q3a
+          induction="$RUNNER_TEMP/rust-infeasible-induction"
+          bundle="$RUNNER_TEMP/rust-infeasible-induction-bundle"
+          rc=0
+          "$tool" prove "$fixture" --engine auto --property p_false --k 2 --output-prefix "$induction" --bundle-dir "$bundle" > rust-infeasible-induction.json 2> rust-infeasible-induction.log || rc=$?
+          test "$rc" -eq 1
+          grep -qx "Q3A_INDUCTION_STATUS INCONSISTENT_MODEL_OR_ASSUMPTIONS" rust-infeasible-induction.log
+          "$tool" --verify-bundle "$bundle" --require-source-model | grep -x "Q3A_BUNDLE_BMC_QUERY REVALIDATED status=INCONSISTENT_MODEL_OR_ASSUMPTIONS bound=2"
           test -f "$RUST_ANYTHING_FALLBACK_LOG"
           test ! -s "$RUST_ANYTHING_FALLBACK_LOG"
       - name: Run the installed-tool regressions

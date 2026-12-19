@@ -15,8 +15,8 @@ use q3aformal_transition::{
     check_bounded_assertion_activation, check_bounded_environment,
     check_bounded_environment_with_query_cnf, check_direct_assertion_with_query_cnf,
     check_direct_cover_with_query_cnf, encode_bounded_cover_query, encode_direct_assertion_query,
-    supports_bmc_counterexample_replay, supports_bmc_cover_replay, validate_bmc_counterexample,
-    validate_bmc_cover_witness,
+    induction_feasibility_bound, supports_bmc_counterexample_replay, supports_bmc_cover_replay,
+    validate_bmc_counterexample, validate_bmc_cover_witness,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -36,6 +36,11 @@ const MAX_PROOF_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TRANSITIONS: u64 = 64;
 const MAX_FRAME_BITS: u64 = 131_072;
+const MAX_INDUCTION_FEASIBILITY_TRANSITIONS: u64 = 10_000;
+const MAX_INDUCTION_FEASIBILITY_FRAME_BITS: u64 = 4_000_000;
+const RUN_CONFIGURATION_PATH: &str = "reports/run-configuration.json";
+pub const INDUCTION_CONTRADICTION_DETAIL: &str =
+    "induction model or assumptions are inconsistent before the proof obligations";
 const PRODUCT_BMC_LIMITS: SolveLimits = SolveLimits {
     decisions: 10_000,
     propagations: 1_000_000,
@@ -89,6 +94,8 @@ pub struct ReexecutedBmcPass {
     pub drat_records: u64,
     pub archived_drat_verified: bool,
     pub run_configuration_sha256: Option<String>,
+    pub induction_depth: Option<u64>,
+    pub boundary_incomplete: bool,
     pub query_cnf_regenerated: bool,
 }
 
@@ -182,7 +189,7 @@ fn verify_bmc_witness_bundle(
 pub fn verify_bmc_pass_bundle(
     bundle_directory: &Path,
 ) -> Option<Result<ReexecutedBmcPass, String>> {
-    verify_bmc_unsat_bundle(bundle_directory, "BOUNDED_PASS", Some("assert"))
+    verify_bmc_unsat_bundle(bundle_directory, "BOUNDED_PASS", Some("assert"), false)
 }
 
 /// Verify a Rust-authored bounded cover miss by regenerating its exact cover
@@ -190,7 +197,7 @@ pub fn verify_bmc_pass_bundle(
 pub fn verify_bmc_cover_miss_bundle(
     bundle_directory: &Path,
 ) -> Option<Result<ReexecutedBmcPass, String>> {
-    verify_bmc_unsat_bundle(bundle_directory, "UNKNOWN", Some("cover"))
+    verify_bmc_unsat_bundle(bundle_directory, "UNKNOWN", Some("cover"), false)
 }
 
 /// Revalidate an environment contradiction before a property query.
@@ -199,13 +206,31 @@ pub fn verify_bmc_cover_miss_bundle(
 pub fn verify_bmc_contradiction_bundle(
     bundle_directory: &Path,
 ) -> Option<Result<ReexecutedBmcPass, String>> {
-    verify_bmc_unsat_bundle(bundle_directory, "INCONSISTENT_MODEL_OR_ASSUMPTIONS", None)
+    verify_bmc_unsat_bundle(
+        bundle_directory,
+        "INCONSISTENT_MODEL_OR_ASSUMPTIONS",
+        None,
+        false,
+    )
+}
+
+/// Revalidate the BMC-shaped infeasibility archive emitted by k-induction.
+pub fn verify_induction_contradiction_bundle(
+    bundle_directory: &Path,
+) -> Option<Result<ReexecutedBmcPass, String>> {
+    verify_bmc_unsat_bundle(
+        bundle_directory,
+        "INCONSISTENT_MODEL_OR_ASSUMPTIONS",
+        None,
+        true,
+    )
 }
 
 fn verify_bmc_unsat_bundle(
     bundle_directory: &Path,
     expected_status: &str,
     expected_property_kind: Option<&str>,
+    induction_only: bool,
 ) -> Option<Result<ReexecutedBmcPass, String>> {
     if !bundle_directory.is_dir() {
         return None;
@@ -236,11 +261,25 @@ fn verify_bmc_unsat_bundle(
     let legacy_contradiction = expected_property_kind.is_none()
         && build_id.len() == 64
         && build_id.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let result = manifest.at("result").ok()?;
+    let induction_marker =
+        rust_build && string_field(result, "detail").ok() == Some(INDUCTION_CONTRADICTION_DETAIL);
+    let has_configuration = manifest
+        .at("artifacts")
+        .ok()?
+        .array()
+        .ok()?
+        .iter()
+        .any(|entry| {
+            string_field(entry, "path").ok() == Some(RUN_CONFIGURATION_PATH)
+                || string_field(entry, "role").ok() == Some("run_configuration")
+        });
     if string_field(&manifest, "schema_version").ok()? != BUNDLE_SCHEMA
         || string_field(&manifest, "command").ok()? != "bmc"
         || string_field(manifest.at("result").ok()?, "status").ok()? != expected_status
         || string_field(manifest.at("result").ok()?, "algorithm").ok()? != "bounded-model-checking"
         || (!rust_build && !legacy_contradiction)
+        || (induction_only && !induction_marker && !(legacy_contradiction && has_configuration))
     {
         return None;
     }
@@ -253,6 +292,7 @@ fn verify_bmc_unsat_bundle(
                 expected_status,
                 expected_property_kind,
                 legacy_contradiction,
+                induction_only || induction_marker,
             ) {
                 Ok(pass) => Some(Ok(pass)),
                 // C++ retains authority for archives outside exact Rust parity.
@@ -268,6 +308,7 @@ fn verify_bmc_unsat_query(
     expected_status: &str,
     expected_property_kind: Option<&str>,
     legacy_contradiction: bool,
+    require_induction_configuration: bool,
 ) -> Result<ReexecutedBmcPass, String> {
     let manifest = bundle.manifest();
     let result = manifest.at("result")?;
@@ -279,7 +320,12 @@ fn verify_bmc_unsat_query(
     if result_status != expected_status || algorithm != "bounded-model-checking" {
         return Err("bundle result is not the expected bounded UNSAT result".to_owned());
     }
-    if bound > MAX_TRANSITIONS {
+    let maximum_bound = if require_induction_configuration {
+        MAX_INDUCTION_FEASIBILITY_TRANSITIONS
+    } else {
+        MAX_TRANSITIONS
+    };
+    if bound > maximum_bound {
         return Err("PASS bundle is outside the Rust reexecution envelope".to_owned());
     }
     let contradiction = expected_property_kind.is_none();
@@ -341,10 +387,17 @@ fn verify_bmc_unsat_query(
                 )
         })
         .ok_or_else(|| format!("selected property is missing from saved T-IR: {property_name}"))?;
-    let run_configuration_sha256 = if legacy_contradiction {
-        verify_legacy_bmc_run_configuration(bundle, &model, property, bound, &assumptions)?
+    let (run_configuration_sha256, induction_depth) = if contradiction {
+        verify_bmc_contradiction_configuration(
+            bundle,
+            &model,
+            property,
+            bound,
+            &assumptions,
+            require_induction_configuration,
+        )?
     } else {
-        None
+        (None, None)
     };
     if !contradiction
         && !expect_cover
@@ -359,9 +412,14 @@ fn verify_bmc_unsat_query(
         .iter()
         .try_fold(0_u64, |sum, signal| sum.checked_add(signal.width))
         .ok_or_else(|| "T-IR frame width overflows".to_owned())?;
+    let maximum_frame_bits = if induction_depth.is_some() {
+        MAX_INDUCTION_FEASIBILITY_FRAME_BITS
+    } else {
+        MAX_FRAME_BITS
+    };
     if frame_bits
         .checked_mul(bound + 1)
-        .is_none_or(|bits| bits > MAX_FRAME_BITS)
+        .is_none_or(|bits| bits > maximum_frame_bits)
     {
         return Err("saved model exceeds the Rust PASS frame-width limit".to_owned());
     }
@@ -550,25 +608,32 @@ fn verify_bmc_unsat_query(
         drat_records,
         archived_drat_verified: !legacy_contradiction,
         run_configuration_sha256,
+        induction_depth,
+        boundary_incomplete: expected_boundary == "INCOMPLETE",
         query_cnf_regenerated: true,
     })
 }
 
-fn verify_legacy_bmc_run_configuration(
+fn verify_bmc_contradiction_configuration(
     bundle: &VerifiedBundle,
     model: &TIRModule,
     property: &TIRProperty,
     bound: u64,
     assumptions: &[&str],
-) -> Result<Option<String>, String> {
-    const PATH: &str = "reports/run-configuration.json";
+    require_induction: bool,
+) -> Result<(Option<String>, Option<u64>), String> {
+    const PATH: &str = RUN_CONFIGURATION_PATH;
     const ROLE: &str = "run_configuration";
     let mut records = bundle
         .artifacts()
         .iter()
         .filter(|(path, record)| path.as_str() == PATH || record.role == ROLE);
     let Some((path, record)) = records.next() else {
-        return Ok(None);
+        return if require_induction {
+            Err("induction infeasibility bundle is missing its run configuration".to_owned())
+        } else {
+            Ok((None, None))
+        };
     };
     if path != PATH || record.role != ROLE || records.next().is_some() {
         return Err("invalid archived run configuration path or role".to_owned());
@@ -576,6 +641,35 @@ fn verify_legacy_bmc_run_configuration(
     let bytes = bundle.read_artifact(PATH, MAX_RESULT_BYTES)?;
     let config = parse(std::str::from_utf8(&bytes).map_err(|error| error.to_string())?)
         .map_err(|error| error.to_string())?;
+    if config.at("engine")?.string()? == "induction" {
+        let depth = config.at("induction_depth")?.number()?;
+        let build_id = string_field(bundle.manifest().at("build")?, "id")?;
+        if build_id.starts_with("q3aformal-rust-") && !(1..=8).contains(&depth) {
+            return Err("saved induction depth exceeds the native proof envelope".to_owned());
+        }
+        crate::induction::validate_run_configuration(
+            bundle,
+            &config,
+            &property.name,
+            &property.clock,
+            depth,
+            assumptions,
+        )?;
+        let reproduced = induction_feasibility_bound(model, property, depth)
+            .map_err(|error| error.to_string())?;
+        if bound != reproduced {
+            return Err(
+                "saved induction feasibility bound disagrees with the proof depth and horizons"
+                    .to_owned(),
+            );
+        }
+        return Ok((Some(record.sha256.clone()), Some(depth)));
+    }
+    if require_induction {
+        return Err(
+            "expected an induction run configuration for the infeasibility bundle".to_owned(),
+        );
+    }
     let manifest = bundle.manifest();
     let project = manifest.at("project")?;
     let profile = manifest.at("profile")?;
@@ -693,7 +787,7 @@ fn verify_legacy_bmc_run_configuration(
             }
         }
     }
-    Ok(Some(record.sha256.clone()))
+    Ok((Some(record.sha256.clone()), None))
 }
 
 fn verify_archived_drat(

@@ -1,5 +1,6 @@
 use q3aformal_bundle::{
-    ArtifactPayload, BundleWriteRequest, source_snapshot_artifacts, write_result_bundle,
+    ArtifactPayload, BundleWriteRequest, INDUCTION_CONTRADICTION_DETAIL, source_snapshot_artifacts,
+    write_result_bundle,
 };
 use q3aformal_json::JsonValue;
 use q3aformal_model::{PropertySignalIndex, TIRModule};
@@ -70,18 +71,37 @@ pub(super) fn write_bmc_cover_bundle(
 pub(super) fn write_bmc_contradiction_bundle(
     request: ReplayedBmcBundleRequest<'_>,
 ) -> Result<PathBuf, String> {
-    write_bmc_bundle(request, BmcEvidence::EnvironmentContradiction)
+    write_bmc_bundle(
+        request,
+        BmcEvidence::EnvironmentContradiction {
+            induction_configuration: None,
+        },
+    )
 }
 
-enum BmcEvidence {
+pub(super) fn write_induction_contradiction_bundle(
+    request: ReplayedBmcBundleRequest<'_>,
+    run_configuration: &str,
+) -> Result<PathBuf, String> {
+    write_bmc_bundle(
+        request,
+        BmcEvidence::EnvironmentContradiction {
+            induction_configuration: Some(run_configuration),
+        },
+    )
+}
+
+enum BmcEvidence<'a> {
     Property,
     IndexedWitness,
-    EnvironmentContradiction,
+    EnvironmentContradiction {
+        induction_configuration: Option<&'a str>,
+    },
 }
 
 fn write_bmc_bundle(
     request: ReplayedBmcBundleRequest<'_>,
-    evidence: BmcEvidence,
+    evidence: BmcEvidence<'_>,
 ) -> Result<PathBuf, String> {
     let ReplayedBmcBundleRequest {
         output_directory,
@@ -101,7 +121,13 @@ fn write_bmc_bundle(
         })
         .ok_or_else(|| "selected property is missing from the lowered model".to_owned())?;
     let cover_goal = property.kind == "cover";
-    let contradiction = matches!(evidence, BmcEvidence::EnvironmentContradiction);
+    let contradiction = matches!(evidence, BmcEvidence::EnvironmentContradiction { .. });
+    let induction_configuration = match evidence {
+        BmcEvidence::EnvironmentContradiction {
+            induction_configuration,
+        } => induction_configuration,
+        _ => None,
+    };
     if contradiction && (result.status != SatStatus::Unsatisfiable || !result.drat_checked) {
         return Err("environment contradiction requires a checked UNSAT proof".to_owned());
     }
@@ -194,6 +220,14 @@ fn write_bmc_bundle(
         contents: model_bytes,
         sha256: model_sha256.clone(),
     });
+    if let Some(configuration) = induction_configuration {
+        artifacts.push(ArtifactPayload {
+            path: "reports/run-configuration.json".to_owned(),
+            role: "run_configuration".to_owned(),
+            contents: Arc::from(configuration.as_bytes()),
+            sha256: String::new(),
+        });
+    }
     artifacts.push(ArtifactPayload {
         path: query_path.clone(),
         role: "query_cnf".to_owned(),
@@ -284,6 +318,9 @@ fn write_bmc_bundle(
         ("cnf_sha256", text(&query_sha256)),
     ]);
     let detail = match status {
+        "INCONSISTENT_MODEL_OR_ASSUMPTIONS" if induction_configuration.is_some() => {
+            INDUCTION_CONTRADICTION_DETAIL
+        }
         "INCONSISTENT_MODEL_OR_ASSUMPTIONS" => {
             "bounded model or assumptions are inconsistent before the property query"
         }

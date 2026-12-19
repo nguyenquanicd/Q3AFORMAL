@@ -5,7 +5,11 @@ use std::process::ExitCode;
 mod interruption_record;
 
 pub(super) fn try_run_induction(argument: &OsStr) -> Option<ExitCode> {
-    let verification = q3aformal_bundle::verify_induction_bundle(Path::new(argument))?;
+    let path = Path::new(argument);
+    let Some(verification) = q3aformal_bundle::verify_induction_bundle(path) else {
+        return q3aformal_bundle::verify_induction_contradiction_bundle(path)
+            .map(report_bmc_reexecution);
+    };
     Some(match verification {
         Ok(proof) => {
             println!("Q3A_BUNDLE_INTEGRITY VERIFIED");
@@ -182,7 +186,13 @@ pub(super) fn try_run(argument: &OsStr) -> Option<ExitCode> {
     }
     let verification = q3aformal_bundle::verify_bmc_pass_bundle(path)
         .or_else(|| q3aformal_bundle::verify_bmc_contradiction_bundle(path))?;
-    Some(match verification {
+    Some(report_bmc_reexecution(verification))
+}
+
+fn report_bmc_reexecution(
+    verification: Result<q3aformal_bundle::ReexecutedBmcPass, String>,
+) -> ExitCode {
+    match verification {
         Ok(pass) => {
             println!("Q3A_BUNDLE_INTEGRITY VERIFIED");
             println!("Q3A_BUNDLE_RUN_ID {:?}", pass.run_id);
@@ -202,7 +212,21 @@ pub(super) fn try_run(argument: &OsStr) -> Option<ExitCode> {
                 "Q3A_BUNDLE_DRAT_REGENERATED"
             };
             println!("{drat} ACCEPTED records={}", pass.drat_records);
-            println!("Q3A_BUNDLE_SOURCE_MODEL UNVERIFIED");
+            if pass.induction_depth.is_some() {
+                println!("Q3A_BUNDLE_SOURCE_MODEL VERIFIED");
+                println!(
+                    "Q3A_BUNDLE_BMC_QUERY REVALIDATED status={} bound={}",
+                    pass.result_status, pass.bound
+                );
+                let boundary = if pass.boundary_incomplete {
+                    "INCOMPLETE"
+                } else {
+                    "COMPLETE"
+                };
+                println!("Q3A_BUNDLE_BMC_BOUNDARY_OBLIGATIONS {boundary}");
+            } else {
+                println!("Q3A_BUNDLE_SOURCE_MODEL UNVERIFIED");
+            }
             println!("Q3A_BUNDLE_SOURCE_TO_TIR RECOMPILED_MATCHED");
             println!("Q3A_BUNDLE_SOURCE_SEMANTICS INDEPENDENTLY_UNVERIFIED");
             let scope = if pass.result_status == "INCONSISTENT_MODEL_OR_ASSUMPTIONS" {
@@ -218,5 +242,5 @@ pub(super) fn try_run(argument: &OsStr) -> Option<ExitCode> {
             eprintln!("Q3A_BUNDLE_ERROR {error}");
             ExitCode::from(1)
         }
-    })
+    }
 }
