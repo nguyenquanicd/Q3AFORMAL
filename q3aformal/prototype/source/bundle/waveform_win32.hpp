@@ -26,6 +26,10 @@ struct WaveSignal {
     std::wstring name;
     unsigned width;
     std::vector<WaveChange> changes;
+    // A sampled clock has one abstract rising edge per frame.
+    bool sampled_clock = false;
+    // Scheduled event lanes mark only the events recorded in the trace.
+    std::optional<std::vector<std::uint64_t>> events = std::nullopt;
 };
 
 struct WaveSampleRange {

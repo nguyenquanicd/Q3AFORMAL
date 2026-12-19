@@ -9,10 +9,13 @@
 
 namespace q3a::bundle {
 
+enum class SamplingLane { EverySample, MaskHigh };
+
 struct DebugView {
     std::map<std::string, std::string> run;
     std::vector<std::string> assumptions;
     std::vector<std::string> clocks;
+    std::map<std::string, SamplingLane> sampling_lanes;
     std::vector<lowering::TIRSignal> signals;
     std::vector<std::string> selected;
     std::map<std::string, std::string> resets;
