@@ -1,3 +1,5 @@
+use crate::bundle_create::{InductionProof, ProvenInductionBundle, write_proven_induction_bundle};
+use q3aformal_bundle::{INDUCTION_BUNDLE_LIMITS as PROVE_LIMITS, induction_query_kind};
 use q3aformal_model::{TIRModule, TypedExpression, serialize_tir};
 use q3aformal_sat::{
     CHECKER_ID, DratLimits, SatStatus, artifact_metadata_for_inputs, sha256_hex, sha256_reader,
@@ -24,17 +26,13 @@ const MAX_EXPRESSION_NODES: usize = 2048;
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 const MAX_SOURCES: usize = 32;
 const MAX_DRAT_CHECKER_BYTES: u64 = 256 * 1024 * 1024;
-const PROVE_LIMITS: q3aformal_sat::SolveLimits = q3aformal_sat::SolveLimits {
-    decisions: 10_000,
-    propagations: 1_000_000,
-    restart_search: false,
-};
 const RESET_POLICY: &str = "Q3A-P0-R0.9.1: synchronous reset is modeled in each transition; RTL initial state is unconstrained; generated $past history-valid state is false in base/BMC frame zero and arbitrary in the induction step";
 
 struct InductionInvocation<'a> {
     project: &'a Path,
     property: &'a str,
     output_prefix: &'a Path,
+    bundle_directory: Option<&'a Path>,
     depth: u64,
     auto: bool,
 }
@@ -60,6 +58,16 @@ fn parse_arguments(arguments: &[OsString]) -> Option<InductionInvocation<'_>> {
     }
     // The reference only moves the induction options into order for an
     // explicitly selected automatic engine.
+    let (options, bundle_directory) = match options {
+        [rest @ .., key, directory] if key == "--bundle-dir" && !auto => {
+            let directory = directory.to_str()?;
+            if directory.is_empty() || directory.starts_with("--") {
+                return None;
+            }
+            (rest, Some(Path::new(directory)))
+        }
+        _ => (options, None),
+    };
     let (depth, prefix) = match options {
         [key, prefix] if key == "--output-prefix" => (None, prefix),
         [k, depth, output, prefix] if k == "--k" && output == "--output-prefix" => {
@@ -90,6 +98,7 @@ fn parse_arguments(arguments: &[OsString]) -> Option<InductionInvocation<'_>> {
         project,
         property,
         output_prefix: Path::new(prefix),
+        bundle_directory,
         depth,
         auto,
     })
@@ -101,10 +110,11 @@ pub fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
         project,
         property: property_name,
         output_prefix,
+        bundle_directory,
         depth,
         auto,
     } = parse_arguments(arguments)?;
-    if !output_prefix_available(output_prefix) {
+    if !output_prefix_available(output_prefix) || bundle_directory.is_some_and(Path::exists) {
         return None;
     }
 
@@ -117,6 +127,9 @@ pub fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
     }
 
     let result = check_direct_k_induction(&model, property_name, depth, PROVE_LIMITS).ok()?;
+    if bundle_directory.is_some() && result.conclusion != InductionConclusion::Proven {
+        return None;
+    }
     let feasibility_status = result.initial_feasibility.status;
     let feasibility_bound = result.initial_feasibility.transitions;
     let selected = model
@@ -136,14 +149,42 @@ pub fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
     {
         return None;
     }
-    let files = create_induction_artifacts(
-        output_prefix,
-        &serialized_model,
-        &model,
-        property_name,
-        &result,
-    )?;
+    let drafts = prepare_induction_artifacts(&serialized_model, &model, property_name, &result)?;
+    let files = publish_induction_artifacts(output_prefix, &drafts)?;
     let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    let run_configuration = render_run_configuration(&snapshot, &model, property_name, depth);
+    if let Some(directory) = bundle_directory {
+        let proof = |phase: &str| {
+            let bytes = |suffix: &str| {
+                drafts
+                    .iter()
+                    .find(|draft| draft.suffix == suffix)
+                    .map(|draft| draft.contents.as_ref())
+            };
+            Some(InductionProof {
+                query: bytes(&format!("{phase}.cnf"))?,
+                artifact: bytes(&format!("{phase}.q3adrat"))?,
+            })
+        };
+        let exported = write_proven_induction_bundle(ProvenInductionBundle {
+            output_directory: directory,
+            snapshot: &snapshot,
+            serialized_model: &serialized_model,
+            model: &model,
+            property: selected,
+            run_configuration: &run_configuration,
+            depth,
+            duration_ms: elapsed_ms,
+            incomplete_boundary,
+            limits: PROVE_LIMITS,
+            proofs: [proof("base")?, proof("step")?],
+        });
+        if let Err(error) = exported {
+            eprintln!("Q3A_INDUCTION_ERROR {error}");
+            return Some(ExitCode::from(3));
+        }
+        eprintln!("Q3A_BUNDLE_CREATED {}", quoted_path(directory));
+    }
     let status = product_status(result.conclusion, depth);
     let exit_code = product_exit_code(result.conclusion);
     let decisions = result.initial_feasibility.solve.decisions
@@ -165,10 +206,9 @@ pub fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
             .as_ref()
             .map_or(0, |obligation| obligation.solve.propagations);
     let result_json = render_result_json(
-        &snapshot,
-        &model,
+        &run_configuration,
+        bundle_directory,
         property_name,
-        depth,
         ResultSummary {
             status: &status,
             exit_code,
@@ -368,13 +408,12 @@ struct ArtifactDraft<'a> {
     contents: Cow<'a, [u8]>,
 }
 
-fn create_induction_artifacts(
-    output_prefix: &Path,
+fn prepare_induction_artifacts<'a>(
     serialized_model: &str,
     model: &TIRModule,
     property: &str,
-    result: &KInductionResult,
-) -> Option<PublishedArtifacts> {
+    result: &'a KInductionResult,
+) -> Option<Vec<ArtifactDraft<'a>>> {
     let model_hash = sha256_hex(serialized_model.as_bytes()).ok()?;
     let mut drafts = Vec::new();
     if result.initial_feasibility.status != SatStatus::Satisfiable {
@@ -413,12 +452,16 @@ fn create_induction_artifacts(
             step,
         )?;
     }
-    if drafts.is_empty() {
-        return None;
-    }
+    (!drafts.is_empty()).then_some(drafts)
+}
+
+fn publish_induction_artifacts(
+    output_prefix: &Path,
+    drafts: &[ArtifactDraft<'_>],
+) -> Option<PublishedArtifacts> {
     let absolute_prefix = absolute_output_prefix(output_prefix)?;
     let mut paths = PublishedArtifacts::default();
-    for draft in &drafts {
+    for draft in drafts {
         let path = append_suffix(&absolute_prefix, &format!(".{}", draft.suffix));
         if path.exists() {
             return None;
@@ -488,14 +531,13 @@ fn append_obligation_artifacts<'a>(
                 return None;
             }
             let proof_body = result.drat_proof.as_deref()?;
-            let query_kind = match obligation {
-                "initial" => "initial-feasibility",
-                "base" => "induction-base",
-                "step" => "induction-step",
-                _ => return None,
+            let query_kind = if obligation == "initial" {
+                "initial-feasibility".to_owned()
+            } else {
+                induction_query_kind(depth, obligation)
             };
             let artifact = frame_checked_proof(
-                query_kind,
+                &query_kind,
                 serialized_model,
                 query,
                 proof_body,
@@ -675,26 +717,12 @@ struct ResultSummary<'a> {
     auto: bool,
 }
 
-fn render_result_json(
+fn render_run_configuration(
     snapshot: &ProjectSourceSnapshot,
     model: &TIRModule,
     property: &str,
     depth: u64,
-    summary: ResultSummary<'_>,
 ) -> String {
-    let ResultSummary {
-        status,
-        exit_code,
-        feasibility_status,
-        feasibility_bound,
-        incomplete_boundary,
-        activation,
-        elapsed_ms,
-        decisions,
-        propagations,
-        auto,
-    } = summary;
-    let manifest_hash = sha256_hex(&snapshot.manifest.contents).unwrap_or_default();
     let build_id = std::env::current_exe()
         .ok()
         .and_then(|path| File::open(path).ok())
@@ -713,21 +741,12 @@ fn render_result_json(
         .collect::<Vec<_>>()
         .join(",");
     let clock = model.clocks.first().map(String::as_str).unwrap_or("");
-    let mut output = String::from("{\"schema_version\":1,\"exit_code\":");
-    output.push_str(&exit_code.to_string());
-    output.push_str(",\"status\":");
-    output.push_str(&json_string(status));
-    if auto {
-        output.push_str(
-            ",\"engine_selection\":{\"requested\":\"auto\",\"selected\":\"induction\",\"reason\":\"induction_requested\"}",
-        );
-    }
-    output.push_str(",\"run_configuration\":{\"engine\":\"induction\",\"build_id\":");
+    let mut output = String::from("{\"engine\":\"induction\",\"build_id\":");
     output.push_str(&json_string(&build_id));
     output.push_str(",\"source_set_sha256\":");
     output.push_str(&json_string(&snapshot.source_set_sha256));
     output.push_str(",\"project_manifest_sha256\":");
-    output.push_str(&json_string(&manifest_hash));
+    output.push_str(&json_string(&snapshot.manifest.sha256));
     output.push_str(&format!(
         ",\"manifest_version\":{}",
         snapshot.manifest_version
@@ -762,7 +781,44 @@ fn render_result_json(
         "Rust k-induction envelope: depth <= {MAX_DEPTH}, signals <= {MAX_SIGNALS}, total signal width <= {MAX_TOTAL_SIGNAL_BITS}, decisions <= {}, propagations <= {}; host working-set telemetry not collected",
         PROVE_LIMITS.decisions, PROVE_LIMITS.propagations
     )));
-    output.push_str(",\"resource_telemetry\":\"NOT_MEASURED\"},\"elapsed_ms\":");
+    output.push_str(",\"resource_telemetry\":\"NOT_MEASURED\"}");
+    output
+}
+
+fn render_result_json(
+    run_configuration: &str,
+    bundle_directory: Option<&Path>,
+    property: &str,
+    summary: ResultSummary<'_>,
+) -> String {
+    let ResultSummary {
+        status,
+        exit_code,
+        feasibility_status,
+        feasibility_bound,
+        incomplete_boundary,
+        activation,
+        elapsed_ms,
+        decisions,
+        propagations,
+        auto,
+    } = summary;
+    let mut output = String::from("{\"schema_version\":1,\"exit_code\":");
+    output.push_str(&exit_code.to_string());
+    output.push_str(",\"status\":");
+    output.push_str(&json_string(status));
+    if let Some(directory) = bundle_directory {
+        output.push_str(",\"bundle_dir\":");
+        output.push_str(&quoted_path(directory));
+    }
+    if auto {
+        output.push_str(
+            ",\"engine_selection\":{\"requested\":\"auto\",\"selected\":\"induction\",\"reason\":\"induction_requested\"}",
+        );
+    }
+    output.push_str(",\"run_configuration\":");
+    output.push_str(run_configuration);
+    output.push_str(",\"elapsed_ms\":");
     output.push_str(&elapsed_ms.to_string());
     output.push_str(",\"solver_stats\":{\"decisions\":");
     output.push_str(&decisions.to_string());

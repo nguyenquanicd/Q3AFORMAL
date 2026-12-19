@@ -748,7 +748,7 @@ fn verify_archived_drat(
     Ok(proof_check.proof_records)
 }
 
-fn recompile_source_snapshot(
+pub(super) fn recompile_source_snapshot(
     bundle: &VerifiedBundle,
     saved_model: &[u8],
     allow_assumptions: bool,
@@ -1383,7 +1383,7 @@ fn property_boundary(
     })
 }
 
-fn validate_result_document(
+pub(super) fn validate_result_document(
     document: &JsonValue,
     schema: &str,
     property: &str,
@@ -1406,7 +1406,10 @@ fn validate_result_document(
     Ok(())
 }
 
-fn validate_assumption_names(saved: &[JsonValue], expected: &[&str]) -> Result<(), String> {
+pub(super) fn validate_assumption_names(
+    saved: &[JsonValue],
+    expected: &[&str],
+) -> Result<(), String> {
     if saved.len() != expected.len()
         || saved
             .iter()
@@ -1418,7 +1421,7 @@ fn validate_assumption_names(saved: &[JsonValue], expected: &[&str]) -> Result<(
     Ok(())
 }
 
-fn validate_property_signals(
+pub(super) fn validate_property_signals(
     document: &JsonValue,
     model: &TIRModule,
     property: &TIRProperty,

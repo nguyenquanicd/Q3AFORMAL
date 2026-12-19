@@ -168,6 +168,14 @@ fn main() -> ExitCode {
         return code;
     }
     if rust_enabled
+        && argv.len() == 4
+        && argv[1] == "--verify-bundle"
+        && argv[3] == "--require-source-model"
+        && let Some(code) = bundle_verify::try_run_induction(&argv[2])
+    {
+        return code;
+    }
+    if rust_enabled
         && argv.len() == 3
         && argv[1] == "--verify-bundle"
         && let Some(code) = bundle_verify::try_run(&argv[2])

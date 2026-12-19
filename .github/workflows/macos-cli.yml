@@ -106,10 +106,12 @@ jobs:
           "$tool" --verify-bundle "$bundle" | grep -x "Q3A_BUNDLE_TRACE_REPLAY VALIDATED frames=4 candidate_frame=3"
           fixture=q3aformal/prototype/pdr-pipeline.q3a
           induction="$RUNNER_TEMP/rust-history-induction"
-          "$tool" prove "$fixture" --engine induction --property p_safe --k 2 --output-prefix "$induction" > rust-history-induction.json 2> rust-history-induction.log
+          bundle="$RUNNER_TEMP/rust-history-induction-bundle"
+          "$tool" prove "$fixture" --engine induction --property p_safe --k 2 --output-prefix "$induction" --bundle-dir "$bundle" > rust-history-induction.json 2> rust-history-induction.log
           grep -qx "Q3A_INDUCTION_CERTIFICATE INDUCTIVE_PROOF_ACCEPTED" rust-history-induction.log
           test -s "$induction.base.q3adrat"
           test -s "$induction.step.q3adrat"
+          "$tool" --verify-bundle "$bundle" --require-source-model | grep -x "Q3A_BUNDLE_STATUS REVALIDATED"
           fixture=rust/source-manager/fixtures/lower-hierarchy-fixed-temporal/project.q3a
           induction="$RUNNER_TEMP/rust-temporal-induction"
           "$tool" prove "$fixture" --engine induction --property p_later --k 1 --output-prefix "$induction" > rust-temporal-induction.json 2> rust-temporal-induction.log

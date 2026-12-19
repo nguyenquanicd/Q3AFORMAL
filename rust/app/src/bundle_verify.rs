@@ -4,10 +4,42 @@ use std::process::ExitCode;
 
 mod interruption_record;
 
+pub(super) fn try_run_induction(argument: &OsStr) -> Option<ExitCode> {
+    let verification = q3aformal_bundle::verify_induction_proven_bundle(Path::new(argument))?;
+    Some(match verification {
+        Ok(proof) => {
+            println!("Q3A_BUNDLE_INTEGRITY VERIFIED");
+            println!("Q3A_BUNDLE_RUN_ID {:?}", proof.run_id);
+            println!("Q3A_BUNDLE_RESULT_STATUS PROVEN");
+            println!("Q3A_BUNDLE_PROPERTY {:?}", proof.property);
+            println!("Q3A_BUNDLE_MODEL_SHA256 {}", proof.model_sha256);
+            println!("Q3A_BUNDLE_SOURCE_MODEL VERIFIED");
+            println!("Q3A_BUNDLE_SOURCE_TO_TIR RECOMPILED_MATCHED");
+            println!("Q3A_BUNDLE_SOURCE_SEMANTICS INDEPENDENTLY_UNVERIFIED");
+            println!(
+                "Q3A_BUNDLE_INDUCTION_FEASIBILITY VERIFIED bound={}",
+                proof.feasibility_bound
+            );
+            println!("Q3A_BUNDLE_PROOF_CHECK ACCEPTED id=base");
+            println!("Q3A_BUNDLE_PROOF_CHECK ACCEPTED id=step");
+            println!("Q3A_BUNDLE_REVALIDATION ACCEPTED proof_artifacts=2");
+            println!("Q3A_BUNDLE_STATUS REVALIDATED");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Q3A_BUNDLE_ERROR {error}");
+            ExitCode::from(1)
+        }
+    })
+}
+
 /// Handle the Rust-supported BMC witness bundle slice. `None` means the
 /// serialized result class is outside this slice and should use the reference
 /// verifier; a recognized but invalid bundle fails closed.
 pub(super) fn try_run(argument: &OsStr) -> Option<ExitCode> {
+    if let Some(code) = try_run_induction(argument) {
+        return Some(code);
+    }
     let path = Path::new(argument);
     if path.is_file() {
         return interruption_record::try_run(path);
