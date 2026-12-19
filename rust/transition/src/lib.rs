@@ -7,8 +7,8 @@
 
 use q3aformal_four_state::PackedValue;
 use q3aformal_model::{
-    TIRModule, TIRProperty, TIRSequence, TypedExpression, bounded_scalar_sequence_horizon,
-    sequence_paths,
+    TIRModule, TIRProperty, TIRSequence, TypedExpression, bounded_induction_property_horizon,
+    bounded_scalar_sequence_horizon, sequence_paths,
 };
 use q3aformal_sat::{
     Cnf, CnfBuildError, CnfBuilder, DratLimits, Literal, SatStatus, SolveLimits, SolveResult,
@@ -191,6 +191,7 @@ struct SignalLayout {
 enum QueryMode {
     Bounded { cover_goal: bool },
     BoundedEnvironment,
+    InductionBase { depth: u64 },
     InductionStep { depth: u64 },
     InitialFeasibility,
 }
@@ -374,8 +375,8 @@ pub fn check_direct_cover_with_query_cnf(
     )
 }
 
-/// Performs a bounded base check and a k-induction step for the direct
-/// one-term assertion subset. `Proven` is returned only when both UNSAT
+/// Performs a bounded base check and a k-induction step for the finite
+/// linear assertion subset. `Proven` is returned only when both UNSAT
 /// obligations carry independently accepted DRAT proofs. A SAT induction
 /// step is reported as `NotKInductive`; it is not a reachable counterexample.
 pub fn check_direct_k_induction(
@@ -390,10 +391,22 @@ pub fn check_direct_k_induction(
         )));
     }
 
+    let property = module
+        .properties
+        .iter()
+        .find(|property| property.name == property_name)
+        .ok_or_else(|| BmcError::new("induction target is missing"))?;
+    let horizon = induction_assertion_horizon(module, property)?;
+    let bound = depth
+        .checked_add(horizon)
+        .filter(|&value| value <= MAX_TRANSITIONS)
+        .ok_or_else(|| {
+            BmcError::new("induction depth and assertion horizon exceed the Rust limit")
+        })?;
     let initial_feasibility = check_direct_goal_internal(
         module,
         property_name,
-        depth,
+        bound,
         limits,
         QueryMode::InitialFeasibility,
         true,
@@ -428,15 +441,15 @@ pub fn check_direct_k_induction(
     let base = check_direct_goal_internal(
         module,
         property_name,
-        depth - 1,
+        bound - 1,
         limits,
-        QueryMode::Bounded { cover_goal: false },
+        QueryMode::InductionBase { depth },
         true,
     )?;
     let step = check_direct_goal_internal(
         module,
         property_name,
-        depth,
+        bound,
         limits,
         QueryMode::InductionStep { depth },
         true,
@@ -530,21 +543,18 @@ fn encode_direct_goal<'a>(
         })
         .transpose()?;
     let (history_guard, sequence_goal) = if let Some(property) = property {
-        if matches!(mode, QueryMode::Bounded { cover_goal: false }) {
+        if !mode.cover_goal() {
             let guard = bounded_history_guard(module, property)?;
             let sequence_window = bounded_sequence_window(module, property)?;
             if sequence_window.is_none() {
                 validate_direct_property_kind(module, property, "assert")?;
             }
             (guard, sequence_window.map(BoundedSequenceGoal::Assertion))
-        } else if mode.cover_goal() {
+        } else {
             (
                 bounded_history_guard(module, property)?,
                 bounded_cover_sequence(module, property)?,
             )
-        } else {
-            validate_direct_property_kind(module, property, "assert")?;
-            (bounded_history_guard(module, property)?, None)
         }
     } else {
         (None, None)
@@ -732,30 +742,24 @@ fn encode_direct_goal<'a>(
                 builder.add_clause(&clause)?;
             }
         }
-        QueryMode::InductionStep { depth } => {
+        QueryMode::InductionBase { depth } | QueryMode::InductionStep { depth } => {
             let property =
                 property.ok_or_else(|| BmcError::new("induction property is missing"))?;
-            for (frame_index, frame) in frames.iter().enumerate() {
-                let predicate = encode_expression(
-                    &property.antecedent.terms[0].predicate,
-                    frame,
-                    &signal_layouts,
-                    &mut builder,
-                )?;
-                let [predicate] = predicate.as_slice() else {
-                    return Err(BmcError::new("property predicate did not lower to one bit"));
-                };
-                // A disabled history guard makes the sampled assertion vacuously true.
-                let value = if let Some(guard) = history_guard {
-                    make_or(
-                        &mut builder,
-                        frame[signal_layouts[guard].offset].invert(),
-                        *predicate,
-                    )?
-                } else {
-                    *predicate
-                };
-                add_unit(&mut builder, value, (frame_index as u64) < depth)?;
+            let step = mode.is_induction_step();
+            let depth = depth as usize;
+            let mut encoder = SequenceEncoder {
+                frames: &frames,
+                signals: &signal_layouts,
+                builder: &mut builder,
+                remaining: MAX_SEQUENCE_PREDICATE_EVALUATIONS,
+            };
+            let violations = encoder.induction_violations(property, depth + usize::from(step))?;
+            if step {
+                for (start, violation) in violations.into_iter().enumerate() {
+                    add_unit(&mut builder, violation, start == depth)?;
+                }
+            } else {
+                add_clause_values(&mut builder, &violations)?;
             }
         }
         QueryMode::InitialFeasibility | QueryMode::BoundedEnvironment => {}
@@ -800,6 +804,14 @@ fn check_direct_goal_internal(
             )?;
             result.induction_step_countermodel_frame = Some(depth);
             result.induction_step_countermodel_trace = trace;
+        } else if let QueryMode::InductionBase { depth } = mode {
+            let start = replay::validate_induction_base(module, property_name, &trace, depth)
+                .map_err(|message| {
+                    BmcError::new(format!(
+                        "independent induction-base replay failed: {message}"
+                    ))
+                })?;
+            record_counterexample(&mut result, module, start, trace);
         } else if !matches!(mode, QueryMode::InitialFeasibility) {
             let property = property.ok_or_else(|| BmcError::new("replay property is missing"))?;
             let signal_indices: HashMap<_, _> = module
@@ -848,25 +860,33 @@ fn check_direct_goal_internal(
                     .map_err(|message| {
                         BmcError::new(format!("independent witness replay failed: {message}"))
                     })?;
-                result.counterexample_frame = Some(candidate_frame);
-                result.counterexample_signal_values = module
-                    .signals
-                    .iter()
-                    .zip(trace[candidate_frame as usize].iter().copied())
-                    .map(|(signal, value)| (signal.name.clone(), value))
-                    .collect();
-                result.counterexample_signals = module
-                    .signals
-                    .iter()
-                    .zip(trace[candidate_frame as usize].iter().copied())
-                    .filter(|(signal, _)| signal.width == 1)
-                    .map(|(signal, value)| (signal.name.clone(), value != 0))
-                    .collect();
-                result.counterexample_trace = trace;
+                record_counterexample(&mut result, module, candidate_frame, trace);
             }
         }
     }
     Ok(result)
+}
+
+fn record_counterexample(
+    result: &mut BmcResult,
+    module: &TIRModule,
+    frame: u64,
+    trace: Vec<Vec<u64>>,
+) {
+    let signals = module
+        .signals
+        .iter()
+        .zip(trace[frame as usize].iter().copied());
+    result.counterexample_frame = Some(frame);
+    result.counterexample_signal_values = signals
+        .clone()
+        .map(|(signal, value)| (signal.name.clone(), value))
+        .collect();
+    result.counterexample_signals = signals
+        .filter(|(signal, _)| signal.width == 1)
+        .map(|(signal, value)| (signal.name.clone(), value != 0))
+        .collect();
+    result.counterexample_trace = trace;
 }
 
 fn decode_trace(
@@ -1575,6 +1595,20 @@ pub fn bounded_assertion_horizon(
     Ok(0)
 }
 
+/// Return the complete sampling offset of a supported induction assertion.
+pub fn induction_assertion_horizon(
+    module: &TIRModule,
+    property: &TIRProperty,
+) -> Result<u64, BmcError> {
+    let horizon = bounded_assertion_horizon(module, property)?;
+    if single_sample_predicate(&property.antecedent).is_some() && property.consequent.is_none()
+        || bounded_induction_property_horizon(property) == Some(horizon)
+    {
+        return Ok(horizon);
+    }
+    Err(unsupported_bounded_sequence())
+}
+
 fn bounded_sequence_window(
     module: &TIRModule,
     property: &TIRProperty,
@@ -1830,6 +1864,43 @@ impl SequenceEncoder<'_, '_> {
                 let violation = self.any_match(&property.antecedent, start)?.invert();
                 violations.push(self.guard_goal(violation, antecedent_guard, start)?);
             }
+        }
+        Ok(violations)
+    }
+
+    fn induction_violations(
+        &mut self,
+        property: &TIRProperty,
+        attempts: usize,
+    ) -> Result<Vec<BoolValue>, BmcError> {
+        let antecedent_guard = q3aformal_model::antecedent_history_guard(property);
+        let consequent_guard = q3aformal_model::consequent_history_guard(property);
+        let delay = usize::from(property.implication == "nonoverlapped");
+        let mut consequent_matches = HashMap::new();
+        let mut violations = Vec::with_capacity(attempts);
+        // Every selected start has enough trailing samples for its longest path.
+        for start in 0..attempts {
+            let violation = if let Some(consequent) = &property.consequent {
+                let mut violation = BoolValue::Constant(false);
+                for (end, antecedent) in
+                    self.ends(&property.antecedent, start, self.frames.len())?
+                {
+                    let sample = end + delay;
+                    let matches = match consequent_matches.entry(sample) {
+                        std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            *entry.insert(self.any_match(consequent, sample)?)
+                        }
+                    };
+                    let path = make_and(self.builder, antecedent, matches.invert())?;
+                    let path = self.guard_goal(path, consequent_guard, sample)?;
+                    violation = make_or(self.builder, violation, path)?;
+                }
+                violation
+            } else {
+                self.any_match(&property.antecedent, start)?.invert()
+            };
+            violations.push(self.guard_goal(violation, antecedent_guard, start)?);
         }
         Ok(violations)
     }

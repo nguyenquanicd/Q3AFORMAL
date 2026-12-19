@@ -246,46 +246,88 @@ pub(super) fn validate_cover_witness(
     validate_direct_goal(module, property_name, trace, candidate_frame, true)
 }
 
+pub(super) fn validate_induction_base(
+    module: &TIRModule,
+    property_name: &str,
+    trace: &[Vec<u64>],
+    depth: u64,
+) -> Result<u64, String> {
+    first_induction_failure(module, property_name, trace, depth, true)?
+        .ok_or_else(|| "induction base trace does not violate the assertion".to_owned())
+}
+
 pub(super) fn validate_induction_step(
     module: &TIRModule,
     property_name: &str,
     trace: &[Vec<u64>],
     depth: u64,
 ) -> Result<(), String> {
-    let expected_frames = usize::try_from(depth)
-        .ok()
-        .and_then(|depth| depth.checked_add(1))
-        .ok_or_else(|| "induction depth exceeds platform limits".to_owned())?;
-    if depth == 0 || trace.len() != expected_frames {
-        return Err("induction-step trace has an invalid frame count".to_owned());
+    match first_induction_failure(module, property_name, trace, depth, false)? {
+        Some(frame) if frame == depth => Ok(()),
+        Some(frame) => Err(format!(
+            "induction-step hypothesis is false at frame {frame}"
+        )),
+        None => Err("induction-step target is not false at the final frame".to_owned()),
     }
-    let signal_indices = validate_trace_model(module, trace, false)?;
+}
+
+fn first_induction_failure(
+    module: &TIRModule,
+    property_name: &str,
+    trace: &[Vec<u64>],
+    depth: u64,
+    base: bool,
+) -> Result<Option<u64>, String> {
+    if module
+        .properties
+        .iter()
+        .any(|property| property.kind == "assume")
+    {
+        return Err("assumptions are outside the Rust induction replay subset".to_owned());
+    }
     let property = module
         .properties
         .iter()
         .find(|property| property.name == property_name)
         .ok_or_else(|| format!("property '{property_name}' is missing from the model"))?;
-    let predicate = direct_property_predicate(property, false)?;
-    super::validate_history_chain(module).map_err(|error| error.to_string())?;
-    let guard =
-        super::bounded_history_guard(module, property).map_err(|error| error.to_string())?;
-    let assertion_holds = |frame: &[u64]| -> Result<bool, String> {
-        if guard.is_some_and(|name| frame[signal_indices[name]] == 0) {
-            return Ok(true);
+    let horizon =
+        super::induction_assertion_horizon(module, property).map_err(|error| error.to_string())?;
+    let attempts = depth
+        .checked_add(u64::from(!base))
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or_else(|| "induction depth exceeds platform limits".to_owned())?;
+    if depth == 0 || attempts.checked_add(horizon as usize) != Some(trace.len()) {
+        return Err("induction trace has an invalid frame count".to_owned());
+    }
+    let signals = validate_trace_model(module, trace, base)?;
+    if !base {
+        super::validate_history_chain(module).map_err(|error| error.to_string())?;
+    }
+    let antecedent_guard = history_guard_index(antecedent_history_guard(property), &signals)?;
+    let consequent_guard = history_guard_index(consequent_history_guard(property), &signals)?;
+    let delay = usize::from(property.implication == "nonoverlapped");
+    let mut remaining = super::MAX_SEQUENCE_PREDICATE_EVALUATIONS;
+    for start in 0..attempts {
+        if antecedent_guard.is_some_and(|guard| trace[start][guard] == 0) {
+            continue;
         }
-        Ok(evaluate(predicate, frame, &signal_indices)? != 0)
-    };
-    for (frame_index, frame) in trace.iter().enumerate().take(expected_frames - 1) {
-        if !assertion_holds(frame)? {
-            return Err(format!(
-                "induction-step hypothesis is false at frame {frame_index}"
-            ));
+        let antecedent =
+            sequence_ends(&property.antecedent, start, trace, &signals, &mut remaining)?;
+        if let Some(consequent) = &property.consequent {
+            for end in antecedent {
+                let sample = end + delay;
+                if consequent_guard.is_some_and(|guard| trace[sample][guard] == 0) {
+                    continue;
+                }
+                if sequence_ends(consequent, sample, trace, &signals, &mut remaining)?.is_empty() {
+                    return Ok(Some(start as u64));
+                }
+            }
+        } else if antecedent.is_empty() {
+            return Ok(Some(start as u64));
         }
     }
-    if assertion_holds(&trace[expected_frames - 1])? {
-        return Err("induction-step target is not false at the final frame".to_owned());
-    }
-    Ok(())
+    Ok(None)
 }
 
 fn validate_direct_goal(
@@ -1371,5 +1413,33 @@ mod tests {
         let error =
             validate_counterexample(&module, "p_safe", &[vec![0, 0], vec![0, 0]], 1).unwrap_err();
         assert!(error.contains("first failing"));
+    }
+
+    #[test]
+    fn induction_replay_reports_attempt_start_and_checks_the_complete_horizon() {
+        let model = q3aformal_model::parse_tir_model_for_replay(include_str!(
+            "../../source-manager/fixtures/lower-hierarchy-fixed-temporal/reference.json"
+        ))
+        .unwrap();
+        let frames = |values: [u64; 4]| values.map(|a| vec![0, a, a]);
+        let trace = frames([0, 1, 1, 0]);
+        assert_eq!(
+            super::validate_induction_base(&model, "p_hold", &trace, 2),
+            Ok(1)
+        );
+        assert_eq!(
+            super::validate_induction_step(&model, "p_hold", &trace, 1),
+            Ok(())
+        );
+        assert!(
+            super::validate_induction_step(&model, "p_hold", &trace[..3], 1)
+                .unwrap_err()
+                .contains("frame count")
+        );
+        assert!(
+            super::validate_induction_step(&model, "p_hold", &frames([1, 1, 0, 0]), 1)
+                .unwrap_err()
+                .contains("hypothesis is false at frame 0")
+        );
     }
 }

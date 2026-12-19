@@ -4,7 +4,10 @@ use q3aformal_sat::{
     verify_drat_artifact_for_inputs, write_drat_artifact,
 };
 use q3aformal_source_manager::ProjectSourceSnapshot;
-use q3aformal_transition::{InductionConclusion, KInductionResult, check_direct_k_induction};
+use q3aformal_transition::{
+    InductionConclusion, KInductionResult, check_bounded_assertion_activation,
+    check_direct_k_induction,
+};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -114,6 +117,14 @@ pub fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
     }
 
     let result = check_direct_k_induction(&model, property_name, depth, PROVE_LIMITS).ok()?;
+    let feasibility_status = result.initial_feasibility.status;
+    let feasibility_bound = result.initial_feasibility.transitions;
+    let activation = if feasibility_status == SatStatus::Satisfiable {
+        check_bounded_assertion_activation(&model, property_name, feasibility_bound, PROVE_LIMITS)
+            .ok()?
+    } else {
+        SatStatus::Unknown
+    };
     if q3aformal_source_manager::capture_project_source_snapshot(project).as_ref()
         != Some(&snapshot)
     {
@@ -155,14 +166,9 @@ pub fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
         ResultSummary {
             status: &status,
             exit_code,
-            feasibility_status: result.initial_feasibility.status,
-            // A validated history chain activates at its delay on an initialized prefix.
-            activation_reached: model
-                .properties
-                .iter()
-                .find(|item| item.name == property_name)?
-                .antecedent_history_guard_delay
-                <= depth,
+            feasibility_status,
+            feasibility_bound,
+            activation,
             elapsed_ms,
             decisions,
             propagations,
@@ -502,6 +508,7 @@ fn append_obligation_artifacts<'a>(
                 property,
                 obligation,
                 depth,
+                transitions: result.transitions,
                 failure_frame: frame,
                 trace,
                 model_hash,
@@ -523,6 +530,7 @@ struct WitnessContext<'a> {
     property: &'a str,
     obligation: &'a str,
     depth: u64,
+    transitions: u64,
     failure_frame: u64,
     trace: &'a [Vec<u64>],
     model_hash: &'a str,
@@ -535,20 +543,21 @@ fn serialize_induction_witness(context: WitnessContext<'_>) -> Option<Vec<u8>> {
         property,
         obligation,
         depth,
+        transitions,
         failure_frame,
         trace,
         model_hash,
         query_cnf,
     } = context;
-    let expected_frames = if obligation == "base" {
-        usize::try_from(depth).ok()?
+    let valid_attempt = if obligation == "base" {
+        failure_frame < depth
     } else if obligation == "step" {
-        usize::try_from(depth.checked_add(1)?).ok()?
+        failure_frame == depth
     } else {
         return None;
     };
-    if trace.len() != expected_frames
-        || usize::try_from(failure_frame).ok()? >= trace.len()
+    if !valid_attempt
+        || trace.len() != usize::try_from(transitions.checked_add(1)?).ok()?
         || trace.iter().any(|frame| frame.len() != model.signals.len())
     {
         return None;
@@ -645,7 +654,8 @@ struct ResultSummary<'a> {
     status: &'a str,
     exit_code: u8,
     feasibility_status: SatStatus,
-    activation_reached: bool,
+    feasibility_bound: u64,
+    activation: SatStatus,
     elapsed_ms: u64,
     decisions: u64,
     propagations: u64,
@@ -663,7 +673,8 @@ fn render_result_json(
         status,
         exit_code,
         feasibility_status,
-        activation_reached,
+        feasibility_bound,
+        activation,
         elapsed_ms,
         decisions,
         propagations,
@@ -746,24 +757,33 @@ fn render_result_json(
     };
     output.push_str(&json_string(feasibility_label));
     output.push_str(",\"scope\":\"FINITE_PREFIX\",\"bound\":");
-    output.push_str(&depth.to_string());
+    output.push_str(&feasibility_bound.to_string());
     output.push_str("},\"vacuity\":{\"status\":");
     output.push_str(&json_string(match feasibility_status {
-        SatStatus::Satisfiable if activation_reached => "NOT_DETECTED_WITHIN_SCOPE",
+        SatStatus::Satisfiable if activation == SatStatus::Satisfiable => {
+            "NOT_DETECTED_WITHIN_SCOPE"
+        }
         SatStatus::Satisfiable => "INCOMPLETE",
         _ => "NOT_APPLICABLE_IN_INCONSISTENT_OR_UNKNOWN_ENVIRONMENT",
     }));
     output.push_str(",\"scope\":\"BOUNDED\",\"activation\":");
     output.push_str(&json_string(match feasibility_status {
-        SatStatus::Satisfiable if activation_reached => "REACHED",
-        SatStatus::Satisfiable => "NOT_REACHED",
+        SatStatus::Satisfiable if activation == SatStatus::Satisfiable => "REACHED",
+        SatStatus::Satisfiable if activation == SatStatus::Unsatisfiable => "NOT_REACHED",
+        SatStatus::Satisfiable => "UNKNOWN",
         _ => "NOT_ESTABLISHED",
     }));
     output.push_str(",\"feasibility\":");
     output.push_str(&json_string(feasibility_label));
     output.push_str(",\"bound\":");
-    output.push_str(&depth.to_string());
-    output.push_str(",\"boundary_obligations\":\"COMPLETE\"}}]}");
+    output.push_str(&feasibility_bound.to_string());
+    output.push_str(",\"boundary_obligations\":");
+    output.push_str(if feasibility_bound > depth {
+        "\"INCOMPLETE\""
+    } else {
+        "\"COMPLETE\""
+    });
+    output.push_str("}}]}");
     output
 }
 
