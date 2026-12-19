@@ -2,13 +2,23 @@ use super::*;
 use q3aformal_bundle::induction_query_kind;
 use q3aformal_model::TIRProperty;
 use q3aformal_sat::SolveLimits;
+use q3aformal_transition::InductionConclusion;
 
-pub(crate) struct InductionProof<'a> {
+pub(crate) struct InductionObligation<'a> {
     pub query: &'a [u8],
-    pub artifact: &'a [u8],
+    pub evidence: InductionEvidence<'a>,
 }
 
-pub(crate) struct ProvenInductionBundle<'a> {
+pub(crate) enum InductionEvidence<'a> {
+    CheckedProof(&'a [u8]),
+    ReplayedWitness {
+        text: &'a [u8],
+        frames: &'a [Vec<u64>],
+        candidate: u64,
+    },
+}
+
+pub(crate) struct InductionBundle<'a> {
     pub output_directory: &'a Path,
     pub snapshot: &'a ProjectSourceSnapshot,
     pub serialized_model: &'a str,
@@ -19,13 +29,14 @@ pub(crate) struct ProvenInductionBundle<'a> {
     pub duration_ms: u64,
     pub incomplete_boundary: bool,
     pub limits: SolveLimits,
-    pub proofs: [InductionProof<'a>; 2],
+    pub trace_all: bool,
+    pub trace_signals: &'a [&'a str],
+    pub conclusion: InductionConclusion,
+    pub obligations: [InductionObligation<'a>; 2],
 }
 
-pub(crate) fn write_proven_induction_bundle(
-    request: ProvenInductionBundle<'_>,
-) -> Result<(), String> {
-    let ProvenInductionBundle {
+pub(crate) fn write_induction_bundle(request: InductionBundle<'_>) -> Result<(), String> {
+    let InductionBundle {
         output_directory,
         snapshot,
         serialized_model,
@@ -36,7 +47,10 @@ pub(crate) fn write_proven_induction_bundle(
         duration_ms,
         incomplete_boundary,
         limits,
-        proofs,
+        trace_all,
+        trace_signals,
+        conclusion,
+        obligations,
     } = request;
     if snapshot.source_set_sha256 != model.input_hash
         || snapshot.profile_id != model.semantic_profile
@@ -51,8 +65,33 @@ pub(crate) fn write_proven_induction_bundle(
         .ok_or_else(|| "induction bundle requires a UTF-8 run ID".to_owned())?;
     let name = &property.name;
     let algorithm = "k-induction";
-    let status = "PROVEN";
-    let detail = "base and induction step are UNSAT and checked";
+    let (status, detail) = match (
+        conclusion,
+        &obligations[0].evidence,
+        &obligations[1].evidence,
+    ) {
+        (
+            InductionConclusion::Proven,
+            InductionEvidence::CheckedProof(_),
+            InductionEvidence::CheckedProof(_),
+        ) => (
+            "PROVEN".to_owned(),
+            "base and induction step are UNSAT and checked",
+        ),
+        (InductionConclusion::Counterexample, InductionEvidence::ReplayedWitness { .. }, _) => (
+            "FAIL".to_owned(),
+            "base counterexample passed independent replay",
+        ),
+        (
+            InductionConclusion::NotKInductive,
+            InductionEvidence::CheckedProof(_),
+            InductionEvidence::ReplayedWitness { .. },
+        ) => (
+            format!("NOT_{depth}_INDUCTIVE"),
+            "induction step is satisfiable; model may be unreachable",
+        ),
+        _ => return Err("induction conclusion and bundle evidence disagree".to_owned()),
+    };
     let vacuity = "NOT_APPLICABLE";
     let boundary = if incomplete_boundary {
         "INCOMPLETE"
@@ -73,18 +112,49 @@ pub(crate) fn write_proven_induction_bundle(
         "run_configuration",
         run_configuration.as_bytes(),
     ));
-    let mut queries = Vec::with_capacity(proofs.len());
-    let mut property_queries = Vec::with_capacity(proofs.len());
-    let mut summary_queries = Vec::with_capacity(proofs.len());
-    let mut certificates = Vec::with_capacity(proofs.len());
-    for (phase, proof) in ["base", "step"].into_iter().zip(proofs) {
+    let mut queries = Vec::with_capacity(obligations.len());
+    let mut property_queries = Vec::with_capacity(obligations.len());
+    let mut summary_queries = Vec::with_capacity(obligations.len());
+    let mut evidence = Vec::new();
+    let mut has_witness = false;
+    for (phase, obligation) in ["base", "step"].into_iter().zip(obligations) {
         let kind = induction_query_kind(depth, phase);
         let path = format!("queries/{name}.{phase}.cnf");
-        let hash = sha256_hex(proof.query).map_err(|error| error.to_string())?;
+        let hash = sha256_hex(obligation.query).map_err(|error| error.to_string())?;
+        let query_status = match obligation.evidence {
+            InductionEvidence::CheckedProof(proof) => {
+                evidence.push(payload(
+                    &format!("properties/{name}/{phase}.q3adrat"),
+                    "checked_drat_proof",
+                    proof,
+                ));
+                "UNSAT_CHECKED"
+            }
+            InductionEvidence::ReplayedWitness {
+                text,
+                frames,
+                candidate,
+            } => {
+                let indexed =
+                    bmc_indexed_witness::encode_indexed_witness(model, name, frames, candidate)?;
+                evidence.push(payload(
+                    &format!("properties/{name}/{phase}.witness.txt"),
+                    "replay_validated_witness",
+                    text,
+                ));
+                evidence.push(payload(
+                    &format!("properties/{name}/{phase}.trace.q3atrace"),
+                    "indexed_induction_witness",
+                    &indexed,
+                ));
+                has_witness = true;
+                "SAT_REPLAY_VALIDATED"
+            }
+        };
         let fields = [
             ("id", text(phase)),
             ("kind", text(&kind)),
-            ("status", text("UNSAT_CHECKED")),
+            ("status", text(query_status)),
             ("cnf_sha256", text(&hash)),
         ];
         let JsonValue::Object(mut record) = object(fields) else {
@@ -97,14 +167,17 @@ pub(crate) fn write_proven_induction_bundle(
         record.insert("property".to_owned(), text(name));
         record.insert("bound".to_owned(), number(depth));
         queries.push(JsonValue::Object(record));
-        artifacts.push(payload(&path, "query_cnf", proof.query));
-        certificates.push(payload(
-            &format!("properties/{name}/{phase}.q3adrat"),
-            "checked_drat_proof",
-            proof.artifact,
-        ));
+        artifacts.push(payload(&path, "query_cnf", obligation.query));
     }
-    artifacts.extend(certificates);
+    artifacts.extend(evidence);
+    if has_witness {
+        artifacts.push(bmc_indexed_witness::capture_artifact(
+            model,
+            property,
+            trace_all,
+            trace_signals,
+        )?);
+    }
     let assumptions = strings(
         model
             .properties
@@ -120,7 +193,7 @@ pub(crate) fn write_proven_induction_bundle(
         ("schema_version", text(PROPERTY_SCHEMA)),
         ("property", text(name)),
         ("algorithm", text(algorithm)),
-        ("status", text(status)),
+        ("status", text(&status)),
         ("assumptions", assumptions.clone()),
         (
             "signals",
@@ -131,7 +204,7 @@ pub(crate) fn write_proven_induction_bundle(
     let summary = object([
         ("schema_version", text(SUMMARY_SCHEMA)),
         ("run_id", text(run_id)),
-        ("status", text(status)),
+        ("status", text(&status)),
         ("property", text(name)),
         ("algorithm", text(algorithm)),
         ("detail", text(detail)),
@@ -164,7 +237,7 @@ pub(crate) fn write_proven_induction_bundle(
         (
             "result",
             object([
-                ("status", text(status)),
+                ("status", text(&status)),
                 ("property", text(name)),
                 ("algorithm", text(algorithm)),
                 ("detail", text(detail)),

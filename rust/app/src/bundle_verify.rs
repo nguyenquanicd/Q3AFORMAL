@@ -5,12 +5,12 @@ use std::process::ExitCode;
 mod interruption_record;
 
 pub(super) fn try_run_induction(argument: &OsStr) -> Option<ExitCode> {
-    let verification = q3aformal_bundle::verify_induction_proven_bundle(Path::new(argument))?;
+    let verification = q3aformal_bundle::verify_induction_bundle(Path::new(argument))?;
     Some(match verification {
         Ok(proof) => {
             println!("Q3A_BUNDLE_INTEGRITY VERIFIED");
             println!("Q3A_BUNDLE_RUN_ID {:?}", proof.run_id);
-            println!("Q3A_BUNDLE_RESULT_STATUS PROVEN");
+            println!("Q3A_BUNDLE_RESULT_STATUS {}", proof.result_status);
             println!("Q3A_BUNDLE_PROPERTY {:?}", proof.property);
             println!("Q3A_BUNDLE_MODEL_SHA256 {}", proof.model_sha256);
             println!("Q3A_BUNDLE_SOURCE_MODEL VERIFIED");
@@ -20,9 +20,27 @@ pub(super) fn try_run_induction(argument: &OsStr) -> Option<ExitCode> {
                 "Q3A_BUNDLE_INDUCTION_FEASIBILITY VERIFIED bound={}",
                 proof.feasibility_bound
             );
-            println!("Q3A_BUNDLE_PROOF_CHECK ACCEPTED id=base");
-            println!("Q3A_BUNDLE_PROOF_CHECK ACCEPTED id=step");
-            println!("Q3A_BUNDLE_REVALIDATION ACCEPTED proof_artifacts=2");
+            if proof.base_witness_frame.is_some() || proof.step_witness_frame.is_some() {
+                println!("Q3A_BUNDLE_WAVEFORM_CAPTURE VERIFIED");
+            }
+            let mut proof_count = 0;
+            for ((phase, witness), records) in [
+                ("base", proof.base_witness_frame),
+                ("step", proof.step_witness_frame),
+            ]
+            .into_iter()
+            .zip(proof.obligation_drat_records)
+            {
+                if witness.is_some() {
+                    println!("Q3A_BUNDLE_INDUCTION_INDEXED_TRACE VERIFIED id={phase}");
+                    println!("Q3A_BUNDLE_INDUCTION_WITNESS_QUERY VERIFIED id={phase}");
+                    println!("Q3A_BUNDLE_INDUCTION_REPLAY VALIDATED id={phase}");
+                } else {
+                    proof_count += 1;
+                    println!("Q3A_BUNDLE_PROOF_CHECK ACCEPTED id={phase} records={records}");
+                }
+            }
+            println!("Q3A_BUNDLE_REVALIDATION ACCEPTED proof_artifacts={proof_count}");
             println!("Q3A_BUNDLE_STATUS REVALIDATED");
             ExitCode::SUCCESS
         }

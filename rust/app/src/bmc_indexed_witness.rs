@@ -16,11 +16,35 @@ pub(super) fn indexed_artifacts(
     candidate: u64,
 ) -> Result<[ArtifactPayload; 2], String> {
     let indexed = encode_indexed_witness(model, &property.name, frames, candidate)?;
-    let captured = q3aformal_waveform::select_capture_signals(model, property, false, &[])
+    Ok([
+        capture_artifact(model, property, false, &[])?,
+        ArtifactPayload {
+            path: format!("properties/{}/trace.q3atrace", property.name),
+            role: "indexed_witness_trace".to_owned(),
+            contents: Arc::from(indexed),
+            sha256: String::new(),
+        },
+    ])
+}
+
+pub(super) fn capture_artifact(
+    model: &TIRModule,
+    property: &TIRProperty,
+    all: bool,
+    requested: &[&str],
+) -> Result<ArtifactPayload, String> {
+    let captured = q3aformal_waveform::select_capture_signals(model, property, all, requested)
         .map_err(|error| error.to_string())?;
     let mut capture = String::from("{\"schema\":\"Q3A-WAVEFORM-CAPTURE-1\",\"property\":");
     super::append_json_string(&mut capture, &property.name);
-    capture.push_str(",\"all\":false,\"requested\":[],\"signals\":[");
+    write!(capture, ",\"all\":{all},\"requested\":[").unwrap();
+    for (position, name) in requested.iter().enumerate() {
+        if position != 0 {
+            capture.push(',');
+        }
+        super::append_json_string(&mut capture, name);
+    }
+    capture.push_str("],\"signals\":[");
     for (position, index) in captured.into_iter().enumerate() {
         let signal = &model.signals[index];
         if position != 0 {
@@ -33,20 +57,12 @@ pub(super) fn indexed_artifacts(
         capture.push('}');
     }
     capture.push_str("]}\n");
-    Ok([
-        ArtifactPayload {
-            path: "trace/capture.json".to_owned(),
-            role: "waveform_capture".to_owned(),
-            contents: Arc::from(capture.into_bytes()),
-            sha256: String::new(),
-        },
-        ArtifactPayload {
-            path: format!("properties/{}/trace.q3atrace", property.name),
-            role: "indexed_witness_trace".to_owned(),
-            contents: Arc::from(indexed),
-            sha256: String::new(),
-        },
-    ])
+    Ok(ArtifactPayload {
+        path: "trace/capture.json".to_owned(),
+        role: "waveform_capture".to_owned(),
+        contents: Arc::from(capture.into_bytes()),
+        sha256: String::new(),
+    })
 }
 
 fn valid_name(name: &str) -> bool {
@@ -60,7 +76,7 @@ fn push_name(output: &mut Vec<u8>, name: &str) {
     output.extend_from_slice(name.as_bytes());
 }
 
-fn encode_indexed_witness(
+pub(super) fn encode_indexed_witness(
     model: &TIRModule,
     property: &str,
     frames: &[Vec<u64>],

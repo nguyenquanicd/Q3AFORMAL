@@ -21,7 +21,9 @@ use std::sync::Arc;
 mod bmc_indexed_witness;
 mod induction;
 
-pub(super) use induction::{InductionProof, ProvenInductionBundle, write_proven_induction_bundle};
+pub(super) use induction::{
+    InductionBundle, InductionEvidence, InductionObligation, write_induction_bundle,
+};
 
 const BUNDLE_SCHEMA: &str = "Q3A-RUN-BUNDLE-1";
 const SUMMARY_SCHEMA: &str = "Q3A-RUN-SUMMARY-1";

@@ -1,5 +1,10 @@
-use crate::bundle_create::{InductionProof, ProvenInductionBundle, write_proven_induction_bundle};
-use q3aformal_bundle::{INDUCTION_BUNDLE_LIMITS as PROVE_LIMITS, induction_query_kind};
+use crate::bundle_create::{
+    InductionBundle, InductionEvidence, InductionObligation, write_induction_bundle,
+};
+use q3aformal_bundle::{
+    INDUCTION_BUNDLE_LIMITS as PROVE_LIMITS, InductionWitnessText, induction_query_kind,
+    serialize_induction_witness,
+};
 use q3aformal_model::{TIRModule, TypedExpression, serialize_tir};
 use q3aformal_sat::{
     CHECKER_ID, DratLimits, SatStatus, artifact_metadata_for_inputs, sha256_hex, sha256_reader,
@@ -33,6 +38,8 @@ struct InductionInvocation<'a> {
     property: &'a str,
     output_prefix: &'a Path,
     bundle_directory: Option<&'a Path>,
+    trace_all: bool,
+    trace_signals: Vec<&'a str>,
     depth: u64,
     auto: bool,
 }
@@ -58,26 +65,47 @@ fn parse_arguments(arguments: &[OsString]) -> Option<InductionInvocation<'_>> {
     }
     // The reference only moves the induction options into order for an
     // explicitly selected automatic engine.
-    let (options, bundle_directory) = match options {
-        [rest @ .., key, directory] if key == "--bundle-dir" && !auto => {
-            let directory = directory.to_str()?;
-            if directory.is_empty() || directory.starts_with("--") {
-                return None;
-            }
-            (rest, Some(Path::new(directory)))
+    let (depth, prefix, mut remaining) = match options {
+        [k, depth, output, prefix, rest @ ..] if k == "--k" && output == "--output-prefix" => {
+            (Some(depth), prefix, rest)
         }
-        _ => (options, None),
-    };
-    let (depth, prefix) = match options {
-        [key, prefix] if key == "--output-prefix" => (None, prefix),
-        [k, depth, output, prefix] if k == "--k" && output == "--output-prefix" => {
-            (Some(depth), prefix)
+        [output, prefix, k, depth, rest @ ..]
+            if auto && output == "--output-prefix" && k == "--k" =>
+        {
+            (Some(depth), prefix, rest)
         }
-        [output, prefix, k, depth] if auto && output == "--output-prefix" && k == "--k" => {
-            (Some(depth), prefix)
-        }
+        [key, prefix, rest @ ..] if key == "--output-prefix" => (None, prefix, rest),
         _ => return None,
     };
+    let mut bundle_directory = None;
+    let mut trace_all = false;
+    let mut trace_signals = Vec::new();
+    while !remaining.is_empty() && !auto {
+        remaining = match remaining {
+            [key, directory, rest @ ..] if key == "--bundle-dir" && bundle_directory.is_none() => {
+                let directory = directory.to_str()?;
+                if directory.is_empty() || directory.starts_with("--") {
+                    return None;
+                }
+                bundle_directory = Some(Path::new(directory));
+                rest
+            }
+            [key, rest @ ..] if key == "--trace-all" && !trace_all => {
+                trace_all = true;
+                rest
+            }
+            [key, name, rest @ ..] if key == "--trace-signal" => {
+                trace_signals.push(name.to_str()?);
+                rest
+            }
+            _ => return None,
+        };
+    }
+    if !remaining.is_empty()
+        || (bundle_directory.is_none() && (trace_all || !trace_signals.is_empty()))
+    {
+        return None;
+    }
     let depth = if let Some(depth) = depth {
         let value = depth.to_str()?;
         if !value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -99,6 +127,8 @@ fn parse_arguments(arguments: &[OsString]) -> Option<InductionInvocation<'_>> {
         property,
         output_prefix: Path::new(prefix),
         bundle_directory,
+        trace_all,
+        trace_signals,
         depth,
         auto,
     })
@@ -111,6 +141,8 @@ pub fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
         property: property_name,
         output_prefix,
         bundle_directory,
+        trace_all,
+        trace_signals,
         depth,
         auto,
     } = parse_arguments(arguments)?;
@@ -126,16 +158,17 @@ pub fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
         return None;
     }
 
-    let result = check_direct_k_induction(&model, property_name, depth, PROVE_LIMITS).ok()?;
-    if bundle_directory.is_some() && result.conclusion != InductionConclusion::Proven {
-        return None;
-    }
-    let feasibility_status = result.initial_feasibility.status;
-    let feasibility_bound = result.initial_feasibility.transitions;
     let selected = model
         .properties
         .iter()
         .find(|item| item.name == property_name)?;
+    if bundle_directory.is_some() {
+        q3aformal_waveform::select_capture_signals(&model, selected, trace_all, &trace_signals)
+            .ok()?;
+    }
+    let result = check_direct_k_induction(&model, property_name, depth, PROVE_LIMITS).ok()?;
+    let feasibility_status = result.initial_feasibility.status;
+    let feasibility_bound = result.initial_feasibility.transitions;
     let incomplete_boundary = induction_assertion_horizon(&model, selected).ok()? != 0
         || bounded_assumptions_boundary_incomplete(&model, feasibility_bound).ok()?;
     let activation = if feasibility_status == SatStatus::Satisfiable {
@@ -150,23 +183,16 @@ pub fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
         return None;
     }
     let drafts = prepare_induction_artifacts(&serialized_model, &model, property_name, &result)?;
+    let bundle_obligations = if bundle_directory.is_some() {
+        Some(induction_bundle_obligations(&drafts, &result)?)
+    } else {
+        None
+    };
     let files = publish_induction_artifacts(output_prefix, &drafts)?;
     let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     let run_configuration = render_run_configuration(&snapshot, &model, property_name, depth);
-    if let Some(directory) = bundle_directory {
-        let proof = |phase: &str| {
-            let bytes = |suffix: &str| {
-                drafts
-                    .iter()
-                    .find(|draft| draft.suffix == suffix)
-                    .map(|draft| draft.contents.as_ref())
-            };
-            Some(InductionProof {
-                query: bytes(&format!("{phase}.cnf"))?,
-                artifact: bytes(&format!("{phase}.q3adrat"))?,
-            })
-        };
-        let exported = write_proven_induction_bundle(ProvenInductionBundle {
+    if let (Some(directory), Some(obligations)) = (bundle_directory, bundle_obligations) {
+        let exported = write_induction_bundle(InductionBundle {
             output_directory: directory,
             snapshot: &snapshot,
             serialized_model: &serialized_model,
@@ -177,7 +203,10 @@ pub fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
             duration_ms: elapsed_ms,
             incomplete_boundary,
             limits: PROVE_LIMITS,
-            proofs: [proof("base")?, proof("step")?],
+            trace_all,
+            trace_signals: &trace_signals,
+            conclusion: result.conclusion,
+            obligations,
         });
         if let Err(error) = exported {
             eprintln!("Q3A_INDUCTION_ERROR {error}");
@@ -408,6 +437,49 @@ struct ArtifactDraft<'a> {
     contents: Cow<'a, [u8]>,
 }
 
+fn induction_bundle_obligations<'a>(
+    drafts: &'a [ArtifactDraft<'_>],
+    result: &'a KInductionResult,
+) -> Option<[InductionObligation<'a>; 2]> {
+    let bytes = |suffix: &str| {
+        drafts
+            .iter()
+            .find(|draft| draft.suffix == suffix)
+            .map(|draft| draft.contents.as_ref())
+    };
+    let obligation = |phase: &str, result: &'a q3aformal_transition::BmcResult| {
+        let evidence = match result.status {
+            SatStatus::Unsatisfiable => {
+                InductionEvidence::CheckedProof(bytes(&format!("{phase}.q3adrat"))?)
+            }
+            SatStatus::Satisfiable => {
+                let (frames, candidate) = if phase == "base" {
+                    (&result.counterexample_trace, result.counterexample_frame?)
+                } else {
+                    (
+                        &result.induction_step_countermodel_trace,
+                        result.induction_step_countermodel_frame?,
+                    )
+                };
+                InductionEvidence::ReplayedWitness {
+                    text: bytes(&format!("{phase}.witness.txt"))?,
+                    frames,
+                    candidate,
+                }
+            }
+            SatStatus::Unknown => return None,
+        };
+        Some(InductionObligation {
+            query: bytes(&format!("{phase}.cnf"))?,
+            evidence,
+        })
+    };
+    Some([
+        obligation("base", result.base.as_ref()?)?,
+        obligation("step", result.step.as_ref()?)?,
+    ])
+}
+
 fn prepare_induction_artifacts<'a>(
     serialized_model: &str,
     model: &TIRModule,
@@ -557,17 +629,20 @@ fn append_obligation_artifacts<'a>(
                     &result.induction_step_countermodel_trace,
                 )
             };
-            let witness = serialize_induction_witness(WitnessContext {
+            let query_hash = sha256_hex(query).ok()?;
+            let witness = serialize_induction_witness(InductionWitnessText {
                 model,
                 property,
-                obligation,
+                step: obligation == "step",
                 depth,
-                transitions: result.transitions,
+                frame_count: result.transitions.checked_add(1)?,
                 failure_frame: frame,
                 trace,
                 model_hash,
-                query_cnf: query,
-            })?;
+                query_hash: &query_hash,
+            })
+            .ok()?
+            .into_bytes();
             drafts.push(ArtifactDraft {
                 suffix: format!("{obligation}.witness.txt"),
                 contents: Cow::Owned(witness),
@@ -577,71 +652,6 @@ fn append_obligation_artifacts<'a>(
         SatStatus::Unknown => {}
     }
     Some(())
-}
-
-struct WitnessContext<'a> {
-    model: &'a TIRModule,
-    property: &'a str,
-    obligation: &'a str,
-    depth: u64,
-    transitions: u64,
-    failure_frame: u64,
-    trace: &'a [Vec<u64>],
-    model_hash: &'a str,
-    query_cnf: &'a [u8],
-}
-
-fn serialize_induction_witness(context: WitnessContext<'_>) -> Option<Vec<u8>> {
-    let WitnessContext {
-        model,
-        property,
-        obligation,
-        depth,
-        transitions,
-        failure_frame,
-        trace,
-        model_hash,
-        query_cnf,
-    } = context;
-    let valid_attempt = if obligation == "base" {
-        failure_frame < depth
-    } else if obligation == "step" {
-        failure_frame == depth
-    } else {
-        return None;
-    };
-    if !valid_attempt
-        || trace.len() != usize::try_from(transitions.checked_add(1)?).ok()?
-        || trace.iter().any(|frame| frame.len() != model.signals.len())
-    {
-        return None;
-    }
-    let query_hash = sha256_hex(query_cnf).ok()?;
-    let mut output = format!(
-        "Q3A_INDUCTION_WITNESS 1\nobligation {obligation}\ndepth {depth}\nmodel_sha256 {model_hash}\nquery_sha256 {query_hash}\n"
-    );
-    if obligation == "step" {
-        for frame in 0..depth {
-            output.push_str(&format!("property {property} frame={frame} value=TRUE\n"));
-        }
-    }
-    output.push_str(&format!(
-        "property {property} frame={failure_frame} value=FALSE\n"
-    ));
-    let mut signal_order: Vec<_> = model.signals.iter().enumerate().collect();
-    signal_order.sort_by(|(_, left), (_, right)| left.name.cmp(&right.name));
-    for (frame_index, frame) in trace.iter().enumerate() {
-        output.push_str(&format!("frame {frame_index}\n"));
-        for (signal_index, signal) in &signal_order {
-            let value = frame[*signal_index];
-            output.push_str(&format!(
-                "signal {} width={} value=0x{value:x}\n",
-                signal.name, signal.width
-            ));
-        }
-    }
-    output.push_str(&format!("replay VALIDATED frame={failure_frame}\n"));
-    Some(output.into_bytes())
 }
 
 fn frame_checked_proof(

@@ -96,6 +96,11 @@ jobs:
           test -s "$induction.base.q3adrat"
           test -s "$induction.step.q3adrat"
           "$tool" --verify-bundle "$bundle" --require-source-model | grep -x "Q3A_BUNDLE_STATUS REVALIDATED"
+          induction="$RUNNER_TEMP/rust-history-induction-failure"
+          bundle="$RUNNER_TEMP/rust-history-induction-witness"
+          "$tool" prove "$fixture" --engine induction --property p_bad --k 3 --output-prefix "$induction" --bundle-dir "$bundle" > rust-induction-witness.json 2> rust-induction-witness.log
+          grep -qx "Q3A_INDUCTION_STATUS FAIL" rust-induction-witness.log
+          "$tool" --verify-bundle "$bundle" --require-source-model | grep -x "Q3A_BUNDLE_INDUCTION_REPLAY VALIDATED id=base"
           fixture=rust/source-manager/fixtures/lower-hierarchy-fixed-temporal/project.q3a
           induction="$RUNNER_TEMP/rust-temporal-induction"
           "$tool" prove "$fixture" --engine induction --property p_later --k 1 --output-prefix "$induction" > rust-temporal-induction.json 2> rust-temporal-induction.log

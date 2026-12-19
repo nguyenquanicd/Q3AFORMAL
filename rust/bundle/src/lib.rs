@@ -29,8 +29,8 @@ pub use bmc_witness::{
     verify_bmc_failure_bundle, verify_bmc_indexed_debug_witness, verify_bmc_pass_bundle,
 };
 pub use induction::{
-    INDUCTION_BUNDLE_LIMITS, VerifiedInductionProof, induction_query_kind,
-    verify_induction_proven_bundle,
+    INDUCTION_BUNDLE_LIMITS, InductionWitnessText, VerifiedInductionProof, induction_query_kind,
+    serialize_induction_witness, verify_induction_bundle, verify_induction_proven_bundle,
 };
 pub use writer::{BundleWriteRequest, write_result_bundle};
 

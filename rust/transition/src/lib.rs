@@ -67,6 +67,24 @@ pub fn supports_bmc_cover_replay(module: &TIRModule, property_name: &str) -> boo
     replay::supports_cover_witness_replay(module, property_name)
 }
 
+/// Replay one saved induction obligation and return its failed assertion start.
+/// A step witness uses arbitrary initial states, while a base witness starts
+/// from the initialized model.
+pub fn validate_induction_witness(
+    module: &TIRModule,
+    property_name: &str,
+    trace: &[Vec<u64>],
+    depth: u64,
+    step: bool,
+) -> Result<u64, String> {
+    if step {
+        replay::validate_induction_step(module, property_name, trace, depth)?;
+        Ok(depth)
+    } else {
+        replay::validate_induction_base(module, property_name, trace, depth)
+    }
+}
+
 const MAX_TRANSITIONS: u64 = 10_000;
 const MAX_FRAME_BITS: u64 = 4_000_000;
 const MAX_SEQUENCE_PREDICATE_EVALUATIONS: u64 = 1_000_000;
