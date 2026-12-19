@@ -12,7 +12,8 @@ if ([string]::IsNullOrWhiteSpace($Output)) {
     $Output = Join-Path $outputRoot 'q3aformal-proofcheck.exe'
 }
 $sourceRoot = Join-Path $prototypeRoot 'source'
-$optimization = if ($Compact) { @('-Os','-s','-ffunction-sections','-fdata-sections','-Wl,--gc-sections') } else { @('-O2') }
+# The array wrapper keeps a single option from being splatted character by character.
+$optimization = @(if ($Compact) { @('-Os','-s','-ffunction-sections','-fdata-sections','-Wl,--gc-sections') } else { '-O2' })
 & $Compiler -std=c++17 @optimization -Wall -Wextra -Wpedantic -static -municode `
     (Join-Path $PSScriptRoot 'drat_checker.cpp') `
     (Join-Path $PSScriptRoot 'drat_prover.cpp') `

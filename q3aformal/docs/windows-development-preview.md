@@ -1,8 +1,8 @@
 # Q3AFormal Windows x64 development preview
 
-This ZIP contains a Windows development build for evaluation. Its manifest records the `development-preview` channel and exact build flags. The output of `--version` identifies which profiles are included. The ZIP also contains the standalone proof checker, an ordinary one-clock project, a batch plan, and the compiler runtime notices.
+This ZIP contains a Windows development build for evaluation. Its manifest records the `development-preview` channel and exact build flags. The output of `--version` identifies which profiles are included. The ZIP also contains the standalone proof checker, example projects for the commands below, a batch plan, and the compiler runtime notices.
 
-Run these commands from the extracted directory in PowerShell.
+Run these commands from the extracted directory in PowerShell. Commands that save text with `utf8NoBOM` require PowerShell 7 or later.
 
 ```powershell
 $exe = '.\prototype\bin\q3aformal-sourcecheck.exe'
@@ -13,32 +13,32 @@ $exe = '.\prototype\bin\q3aformal-sourcecheck.exe'
 
 ## Exact small memories
 
-Use a baseline project manifest with a supported synchronous memory, then provide an explicit limit on the number of cells. The checker proves enabled accesses stay within declared bounds before proving the selected property. Keep the source and manifest unchanged when reopening evidence.
+The packaged `prototype/memory.q3a` example contains a four-word synchronous memory. To check your own design, use a baseline project manifest with a supported synchronous memory, then provide an explicit limit on the number of cells. The checker proves enabled accesses stay within declared bounds before proving the selected property. Keep the source and manifest unchanged when reopening evidence.
 
 ```powershell
-& $exe dev-prove-memory memory.q3a --property p_hold --output-dir memory-proof --max-cells 4
-& $exe dev-verify-memory memory.q3a --property p_hold --evidence-dir memory-proof --max-cells 4
+& $exe dev-prove-memory prototype/memory.q3a --property p_hold --output-dir memory-proof --max-cells 4
+& $exe dev-verify-memory prototype/memory.q3a --property p_hold --evidence-dir memory-proof --max-cells 4
 ```
 
 ## Free positive-edge schedules
 
-Use a baseline manifest containing the positive-edge clock domains. Each global step admits an independent choice of which clocks have an edge. Same-step edges use a common pre-state. A trace with an unfinished assumption at the boundary remains provisional.
+The packaged `prototype/clocks.q3a` example passes a toggle between two free clocks. For your own design, use a baseline manifest containing the positive-edge clock domains. Each global step admits an independent choice of which clocks have an edge. Same-step edges use a common pre-state. A trace with an unfinished assumption at the boundary remains provisional.
 
 ```powershell
-& $exe dev-check-events clocks.q3a --property c_hit --output-dir event-witness --frames 20
-& $exe dev-verify-events clocks.q3a --property c_hit --evidence-dir event-witness
-& $exe dev-gui-events clocks.q3a --property c_hit --evidence-dir event-witness
-& $exe dev-prove-events clocks.q3a --property p_safe --output-dir event-proof
-& $exe dev-verify-event-proof clocks.q3a --property p_safe --evidence-dir event-proof
+& $exe dev-check-events prototype/clocks.q3a --property c_hit --output-dir event-witness --frames 20
+& $exe dev-verify-events prototype/clocks.q3a --property c_hit --evidence-dir event-witness
+& $exe dev-gui-events prototype/clocks.q3a --property c_hit --evidence-dir event-witness
+& $exe dev-prove-events prototype/clocks.q3a --property p_safe --output-dir event-proof
+& $exe dev-verify-event-proof prototype/clocks.q3a --property p_safe --evidence-dir event-proof
 ```
 
 ## Guarded sampled-value functions
 
-For a one-clock project, add `option profile Q3A-SAMPLED-VALUE-DEVELOPMENT` to its version 2 manifest. This enables `$stable`, `$changed`, `$rose` and `$fell` in assertions. The profile also supports one-hot checks and population counts on 1–64-bit expressions. History validity guards the first sample in the two-valued model. The memory and event development commands require the baseline manifest profile.
+The packaged `prototype/sampled.q3a` example checks a counter with `$stable`. For your own one-clock project, add `option profile Q3A-SAMPLED-VALUE-DEVELOPMENT` to its version 2 manifest. This enables `$stable`, `$changed`, `$rose` and `$fell` in assertions. The profile also supports one-hot checks and population counts on 1–64-bit expressions. History validity guards the first sample in the two-valued model. The memory and event development commands require the baseline manifest profile.
 
 ```powershell
-& $exe prove sampled.q3a --engine pdr --property p_safe --evidence-dir sampled-proof
-& $exe verify-pdr sampled.q3a --property p_safe --evidence-dir sampled-proof
+& $exe prove prototype/sampled.q3a --engine pdr --property p_safe --evidence-dir sampled-proof
+& $exe verify-pdr prototype/sampled.q3a --property p_safe --evidence-dir sampled-proof
 ```
 
 ## Strong eventual response
@@ -46,10 +46,12 @@ For a one-clock project, add `option profile Q3A-SAMPLED-VALUE-DEVELOPMENT` to i
 Builds whose `--version` includes `Q3A_ENABLE_DEVELOPMENT_LIVENESS` accept the `Q3A-LIVENESS-DEVELOPMENT` profile in version 2 manifests. Use a labeled assertion with `request |-> s_eventually response` or `request |=> s_eventually response` in a single positive-edge domain. Each side uses one same-sample Boolean expression. A repeatable `--justice` signal requires infinitely many high samples. The query uses explicit graph enumeration and reports a resource limit when the configured graph budget is exceeded.
 
 ```powershell
-& $exe dev-check-liveness live.q3a --property p_reply --justice grant --evidence reply.q3live
-& $exe dev-verify-liveness live.q3a --property p_reply --justice grant --evidence reply.q3live --vcd reply.vcd
+& $exe dev-check-liveness prototype/live.q3a --property p_reply --justice grant --evidence reply.q3live
+& $exe dev-verify-liveness prototype/live.q3a --property p_reply --justice grant --evidence reply.q3live --vcd reply.vcd
 & $exe trace view-vcd reply.vcd | Set-Content reply.html -Encoding utf8NoBOM
 ```
+
+The packaged `prototype/live.q3a` example reports `NO_VIOLATION` with `--justice grant`. Without that option it reports `VIOLATION`, because `grant` may stay low forever.
 
 Use `--request SIGNAL --response SIGNAL` for a direct overlapped query. Waveform export requires a verified loop. The intermediate waveform includes the loop entry, loop span and closing sample. Keep the originating executable with its `.q3live` archive.
 
