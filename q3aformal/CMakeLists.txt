@@ -43,9 +43,12 @@ target_link_libraries(q3aformal-proofcheck PRIVATE q3a-proof-core)
 
 install(TARGETS q3aformal-sourcecheck q3aformal-proofcheck RUNTIME DESTINATION prototype/bin)
 install(FILES prototype/pdr-pipeline.q3a prototype/pdr-cover.q3a
-    prototype/four-state-cover.q3a prototype/batch-pipeline.q3b DESTINATION prototype)
+    prototype/four-state-cover.q3a prototype/batch-pipeline.q3b
+    prototype/memory.q3a prototype/clocks.q3a prototype/sampled.q3a prototype/live.q3a DESTINATION prototype)
 install(FILES prototype/corpus/source-model-vectors/pdr_pipeline.sv
     prototype/corpus/source-model-vectors/pdr_cover.sv prototype/corpus/source-model-vectors/four_state_cover.sv
+    prototype/corpus/source-model-vectors/memory_example.sv prototype/corpus/source-model-vectors/clocks_example.sv
+    prototype/corpus/source-model-vectors/sampled_example.sv prototype/corpus/source-model-vectors/live_example.sv
     DESTINATION prototype/corpus/source-model-vectors)
 if(APPLE)
     set(macos_architecture "${CMAKE_SYSTEM_PROCESSOR}")

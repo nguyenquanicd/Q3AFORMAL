@@ -17,6 +17,8 @@ $manifestName = 'package-manifest.json'
 $legacyPackageSchema = 'Q3AFORMAL-WINDOWS-PACKAGE-1'
 $packageSchema = 'Q3AFORMAL-WINDOWS-PACKAGE-2'
 $fourStatePackageSchema = 'Q3AFORMAL-WINDOWS-PACKAGE-3'
+# Versions 4 to 7 are reserved by the Rust port.
+$examplesPackageSchema = 'Q3AFORMAL-WINDOWS-PACKAGE-8'
 $maxPayloadBytes = 32MB
 $licenseFiles = @(
     'libstdc++/COPYING3', 'libstdc++/COPYING.RUNTIME',
@@ -37,6 +39,12 @@ $payloads = $legacyPayloads + 'prototype/batch-pipeline.q3b'
 $fourStatePayloads = $payloads + @(
     'prototype/four-state-cover.q3a',
     'prototype/corpus/source-model-vectors/four_state_cover.sv'
+)
+$examplesPayloads = $fourStatePayloads + @(
+    foreach ($name in 'memory', 'clocks', 'sampled', 'live') {
+        "prototype/$name.q3a"
+        "prototype/corpus/source-model-vectors/${name}_example.sv"
+    }
 )
 
 function Test-FourStateBuild([string]$BuildConfiguration) {
@@ -86,13 +94,21 @@ function Get-ZipMemberDigest($entry) {
     }
 }
 
+function Assert-ReadmeProjects($readmeEntry, [string[]]$Roster) {
+    $reader = [IO.StreamReader]::new($readmeEntry.Open())
+    try { $text = $reader.ReadToEnd() } finally { $reader.Dispose() }
+    foreach ($match in [regex]::Matches($text, '[A-Za-z0-9_./-]+\.q3[ab](?![A-Za-z0-9_])')) {
+        if ($match.Value -cnotin $Roster) { throw "README references a project missing from the package: $($match.Value)" }
+    }
+}
+
 function Verify-Package([IO.Compression.ZipArchive]$zip) {
     $entries = [Collections.Generic.Dictionary[string,IO.Compression.ZipArchiveEntry]]::new([StringComparer]::Ordinal)
     [long]$total = 0
     foreach ($entry in $zip.Entries) {
         $unixType = ($entry.ExternalAttributes -shr 16) -band 0xF000
         $nonFileAttributes = ($entry.ExternalAttributes -band 0x410) -ne 0
-        if (($entry.FullName -cnotin $fourStatePayloads -and $entry.FullName -cne $manifestName) -or
+        if (($entry.FullName -cnotin $examplesPayloads -and $entry.FullName -cne $manifestName) -or
             $unixType -notin 0, 0x8000 -or $nonFileAttributes -or
             !$entries.TryAdd($entry.FullName, $entry) -or $entry.Length -le 0) {
             throw 'Unexpected, unsafe, empty, or duplicate ZIP member.'
@@ -110,6 +126,12 @@ function Verify-Package([IO.Compression.ZipArchive]$zip) {
                 throw 'The four-state package roster requires the four-state build capability.'
             }
             $fourStatePayloads
+        }
+        $examplesPackageSchema {
+            if (!(Test-FourStateBuild $manifest.build_configuration)) {
+                throw 'The four-state package roster requires the four-state build capability.'
+            }
+            $examplesPayloads
         }
         default { throw 'Unsupported Windows package manifest version.' }
     }
@@ -143,6 +165,7 @@ function Verify-Package([IO.Compression.ZipArchive]$zip) {
         $digest = Get-ZipMemberDigest $entry
         if ($digest -cne $record.sha256) { throw "Package digest mismatch for $path." }
     }
+    if ($manifest.schema -ceq $examplesPackageSchema) { Assert-ReadmeProjects $entries['README.md'] $expected }
     return $manifest
 }
 
@@ -192,8 +215,8 @@ if (!(Test-Path -LiteralPath $parent -PathType Container) -or (Test-Path -Litera
     throw 'The archive destination requires an existing directory and an unused filename.'
 }
 $includeFourState = Test-FourStateBuild $configuration
-$selectedSchema = if ($includeFourState) { $fourStatePackageSchema } else { $packageSchema }
-$selectedPayloads = if ($includeFourState) { $fourStatePayloads } else { $payloads }
+$selectedSchema = if ($includeFourState) { $examplesPackageSchema } else { $packageSchema }
+$selectedPayloads = if ($includeFourState) { $examplesPayloads } else { $payloads }
 $sortedPayloads = [string[]]$selectedPayloads.Clone()
 [Array]::Sort($sortedPayloads, [StringComparer]::Ordinal)
 $rootPath = Join-Path $parent ('.q3a-package-' + [guid]::NewGuid().ToString('N'))

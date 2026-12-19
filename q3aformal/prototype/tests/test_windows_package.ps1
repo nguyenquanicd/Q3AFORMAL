@@ -77,7 +77,7 @@ try {
         } 'Package is missing required members*'
     }
 
-    if ($verified.schema -ceq 'Q3AFORMAL-WINDOWS-PACKAGE-3') {
+    if ($verified.schema -cin 'Q3AFORMAL-WINDOWS-PACKAGE-3', 'Q3AFORMAL-WINDOWS-PACKAGE-8') {
         Check-Mutation 'missing-four-state-manifest' {
             param($zip)
             $zip.GetEntry('prototype/four-state-cover.q3a').Delete()
@@ -98,6 +98,38 @@ try {
                 $entry.Write($bytes, 0, $bytes.Length)
             } finally { $entry.Dispose() }
         } 'The four-state package roster requires the four-state build capability.'
+    }
+
+    if ($verified.schema -ceq 'Q3AFORMAL-WINDOWS-PACKAGE-8') {
+        Check-Mutation 'missing-example-project' {
+            param($zip)
+            $zip.GetEntry('prototype/memory.q3a').Delete()
+        } 'Package is missing required members*'
+        Check-Mutation 'readme-names-missing-project' {
+            param($zip)
+            $utf8 = [Text.UTF8Encoding]::new($false)
+            $entry = $zip.GetEntry('README.md').Open()
+            try {
+                $reader = [IO.StreamReader]::new($entry, $utf8, $false, 4096, $true)
+                try { $text = $reader.ReadToEnd() } finally { $reader.Dispose() }
+                $readme = $utf8.GetBytes($text.Replace('prototype/memory.q3a', 'memory.q3a'))
+                $entry.Position = 0
+                $entry.SetLength(0)
+                $entry.Write($readme, 0, $readme.Length)
+            } finally { $entry.Dispose() }
+            $entry = $zip.GetEntry('package-manifest.json').Open()
+            try {
+                $reader = [IO.StreamReader]::new($entry, $utf8, $false, 4096, $true)
+                try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+                $record = $manifest.files | Where-Object path -CEQ 'README.md'
+                $record.bytes = $readme.Length
+                $record.sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($readme)).ToLowerInvariant()
+                $bytes = $utf8.GetBytes(($manifest | ConvertTo-Json -Depth 5))
+                $entry.Position = 0
+                $entry.SetLength(0)
+                $entry.Write($bytes, 0, $bytes.Length)
+            } finally { $entry.Dispose() }
+        } 'README references a project missing from the package*'
     }
 
     if ($verified.channel -ceq 'development-preview') {

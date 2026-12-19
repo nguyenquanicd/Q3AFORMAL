@@ -75,7 +75,7 @@ if ($RequireLiveness) {
 }
 $fourStateSuites = @()
 if ($RequireFourState) {
-    if ($inventory.schema -cne 'Q3AFORMAL-WINDOWS-PACKAGE-3') {
+    if ($inventory.schema -cnotin 'Q3AFORMAL-WINDOWS-PACKAGE-3', 'Q3AFORMAL-WINDOWS-PACKAGE-8') {
         throw 'The preview is missing the packaged four-state example roster.'
     }
     $standardHelp = @(& $standard --help)
