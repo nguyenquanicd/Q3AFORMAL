@@ -46,6 +46,21 @@ q3a::debug::WaveViewport read_native_wave_viewport(const VerifiedDebugSession& s
                 std::string_view(encoded).substr(2), 16);
             lane.changes.push_back({change[0].number(), value});
         }
+        const auto sampling = session.view.sampling_lanes.find(name);
+        if (sampling != session.view.sampling_lanes.end()) {
+            if (lane.width != 1) throw std::runtime_error("invalid clock lane width");
+            lane.sampled_clock = sampling->second == SamplingLane::EverySample;
+            if (!lane.sampled_clock) {
+                lane.events.emplace();
+                for (std::size_t i = 0; i < lane.changes.size(); ++i) {
+                    const auto& change = lane.changes[i];
+                    if (!change.value.any()) continue;
+                    const auto end = i + 1 < lane.changes.size() ? lane.changes[i + 1].frame - 1 : last;
+                    for (auto frame = change.frame; frame <= end; ++frame)
+                        lane.events->push_back(frame);
+                }
+            }
+        }
         const auto reset = session.view.resets.find(name);
         if (reset != session.view.resets.end()) {
             q3a::debug::append_asserted_reset_ranges(view, lane, reset->second == "high");
@@ -53,6 +68,28 @@ q3a::debug::WaveViewport read_native_wave_viewport(const VerifiedDebugSession& s
         if (index < selected.size()) view.signals.push_back(std::move(lane));
     }
     return view;
+}
+
+std::optional<std::uint64_t> find_native_wave_change(const VerifiedDebugSession& session,
+    const std::string& name, std::uint64_t cursor, bool forward) {
+    if (cursor >= session.frame_count)
+        throw std::invalid_argument("native waveform cursor is outside the trace");
+    const auto sampling = session.view.sampling_lanes.find(name);
+    if (sampling == session.view.sampling_lanes.end())
+        return session.find_transition(name, cursor, forward);
+    if (forward ? cursor == session.frame_count - 1 : cursor == 0)
+        return std::nullopt;
+
+    const auto adjacent = forward ? cursor + 1 : cursor - 1;
+    if (sampling->second == SamplingLane::EverySample) return adjacent;
+    const auto window = read_native_wave_viewport(session, adjacent, adjacent, adjacent, {name});
+    if (!window.signals.front().events->empty()) return adjacent;
+
+    // The adjacent sample is idle. The next change enters a high run
+    // or, when moving back, leaves one at the previous sample.
+    const auto boundary = session.find_transition(name, forward ? adjacent : cursor, forward);
+    if (!boundary || (!forward && *boundary == 0)) return std::nullopt;
+    return forward ? *boundary : *boundary - 1;
 }
 
 

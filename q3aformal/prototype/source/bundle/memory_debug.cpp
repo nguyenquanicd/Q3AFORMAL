@@ -26,6 +26,8 @@ VerifiedDebugSession open_memory_range_debug_session(const std::filesystem::path
     view.assertion = witness.accesses.front().location;
     view.signals = model.signals;
     view.clocks = model.clocks;
+    for (const auto& clock : model.clocks)
+        view.sampling_lanes.emplace(clock, SamplingLane::EverySample);
     std::sort(view.signals.begin(), view.signals.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
     for (const auto& check : model.properties) {
         if (check.kind == "assume") view.assumptions.push_back(check.name);

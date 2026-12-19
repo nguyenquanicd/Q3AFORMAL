@@ -303,6 +303,10 @@ Select **Full screen** on the toolbar, choose **View → Full Screen**, or press
 
 Select a signal to navigate to its RTL line, or select an RTL line and click **Show signal**. Use **Prev change** and **Next change** to visit signal transitions or **Radix** to change value display. **Mark/clear** and **Next marker** manage sample markers. **Save group** and **Use group** save and apply signal groups. **Save session** and **Open session** save or reopen the JSON state for the same bundle.
 
+**Clock trong waveform / Clock display.** Dòng `[sampled]` của proof một clock vẽ một xung minh họa cho mỗi mẫu. Cạnh lên nằm tại đầu mẫu và cạnh xuống nằm ở giữa mẫu. Khi thu nhỏ, dải màu biểu thị hoạt động clock. Khoảng giữa hai mẫu là quy ước hiển thị, vì trace chỉ ghi cạnh lấy mẫu. Với Event Mask, dòng `[edge]` đánh dấu các cạnh theo lịch đã phát lại. GUI hiển thị trực tiếp mức logic của clock nếu trace có lưu. **Prev change** và **Next change** trên dòng clock lấy mẫu hoặc dòng cạnh sẽ chuyển giữa các sự kiện lấy mẫu.
+
+The `[sampled]` lane for single-clock proofs draws an illustrative pulse per sample. The rising edge aligns with the sample and the falling edge appears halfway through the sample interval. At overview zoom, a band represents clock activity. Timing between samples is a display convention because the trace records only sampling edges. Event Mask `[edge]` lanes mark the replayed schedule. The GUI displays recorded logic levels directly when the trace includes them. **Prev change** and **Next change** on a sampled-clock or event lane move between sampling events.
+
 ![Giao diện tím của Q3AFORMAL với cây project và waveform trên Windows](docs/images/native-debug-gui-vlsit.png)
 
 *Ảnh chụp bản Windows build từ mã nguồn hiện tại, hiển thị cây project và phản ví dụ startup reset tại transition 8. / Screenshot of the current Windows source build with its project tree and a startup-reset counterexample at transition 8.*
