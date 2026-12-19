@@ -5465,7 +5465,7 @@ endmodule
         assert claim("dev-verify-events", project, "--property", name, "--evidence-dir", witness,
                      cwd=workspace)["status"] == "REVALIDATED"
     for original, replacement, diagnostic in (
-        ("Default [0:39]", "Default [0:1024]", "storage limit"),
+        ("Default [0:39]", "Default [0:1024]", "exceeds 1024 elements"),
         ("assign fixed = Default[39][7:0]", "assign fixed = Default[7:0]", "requires a single element index"),
     ):
         (workspace / "large_lookup_probe.sv").write_text(
@@ -7102,6 +7102,48 @@ endmodule
     assert checked["status"] == "COVERED" and checked["source_replayed"], checked
 
 
+def four_state_large_unpacked_arrays(cwd):
+    # Issue 10: shapes above 4096 bits elaborate; unsupported storage has a sized diagnostic.
+    workspace = cwd / "four-state-large-unpacked-arrays"
+    workspace.mkdir()
+
+    def memory(top, depth, width, address):
+        project = project_from(workspace, top, f"""
+module {top}(input logic clk, we, input logic [{address - 1}:0] aw, ar,
+    input logic [{width - 1}:0] dw, output logic [{width - 1}:0] qr);
+    logic [{width - 1}:0] store [0:{depth - 1}];
+    always_ff @(posedge clk) begin
+        if (we) store[aw] <= dw;
+        qr <= store[ar];
+    end
+    Write_C: cover property (@(posedge clk) we === 1'b1 && aw === {address}'d{depth - 1});
+endmodule
+""")
+        with project.open("a", encoding="utf-8") as manifest:
+            manifest.write("option profile Q3A-FOUR-STATE-DEVELOPMENT\n")
+        return project
+
+    for depth, width, address in ((128, 32, 7), (128, 33, 7), (256, 32, 8), (1024, 32, 10)):
+        run("--elaborate-project", memory(f"store_{depth}x{width}", depth, width, address), cwd=workspace)
+
+    def rejected(code, *args):
+        result = subprocess.run([SOURCE, *args], cwd=workspace, capture_output=True, encoding="utf-8", timeout=60)
+        assert result.returncode == code, (result.returncode, result.stdout, result.stderr)
+        return result.stderr
+
+    assert "32768 x 33 = 1081344 bits exceeds the 1048576-bit elaboration limit" in rejected(
+        1, "--elaborate-project", memory("store_over", 32768, 33, 15))
+    large = memory("store_model", 1024, 32, 10)
+    assert "(1024 x 32 = 32768 bits) exceeds the 8192-bit four-state transition storage limit" in rejected(
+        2, "dev-prove-four-state", large, "--property", "Write_C", "--evidence-dir",
+        workspace / "rejected", "--steps", "1")
+    medium = memory("store_medium", 128, 33, 7)
+    args = (medium, "--property", "Write_C", "--evidence-dir", workspace / "cover", "--steps", "1")
+    assert claim("dev-prove-four-state", *args, cwd=workspace)["status"] == "COVERED"
+    checked = claim("dev-verify-four-state", *args, cwd=workspace)
+    assert checked["status"] == "COVERED" and checked["source_replayed"], checked
+
+
 def four_state_generated_array_reset(cwd):
     workspace = cwd / "four-state-generated-array-reset"
     workspace.mkdir()
@@ -8589,6 +8631,7 @@ with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     four_state_binary_async_reset(root)
     four_state_falling_edge(root)
     four_state_dynamic_array_element_writes(root)
+    four_state_large_unpacked_arrays(root)
     four_state_generated_array_reset(root)
     four_state_dynamic_bit_writes(root)
     four_state_unused_clock_tap(root)
