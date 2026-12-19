@@ -393,7 +393,7 @@ pub fn check_direct_k_induction(
     let initial_feasibility = check_direct_goal_internal(
         module,
         property_name,
-        0,
+        depth,
         limits,
         QueryMode::InitialFeasibility,
         true,
@@ -433,41 +433,26 @@ pub fn check_direct_k_induction(
         QueryMode::Bounded { cover_goal: false },
         true,
     )?;
-    let conclusion = match base.status {
-        SatStatus::Satisfiable => InductionConclusion::Counterexample,
-        SatStatus::Unknown => InductionConclusion::Unknown,
-        SatStatus::Unsatisfiable if !base.drat_checked => {
-            return Err(BmcError::new(
-                "induction base is UNSAT without an accepted DRAT proof",
-            ));
+    let step = check_direct_goal_internal(
+        module,
+        property_name,
+        depth,
+        limits,
+        QueryMode::InductionStep { depth },
+        true,
+    )?;
+    for (label, obligation) in [("base", &base), ("step", &step)] {
+        if obligation.status == SatStatus::Unsatisfiable && !obligation.drat_checked {
+            return Err(BmcError::new(format!(
+                "induction {label} is UNSAT without an accepted DRAT proof"
+            )));
         }
-        SatStatus::Unsatisfiable => {
-            let step = check_direct_goal_internal(
-                module,
-                property_name,
-                depth,
-                limits,
-                QueryMode::InductionStep { depth },
-                true,
-            )?;
-            let conclusion = match step.status {
-                SatStatus::Satisfiable => InductionConclusion::NotKInductive,
-                SatStatus::Unknown => InductionConclusion::Unknown,
-                SatStatus::Unsatisfiable if step.drat_checked => InductionConclusion::Proven,
-                SatStatus::Unsatisfiable => {
-                    return Err(BmcError::new(
-                        "induction step is UNSAT without an accepted DRAT proof",
-                    ));
-                }
-            };
-            return Ok(KInductionResult {
-                depth,
-                conclusion,
-                initial_feasibility,
-                base: Some(base),
-                step: Some(step),
-            });
-        }
+    }
+    let conclusion = match (base.status, step.status) {
+        (SatStatus::Satisfiable, _) => InductionConclusion::Counterexample,
+        (SatStatus::Unsatisfiable, SatStatus::Unsatisfiable) => InductionConclusion::Proven,
+        (SatStatus::Unsatisfiable, SatStatus::Satisfiable) => InductionConclusion::NotKInductive,
+        _ => InductionConclusion::Unknown,
     };
 
     Ok(KInductionResult {
@@ -475,7 +460,7 @@ pub fn check_direct_k_induction(
         conclusion,
         initial_feasibility,
         base: Some(base),
-        step: None,
+        step: Some(step),
     })
 }
 
@@ -524,12 +509,7 @@ fn encode_direct_goal<'a>(
     mode: QueryMode,
 ) -> Result<EncodedQuery<'a>, BmcError> {
     let bounded_environment = mode.accepts_bounded_environment();
-    validate_model(
-        module,
-        transitions,
-        bounded_environment,
-        bounded_environment,
-    )?;
+    validate_model(module, transitions, true, bounded_environment)?;
     if !bounded_environment
         && module
             .properties
@@ -563,8 +543,8 @@ fn encode_direct_goal<'a>(
                 bounded_cover_sequence(module, property)?,
             )
         } else {
-            validate_property_kind(module, property, "assert")?;
-            (None, None)
+            validate_direct_property_kind(module, property, "assert")?;
+            (bounded_history_guard(module, property)?, None)
         }
     } else {
         (None, None)
@@ -762,10 +742,20 @@ fn encode_direct_goal<'a>(
                     &signal_layouts,
                     &mut builder,
                 )?;
-                if predicate.len() != 1 {
+                let [predicate] = predicate.as_slice() else {
                     return Err(BmcError::new("property predicate did not lower to one bit"));
-                }
-                add_unit(&mut builder, predicate[0], (frame_index as u64) < depth)?;
+                };
+                // A disabled history guard makes the sampled assertion vacuously true.
+                let value = if let Some(guard) = history_guard {
+                    make_or(
+                        &mut builder,
+                        frame[signal_layouts[guard].offset].invert(),
+                        *predicate,
+                    )?
+                } else {
+                    *predicate
+                };
+                add_unit(&mut builder, value, (frame_index as u64) < depth)?;
             }
         }
         QueryMode::InitialFeasibility | QueryMode::BoundedEnvironment => {}
@@ -3800,10 +3790,52 @@ mod tests {
         let mut malformed = module.clone();
         malformed.history_guards[0].state_chain.reverse();
         assert!(check_direct_assertion(&malformed, "p_bad", 2, SolveLimits::default()).is_err());
-        assert!(check_direct_k_induction(&module, "p_safe", 2, SolveLimits::default()).is_err());
+        assert!(check_direct_k_induction(&malformed, "p_safe", 2, SolveLimits::default()).is_err());
         let wrong_start =
             serialized.replace("\"initially_valid\":false", "\"initially_valid\":true");
         assert!(q3aformal_model::parse_tir_model_for_replay(&wrong_start).is_err());
+    }
+
+    #[test]
+    fn sampled_induction_distinguishes_initialized_base_and_arbitrary_step() {
+        let module = q3aformal_model::parse_tir_model_for_replay(include_str!(
+            "../../source-manager/fixtures/pdr-pipeline-tir.json"
+        ))
+        .unwrap();
+        let check = |property, depth| {
+            check_direct_k_induction(&module, property, depth, SolveLimits::default()).unwrap()
+        };
+        let one = check("p_safe", 1);
+        assert_eq!(one.conclusion, super::InductionConclusion::NotKInductive);
+        assert!(one.base.unwrap().drat_checked);
+        let step = one.step.unwrap();
+        assert_eq!(step.induction_step_countermodel_frame, Some(1));
+        let valid = module
+            .signals
+            .iter()
+            .position(|signal| signal.name == module.history_guards[0].valid_signal)
+            .unwrap();
+        let previous = module
+            .signals
+            .iter()
+            .position(|signal| signal.name == module.history_guards[0].state_chain[0])
+            .unwrap();
+        let mut trace = step.induction_step_countermodel_trace;
+        trace[0][previous] = 0;
+        trace[1][valid] = 0;
+        let error =
+            super::replay::validate_induction_step(&module, "p_safe", &trace, 1).unwrap_err();
+        assert!(error.contains("target is not false"), "{error}");
+
+        let two = check("p_safe", 2);
+        assert_eq!(two.conclusion, super::InductionConclusion::Proven);
+        assert!(two.base.unwrap().drat_checked);
+        assert!(two.step.unwrap().drat_checked);
+
+        let three = check("p_bad", 3);
+        assert_eq!(three.conclusion, super::InductionConclusion::Counterexample);
+        assert_eq!(three.base.unwrap().counterexample_frame, Some(2));
+        assert!(three.step.unwrap().drat_checked);
     }
 
     #[test]
@@ -4067,7 +4099,7 @@ mod tests {
         assert_eq!(base.status, SatStatus::Satisfiable);
         assert_eq!(base.counterexample_frame, Some(0));
         assert_eq!(base.counterexample_trace[0][1], 1);
-        assert!(result.step.is_none());
+        assert!(result.step.unwrap().drat_checked);
     }
 
     #[test]

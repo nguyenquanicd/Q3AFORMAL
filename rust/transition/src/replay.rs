@@ -266,14 +266,23 @@ pub(super) fn validate_induction_step(
         .find(|property| property.name == property_name)
         .ok_or_else(|| format!("property '{property_name}' is missing from the model"))?;
     let predicate = direct_property_predicate(property, false)?;
+    super::validate_history_chain(module).map_err(|error| error.to_string())?;
+    let guard =
+        super::bounded_history_guard(module, property).map_err(|error| error.to_string())?;
+    let assertion_holds = |frame: &[u64]| -> Result<bool, String> {
+        if guard.is_some_and(|name| frame[signal_indices[name]] == 0) {
+            return Ok(true);
+        }
+        Ok(evaluate(predicate, frame, &signal_indices)? != 0)
+    };
     for (frame_index, frame) in trace.iter().enumerate().take(expected_frames - 1) {
-        if evaluate(predicate, frame, &signal_indices)? == 0 {
+        if !assertion_holds(frame)? {
             return Err(format!(
                 "induction-step hypothesis is false at frame {frame_index}"
             ));
         }
     }
-    if evaluate(predicate, &trace[expected_frames - 1], &signal_indices)? != 0 {
+    if assertion_holds(&trace[expected_frames - 1])? {
         return Err("induction-step target is not false at the final frame".to_owned());
     }
     Ok(())

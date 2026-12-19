@@ -19,6 +19,7 @@ const MAX_TOTAL_SIGNAL_BITS: u64 = 128;
 const MAX_EQUATIONS: usize = 64;
 const MAX_EXPRESSION_NODES: usize = 2048;
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+const MAX_SOURCES: usize = 32;
 const MAX_DRAT_CHECKER_BYTES: u64 = 256 * 1024 * 1024;
 const PROVE_LIMITS: q3aformal_sat::SolveLimits = q3aformal_sat::SolveLimits {
     decisions: 10_000,
@@ -105,8 +106,8 @@ pub fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
     }
 
     let started = Instant::now();
-    let serialized_model = q3aformal_source_manager::lower_scalar_assignments_json(project)?;
     let snapshot = q3aformal_source_manager::capture_project_source_snapshot(project)?;
+    let serialized_model = q3aformal_source_manager::lower_scalar_assignments_json(project)?;
     let model = parse_tir_model_for_replay(&serialized_model).ok()?;
     if !eligible_model(&model, &snapshot, property_name) {
         return None;
@@ -155,6 +156,13 @@ pub fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
             status: &status,
             exit_code,
             feasibility_status: result.initial_feasibility.status,
+            // A validated history chain activates at its delay on an initialized prefix.
+            activation_reached: model
+                .properties
+                .iter()
+                .find(|item| item.name == property_name)?
+                .antecedent_history_guard_delay
+                <= depth,
             elapsed_ms,
             decisions,
             propagations,
@@ -162,50 +170,51 @@ pub fn try_run(arguments: &[OsString]) -> Option<ExitCode> {
         },
     );
     println!("{result_json}");
-    println!("Q3A_PROVE_STAGE ELABORATION");
+    eprintln!("Q3A_PROVE_STAGE ELABORATION");
     print_obligation("initial-feasibility", &result.initial_feasibility);
     if let Some(base) = &result.base {
         print_obligation("base", base);
     }
     if let Some(step) = &result.step {
         print_obligation("step", step);
-    } else if result
-        .base
-        .as_ref()
-        .is_some_and(|base| base.status == SatStatus::Satisfiable)
-    {
-        println!("Q3A_INDUCTION_OBLIGATION step SKIPPED_BASE_COUNTEREXAMPLE");
     }
-    println!("Q3A_INDUCTION_DEPTH {depth}");
-    println!("Q3A_INDUCTION_BASE_FRAMES 0..{}", depth - 1);
-    println!("Q3A_INDUCTION_STEP_FRAMES 0..{depth}");
-    println!("Q3A_INDUCTION_PROPERTY {}", quoted_property(property_name));
-    println!(
+    eprintln!("Q3A_INDUCTION_DEPTH {depth}");
+    eprintln!("Q3A_INDUCTION_BASE_FRAMES 0..{}", depth - 1);
+    eprintln!("Q3A_INDUCTION_STEP_FRAMES 0..{depth}");
+    eprintln!("Q3A_INDUCTION_PROPERTY {}", quoted_property(property_name));
+    eprintln!(
         "Q3A_INDUCTION_MODEL_SHA256 {}",
         sha256_hex(serialized_model.as_bytes()).ok()?
     );
-    println!("Q3A_INDUCTION_INPUT_SHA256 {}", model.input_hash);
-    println!("Q3A_INDUCTION_CHECKER_ID {CHECKER_ID}");
-    println!("Q3A_INDUCTION_MODEL_SCHEMA {}", model.schema_version);
+    eprintln!("Q3A_INDUCTION_INPUT_SHA256 {}", model.input_hash);
+    eprintln!("Q3A_INDUCTION_CHECKER_ID {CHECKER_ID}");
+    eprintln!("Q3A_INDUCTION_MODEL_SCHEMA {}", model.schema_version);
     print_artifact_path(&files, "base.cnf", "Q3A_INDUCTION_CNF_BASE");
     print_artifact_path(&files, "step.cnf", "Q3A_INDUCTION_CNF_STEP");
     print_artifact_path(&files, "initial.cnf", "Q3A_INDUCTION_CNF_INITIAL");
-    println!("Q3A_INDUCTION_STATUS {status}");
+    eprintln!("Q3A_INDUCTION_STATUS {status}");
     if result.conclusion == InductionConclusion::Proven {
-        println!("Q3A_INDUCTION_CERTIFICATE INDUCTIVE_PROOF_ACCEPTED");
+        eprintln!("Q3A_INDUCTION_CERTIFICATE INDUCTIVE_PROOF_ACCEPTED");
     }
     if result.conclusion == InductionConclusion::Counterexample {
-        println!("Q3A_INDUCTION_CERTIFICATE COUNTEREXAMPLE_REPLAY_VALIDATED");
+        eprintln!("Q3A_INDUCTION_CERTIFICATE COUNTEREXAMPLE_REPLAYED");
+        if let Some(frame) = result
+            .base
+            .as_ref()
+            .and_then(|base| base.counterexample_frame)
+        {
+            eprintln!("Q3A_INDUCTION_COUNTEREXAMPLE_FRAME {frame}");
+        }
     }
     if result.conclusion == InductionConclusion::NotKInductive {
-        println!("Q3A_INDUCTION_STEP_SCOPE COUNTERMODEL_NOT_REACHABLE_FAILURE");
+        eprintln!("Q3A_INDUCTION_STEP_SCOPE COUNTERMODEL_NOT_REACHABLE_FAILURE");
     }
-    println!("Q3A_INDUCTION_SCOPE GENERATED_TIR_MODEL");
+    eprintln!("Q3A_INDUCTION_SCOPE GENERATED_TIR_MODEL");
     print_artifact_path(&files, "base.q3adrat", "Q3A_INDUCTION_PROOF_BASE");
     print_artifact_path(&files, "step.q3adrat", "Q3A_INDUCTION_PROOF_STEP");
     print_artifact_path(&files, "initial.q3adrat", "Q3A_INDUCTION_PROOF_INITIAL");
-    print_artifact_path(&files, "base.witness.txt", "Q3A_INDUCTION_BASE_WITNESS");
-    print_artifact_path(&files, "step.witness.txt", "Q3A_INDUCTION_STEP_WITNESS");
+    print_artifact_path(&files, "base.witness.txt", "Q3A_INDUCTION_WITNESS_BASE");
+    print_artifact_path(&files, "step.witness.txt", "Q3A_INDUCTION_WITNESS_STEP");
     Some(ExitCode::from(exit_code))
 }
 
@@ -233,10 +242,10 @@ fn print_obligation(name: &str, result: &q3aformal_transition::BmcResult) {
         SatStatus::Unsatisfiable => "UNSAT",
         SatStatus::Unknown => "UNKNOWN",
     };
-    println!("Q3A_INDUCTION_OBLIGATION {name} {status}");
+    eprintln!("Q3A_INDUCTION_OBLIGATION {name} {status}");
     if result.status == SatStatus::Unsatisfiable && result.drat_checked {
-        println!("Q3A_INDUCTION_CACHE {name} DISABLED");
-        println!(
+        eprintln!("Q3A_INDUCTION_CACHE {name} DISABLED");
+        eprintln!(
             "Q3A_INDUCTION_OBLIGATION {name} CHECKED records={}",
             result.drat_records
         );
@@ -245,13 +254,13 @@ fn print_obligation(name: &str, result: &q3aformal_transition::BmcResult) {
         .counterexample_frame
         .or(result.induction_step_countermodel_frame)
     {
-        println!("Q3A_INDUCTION_REPLAY {name} VALIDATED frame={frame}");
+        eprintln!("Q3A_INDUCTION_REPLAY {name} VALIDATED frame={frame}");
     }
 }
 
 fn print_artifact_path(files: &PublishedArtifacts, suffix: &str, label: &str) {
     if let Some(path) = files.paths.get(suffix) {
-        println!("{label} {}", quoted_path(path));
+        eprintln!("{label} {}", quoted_path(path));
     }
 }
 
@@ -264,7 +273,7 @@ fn eligible_model(module: &TIRModule, snapshot: &ProjectSourceSnapshot, property
         return false;
     };
     snapshot.manifest_version == 2
-        && snapshot.sources.len() == 1
+        && (1..=MAX_SOURCES).contains(&snapshot.sources.len())
         && snapshot.headers.is_empty()
         && snapshot.filelists.is_empty()
         && snapshot.parameters.is_empty()
@@ -272,12 +281,17 @@ fn eligible_model(module: &TIRModule, snapshot: &ProjectSourceSnapshot, property
         && snapshot.include_dirs.is_empty()
         && snapshot.external_source_root_count == 0
         && snapshot.manifest.contents.len() <= MAX_SOURCE_BYTES
-        && snapshot.sources[0].contents.len() <= MAX_SOURCE_BYTES
+        && snapshot
+            .sources
+            .iter()
+            .try_fold(0_usize, |total, source| {
+                total.checked_add(source.contents.len())
+            })
+            .is_some_and(|total| total <= MAX_SOURCE_BYTES)
         && snapshot.source_set_sha256 == module.input_hash
         && snapshot.profile_id == module.semantic_profile
         && snapshot.top_module == module.name
         && module.clocks.len() == 1
-        && module.history_guards.is_empty()
         && module.signals.len() <= MAX_SIGNALS
         && module
             .signals
@@ -631,6 +645,7 @@ struct ResultSummary<'a> {
     status: &'a str,
     exit_code: u8,
     feasibility_status: SatStatus,
+    activation_reached: bool,
     elapsed_ms: u64,
     decisions: u64,
     propagations: u64,
@@ -648,6 +663,7 @@ fn render_result_json(
         status,
         exit_code,
         feasibility_status,
+        activation_reached,
         elapsed_ms,
         decisions,
         propagations,
@@ -732,21 +748,17 @@ fn render_result_json(
     output.push_str(",\"scope\":\"FINITE_PREFIX\",\"bound\":");
     output.push_str(&depth.to_string());
     output.push_str("},\"vacuity\":{\"status\":");
-    output.push_str(&json_string(
-        if feasibility_status == SatStatus::Satisfiable {
-            "NOT_DETECTED_WITHIN_SCOPE"
-        } else {
-            "NOT_APPLICABLE_IN_INCONSISTENT_OR_UNKNOWN_ENVIRONMENT"
-        },
-    ));
+    output.push_str(&json_string(match feasibility_status {
+        SatStatus::Satisfiable if activation_reached => "NOT_DETECTED_WITHIN_SCOPE",
+        SatStatus::Satisfiable => "INCOMPLETE",
+        _ => "NOT_APPLICABLE_IN_INCONSISTENT_OR_UNKNOWN_ENVIRONMENT",
+    }));
     output.push_str(",\"scope\":\"BOUNDED\",\"activation\":");
-    output.push_str(&json_string(
-        if feasibility_status == SatStatus::Satisfiable {
-            "REACHED"
-        } else {
-            "NOT_ESTABLISHED"
-        },
-    ));
+    output.push_str(&json_string(match feasibility_status {
+        SatStatus::Satisfiable if activation_reached => "REACHED",
+        SatStatus::Satisfiable => "NOT_REACHED",
+        _ => "NOT_ESTABLISHED",
+    }));
     output.push_str(",\"feasibility\":");
     output.push_str(&json_string(feasibility_label));
     output.push_str(",\"bound\":");

@@ -104,6 +104,12 @@ jobs:
           "$tool" --bmc "$fixture" --property p_top --frames 3 --bundle-dir "$bundle" > rust-nested-history.log
           grep -qx "Q3A_BMC_COUNTEREXAMPLE_CANDIDATE frame=3" rust-nested-history.log
           "$tool" --verify-bundle "$bundle" | grep -x "Q3A_BUNDLE_TRACE_REPLAY VALIDATED frames=4 candidate_frame=3"
+          fixture=q3aformal/prototype/pdr-pipeline.q3a
+          induction="$RUNNER_TEMP/rust-history-induction"
+          "$tool" prove "$fixture" --engine induction --property p_safe --k 2 --output-prefix "$induction" > rust-history-induction.json 2> rust-history-induction.log
+          grep -qx "Q3A_INDUCTION_CERTIFICATE INDUCTIVE_PROOF_ACCEPTED" rust-history-induction.log
+          test -s "$induction.base.q3adrat"
+          test -s "$induction.step.q3adrat"
           test -f "$RUST_ANYTHING_FALLBACK_LOG"
           test ! -s "$RUST_ANYTHING_FALLBACK_LOG"
       - name: Run the installed-tool regressions
