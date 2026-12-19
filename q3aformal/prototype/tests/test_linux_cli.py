@@ -1391,6 +1391,31 @@ endmodule
         assert rejected.returncode == 2 and diagnostic in rejected.stderr, rejected.stderr
 
 
+def enum_array_default_width(cwd):
+    # A default member or conditional must keep every enum bit in each element.
+    workspace = cwd / "enum-array-default-width"
+    workspace.mkdir()
+    project = project_from(workspace, "enum_array_default", """
+module enum_array_default(input logic clk, input logic pick, output logic [5:0] literal, chosen);
+    typedef enum logic [2:0] {IDLE=3'd0, WAIT=3'd2, DONE=3'd5} state_t;
+    state_t held[2], selected[2];
+    always_comb held = '{default: WAIT};
+    always_comb selected = '{default: pick ? DONE : WAIT};
+    assign literal = {held[1], held[0]};
+    assign chosen = {selected[1], selected[0]};
+    p_width: assert property (@(posedge clk)
+        literal == 6'b010010 && chosen == (pick ? 6'b101101 : 6'b010010));
+endmodule
+""")
+    with project.open("a", encoding="utf-8") as manifest:
+        manifest.write("option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT\n")
+    proof = workspace / "proof"
+    assert claim("dev-prove-events", project, "--property", "p_width", "--output-dir", proof,
+                 cwd=workspace)["status"] == "PROVEN"
+    assert claim("dev-verify-event-proof", project, "--property", "p_width", "--evidence-dir", proof,
+                 cwd=workspace)["status"] == "PROOF_REVALIDATED"
+
+
 def runtime_exact_case_labels(cwd):
     root = cwd / "runtime-case-labels"
     root.mkdir()
@@ -5121,6 +5146,7 @@ endmodule
 """)
     with project.open("a", encoding="utf-8") as manifest:
         manifest.write("option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT\n")
+        manifest.write("option event_cnf compact-v6\n")
     proof = workspace / "proof"
     assert claim("dev-prove-events", project, "--property", "p_scan", "--output-dir", proof,
                  cwd=workspace)["status"] == "PROVEN"
@@ -7172,6 +7198,50 @@ endmodule
     assert checked["status"] == "COVERED" and checked["source_replayed"], checked
 
 
+def four_state_large_unpacked_arrays(cwd):
+    # Issue 10: shapes above 4096 bits elaborate; unsupported storage has a sized diagnostic.
+    workspace = cwd / "four-state-large-unpacked-arrays"
+    workspace.mkdir()
+
+    def memory(top, depth, width, address):
+        project = project_from(workspace, top, f"""
+module {top}(input logic clk, we, input logic [{address - 1}:0] aw, ar,
+    input logic [{width - 1}:0] dw, output logic [{width - 1}:0] qr);
+    logic [{width - 1}:0] store [0:{depth - 1}];
+    always_ff @(posedge clk) begin
+        if (we) store[aw] <= dw;
+        qr <= store[ar];
+    end
+    Write_C: cover property (@(posedge clk) we === 1'b1 && aw === {address}'d{depth - 1});
+endmodule
+""")
+        with project.open("a", encoding="utf-8") as manifest:
+            manifest.write("option profile Q3A-FOUR-STATE-DEVELOPMENT\n")
+        return project
+
+    for depth, width, address in ((128, 32, 7), (128, 33, 7), (256, 32, 8), (1024, 32, 10)):
+        run("--elaborate-project", memory(f"store_{depth}x{width}", depth, width, address), cwd=workspace)
+
+    def rejected(code, *args):
+        result = subprocess.run([SOURCE, *args], cwd=workspace, capture_output=True, encoding="utf-8", timeout=60)
+        assert result.returncode == code, (result.returncode, result.stdout, result.stderr)
+        return result.stderr
+
+    assert "32768 x 33 = 1081344 bits exceeds the 1048576-bit elaboration limit" in rejected(
+        1, "--elaborate-project", memory("store_over", 32768, 33, 15))
+    large = memory("store_model", 1024, 33, 10)
+    assert "(1024 x 33 = 33792 bits) exceeds the 32768-bit four-state transition storage limit" in rejected(
+        2, "dev-prove-four-state", large, "--property", "Write_C", "--evidence-dir",
+        workspace / "rejected", "--steps", "1")
+    for depth, width, address in ((128, 33, 7), (1024, 32, 10)):
+        supported = memory(f"store_cover_{depth}", depth, width, address)
+        args = (supported, "--property", "Write_C", "--evidence-dir",
+                workspace / f"cover-{depth}", "--steps", "1")
+        assert claim("dev-prove-four-state", *args, cwd=workspace)["status"] == "COVERED"
+        checked = claim("dev-verify-four-state", *args, cwd=workspace)
+        assert checked["status"] == "COVERED" and checked["source_replayed"], checked
+
+
 def four_state_generated_array_reset(cwd):
     workspace = cwd / "four-state-generated-array-reset"
     workspace.mkdir()
@@ -8603,6 +8673,7 @@ with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     static_generate_events(root)
     static_exponentiation(root)
     split_comb_drivers(root)
+    enum_array_default_width(root)
     runtime_exact_case_labels(root)
     static_enum_casts(root)
     static_packed_casts(root)
@@ -8704,6 +8775,7 @@ with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     four_state_binary_async_reset(root)
     four_state_falling_edge(root)
     four_state_dynamic_array_element_writes(root)
+    four_state_large_unpacked_arrays(root)
     four_state_generated_array_reset(root)
     four_state_dynamic_bit_writes(root)
     four_state_unused_clock_tap(root)

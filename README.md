@@ -1,20 +1,52 @@
-# Q3AFORMAL
+<p align="center">
+  <img src="q3aformal/docs/images/q3aformal-logo-vlsit.png" alt="Q3AFORMAL logo" width="560">
+</p>
 
-<img src="q3aformal/docs/images/q3aformal-logo-vlsit.png" alt="Q3AFORMAL logo" width="440">
+<h1 align="center">Q3AFORMAL</h1>
+
+<h3 align="center">Formal verification for SystemVerilog ASIC designs</h3>
+
+<p align="center">
+  Kiểm chứng hình thức cho thiết kế ASIC viết bằng SystemVerilog
+</p>
+
+---
 
 Q3AFORMAL verifies application-specific integrated circuit (ASIC) register-transfer level (RTL) designs written in SystemVerilog. It checks properties from the supported SystemVerilog Assertions (SVA) profiles, produces independently checkable proofs, and replays counterexamples and cover witnesses from source.
 
 Q3AFORMAL là công cụ formal verification cho thiết kế RTL ASIC viết bằng SystemVerilog. Tool kiểm tra các thuộc tính SystemVerilog Assertions (SVA) trong profile được hỗ trợ, tạo chứng minh có thể kiểm tra độc lập, và phát lại counterexample/cover witness từ source.
 
-**Authors / Tác giả** · Nguyễn Đắc Tâm và Nguyễn Quân
+| | |
+| --- | --- |
+| **Authors / Tác giả** | Nguyễn Đắc Tâm và Nguyễn Quân |
+| **Release / Bản phát hành** | [R17 Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview) |
+| **Platforms / Nền tảng** | [Windows, Ubuntu, macOS](#platforms-and-downloads--nền-tảng-và-gói-tải) |
+| **License / Giấy phép** | [Apache License 2.0](LICENSE) |
 
-[Downloads / Gói tải](#platforms-and-downloads--nền-tảng-và-gói-tải) · [Quick start / Chạy thử](#quick-start--chạy-thử-nhanh) · [Native Windows GUI](#native-windows-gui--giao-diện-windows) · [User Guide / Hướng dẫn sử dụng](q3aformal/USER_GUIDE.md) · [AXI2TLUL example / Ví dụ AXI2TLUL](#axi2tlul-bridge-example--ví-dụ-bridge-axi2tlul)
+## Contents / Mục lục
+
+1. [Native Windows GUI / Giao diện Windows](#native-windows-gui--giao-diện-windows)
+2. [Version and documentation / Phiên bản và tài liệu](#version-and-documentation--phiên-bản-và-tài-liệu)
+3. [Platforms and downloads / Nền tảng và gói tải](#platforms-and-downloads--nền-tảng-và-gói-tải)
+4. [Capabilities / Chức năng](#capabilities--chức-năng)
+5. [Install / Cài đặt](#install--cài-đặt) · [Quick start / Chạy thử nhanh](#quick-start--chạy-thử-nhanh)
+6. [AXI2TLUL example / Ví dụ AXI2TLUL](#axi2tlul-bridge-example--ví-dụ-bridge-axi2tlul)
+7. [Repository layout / Cấu trúc repository](#repository-layout--cấu-trúc-repository)
+8. [Release qualification / Nghiệm thu bản phát hành](#release-qualification--nghiệm-thu-bản-phát-hành)
+
+[User Guide / Hướng dẫn sử dụng](q3aformal/USER_GUIDE.md)
+
+---
 
 ## Native Windows GUI / Giao diện Windows
 
-![Q3AFORMAL native Windows debugger showing the purple toolbar, expanded project tree, startup-reset waveform and linked RTL source](q3aformal/docs/images/native-debug-gui-vlsit.png)
+<p align="center">
+  <img src="q3aformal/docs/images/native-debug-gui-vlsit.png" alt="Q3AFORMAL native Windows debugger showing the purple toolbar, expanded project tree, startup-reset waveform and linked RTL source">
+</p>
 
-*The current Windows source build displaying a startup-reset counterexample at transition 8. / Bản Windows build từ mã nguồn hiện tại đang hiển thị phản ví dụ startup reset tại transition 8.*
+<p align="center"><em>
+  The current Windows source build displaying a startup-reset counterexample at transition 8. / Bản Windows build từ mã nguồn hiện tại đang hiển thị phản ví dụ startup reset tại transition 8.
+</em></p>
 
 Run `q3aformal-sourcecheck.exe gui` to start the debugger. Select **Open bundle** to load a verified witness, or **Project folder** to browse project files in a read-only preview. The toolbar has two rows of eight controls. Drag the dividers to resize the panels and use `F11` for full screen.
 
@@ -43,6 +75,12 @@ Chạy `q3aformal-sourcecheck.exe gui` để mở GUI. Chọn **Open bundle** đ
 - **Windows x64.** The development package passed the Four-State regression and reopened archived source-backed bundles. / Gói phát triển đã qua hồi quy Four-State và xác minh lại các bundle đã lưu từ mã nguồn.
 - **Ubuntu 24.04 x86-64.** The installed integration build passed all eight functional regression groups in a virtual machine outside WSL. / Bản tích hợp sau khi cài đặt đã đạt cả tám nhóm hồi quy chức năng trên máy ảo ngoài WSL.
 - **macOS 15 on Apple silicon and Intel.** The current source received a static compatibility review of the command-line build, package selection and installer. Runtime qualification of this source revision was skipped. Build one architecture per package and use the command-line tools and offline HTML waveform viewer. / Mã nguồn hiện tại đã được rà soát tĩnh về build dòng lệnh, chọn gói và trình cài đặt. Đợt này bỏ qua nghiệm thu khi chạy trên macOS. Mỗi gói build cho một kiến trúc, dùng công cụ dòng lệnh và trình xem waveform HTML ngoại tuyến. [macOS build guide / Hướng dẫn build macOS](q3aformal/docs/macos.md)
+
+### macOS source compatibility / Tương thích mã nguồn trên macOS
+
+Q3AFORMAL targets macOS 15 on Apple silicon and Intel. It builds command-line proof and replay tools and exports offline HTML waveforms. Build for one architecture per archive. CPack names the archive from the CMake target architecture, and the installer selects it using the architecture of the running Python process. This revision received a static compatibility review. Native runtime qualification was skipped. [macOS build and installation guide](q3aformal/docs/macos.md)
+
+Q3AFORMAL hỗ trợ build cho macOS 15 trên Apple silicon và Intel. Bản build cung cấp công cụ dòng lệnh để chứng minh và phát lại, đồng thời xuất waveform HTML ngoại tuyến. Mỗi gói dành cho một kiến trúc. CPack đặt tên gói theo kiến trúc đích của CMake, còn trình cài đặt chọn gói theo kiến trúc của tiến trình Python. Phiên bản này đã được rà soát tĩnh. Đợt này bỏ qua nghiệm thu chạy trực tiếp trên macOS. [Hướng dẫn build và cài đặt macOS](q3aformal/docs/macos.md)
 
 ### Package size and host resources / Dung lượng gói và tài nguyên máy
 
@@ -82,6 +120,12 @@ The Windows and Ubuntu development builds check Four-State replay and bounded ex
 
 Bản phát triển Windows và Ubuntu hỗ trợ phát lại Four-State và kiểm tra hữu hạn giá trị đầu ra với các clock nhị phân độc lập, gồm SRAM gốc 1.024 × 32. Khi cạnh đọc và ghi trùng nhau, cả hai cùng dùng trạng thái trước cạnh. Các assertion hữu hạn có thể dùng các miền clock khác nhau, với một clock lấy mẫu cố định cho mỗi thuộc tính. [Hướng dẫn sử dụng](q3aformal/USER_GUIDE.md#phát-lại-nhiều-clock--explicit-clock-replay)
 
+### Event Mask scan loops / Vòng lặp quét trong Event Mask
+
+Event Mask now reuses the expansion budget charge for repeated terms in straight-line bitwise loops. Windows and Ubuntu 24.04 x86-64 source builds passed all seven issue 1312 fixtures, including the 64-slot scans with 8-bit and 32-bit words. The separate 128-request early-exit regression uses `option event_cnf compact-v6`. On Windows, the proof and all three independent certificate checks passed, and the final-slot cover witness replayed. All 12 selected Windows regressions passed. macOS builds use the same frontend source. The current macOS update is available as source for Apple silicon and Intel. [macOS build guide](q3aformal/docs/macos.md)
+
+Event Mask tái sử dụng chi phí ngân sách mở rộng của các biểu thức lặp lại trong vòng lặp bitwise. Bản build Windows và Ubuntu 24.04 x86-64 đã đạt cả bảy ca issue 1312, gồm bộ quét 64 slot với từ dữ liệu 8 bit và 32 bit. Ca hồi quy riêng kiểm tra thoát sớm trên 128 yêu cầu dùng `option event_cnf compact-v6`. Trên Windows, chứng minh và cả ba lượt kiểm tra chứng chỉ độc lập đều đạt, đồng thời phát lại được cover ở slot cuối. Cả 12 ca hồi quy Windows được chọn đều đạt. macOS dùng chung mã nguồn frontend. Bản cập nhật macOS hiện ở dạng mã nguồn cho Apple silicon và Intel. [Hướng dẫn build macOS](q3aformal/docs/macos.md)
+
 ## Install / Cài đặt
 
 1. On Windows or Ubuntu, download the archive for your platform together with [install.py](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/install.py) and [INSTALL_SHA256SUMS](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r17-preview/INSTALL_SHA256SUMS). Save all three files in the same directory.
@@ -90,7 +134,7 @@ Bản phát triển Windows và Ubuntu hỗ trợ phát lại Four-State và ki�
 
 The default installation directory is `%LOCALAPPDATA%\Q3AFORMAL` on Windows and `~/.local/opt/q3aformal` on Ubuntu and macOS. Use `--prefix PATH` to choose a new destination or `--assets-dir PATH` to locate the downloads elsewhere. For manual installation, verify the archive against `INSTALL_SHA256SUMS` and extract it to a writable directory. [Installation details](q3aformal/USER_GUIDE.md#3-cài-đặt-và-build)
 
-**Tiếng Việt.** Trên Windows và Ubuntu, tải gói tương ứng cùng `install.py` và `INSTALL_SHA256SUMS`, rồi đặt chúng cùng thư mục. Trên macOS, giải nén artifact GitHub Actions đúng kiến trúc và dùng Python 3 chạy native. Chạy `python install.py` trên Windows hoặc `python3 install.py` trên Ubuntu và macOS. Trình cài tự nhận hệ điều hành và kiến trúc, xác minh SHA-256 rồi giải nén.
+**Tiếng Việt.** Trên Windows và Ubuntu, tải gói tương ứng cùng `install.py` và `INSTALL_SHA256SUMS`, rồi đặt chúng cùng thư mục. Trên macOS, build từ mã nguồn hoặc giải nén artifact GitHub Actions đúng kiến trúc nếu có, rồi dùng Python 3 chạy native. Chạy `python install.py` trên Windows hoặc `python3 install.py` trên Ubuntu và macOS. Trình cài tự nhận hệ điều hành và kiến trúc, xác minh SHA-256 rồi giải nén.
 
 Thư mục mặc định là `%LOCALAPPDATA%\Q3AFORMAL` trên Windows và `~/.local/opt/q3aformal` trên Ubuntu/macOS. Dùng `--prefix PATH` để đổi nơi cài hoặc `--assets-dir PATH` để chỉ định nơi tải gói. Khi cài thủ công, kiểm tra SHA-256 với `INSTALL_SHA256SUMS` trước khi giải nén. [Hướng dẫn cài đặt](q3aformal/USER_GUIDE.md#3-cài-đặt-và-build)
 
