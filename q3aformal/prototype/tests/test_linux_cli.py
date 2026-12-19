@@ -1390,6 +1390,31 @@ endmodule
         assert rejected.returncode == 2 and diagnostic in rejected.stderr, rejected.stderr
 
 
+def enum_array_default_width(cwd):
+    # A default member or conditional must keep every enum bit in each element.
+    workspace = cwd / "enum-array-default-width"
+    workspace.mkdir()
+    project = project_from(workspace, "enum_array_default", """
+module enum_array_default(input logic clk, input logic pick, output logic [5:0] literal, chosen);
+    typedef enum logic [2:0] {IDLE=3'd0, WAIT=3'd2, DONE=3'd5} state_t;
+    state_t held[2], selected[2];
+    always_comb held = '{default: WAIT};
+    always_comb selected = '{default: pick ? DONE : WAIT};
+    assign literal = {held[1], held[0]};
+    assign chosen = {selected[1], selected[0]};
+    p_width: assert property (@(posedge clk)
+        literal == 6'b010010 && chosen == (pick ? 6'b101101 : 6'b010010));
+endmodule
+""")
+    with project.open("a", encoding="utf-8") as manifest:
+        manifest.write("option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT\n")
+    proof = workspace / "proof"
+    assert claim("dev-prove-events", project, "--property", "p_width", "--output-dir", proof,
+                 cwd=workspace)["status"] == "PROVEN"
+    assert claim("dev-verify-event-proof", project, "--property", "p_width", "--evidence-dir", proof,
+                 cwd=workspace)["status"] == "PROOF_REVALIDATED"
+
+
 def runtime_exact_case_labels(cwd):
     root = cwd / "runtime-case-labels"
     root.mkdir()
@@ -8490,6 +8515,7 @@ with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     static_generate_events(root)
     static_exponentiation(root)
     split_comb_drivers(root)
+    enum_array_default_width(root)
     runtime_exact_case_labels(root)
     static_enum_casts(root)
     static_packed_casts(root)
