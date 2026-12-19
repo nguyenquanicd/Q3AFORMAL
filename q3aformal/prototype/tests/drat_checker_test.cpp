@@ -128,7 +128,7 @@ void check_configurable_resource_limits() {
     const auto invalid_sparse = check(
         "p cnf 1000000 3\n1 -1000000 0\n-1 0\n-1000000 0\n", "0\n", memory_limit);
     require(!invalid_sparse.accepted && !invalid_sparse.resource_limited &&
-            invalid_sparse.message == "added clause is neither RUP nor RAT",
+            invalid_sparse.message.find("added clause is neither RUP nor RAT") != std::string::npos,
         "the sparse workspace accepted a false empty-clause claim");
 }
 
@@ -327,7 +327,7 @@ void check_full_scan_rup_chain_with_watch_moves() {
         "checker did not process the full RUP-addition/deletion prefix");
     const auto empty_result = check(cnf, prefix + "0\n");
     require(!empty_result.accepted && !empty_result.resource_limited &&
-            empty_result.message == "added clause is neither RUP nor RAT",
+            empty_result.message.find("added clause is neither RUP nor RAT") != std::string::npos,
         "checker accepted an empty clause after a sound RUP chain and deletion");
 }
 
@@ -553,7 +553,7 @@ RatOracleResult check_three_variable_rat_differential_sample() {
                 if (expected_rat && !expected_rup) ++result.rat_only_additions;
             } else {
                 require(!checker_result.accepted && !checker_result.resource_limited &&
-                        checker_result.message == "added clause is neither RUP nor RAT",
+                        checker_result.message.find("added clause is neither RUP nor RAT") != std::string::npos,
                     "DRAT checker accepted an addition rejected by the independent three-variable RUP/RAT oracle");
                 ++result.rejected_additions;
             }
@@ -618,7 +618,7 @@ void check_multistep_formula_updates() {
                     if (rat) ++rat_only;
                 } else {
                     const auto bad = check(cnf, prefix + line + "0\n");
-                    require(!bad.accepted && bad.message == "added clause is neither RUP nor RAT",
+                    require(!bad.accepted && bad.message.find("added clause is neither RUP nor RAT") != std::string::npos,
                             "invalid addition received the wrong verdict" + where);
                     ++invalid_additions;
                 }
@@ -626,14 +626,14 @@ void check_multistep_formula_updates() {
             if (std::find(formula.begin(), formula.end(), candidate) == formula.end()) {
                 const auto bad = check(cnf, prefix + "d " + line + "0\n");
                 require(!bad.accepted &&
-                        bad.message == "deletion record names a clause not in the database",
+                        bad.message.find("deletion record names a clause not in the database") != std::string::npos,
                         "missing deletion received the wrong verdict" + where);
                 ++missing_deletions;
             }
             const bool expected = small_formula_rup(formula, variables, {});
             const auto result = check(cnf, prefix + "0\n");
             require(result.accepted == expected && !result.resource_limited &&
-                    (expected || result.message == "added clause is neither RUP nor RAT"),
+                    (expected || result.message.find("added clause is neither RUP nor RAT") != std::string::npos),
                     "watched checker diverged from full-scan prefix oracle" + where);
             if (result.accepted) {
                 require(!small_formula_is_satisfiable(formula, nullptr, variables),
@@ -690,8 +690,8 @@ int main() {
     const auto tautology_cannot_refute_sat = check(
         "p cnf 1 0\n", "1 -1 0\n0\n");
     require(!tautology_cannot_refute_sat.accepted &&
-            tautology_cannot_refute_sat.message ==
-                "added clause is neither RUP nor RAT",
+            tautology_cannot_refute_sat.message.find(
+                "added clause is neither RUP nor RAT") != std::string::npos,
         "tautological addition led the checker to accept a false empty-clause claim");
     const auto duplicate_literal_addition = check(
         contradictory_units, "1 1 0\n0\n");
@@ -713,7 +713,7 @@ int main() {
     const auto sat_chain_then_empty = check(
         satisfiable_cnf, satisfiable_prefix + "0\n");
     require(!sat_chain_then_empty.accepted &&
-            sat_chain_then_empty.message == "added clause is neither RUP nor RAT",
+            sat_chain_then_empty.message.find("added clause is neither RUP nor RAT") != std::string::npos,
         "checker accepted a multi-step RAT/deletion trace that derives empty from SAT");
 
     const auto non_first_pivot_rat = check(

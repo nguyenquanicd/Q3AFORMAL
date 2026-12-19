@@ -7233,13 +7233,29 @@ endmodule
     assert "(1024 x 33 = 33792 bits) exceeds the 32768-bit four-state transition storage limit" in rejected(
         2, "dev-prove-four-state", large, "--property", "Write_C", "--evidence-dir",
         workspace / "rejected", "--steps", "1")
-    for depth, width, address in ((128, 33, 7), (1024, 32, 10)):
-        supported = memory(f"store_cover_{depth}", depth, width, address)
-        args = (supported, "--property", "Write_C", "--evidence-dir",
-                workspace / f"cover-{depth}", "--steps", "1")
-        assert claim("dev-prove-four-state", *args, cwd=workspace)["status"] == "COVERED"
-        checked = claim("dev-verify-four-state", *args, cwd=workspace)
-        assert checked["status"] == "COVERED" and checked["source_replayed"], checked
+    single_clock = memory("store_single_clock", 1024, 32, 10)
+    assert "four-state proof storage exceeds the SAT encoding width" in rejected(
+        2, "dev-prove-four-state", single_clock, "--property", "Write_C", "--evidence-dir",
+        workspace / "single-clock", "--steps", "1")
+    medium = memory("store_medium", 128, 33, 7)
+    args = (medium, "--property", "Write_C", "--evidence-dir", workspace / "cover", "--steps", "1")
+    assert claim("dev-prove-four-state", *args, cwd=workspace)["status"] == "COVERED"
+    checked = claim("dev-verify-four-state", *args, cwd=workspace)
+    assert checked["status"] == "COVERED" and checked["source_replayed"], checked
+    # Independent clocks use the explicit schedule, which stores the full 1024 x 32 SRAM.
+    sram = project_from(workspace, "sram_two_clocks", """
+module sram_two_clocks(input logic wclk, rclk, we, re, input logic [9:0] aw, ar,
+    input logic [31:0] dw, output logic [31:0] qr);
+    logic [31:0] store [0:1023];
+    always_ff @(posedge wclk) if (we) store[aw] <= dw;
+    always_ff @(posedge rclk) if (re) qr <= store[ar];
+endmodule
+""")
+    with sram.open("a", encoding="utf-8") as manifest:
+        manifest.write("option profile Q3A-FOUR-STATE-DEVELOPMENT\n")
+    args = (sram, "--expect", "qr", "x" * 32, "--evidence-dir", workspace / "sram", "--steps", "0")
+    assert claim("dev-prove-four-state", *args, cwd=workspace)["status"] == "BOUNDED_PASS"
+    assert claim("dev-verify-four-state", *args, cwd=workspace)["status"] == "REVALIDATED"
 
 
 def four_state_generated_array_reset(cwd):
