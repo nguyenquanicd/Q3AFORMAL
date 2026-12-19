@@ -7674,6 +7674,32 @@ static TIRModule lower_module(
     TIRModule result;
     result.semantic_profile = elaborated.profile_id;
     const bool four_state = result.semantic_profile == frontend::kFourStateProfile;
+    if (four_state) {
+        // Elaboration accepts larger shapes than the transition model can store.
+        const auto check_array = [](const elaboration::TypedSignal& signal, std::uint64_t limit) {
+            if (!signal.unpacked_array || signal.width <= limit) return;
+            const auto depth = frontend::packed_extent(signal.packed_dimensions.front().bounds);
+            throw LoweringError(signal.location, "unpacked array '" + signal.name + "' (" +
+                std::to_string(depth) + " x " + std::to_string(signal.width / depth) + " = " +
+                std::to_string(signal.width) + " bits) exceeds the " + std::to_string(limit) +
+                "-bit four-state transition storage limit",
+                frontend::InputDiagnosticKind::Unsupported);
+        };
+        const auto check_module = [&](const auto& instance) {
+            for (const auto& port : instance.ports) check_array(port, 4096);
+            for (const auto& signal : instance.signals) check_array(signal, PackedValue::max_width);
+            for (const auto& scope : instance.generate_scopes)
+                if (scope.declared_signal) check_array(*scope.declared_signal, PackedValue::max_width);
+        };
+        check_module(elaborated.top);
+        const auto check_children = [&](const auto& self, const auto& children) -> void {
+            for (const auto& child : children) {
+                check_module(child);
+                self(self, child.child_instances);
+            }
+        };
+        check_children(check_children, elaborated.top.instances);
+    }
     std::set<std::string> four_state_integers;
     const bool dynamic_packed_reads = event_bindings &&
         result.semantic_profile == frontend::kEventMaskSynthesisProfile;

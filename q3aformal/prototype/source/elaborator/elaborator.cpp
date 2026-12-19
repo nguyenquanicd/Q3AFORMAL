@@ -1456,13 +1456,14 @@ PackedLayout packed_layout(const std::vector<frontend::PackedFieldSyntax>& field
 
 // Keep the representation of existing unpacked tables stable in serialized models.
 constexpr std::uint64_t kInlineUnpackedBits = 4096;
+constexpr std::uint64_t kFourStateUnpackedShapeBits = 1'048'576;
 
 template <typename Evaluate>
 void add_unpacked_dimension(std::uint64_t& width, std::optional<frontend::PackedBounds>& packed_bounds,
     std::vector<frontend::PackedDimension>& dimensions, bool has_members, bool element_signed,
     const frontend::PackedRangeSyntax& range, const frontend::SourceLocation& location,
     const Evaluate& evaluate,
-    bool large_constant = false) {
+    bool large_constant = false, std::uint64_t variable_array_bits = kInlineUnpackedBits) {
     auto right = evaluate(range.right);
     std::int64_t left = 0;
     if (range.left.first_token != range.left.after_last_token) {
@@ -1472,15 +1473,30 @@ void add_unpacked_dimension(std::uint64_t& width, std::optional<frontend::Packed
         --right;
     }
     const frontend::PackedBounds bounds{left, right};
-    const auto count = packed_width(bounds, location);
+    const auto first = static_cast<std::uint64_t>(std::min(left, right));
+    const auto last = static_cast<std::uint64_t>(std::max(left, right));
+    const auto distance = last - first;
+    if (distance == std::numeric_limits<std::uint64_t>::max())
+        throw ElaborationError(location, "unpacked array depth cannot be represented");
+    const auto count = distance + 1;
     constexpr std::uint64_t table_bit_limit = 1'048'576;
     constexpr std::uint64_t table_element_limit = 1024;
-    if (large_constant && width != 0 && count > kInlineUnpackedBits / width) {
-        if (width == 0 || count > table_bit_limit / width || count > table_element_limit) {
-            throw ElaborationError(location, "unpacked constant array exceeds its element or storage limit");
-        }
-    } else if (width == 0 || count > kInlineUnpackedBits / width) {
-        throw ElaborationError(location, "unpacked array requires a fixed element type and at most 4096 bits");
+    if (width == 0)
+        throw ElaborationError(location, "unpacked array requires a fixed-width element type");
+    const auto size_text = [&] {
+        auto text = std::to_string(count) + " x " + std::to_string(width);
+        if (count <= std::numeric_limits<std::uint64_t>::max() / width)
+            text += " = " + std::to_string(count * width) + " bits";
+        return text;
+    };
+    if (large_constant && count > kInlineUnpackedBits / width) {
+        if (count > table_element_limit)
+            throw ElaborationError(location, "unpacked constant array " + size_text() + " exceeds 1024 elements");
+        if (count > table_bit_limit / width)
+            throw ElaborationError(location, "unpacked constant array " + size_text() + " exceeds 1048576 bits");
+    } else if (count > variable_array_bits / width) {
+        throw ElaborationError(location, "unpacked array " + size_text() + " exceeds the " +
+            std::to_string(variable_array_bits) + "-bit elaboration limit");
     }
     if (dimensions.empty() && packed_bounds && !has_members) dimensions.push_back({*packed_bounds, false});
     dimensions.insert(dimensions.begin(), {bounds, element_signed});
@@ -1492,11 +1508,12 @@ void add_unpacked_dimension(std::uint64_t& width, std::optional<frontend::Packed
     std::vector<frontend::PackedDimension>& dimensions, bool has_members, bool element_signed,
     const frontend::PackedRangeSyntax& range, const frontend::SourceLocation& location,
     const std::vector<frontend::Token>& tokens, const Environment& environment,
-    const ConstantTypes& types, bool large_constant = false) {
+    const ConstantTypes& types, bool large_constant = false,
+    std::uint64_t variable_array_bits = kInlineUnpackedBits) {
     add_unpacked_dimension(width, packed_bounds, dimensions, has_members, element_signed,
         range, location, [&](frontend::ExpressionSpan span) {
             return evaluate_span(tokens, span, environment, &types);
-        }, large_constant);
+        }, large_constant, variable_array_bits);
 }
 
 bool four_state_type(frontend::ScalarType type, const std::vector<frontend::PackedFieldSyntax>& fields) {
@@ -1509,13 +1526,14 @@ bool four_state_type(frontend::ScalarType type, const std::vector<frontend::Pack
 template <typename Declaration>
 TypedSignal elaborate_packed_signal(const Declaration& signal, frontend::PortDirection direction,
     bool is_port, const std::vector<frontend::Token>& tokens, const Environment& environment,
-    const ConstantTypes& types) {
+    const ConstantTypes& types, std::uint64_t variable_array_bits) {
     auto layout = packed_layout(signal.packed_fields, signal_bounds(signal, tokens, environment, types),
         signal.packed_range && signal.packed_range->signed_element, signal.additional_packed_ranges,
         signal.location, tokens, environment, types);
     if (signal.unpacked_range) {
         add_unpacked_dimension(layout.width, layout.bounds, layout.dimensions, !layout.members.empty(),
-            signal.is_signed, *signal.unpacked_range, signal.location, tokens, environment, types);
+            signal.is_signed, *signal.unpacked_range, signal.location, tokens, environment, types, false,
+            variable_array_bits);
     }
     return TypedSignal{signal.name, layout.width, signal.is_signed && !signal.unpacked_range, signal.type,
         direction, is_port, signal.location,
@@ -1868,7 +1886,7 @@ void resolve_generate_node(
     std::vector<GenerateResolution>& output,
     std::vector<ActiveInstance>& instances,
     ScopedConstants& scoped_constants,
-    std::map<std::string, std::int64_t>& generate_variables);
+    std::map<std::string, std::int64_t>& generate_variables, std::uint64_t variable_array_bits);
 
 void resolve_generate_list(
     const std::vector<frontend::GenerateSyntax>& nodes,
@@ -1879,7 +1897,7 @@ void resolve_generate_list(
     std::vector<GenerateResolution>& output,
     std::vector<ActiveInstance>& instances,
     ScopedConstants& scoped_constants,
-    std::map<std::string, std::int64_t>& generate_variables) {
+    std::map<std::string, std::int64_t>& generate_variables, std::uint64_t variable_array_bits) {
     struct PriorBinding {
         std::string name;
         std::optional<std::int64_t> value;
@@ -1951,7 +1969,7 @@ void resolve_generate_list(
     }
     for (const auto& node : nodes) {
         resolve_generate_node(node, tokens, environment, types, prefix, output,
-                              instances, scoped_constants, generate_variables);
+                              instances, scoped_constants, generate_variables, variable_array_bits);
     }
     for (const auto& key : local_enum_types) {
         types.erase(key);
@@ -1976,7 +1994,7 @@ void resolve_generate_node(
     std::vector<GenerateResolution>& output,
     std::vector<ActiveInstance>& instances,
     ScopedConstants& scoped_constants,
-    std::map<std::string, std::int64_t>& generate_variables) {
+    std::map<std::string, std::int64_t>& generate_variables, std::uint64_t variable_array_bits) {
     if (node.kind == frontend::GenerateKind::Other) {
         if (node.elaboration_fatal) {
             throw ElaborationError(node.location, "active elaboration $fatal" +
@@ -2017,7 +2035,7 @@ void resolve_generate_node(
             }
             const auto qualified_name = child_path(prefix, declaration.name);
             auto signal = elaborate_packed_signal(declaration, frontend::PortDirection::Input, false,
-                                                  tokens, environment, types);
+                                                  tokens, environment, types, variable_array_bits);
             signal.name = qualified_name;
             bind_generate_enum(signal.enum_type, types);
             bind_generate_members(signal.packed_members, types);
@@ -2049,7 +2067,7 @@ void resolve_generate_node(
         output.push_back(GenerateResolution{"block", path, true, std::nullopt,
                                             0, node.location, {}});
         resolve_generate_list(node.body, tokens, environment, types, path, output,
-                              instances, scoped_constants, generate_variables);
+                              instances, scoped_constants, generate_variables, variable_array_bits);
         return;
     }
 
@@ -2066,7 +2084,7 @@ void resolve_generate_node(
                                             std::nullopt, 0, node.location, {}});
         const auto& branch = selected ? node.body : node.else_body;
         resolve_generate_list(branch, tokens, environment, types, prefix, output,
-                              instances, scoped_constants, generate_variables);
+                              instances, scoped_constants, generate_variables, variable_array_bits);
         return;
     }
 
@@ -2105,7 +2123,7 @@ void resolve_generate_node(
                                             std::nullopt, 0, node.location, {}});
         if (selected) {
             resolve_generate_node(*selected, tokens, environment, types, prefix, output,
-                                  instances, scoped_constants, generate_variables);
+                                  instances, scoped_constants, generate_variables, variable_array_bits);
         }
         return;
     }
@@ -2166,11 +2184,11 @@ void resolve_generate_node(
                 node.body.front().kind == frontend::GenerateKind::Block) {
                 resolve_generate_list(node.body.front().body, tokens,
                                       environment, types, iteration_path, output,
-                                      instances, scoped_constants, generate_variables);
+                                      instances, scoped_constants, generate_variables, variable_array_bits);
             } else {
                 resolve_generate_list(node.body, tokens, environment, types,
                                       iteration_path, output,
-                                      instances, scoped_constants, generate_variables);
+                                      instances, scoped_constants, generate_variables, variable_array_bits);
             }
             const auto next_value = next_genvar(value);
             if (next_value == value) {
@@ -2339,7 +2357,7 @@ void elaborate_direct_instances(
     std::vector<GenerateResolution>& generate_scopes,
     const std::vector<std::string>& module_stack,
     const std::string& parent_path,
-    std::vector<ActiveBind>& binds) {
+    std::vector<ActiveBind>& binds, std::uint64_t variable_array_bits) {
     std::vector<ActiveInstance> active_instances;
     for (const auto& instance : parent.instances) {
         active_instances.push_back(ActiveInstance{
@@ -2351,7 +2369,7 @@ void elaborate_direct_instances(
     ScopedConstants scoped_constants;
     resolve_generate_list(parent.generate_items, parent_unit.tokens,
         generate_environment, generate_types, {}, generate_scopes,
-        active_instances, scoped_constants, generate_variables);
+        active_instances, scoped_constants, generate_variables, variable_array_bits);
     for (auto& entry : binds) {
         const auto& binding = *entry.binding;
         if (binding.target == (binding.hierarchical ? parent_path : parent.name)) {
@@ -2553,7 +2571,7 @@ void elaborate_direct_instances(
                     port.name + "'");
             }
             result.ports.push_back(elaborate_packed_signal(port, port.direction, true,
-                child_unit->tokens, child_environment, child_types));
+                child_unit->tokens, child_environment, child_types, variable_array_bits));
         }
         for (const auto& signal : child->signals) {
             if (!child_symbol_names.insert(signal.name).second) {
@@ -2562,7 +2580,7 @@ void elaborate_direct_instances(
                     "' declares a duplicate port/signal '" + signal.name + "'");
             }
             result.signals.push_back(elaborate_packed_signal(signal, frontend::PortDirection::Input, false,
-                child_unit->tokens, child_environment, child_types));
+                child_unit->tokens, child_environment, child_types, variable_array_bits));
         }
         for (const auto& memory : child->memories) {
             if (!child_symbol_names.insert(memory.element.name).second) {
@@ -2722,7 +2740,7 @@ void elaborate_direct_instances(
         elaborate_direct_instances(source_units, *child, *child_unit,
             child_environment, child_types, result.ports, result.signals, result.memories,
             result.child_instances, result.generate_scopes, child_stack,
-            child_path(parent_path, instance_path), binds);
+            child_path(parent_path, instance_path), binds, variable_array_bits);
         output.push_back(std::move(result));
     }
 }
@@ -2841,13 +2859,16 @@ ElaborationResult elaborate_top(
         }
     }
 
+    const auto variable_array_bits = profile_id == frontend::kFourStateProfile
+        ? kFourStateUnpackedShapeBits : kInlineUnpackedBits;
     std::set<std::string> symbol_names;
     for (const auto& port : selected->ports) {
         if (!symbol_names.insert(port.name).second) {
             throw ElaborationError(port.location,
                                    "duplicate port declaration '" + port.name + "'");
         }
-        elaborated.ports.push_back(elaborate_packed_signal(port, port.direction, true, tokens, environment, constant_types));
+        elaborated.ports.push_back(elaborate_packed_signal(port, port.direction, true, tokens, environment, constant_types,
+            variable_array_bits));
         (void)resolve_port_default(port, elaborated.ports.back(), tokens, environment, constant_types);
     }
     for (const auto& signal : selected->signals) {
@@ -2856,7 +2877,7 @@ ElaborationResult elaborate_top(
                                    "duplicate port/signal declaration '" + signal.name + "'");
         }
         elaborated.signals.push_back(elaborate_packed_signal(signal, frontend::PortDirection::Input, false,
-            tokens, environment, constant_types));
+            tokens, environment, constant_types, variable_array_bits));
     }
 
     for (const auto& memory : selected->memories) {
@@ -2885,7 +2906,7 @@ ElaborationResult elaborate_top(
     const std::vector<std::string> module_stack(1, selected->name);
     elaborate_direct_instances(source_units, *selected, *selected_unit,
         environment, constant_types, elaborated.ports, elaborated.signals, elaborated.memories, elaborated.instances,
-        elaborated.generate_scopes, module_stack, selected->name, binds);
+        elaborated.generate_scopes, module_stack, selected->name, binds, variable_array_bits);
     for (const auto& entry : binds) {
         if (entry.binding->hierarchical && !entry.matched) {
             throw ElaborationError(entry.binding->location,
