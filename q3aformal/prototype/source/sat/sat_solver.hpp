@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <iosfwd>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -20,6 +21,13 @@ enum class Status {
     Satisfiable,
     Unsatisfiable,
     Unknown
+};
+
+struct InterruptedSearch {
+    bool recorded = false;
+    std::uint64_t decisions = 0;
+    std::uint64_t propagations = 0;
+    std::uint64_t conflicts = 0;
 };
 
 struct Limits {
@@ -40,6 +48,8 @@ struct Limits {
     std::uint64_t watch_scratch_minimum_bytes = 0;
     // A bounded query may reserve a larger page cache after encoding.
     std::function<bool(std::uint64_t)> watch_scratch_cache_fits = {};
+    // Optional caller-owned storage for search work when a checkpoint throws.
+    InterruptedSearch* interrupted_search = nullptr;
 };
 
 class ScratchUnavailable : public std::runtime_error {
@@ -121,6 +131,7 @@ public:
     void write_dimacs(std::ostream& output) const;
 
 private:
+    std::optional<Result> solve_reduced(const Limits& limits) const;
     Result solve_internal(const Limits& limits, const std::vector<Literal>& assumptions,
                           std::vector<std::vector<Literal>>* retained,
                           bool retain_learned = false,

@@ -62,19 +62,23 @@ std::string normalize_bundle_path(const std::string& path) {
     return normalized;
 }
 
-std::string safe_property_component(const std::string& property) {
-    if (property.empty() || !std::all_of(property.begin(), property.end(),
-        [](unsigned char character) {
-            return std::isalnum(character) || character == '_' ||
-                character == '-' || character == '.' || character == '$' ||
-                character == '[' || character == ']';
-        })) {
+std::string safe_property_component(const std::string& property, std::size_t limit = 255) {
+    if (property.empty() || property == "." || property == "..")
         throw std::invalid_argument("property name is not safe as a bundle path component");
+    std::string component;
+    component.reserve(property.size());
+    for (const unsigned char character : property) {
+        if (character == ':') {
+            // Preserve range names in JSON without creating a Windows stream path.
+            component += "%3A";
+        } else if (std::isalnum(character) || character == '_' || character == '-' ||
+                   character == '.' || character == '$' || character == '[' || character == ']') {
+            component += static_cast<char>(character);
+        } else {
+            throw std::invalid_argument("property name is not safe as a bundle path component");
+        }
     }
-    if (property == "." || property == "..") {
-        throw std::invalid_argument("property name is not safe as a bundle path component");
-    }
-    return property;
+    return component.size() <= limit ? component : "~" + q3a::sha256_hex(property);
 }
 
 std::string unique_artifact_path(const std::vector<FileRecord>& files,
@@ -431,7 +435,7 @@ void write_result_bundle(const ProjectInput& project,
     property_report << "]}\n";
     const auto property_content = property_report.str();
     append_bytes(
-        "properties/" + safe_property_component(request.property) + "/property.json",
+        property_artifact_prefix(request.property) + "property.json",
         "property_result", property_content, q3a::sha256_hex(property_content));
 
     std::ostringstream summary;
@@ -468,6 +472,81 @@ void write_result_bundle(const ProjectInput& project,
         output << manifest_digest << '\n';
     });
     staging.publish();
+}
+
+const lowering::TIRCoverageCross* find_coverage_cross(const lowering::TIRModule& model,
+                                                       const std::string& property) {
+    const auto found = std::find_if(model.coverage_crosses.begin(), model.coverage_crosses.end(),
+        [&](const auto& cross) { return cross.targets.count(property) != 0; });
+    return found == model.coverage_crosses.end() ? nullptr : &*found;
+}
+
+std::string property_artifact_prefix(const std::string& property) {
+    return "properties/" + safe_property_component(property) + '/';
+}
+
+std::string query_artifact_prefix(const std::string& property) {
+    return "queries/" + safe_property_component(property, 232);
+}
+
+std::string cross_witness_path(const std::string& property) {
+    return property_artifact_prefix(property) + "cross-witness.json";
+}
+
+void write_cross_witness(std::ostream& output, const lowering::TIRModule& model,
+                         const lowering::TIRCoverageCross& cross, const replay::Frame& frame,
+                         const std::string& property, std::size_t candidate_frame) {
+    const auto& tuples = cross.targets.at(property);
+    std::vector<std::vector<std::optional<bool>>> matches;
+    for (const auto& axis : cross.axes) matches.emplace_back(axis.bins.size());
+    const auto hit = [&](const lowering::TIRCoverageBinRef& bin, std::optional<bool>& matched) {
+        if (matched.has_value()) return *matched;
+        const auto target = std::find_if(model.properties.begin(), model.properties.end(),
+            [&](const auto& check) { return check.name == bin.property && check.kind == "cover"; });
+        if (target == model.properties.end() || target->antecedent.terms.size() != 1 ||
+                target->implication != "sequence" || target->consequent ||
+                target->antecedent.terms.front().delay_from_previous != 0 ||
+                target->antecedent.terms.front().repeat_min != 1 ||
+                target->antecedent.terms.front().repeat_max != 1)
+            throw std::logic_error("cross witness references an invalid coverpoint predicate");
+        matched = replay::evaluate_packed(target->antecedent.terms.front().predicate, frame).any();
+        return *matched;
+    };
+
+    output << "{\"schema\":\"Q3A-CROSS-WITNESS-1\",\"property\":" << json_string(property)
+           << ",\"candidate_frame\":" << candidate_frame << ",\"instance\":" << json_string(cross.instance)
+           << ",\"cross\":" << json_string(cross.name) << ",\"points\":[";
+    for (std::size_t i = 0; i < cross.axes.size(); ++i) {
+        if (i != 0) output << ',';
+        output << json_string(cross.axes[i].point);
+    }
+    output << "],\"tuples\":[";
+    const char* separator = "";
+    bool reached = false;
+    for (const auto tuple : tuples) {
+        if (property.rfind("__q3a_coverage.cross.", 0) == 0 && !cross.tuple_vetoes.empty()) {
+            const auto& veto = cross.tuple_vetoes.at(tuple);
+            if (!veto.empty() && frame.at(veto).any()) continue;
+        }
+        std::size_t i = 0;
+        for (; i < cross.axes.size(); ++i) {
+            const auto& axis = cross.axes[i];
+            const auto coordinate = axis.coordinate(tuple);
+            if (!hit(axis.bins[coordinate], matches[i][coordinate])) break;
+        }
+        if (i != cross.axes.size()) continue;
+        output << separator << '[';
+        for (std::size_t axis = 0; axis < cross.axes.size(); ++axis) {
+            if (axis != 0) output << ',';
+            const auto& xs = cross.axes[axis];
+            output << json_string(xs.bins[xs.coordinate(tuple)].name);
+        }
+        output << ']';
+        separator = ",";
+        reached = true;
+    }
+    if (!reached) throw std::runtime_error("replayed cross witness has no matching source tuple");
+    output << "]}\n";
 }
 
 void write_trace_json(

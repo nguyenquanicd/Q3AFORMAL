@@ -13,6 +13,15 @@ namespace {
 const TypedExpression* first_clock_read(const TypedExpression& expression,
                                        const std::set<std::string>& clocks) {
     if (expression.kind == "signal" && clocks.count(expression.value)) return &expression;
+    if (is_event_sequence_method(expression)) return first_clock_read(expression.operands[0], clocks);
+    if (expression.kind == "event_handoff" || expression.kind == "event_handoff_stage") {
+        if (const auto* read = first_clock_read(expression.operands[0], clocks)) return read;
+        if (expression.kind == "event_handoff") {
+            for (auto i = std::size_t{2}; i < expression.operands.size(); ++i)
+                if (const auto* read = first_clock_read(expression.operands[i], clocks)) return read;
+        }
+        return nullptr;
+    }
     for (const auto& operand : expression.operands) {
         if (const auto* read = first_clock_read(operand, clocks)) return read;
     }
@@ -300,14 +309,40 @@ std::map<std::string, std::string> canonicalize_clock_edges(EventMaskModel& mode
         if (inverted && !model.falling_edge_states.erase(target)) model.falling_edge_states.insert(target);
         domain = root;
     }
+    const auto rewrite_destination = [&](const auto& self, TypedExpression& expression) -> void {
+        if ((expression.kind == "event_handoff" || expression.kind == "event_handoff_stage" ||
+             is_event_sequence_method(expression)) && expression.operands.size() > 1) {
+            auto& clock = expression.operands[1];
+            const auto& [destination, flipped] = resolve(resolve, clock.value);
+            const bool falling = (expression.value == "negedge") != flipped;
+            expression.value = falling ? "negedge" : "posedge";
+            clock.value = destination;
+        }
+        for (auto& operand : expression.operands) self(self, operand);
+    };
+    const auto rewrite = [&](TIRSequence& sequence) {
+        for (auto& term : sequence.terms) rewrite_destination(rewrite_destination, term.predicate);
+        for (auto& transition : sequence.automaton.transitions)
+            rewrite_destination(rewrite_destination, transition.predicate);
+    };
+    for (auto& equation : transition.next_state_equations)
+        rewrite_destination(rewrite_destination, equation.expression);
     for (auto& property : transition.properties) {
         const auto& [root, inverted] = resolve(resolve, property.clock);
         property.clock = root;
         property.falling_edge = property.falling_edge != inverted;
+        rewrite(property.antecedent);
+        if (property.consequent) rewrite(*property.consequent);
     }
     transition.clocks = std::move(clocks);
     std::map<std::string, std::string> roots;
-    for (const auto& [name, edge] : resolved) roots.emplace(name, edge.first);
+    for (const auto& [name, edge] : resolved) {
+        roots.emplace(name, edge.first);
+        if (name == edge.first) continue;
+        const auto falling = "negedge " + edge.first;
+        model.clock_domain_aliases.emplace(name, edge.second ? falling : edge.first);
+        model.clock_domain_aliases.emplace("negedge " + name, edge.second ? edge.first : falling);
+    }
     return roots;
 }
 
@@ -767,7 +802,8 @@ void materialize_product_packed_reads(TIRModule& model) {
 
 EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& units,
                                     const elaboration::ElaborationResult& design, std::string_view cnf_encoding,
-                                    const std::function<void()>& checkpoint) {
+                                    const std::function<void()>& checkpoint,
+                                    std::optional<std::string_view> liveness_target) {
     EventMaskModel result;
     auto& model = result.transition;
     auto packed_reads = PackedReadEncoding::Legacy;
@@ -803,8 +839,22 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
     std::set<std::string> falling_clocks;
     for (const auto& state : result.falling_edge_states)
         falling_clocks.insert(result.state_domains.at(state));
-    for (const auto& property : model.properties)
+    const auto visit = [&](const auto& self, const TypedExpression& expression) -> void {
+        if ((expression.kind == "event_handoff" || expression.kind == "event_handoff_stage" ||
+             is_event_sequence_method(expression)) && expression.operands.size() > 1 &&
+            expression.value == "negedge")
+            falling_clocks.insert(expression.operands[1].value);
+        for (const auto& operand : expression.operands) self(self, operand);
+    };
+    for (const auto& equation : model.next_state_equations) visit(visit, equation.expression);
+    const auto include = [&](const TIRSequence& sequence) {
+        for (const auto& term : sequence.terms) visit(visit, term.predicate);
+    };
+    for (const auto& property : model.properties) {
         if (property.falling_edge) falling_clocks.insert(property.clock);
+        include(property.antecedent);
+        if (property.consequent) include(*property.consequent);
+    }
     const bool physical_clocks = derived_clocks || clock_read != nullptr || !falling_clocks.empty();
     const auto falling_domain = [](const std::string& clock) { return "negedge " + clock; };
     if (!physical_clocks) {
@@ -877,6 +927,13 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
     };
     auto preponed_signals = result.clock_history;
     const auto sample_preponed = [&](const auto& self, TypedExpression& expression) -> void {
+        while (expression.kind == "sampled") {
+            auto value = std::move(expression.operands.front());
+            expression = std::move(value);
+        }
+        // An endpoint method samples its own source sequence during lowering.
+        // Its clock operand is event metadata and must retain its original name.
+        if (is_event_sequence_method(expression)) return;
         if (expression.kind == "signal" && reads_clock(reads_clock, expression)) {
             const auto& name = expression.value;
             auto found = preponed_signals.find(name);
@@ -953,42 +1010,68 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
                                       std::move(equation.expression), location);
     }
     if (!late_reset_images.empty()) {
-        std::map<std::string, const TIREquation*> updates;
-        for (const auto& equation : model.next_state_equations) updates.emplace(equation.target, &equation);
+        std::map<std::string, TIREquation*> updates;
+        for (auto& equation : model.next_state_equations) updates.emplace(equation.target, &equation);
+        std::set<std::string> cascaded_sources;
+        const auto root_register = [](auto& expression) -> auto& {
+            return expression.kind == "select" ? expression.operands.front() : expression;
+        };
+        for (const auto& [name, image] : late_reset_images) {
+            const auto& reset = result.async_resets.at(name);
+            const auto& source = root_register(reset_sources.registered_bits.at(reset.signal)).value;
+            if (late_reset_images.count(source)) cascaded_sources.insert(source);
+        }
         std::map<std::string, std::string> updated_registers;
         std::map<std::pair<std::string, bool>, std::string> assertions;
-        for (auto& equation : model.next_state_equations) {
+        std::set<std::string> pending, completed;
+        const auto apply = [&](const auto& self, TIREquation& equation) -> void {
             if (checkpoint) checkpoint();
             const auto image = late_reset_images.find(equation.target);
-            if (image == late_reset_images.end()) continue;
-            const auto& reset = result.async_resets.at(equation.target);
+            if (image == late_reset_images.end() || completed.count(equation.target)) return;
             const auto& location = equation.location;
+            if (!pending.insert(equation.target).second) {
+                throw LoweringError(location, "cyclic registered asynchronous reset dependency: " + equation.target,
+                    frontend::InputDiagnosticKind::Unsupported);
+            }
+            const auto& reset = result.async_resets.at(equation.target);
             const auto& target = signals.at(equation.target);
+            auto after = reset_sources.registered_bits.at(reset.signal);
+            auto& reg = root_register(after);
+            const auto source = reg.value;
+            const bool cascaded = cascaded_sources.count(source);
+            if (cascaded) self(self, *updates.at(source));
             auto [assertion, inserted] = assertions.try_emplace({reset.signal, reset.active_high},
                 "__q3a_registered_reset_" + std::to_string(assertions.size()));
             if (inserted) {
-                auto after = reset_sources.registered_bits.at(reset.signal);
-                auto& reg = after.kind == "select" ? after.operands.front() : after;
-                if (late_reset_images.count(reg.value)) {
-                    throw LoweringError(location, "cascaded registered asynchronous resets need multiple update phases",
-                        frontend::InputDiagnosticKind::Unsupported);
-                }
-                auto [updated, first_use] = updated_registers.try_emplace(reg.value, "__q3a_reset_source_next_" + reg.value);
+                auto [updated, first_use] = updated_registers.try_emplace(source, "__q3a_reset_source_next_" + source);
                 if (first_use) {
                     add_signal({updated->second, reg.width, reg.is_signed, "internal", reg.location});
                     model.combinational_equations.push_back(
-                        {updated->second, reg.width, updates.at(reg.value)->expression, reg.location});
+                        {updated->second, reg.width, updates.at(source)->expression, reg.location});
                 }
-                reg.value = updated->second;
+                const auto event = [&](TypedExpression before, TypedExpression after) {
+                    auto& inactive = reset.active_high ? before : after;
+                    inactive = {"unary", "!", 1, false, location, {std::move(inactive)}};
+                    return TypedExpression{"binary", "&&", 1, false, location,
+                        {std::move(before), std::move(after)}};
+                };
                 TypedExpression before{"signal", reset.signal, 1, false, location, {}};
-                auto& inactive = reset.active_high ? before : after;
-                inactive = {"unary", "!", 1, false, location, {std::move(inactive)}};
+                reg.value = updated->second;
+                auto edge = event(before, after);
+                if (cascaded) {
+                    auto between = after;
+                    root_register(between).value = "__q3a_before_reset_" + source;
+                    // A cascaded reset source can change at the main edge
+                    // and again on its own asynchronous reset. Both
+                    // transitions may affect the downstream reset input.
+                    edge = {"binary", "||", 1, false, location,
+                        {event(std::move(before), between), event(between, std::move(after))}};
+                }
                 add_signal({assertion->second, 1, false, "internal", location});
-                model.combinational_equations.push_back({assertion->second, 1,
-                    {"binary", "&&", 1, false, location, {std::move(before), std::move(after)}}, location});
+                model.combinational_equations.push_back({assertion->second, 1, std::move(edge), location});
             }
             auto first_update = std::move(equation.expression);
-            if (late_reset_holds.count(equation.target)) {
+            if (late_reset_holds.count(equation.target) || cascaded_sources.count(equation.target)) {
                 const auto name = "__q3a_before_reset_" + equation.target;
                 add_signal({name, target.width, target.is_signed, "internal", location});
                 model.combinational_equations.push_back({name, target.width, std::move(first_update), location});
@@ -997,7 +1080,10 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
             equation.expression = {"conditional", "?:", target.width, target.is_signed, location,
                 {{"signal", assertion->second, 1, false, location, {}},
                  std::move(image->second), std::move(first_update)}};
-        }
+            pending.erase(equation.target);
+            completed.insert(equation.target);
+        };
+        for (auto& equation : model.next_state_equations) apply(apply, equation);
     }
     if (derived_clocks) {
         // Edge events use settled pre-NBA clocks. Open latches also see
@@ -1049,6 +1135,7 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
             settled(settled, equation.expression);
         }
     }
+    const auto history_equations = model.next_state_equations.size();
     for (const auto& [clock, history] : result.clock_history) {
         const auto& source = signals.at(clock);
         model.next_state_equations.push_back({history, 1,
@@ -1066,6 +1153,7 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
     }
     std::set<std::string> checked_disable_inputs;
     const auto check_disable_input = [&](const auto& self, const TypedExpression& expression) -> void {
+        if (expression.kind == "sampled") return;
         if (expression.kind == "signal" && checked_disable_inputs.insert(expression.value).second) {
             if (result.state_domains.count(expression.value)) {
                 throw LoweringError(expression.location,
@@ -1077,11 +1165,335 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
         }
         for (const auto& operand : expression.operands) self(self, operand);
     };
+    const auto lower_sampled_disable = [&](const auto& self, TypedExpression& expression) -> void {
+        if (expression.kind == "sampled") {
+            sample_preponed(sample_preponed, expression);
+            return;
+        }
+        for (auto& operand : expression.operands) self(self, operand);
+    };
     std::size_t monitor_signals = 0;
+    std::map<std::pair<std::string, std::string>, TypedExpression> source_endpoints;
+    std::map<std::pair<std::string, std::string>, TypedExpression> matched_endpoints;
+    const auto method_domain = [&](const TypedExpression& marker) {
+        const auto& clock = marker.operands[1].value;
+        return marker.value == "negedge" ? falling_domain(clock) : clock;
+    };
+    const auto lower_methods = [&](const auto& self, TypedExpression& expression,
+                                   const std::string& domain) -> void {
+        if (expression.kind == "event_handoff" || expression.kind == "event_handoff_stage") {
+            self(self, expression.operands[0], method_domain(expression));
+            for (auto i = std::size_t{2}; i < expression.operands.size(); ++i)
+                self(self, expression.operands[i], domain);
+            return;
+        }
+        if (!is_event_sequence_method(expression)) {
+            for (auto& operand : expression.operands) self(self, operand, domain);
+            return;
+        }
+        const auto source = expression.operands.size() > 1 ? method_domain(expression) : domain;
+        const bool triggered = expression.kind == "event_sequence_triggered";
+        if (triggered && source != domain) {
+            throw LoweringError(expression.location,
+                "sequence .triggered requires the endpoint clock to match the consuming clock",
+                frontend::InputDiagnosticKind::Unsupported);
+        }
+        const auto location = expression.location;
+        auto sequence = std::move(expression.operands.front());
+        const auto source_key = std::make_pair(source, expression_semantic_key(sequence));
+        auto endpoint = source_endpoints.find(source_key);
+        if (endpoint == source_endpoints.end()) {
+            self(self, sequence, source);
+            if (physical_clocks) sample_preponed(sample_preponed, sequence);
+            const auto first_state = model.next_state_equations.size();
+            const auto name = "__q3a_sequence_endpoint_" + std::to_string(source_endpoints.size());
+            auto pulse = lower_event_sequence_endpoint(model, std::move(sequence), name, monitor_signals,
+                                                       result.edge_signals.at(source));
+            add_signal({name, 1, false, "internal", location});
+            model.combinational_equations.push_back({name, 1, std::move(pulse), location});
+            for (auto i = first_state; i < model.next_state_equations.size(); ++i)
+                result.state_domains.emplace(model.next_state_equations[i].target, source);
+            endpoint = source_endpoints.emplace(source_key,
+                TypedExpression{"signal", name, 1, false, location, {}}).first;
+        }
+        if (triggered) {
+            expression = endpoint->second;
+            return;
+        }
+        const auto matched_key = std::make_pair(domain, endpoint->second.value);
+        auto matched = matched_endpoints.find(matched_key);
+        if (matched == matched_endpoints.end()) {
+            const auto name = "__q3a_sequence_match_" + std::to_string(matched_endpoints.size());
+            const TypedExpression pending{"signal", name, 1, false, location, {}};
+            const TypedExpression no_destination_edge{"unary", "!", 1, false, location,
+                {{"signal", result.edge_signals.at(domain), 1, false, location, {}}}};
+            const TypedExpression retain{"binary", "&&", 1, false, location, {pending, no_destination_edge}};
+            // A coincident source hit starts a new transfer. The destination
+            // samples the previous transfer bit before this global update.
+            add_signal({name, 1, false, "state", location});
+            model.initial_values.emplace_back(name, 0, location);
+            model.next_state_equations.push_back({name, 1,
+                {"binary", "||", 1, false, location, {endpoint->second, retain}}, location});
+            result.state_domains.emplace(name, kGlobalEventStep);
+            matched = matched_endpoints.emplace(matched_key, pending).first;
+        }
+        expression = matched->second;
+    };
+    for (std::size_t index = 0; index < history_equations; ++index) {
+        const auto& equation = model.next_state_equations[index];
+        if (signals.at(equation.target).role != "history_data") continue;
+        const auto& clock = result.state_domains.at(equation.target);
+        const auto domain = result.falling_edge_states.count(equation.target) ? falling_domain(clock) : clock;
+        // Resolving an endpoint can append monitor state and move the vector's storage.
+        auto value = std::move(model.next_state_equations[index].expression);
+        lower_methods(lower_methods, value, domain);
+        model.next_state_equations[index].expression = std::move(value);
+    }
+    const auto discharge_guard = [&](TIRProperty& property) -> std::optional<TypedExpression> {
+        if (!property.disable_iff) return std::nullopt;
+        check_disable_input(check_disable_input, *property.disable_iff);
+        lower_sampled_disable(lower_sampled_disable, *property.disable_iff);
+        const auto& location = property.location;
+        const auto name = "__q3a_disable_" + property.name;
+        add_signal({name, 1, false, "internal", location});
+        model.combinational_equations.push_back({name, 1, std::move(*property.disable_iff), location});
+        property.disable_iff.reset();
+        return TypedExpression{"signal", name, 1, false, location, {}};
+    };
+
+    if (liveness_target) {
+        // Unrelated assertions impose no constraints. Avoid adding their free
+        // observers to the reachable graph or exporting them in a witness.
+        model.properties.erase(std::remove_if(model.properties.begin(), model.properties.end(),
+            [&](const auto& property) {
+                if (property.name == *liveness_target || !is_eventual_response(property)) return false;
+                const auto& response = property.consequent->terms.front().predicate;
+                if (response.kind != "event_handoff") return false;
+                const auto& body = response.operands.front().kind;
+                return body == "event_liveness_delay" || body == "event_liveness_weak" ||
+                       body == "event_liveness_always" || body == "event_liveness_s_always";
+            }), model.properties.end());
+    }
     for (auto& property : model.properties) {
         if (checkpoint) checkpoint();
         const auto domain = property.falling_edge ? falling_domain(property.clock) : property.clock;
-        result.property_domains.emplace(property.name, domain);
+        const auto lower_sequence_methods = [&](TIRSequence& sequence) {
+            const auto& first = sequence.terms.front().predicate;
+            const auto sampling = first.kind == "event_handoff" ? method_domain(first) : domain;
+            for (auto& term : sequence.terms) lower_methods(lower_methods, term.predicate, sampling);
+            for (auto& transition : sequence.automaton.transitions)
+                lower_methods(lower_methods, transition.predicate, sampling);
+        };
+        lower_sequence_methods(property.antecedent);
+        if (property.consequent) lower_sequence_methods(*property.consequent);
+        const auto take_handoffs = [&](TIRSequence& operand, std::vector<TypedExpression>& stages,
+                                       std::string& end_domain) -> std::optional<std::string> {
+            auto& first = operand.terms.front().predicate;
+            if (first.kind != "event_handoff") return std::nullopt;
+            const auto edge_of = [&](const TypedExpression& marker) {
+                const auto& named = marker.operands[1].value;
+                return marker.value == "negedge" ? falling_domain(named) : named;
+            };
+            const auto initial_domain = edge_of(first);
+            end_domain = initial_domain;
+            for (auto i = std::size_t{2}; i < first.operands.size(); ++i) {
+                auto stage = std::move(first.operands[i]);
+                end_domain = edge_of(stage);
+                stage.operands[1].value = result.edge_signals.at(end_domain);
+                if (physical_clocks) sample_preponed(sample_preponed, stage.operands[0]);
+                stages.push_back(std::move(stage));
+            }
+            const auto unwrap = [](TypedExpression& expression) {
+                if (expression.kind == "event_handoff") {
+                    auto predicate = std::move(expression.operands[0]);
+                    expression = std::move(predicate);
+                }
+            };
+            unwrap(first);
+            for (auto& transition : operand.automaton.transitions) unwrap(transition.predicate);
+            return initial_domain;
+        };
+        std::vector<TypedExpression> source_stages;
+        std::vector<TypedExpression> later_stages;
+        std::string end_domain = domain;
+        take_handoffs(property.antecedent, source_stages, end_domain);
+        std::optional<std::string> destination;
+        if (property.consequent) destination = take_handoffs(*property.consequent, later_stages, end_domain);
+        if (is_eventual_response(property)) {
+            const auto& location = property.location;
+            if (property.kind != "assert" || !destination || !source_stages.empty() || !later_stages.empty() ||
+                property.antecedent_history_guard_delay || property.consequent_history_guard_delay)
+                throw LoweringError(location, "unsupported Event Mask liveness assertion operands",
+                                    frontend::InputDiagnosticKind::Unsupported);
+            const auto disabled = discharge_guard(property);
+            TIRProperty trigger;
+            trigger.name = property.name;
+            trigger.kind = "cover";
+            trigger.clock = property.clock;
+            trigger.location = location;
+            trigger.implication = "sequence";
+            trigger.antecedent = std::move(property.antecedent);
+            auto& response = property.consequent->terms.front().predicate;
+            const bool always = response.kind == "event_liveness_always";
+            const bool strong_always = response.kind == "event_liveness_s_always";
+            const bool weak = response.kind == "event_liveness_weak";
+            const bool timed_response = weak || always || strong_always || response.kind == "event_liveness_delay";
+            unsigned long response_delay = 0;
+            std::optional<unsigned long> response_deadline;
+            if (timed_response) {
+                response_delay = std::stoul(response.value);
+                if (response.operands.size() == 2)
+                    response_deadline = std::stoul(response.operands[1].value);
+                auto predicate = std::move(response.operands.front());
+                response = std::move(predicate);
+            }
+            if (physical_clocks) {
+                for (auto& term : trigger.antecedent.terms) sample_preponed(sample_preponed, term.predicate);
+                for (auto& edge : trigger.antecedent.automaton.transitions)
+                    sample_preponed(sample_preponed, edge.predicate);
+                sample_preponed(sample_preponed, response);
+            }
+            const auto first_state = model.next_state_equations.size();
+            lower_sequence_monitor(model, trigger, monitor_signals, 128, result.edge_signals.at(domain));
+            for (auto i = first_state; i < model.next_state_equations.size(); ++i) {
+                auto& equation = model.next_state_equations[i];
+                if (disabled) {
+                    const auto width = equation.target_width;
+                    equation.expression = {"conditional", "?:", width, false, location,
+                        {*disabled, {"literal", "'0", width, false, location, {}}, std::move(equation.expression)}};
+                }
+                result.state_domains.emplace(equation.target, disabled ? kGlobalEventStep : domain);
+            }
+            property.antecedent = std::move(trigger.antecedent);
+            const TypedExpression edge{"signal", result.edge_signals.at(*destination), 1, false, location, {}};
+            auto& request = property.antecedent.terms.front().predicate;
+            auto discharge = disabled;
+            if (timed_response) {
+                const auto prefix = "__q3a_liveness_" + property.name;
+                const auto add_state = [&](const std::string& name, std::size_t width) {
+                    add_signal({name, width, false, "state", location});
+                    model.initial_values.emplace_back(name, PackedValue(width, 0), location);
+                    result.state_domains.emplace(name, kGlobalEventStep);
+                    return TypedExpression{"signal", name, width, false, location, {}};
+                };
+                const auto update = [&](const TypedExpression& state, TypedExpression next) {
+                    model.next_state_equations.push_back({state.value, state.width, std::move(next), location});
+                };
+                const auto logical = [&](std::string op, TypedExpression lhs, TypedExpression rhs) {
+                    return TypedExpression{"binary", std::move(op), 1, false, location,
+                        {std::move(lhs), std::move(rhs)}};
+                };
+                const auto not_set = [&](TypedExpression value) {
+                    return TypedExpression{"unary", "!", 1, false, location, {std::move(value)}};
+                };
+                const auto select = prefix + "_select";
+                add_signal({select, 1, false, "input", location});
+                const auto chosen = add_state(prefix + "_chosen", 1);
+                // A free selector observes one attempt per execution. Any failing attempt
+                // can be selected even when younger attempts continually arrive.
+                request = logical("&&", std::move(request), logical("&&", not_set(chosen),
+                    {"signal", select, 1, false, location, {}}));
+                if (disabled) request = logical("&&", not_set(*disabled), std::move(request));
+                update(chosen, logical("||", chosen, request));
+
+                const auto saturation = response_deadline ? *response_deadline + 1 : response_delay;
+                std::size_t width = 1;
+                for (auto limit = saturation >> 1; limit != 0; limit >>= 1) ++width;
+                const auto age = add_state(prefix + "_age", width);
+                const auto constant = [&](unsigned long value) {
+                    return TypedExpression{"literal", std::to_string(width) + "'d" + std::to_string(value),
+                        width, false, location, {}};
+                };
+                auto saturated = logical("==", age, constant(saturation));
+                auto mature = saturated;
+                if (response_deadline) {
+                    auto before_expiry = not_set(saturated);
+                    mature = logical("&&", logical(">=", age, constant(response_delay)), before_expiry);
+                    // An asynchronous abort before or at the deadline discharges
+                    // the attempt. A later abort cannot erase a completed miss.
+                    if (discharge) discharge = logical("&&", *discharge, std::move(before_expiry));
+                }
+                const auto strict = property.implication == "nonoverlapped-eventual";
+                auto active = strict ? chosen : logical("||", chosen, request);
+                if (response_delay == 0 && strict) mature = logical("&&", chosen, std::move(mature));
+                auto advance = logical("&&", edge, logical("&&", active, not_set(saturated)));
+                TypedExpression increment{"binary", "+", width, false, location, {age, constant(1)}};
+                update(age, {"conditional", "?:", width, false, location, {advance, std::move(increment), age}});
+                property.implication = "overlapped-eventual";
+                if (always || strong_always) {
+                    const auto in_window = logical("&&", active, std::move(mature));
+                    auto bad_sample = logical("&&", edge, logical("&&", in_window, not_set(response)));
+                    if (discharge) bad_sample = logical("&&", not_set(*discharge), std::move(bad_sample));
+                    if (always) {
+                        if (discharge) {
+                            const auto aborted = add_state(prefix + "_aborted", 1);
+                            auto abort_now = logical("&&", *discharge, logical("||", chosen, request));
+                            update(aborted, logical("||", aborted, std::move(abort_now)));
+                            bad_sample = logical("&&", not_set(aborted), std::move(bad_sample));
+                        }
+                        request = std::move(bad_sample);
+                        response = {"literal", "1'b0", 1, false, location, {}};
+                        discharge.reset();
+                    } else {
+                        const auto failed = add_state(prefix + "_failed", 1);
+                        update(failed, logical("||", failed, std::move(bad_sample)));
+                        response = logical("&&", logical("&&", in_window,
+                            logical("==", age, constant(*response_deadline))),
+                            logical("&&", not_set(failed), std::move(response)));
+                        if (discharge) discharge = logical("&&", *discharge, not_set(failed));
+                    }
+                } else {
+                    response = logical("&&", std::move(mature), std::move(response));
+                }
+                if (weak) {
+                    // Weak eventually has a finite bad prefix only if the final
+                    // destination tick exists and no eligible response occurred.
+                    const auto satisfied = add_state(prefix + "_satisfied", 1);
+                    auto accepted = logical("&&", edge, response);
+                    if (discharge) accepted = logical("||", *discharge, std::move(accepted));
+                    accepted = logical("&&", logical("||", chosen, request), std::move(accepted));
+                    update(satisfied, logical("||", satisfied, accepted));
+                    request = logical("&&", logical("&&", std::move(advance),
+                        logical("==", age, constant(*response_deadline))),
+                        not_set(logical("||", satisfied, std::move(accepted))));
+                    response = {"literal", "1'b0", 1, false, location, {}};
+                    discharge.reset();
+                }
+                // Strong eventual starts at the source match, so starvation
+                // leaves the obligation pending even before the window opens.
+            }
+            response = {"binary", "&&", 1, false, location, {edge, std::move(response)}};
+            if (disabled && !timed_response) {
+                TypedExpression enabled{"unary", "!", 1, false, location, {*disabled}};
+                request = {"binary", "&&", 1, false, location, {std::move(enabled), std::move(request)}};
+            }
+            if (discharge) response = {"binary", "||", 1, false, location, {std::move(*discharge), std::move(response)}};
+            if (disabled || timed_response) build_sva_sequence_automaton(property.antecedent);
+            build_sva_sequence_automaton(*property.consequent);
+            property.clock = kGlobalEventStep;
+            result.property_domains.emplace(property.name, domain);
+            continue;
+        }
+        const bool handoff = destination.has_value() || !source_stages.empty();
+        const auto contains_async = [](const TIRSequence& operand, bool rejection) {
+            const auto has_abort = [&](const auto& self, const TypedExpression& expression) -> bool {
+                if (expression.kind == "event_asynchronous_abort" && !rejection) return true;
+                if (expression.kind == "event_abort_condition" && expression.value == "reject_on") return true;
+                return std::any_of(expression.operands.begin(), expression.operands.end(),
+                    [&](const auto& child) { return self(self, child); });
+            };
+            return std::any_of(operand.terms.begin(), operand.terms.end(),
+                [&](const auto& term) { return has_abort(has_abort, term.predicate); });
+        };
+        const auto any_async = [&](bool rejection) {
+            return contains_async(property.antecedent, rejection) ||
+                (property.consequent && contains_async(*property.consequent, rejection));
+        };
+        const bool asynchronous = any_async(false);
+        const bool global_verdict = property.kind != "cover" &&
+            ((asynchronous && any_async(true)) ||
+             !later_stages.empty() || (!property.consequent && !source_stages.empty()));
+        result.property_domains.emplace(property.name, global_verdict ? kGlobalEventStep : end_domain);
         auto& sequence = property.antecedent;
         if (physical_clocks) {
             for (auto* operand : {&sequence, property.consequent ? &*property.consequent : nullptr}) {
@@ -1092,17 +1504,7 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
             }
         }
         const auto& location = property.location;
-        std::optional<TypedExpression> disabled;
-        if (property.disable_iff) {
-            // The supported guards settle from inputs without a post-NBA
-            // RTL state update changing the observed disable condition.
-            check_disable_input(check_disable_input, *property.disable_iff);
-            const auto name = "__q3a_disable_" + property.name;
-            add_signal({name, 1, false, "internal", location});
-            model.combinational_equations.push_back({name, 1, std::move(*property.disable_iff), location});
-            property.disable_iff.reset();
-            disabled = TypedExpression{"signal", name, 1, false, location, {}};
-        }
+        const auto disabled = discharge_guard(property);
         const auto gate = [&](TypedExpression predicate, bool cover) {
             if (!disabled) return predicate;
             if (!cover) {
@@ -1111,14 +1513,27 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
             TypedExpression enabled{"unary", "!", 1, false, location, {*disabled}};
             return TypedExpression{"binary", "&&", 1, false, location, {std::move(enabled), std::move(predicate)}};
         };
-        if (property.consequent || !is_same_sample_sequence(sequence) ||
-            sequence.terms.front().predicate.kind == "event_sequence_composition") {
+        const auto& first_predicate = sequence.terms.front().predicate.kind;
+        if (handoff || property.consequent || !is_same_sample_sequence(sequence) ||
+            first_predicate == "event_sequence_composition" ||
+            first_predicate == "event_occurrence_repetition" || first_predicate == "event_counted_group" ||
+            first_predicate == "event_capture_implication" || first_predicate == "event_negated_strong" ||
+            first_predicate == "event_sequence_strength" || first_predicate == "event_synchronous_abort" ||
+            first_predicate == "event_asynchronous_abort" || first_predicate == "event_property_if" ||
+            first_predicate == "event_property_implies" || first_predicate == "event_property_until") {
             property.clock = kGlobalEventStep;
             const auto start = model.next_state_equations.size();
             std::string pending;
-            lower_sequence_monitor(model, property, monitor_signals, 128, result.edge_signals.at(domain), &pending,
-                                   cnf_encoding == "compact-v4" || cnf_encoding == "compact-v5" ||
-                                   cnf_encoding == "compact-v6" || cnf_encoding == "compact-v7");
+            if (handoff) {
+                const std::string_view destination_event = destination
+                    ? std::string_view(result.edge_signals.at(*destination)) : std::string_view{};
+                lower_clock_handoff_monitor(model, property, monitor_signals, result.edge_signals.at(domain),
+                                            destination_event, pending, later_stages, source_stages);
+            } else {
+                lower_sequence_monitor(model, property, monitor_signals, 128, result.edge_signals.at(domain), &pending,
+                                       cnf_encoding == "compact-v4" || cnf_encoding == "compact-v5" ||
+                                       cnf_encoding == "compact-v6" || cnf_encoding == "compact-v7");
+            }
             if (disabled) {
                 auto& lowered = property.antecedent;
                 auto predicate = gate(std::move(lowered.terms.front().predicate), property.kind == "cover");
@@ -1142,7 +1557,7 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
                     equation.expression = {"conditional", "?:", width, false, location,
                         {*disabled, {"literal", "'0", width, false, location, {}}, std::move(equation.expression)}};
                 }
-                result.state_domains.emplace(equation.target, domain);
+                result.state_domains.emplace(equation.target, handoff || asynchronous ? kGlobalEventStep : domain);
             }
             continue;
         }
@@ -1163,6 +1578,13 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
         sequence.automaton = {2, 0, 1, {{0, 1, 0, 1, 1, std::move(predicate), property.location}}};
         sequence.path_lengths = {1};
         property.clock = kGlobalEventStep;
+    }
+    // Cross witness attribution must use the same pre-edge veto as the cover predicate.
+    for (auto& cross : model.coverage_crosses) {
+        for (auto& veto : cross.tuple_vetoes) {
+            const auto sampled = preponed_signals.find(veto);
+            if (sampled != preponed_signals.end()) veto = sampled->second;
+        }
     }
     for (auto& guard : model.history_guards) guard.clock = kGlobalEventStep;
     for (const auto& state : result.falling_edge_states) {

@@ -12,7 +12,7 @@
 namespace q3a::sat {
 namespace {
 
-constexpr auto kMaximumBitBlastWidth = lowering::PackedValue::max_width;
+constexpr auto kMaximumBitBlastWidth = lowering::PackedValue::max_storage_width;
 
 std::string location_prefix(const frontend::SourceLocation& location) {
     return location.file + ":" + std::to_string(location.line) + ":" +
@@ -1116,6 +1116,23 @@ void TirBitBlaster::bind_packed_input(const std::string& name, const lowering::P
     bits.reserve(value.width());
     for (std::size_t bit = 0; bit < value.width(); ++bit)
         bits.push_back(constant(value.bit(bit)));
+    bind_combinational_signal(name, std::move(bits));
+}
+
+void TirBitBlaster::bind_packed_input(const std::string& name, const lowering::PackedValue& value,
+                                    const std::vector<bool>& fixed_bits) {
+    if (fixed_bits.empty()) {
+        bind_packed_input(name, value);
+        return;
+    }
+    if (fixed_bits.size() != value.width() || retained_values_only_ || signal_variables_.count(name))
+        throw std::logic_error("masked binding requires a fresh signal and a width-matched mask");
+    solver_.preflight_memory(value.width() * sizeof(Literal));
+    std::vector<Literal> bits;
+    bits.reserve(value.width());
+    for (std::size_t bit = 0; bit < value.width(); ++bit) {
+        bits.push_back(fixed_bits[bit] ? constant(value.bit(bit)) : static_cast<Literal>(solver_.new_variable()));
+    }
     bind_combinational_signal(name, std::move(bits));
 }
 

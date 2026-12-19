@@ -9,6 +9,12 @@ namespace {
 
 using lowering::PackedValue;
 
+unsigned checked_word_width(std::size_t width) {
+    if (width == 0 || width > Word::max_width)
+        throw std::invalid_argument("four-state word width is outside the packed profile");
+    return static_cast<unsigned>(width);
+}
+
 PackedValue known_one(const Word& value) {
     return value.data() & ~value.meta();
 }
@@ -31,13 +37,24 @@ Logic invert(Logic value) {
 } // namespace
 
 Word::Word(unsigned width, PackedValue meta, PackedValue data)
-    : width_(width), meta_(meta.width() == width ? std::move(meta) : meta.resized(width)),
-      data_(data.width() == width ? std::move(data) : data.resized(width)) {}
+    : Word(StorageTag{}, checked_word_width(width), std::move(meta), std::move(data)) {}
+
+Word Word::storage(unsigned width, PackedValue meta, PackedValue data) {
+    if (width == 0 || width > PackedValue::max_storage_width)
+        throw std::invalid_argument("four-state storage width is outside the array profile");
+    return Word(StorageTag{}, width, std::move(meta), std::move(data));
+}
+
+Word::Word(StorageTag, unsigned width, PackedValue meta, PackedValue data)
+    : width_(width),
+      meta_(meta.width() == width_ ? std::move(meta) : meta.resized(width_)),
+      data_(data.width() == width_ ? std::move(data) : data.resized(width_)) {}
 
 Word Word::parse(std::string_view bits) {
-    PackedValue meta(bits.size(), 0), data(bits.size(), 0);
-    for (std::size_t bit = 0; bit < bits.size(); ++bit) {
-        switch (bits[bits.size() - 1 - bit]) {
+    const auto width = checked_word_width(bits.size());
+    PackedValue meta(width, 0), data(width, 0);
+    for (unsigned bit = 0; bit < width; ++bit) {
+        switch (bits[width - 1 - bit]) {
         case '0': break;
         case '1': data.set_bit(bit); break;
         case 'X': case 'x': meta.set_bit(bit); break;
@@ -45,7 +62,7 @@ Word Word::parse(std::string_view bits) {
         default: throw std::invalid_argument("invalid four-state digit");
         }
     }
-    return Word(static_cast<unsigned>(bits.size()), std::move(meta), std::move(data));
+    return Word(width, std::move(meta), std::move(data));
 }
 
 std::string Word::bits() const {
@@ -58,17 +75,18 @@ std::string Word::bits() const {
 }
 
 Word Word::resized(unsigned width, bool sign_extend) const {
+    checked_word_width(width);
     return Word(width, meta_.resized(width, sign_extend), data_.resized(width, sign_extend));
 }
 
 Word Word::slice(unsigned least_bit, unsigned width) const {
     if (width == 0 || least_bit >= width_ || width > width_ - least_bit)
         throw std::invalid_argument("four-state select is outside the word");
-    return Word(width, meta_.slice(least_bit, width), data_.slice(least_bit, width));
+    return storage(width, meta_.slice(least_bit, width), data_.slice(least_bit, width));
 }
 
 Word concatenate(Word high, Word low) {
-    const auto width = high.width() + low.width();
+    const auto width = checked_word_width(high.width() + low.width());
     return Word(width, high.meta().resized(width).shifted(low.width(), true) | low.meta(),
                 high.data().resized(width).shifted(low.width(), true) | low.data());
 }

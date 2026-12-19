@@ -1311,11 +1311,21 @@ int qualify_native_debug_empty(const std::filesystem::path& bundle_path) {
         IsWindowEnabled(state.buttons.front()) &&
         !IsWindowEnabled(state.buttons.at(1)) &&
         control_text(state.run).find(L"No bundle loaded.") == 0;
+    if (!starts_empty) {
+        DestroyWindow(handle);
+        throw std::runtime_error("standalone native GUI did not start empty");
+    }
     SendMessageW(handle, WM_COMMAND, OpenBundle, 0);
     const bool loaded = state.loaded() && state.session->frame_count > 0 &&
         !state.selected.empty() && !state.window_cache.empty() &&
         SendMessageW(state.signals, LB_GETCOUNT, 0, 0) > 0 &&
         IsWindowEnabled(state.buttons.at(1)) && state.failure.empty();
+    if (!loaded) {
+        DestroyWindow(handle);
+        if (!state.failure.empty())
+            throw std::runtime_error("native GUI bundle load failed: " + narrow(state.failure));
+        throw std::runtime_error("native GUI bundle load did not activate the waveform controls");
+    }
     const auto select_manifest = [&]() {
         const auto root = TreeView_GetRoot(state.project.control);
         for (auto item = TreeView_GetChild(state.project.control, root); item;
@@ -1374,7 +1384,7 @@ int qualify_native_debug_empty(const std::filesystem::path& bundle_path) {
                   << " menu_restored=" << (GetMenu(handle) == state.menu_bar) << '\n';
     }
     ShowWindow(handle, SW_HIDE);
-    const bool archive_opened = loaded && archive_expanded && select_manifest();
+    const bool archive_opened = archive_expanded && select_manifest();
     bool local_opened = false;
     if (archive_opened) {
         state.project.show_local(bundle_path / "source-snapshot");
@@ -1419,8 +1429,8 @@ int qualify_native_debug_empty(const std::filesystem::path& bundle_path) {
         !workspace_resized || !project_resized || !columns_resized || !fits_small_window)
         throw std::runtime_error("native project tree, read-only preview, or responsive layout failed");
     std::cout << "Q3A_NATIVE_GUI_PROJECT_AND_LAYOUT VERIFIED\n";
-    if (!starts_empty || !loaded || !state.closed)
-        throw std::runtime_error("standalone native GUI did not open empty and load a verified bundle");
+    if (!state.closed)
+        throw std::runtime_error("standalone native GUI did not close cleanly after loading a verified bundle");
     std::cout << "Q3A_NATIVE_GUI_EMPTY_LOAD VERIFIED\n";
     return 0;
 }

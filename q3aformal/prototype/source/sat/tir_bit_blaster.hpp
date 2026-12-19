@@ -58,6 +58,8 @@ public:
     void bind_combinational_signal(const std::string& name, std::vector<Literal> bits);
     void bind_binary_input(const std::string& name, bool value);
     void bind_packed_input(const std::string& name, const lowering::PackedValue& value);
+    void bind_packed_input(const std::string& name, const lowering::PackedValue& value,
+                           const std::vector<bool>& fixed_bits);
     void release_gate_caches();
     void retain_signal_values(const std::unordered_set<std::string_view>& names);
 

@@ -41,8 +41,8 @@ void reopen_saved_run(const std::filesystem::path& path, std::ostream& output,
 
 // Recheck a completed batch result against its exact job and source-backed evidence.
 void verify_batch_checkpoint(const std::filesystem::path& directory, const ProjectInput& project,
-    std::string_view payload, std::string_view engine, std::string_view property, std::uint64_t depth,
-    std::uint64_t timeout_ms, std::uint64_t memory_mib, std::uint64_t maximum_queries,
+    std::string_view payload, std::string_view engine, std::string_view property,
+    std::string_view goal, std::uint64_t depth, std::uint64_t timeout_ms, std::uint64_t memory_mib, std::uint64_t maximum_queries,
     std::uint64_t feasibility_frames, const lowering::TIRModule* pdr_model,
     const MemoryBudget& memory);
 

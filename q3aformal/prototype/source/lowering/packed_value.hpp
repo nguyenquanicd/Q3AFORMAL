@@ -14,6 +14,7 @@ namespace q3a::lowering {
 class PackedValue {
 public:
     static constexpr std::size_t max_width = 8192;
+    static constexpr std::size_t max_storage_width = 32768;
 
     PackedValue(std::uint64_t value = 0) : PackedValue(64, value) {}
 
@@ -298,7 +299,7 @@ private:
         return result;
     }
     static std::size_t checked_width(std::size_t width) {
-        if (width == 0 || width > max_width) throw std::invalid_argument("packed value width outside profile limit");
+        if (width == 0 || width > max_storage_width) throw std::invalid_argument("packed value width outside profile limit");
         return width;
     }
 

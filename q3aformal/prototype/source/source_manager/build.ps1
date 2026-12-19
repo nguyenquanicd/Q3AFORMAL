@@ -38,7 +38,7 @@ function Get-Sha256Hex([byte[]]$Bytes) {
     }
 }
 $componentDefinitions = @(
-    @{ Id = 'source_manager'; Files = @((Join-Path $sourceRoot 'source_manager.cpp'), (Join-Path $sourceRoot 'source_manager.hpp'), (Join-Path $sourceRoot 'platform_support.cpp'), (Join-Path $sourceRoot 'platform_support.hpp'), (Join-Path $sourceRoot 'batch_worker.cpp'), (Join-Path $sourceRoot 'batch_worker.hpp'), (Join-Path $sourceRoot 'proof_composition.cpp'), (Join-Path $sourceRoot 'memory_proof.cpp'), (Join-Path $sourceRoot 'proof_composition.hpp'), (Join-Path $sourceRoot 'memory_proof.hpp'), (Join-Path $sourceRoot 'equivalence.cpp'), (Join-Path $sourceRoot 'equivalence.hpp'), (Join-Path $sourceRoot 'main.cpp'), (Join-Path $sourceRoot 'induction_feasibility.hpp'), (Join-Path $sourceRoot 'write_locked_input.hpp'), (Join-Path $sourceRoot 'vcd_import.cpp'), (Join-Path $sourceRoot 'vcd_import.hpp')) },
+    @{ Id = 'source_manager'; Files = @((Join-Path $sourceRoot 'source_manager.cpp'), (Join-Path $sourceRoot 'source_manager.hpp'), (Join-Path $sourceRoot 'platform_support.cpp'), (Join-Path $sourceRoot 'platform_support.hpp'), (Join-Path $sourceRoot 'batch_worker.cpp'), (Join-Path $sourceRoot 'batch_worker.hpp'), (Join-Path $sourceRoot 'proof_composition.cpp'), (Join-Path $sourceRoot 'memory_proof.cpp'), (Join-Path $sourceRoot 'proof_composition.hpp'), (Join-Path $sourceRoot 'memory_proof.hpp'), (Join-Path $sourceRoot 'equivalence.cpp'), (Join-Path $sourceRoot 'equivalence.hpp'), (Join-Path $sourceRoot 'main.cpp'), (Join-Path $sourceRoot 'static_coverage_report.inc'), (Join-Path $sourceRoot 'induction_feasibility.hpp'), (Join-Path $sourceRoot 'write_locked_input.hpp'), (Join-Path $sourceRoot 'vcd_import.cpp'), (Join-Path $sourceRoot 'vcd_import.hpp')) },
     @{ Id = 'frontend'; Root = $frontendRoot },
     @{ Id = 'elaborator'; Root = $elaboratorRoot },
     @{ Id = 'lowering_sva'; Root = $loweringRoot },
@@ -76,7 +76,7 @@ $livenessSources = @()
 if ($EnableDevelopmentLiveness) {
     $buildFlags += '-DQ3A_ENABLE_DEVELOPMENT_LIVENESS'
     $livenessRoot = Join-Path $prototypeRoot 'prototype/source/liveness'
-    $livenessSources = @((Join-Path $livenessRoot 'fair_cycle.cpp'), (Join-Path $livenessRoot 'source_graph.cpp'), (Join-Path $livenessRoot 'evidence.cpp'))
+    $livenessSources = @((Join-Path $livenessRoot 'fair_cycle.cpp'), (Join-Path $livenessRoot 'source_graph.cpp'), (Join-Path $livenessRoot 'evidence.cpp'), (Join-Path $livenessRoot 'symbolic.cpp'))
     $fingerprints = Get-ChildItem -LiteralPath $livenessRoot -File | Where-Object Extension -in '.cpp','.hpp' |
         Sort-Object Name | ForEach-Object { "$($_.Name)`t$(Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName | Select-Object -ExpandProperty Hash)`n" }
     $componentFingerprints['explicit_liveness'] = Get-Sha256Hex ([System.Text.Encoding]::UTF8.GetBytes(($fingerprints -join '')))

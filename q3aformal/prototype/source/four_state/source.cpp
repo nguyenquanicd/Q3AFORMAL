@@ -56,7 +56,10 @@ Word evaluate(const TypedExpression& expression, const Frame& frame) {
     }
     if (kind == "assignment_resize") return operand(0).resized(width, operands.at(0).is_signed);
     if (kind == "indexed_bit" || kind == "indexed_part" || kind == "indexed_element") {
-        const auto value = operand(0);
+        const auto& source = operands.front();
+        const auto temporary = source.kind == "signal" || source.kind == "history_ref"
+            ? std::optional<Word>{} : std::optional<Word>{operand(0)};
+        const auto& value = temporary ? *temporary : frame.at(source.value);
         const auto base = operand(1);
         const frontend::PackedBounds bounds{std::stoll(operands.at(2).value), std::stoll(operands.at(3).value)};
         lowering::PackedValue meta(width, 0), data(width, 0);
@@ -85,8 +88,13 @@ Word evaluate(const TypedExpression& expression, const Frame& frame) {
     if (kind == "select") {
         const auto offset = operand(1);
         if (offset.meta().any() || !offset.data().fits(64) ||
-            offset.data().to_uint64() >= Word::max_width) unsupported(expression);
-        return operand(0).slice(static_cast<unsigned>(offset.data().to_uint64()), width);
+            offset.data().to_uint64() >= lowering::PackedValue::max_storage_width) unsupported(expression);
+        const auto low = static_cast<unsigned>(offset.data().to_uint64());
+        const auto& source = operands.front();
+        if (source.kind == "signal" || source.kind == "history_ref") {
+            return frame.at(source.value).slice(low, width);
+        }
+        return operand(0).slice(low, width);
     }
     if (kind == "casez_match" && op == "four-state-z-wildcard") {
         return Word(1, 0, case_match(operand(0), operand(1), CaseMode::ZWildcard));
@@ -95,9 +103,25 @@ Word evaluate(const TypedExpression& expression, const Frame& frame) {
         return Word(1, 0, case_match(operand(0), operand(1), CaseMode::XZWildcard));
     }
     if (kind == "concatenation") {
-        auto word = operand(0);
-        for (std::size_t index = 1; index < operands.size(); ++index) word = concatenate(word, operand(index));
-        return word;
+        if (operands.size() <= 2 && width <= Word::max_width) {
+            auto high = operand(0);
+            if (operands.size() == 1) return high;
+            return concatenate(std::move(high), operand(1));
+        }
+        if (width == 0 || width > lowering::PackedValue::max_storage_width) unsupported(expression);
+        lowering::PackedValue meta(width, 0), data(width, 0);
+        auto offset = width;
+        for (std::size_t index = 0; index < operands.size(); ++index) {
+            const auto part = operand(index);
+            if (part.width() > offset) unsupported(expression);
+            offset -= part.width();
+            for (unsigned bit = 0; bit < part.width(); ++bit) {
+                if (part.meta().bit(bit)) meta.set_bit(offset + bit);
+                if (part.data().bit(bit)) data.set_bit(offset + bit);
+            }
+        }
+        if (offset != 0) unsupported(expression);
+        return Word::storage(width, std::move(meta), std::move(data));
     }
     if (kind == "conditional") {
         if (op == "if") return operand(truth(operand(0)) == Logic::One ? 1 : 2);
@@ -106,6 +130,7 @@ Word evaluate(const TypedExpression& expression, const Frame& frame) {
                            operand(2).resized(width, signed_branches));
     }
     if (kind == "unary") {
+        if (op == "+") return operand(0).resized(width, operands.at(0).is_signed);
         if (op == "~") return bit_not(operand(0).resized(width, operands.at(0).is_signed));
         if (op == "!") return scalar(logical_not(operand(0)));
         if (op == "-") {
@@ -251,7 +276,10 @@ void require_combinational_project(const std::vector<frontend::SyntaxUnit>& unit
         }
         for (const auto& process : module.processes) {
             const bool clocked = process.kind == frontend::ProcessKind::AlwaysFF;
-            if ((clocked ? !sampled : process.kind != frontend::ProcessKind::AlwaysComb) ||
+            if (clocked && !sampled) {
+                throw std::invalid_argument("four-state clocked processes require a sampled command with --steps: " + name);
+            }
+            if ((!clocked && process.kind != frontend::ProcessKind::AlwaysComb) ||
                 !supported(supported, process.body, clocked)) {
                 throw std::invalid_argument("four-state processes require supported always_comb or sampled always_ff statements: " + name);
             }
@@ -261,6 +289,10 @@ void require_combinational_project(const std::vector<frontend::SyntaxUnit>& unit
     if (sampled && !assertions && !has_clocked_process) {
         throw std::invalid_argument("sampled four-state output checking requires an always_ff process");
     }
+}
+
+Word evaluate_constant(const TypedExpression& expression) {
+    return evaluate(expression, {});
 }
 
 Word decode_literal(const TypedExpression& expression) {
@@ -275,7 +307,12 @@ Word decode_literal(const TypedExpression& expression) {
     auto base = quote + 1;
     if (text.at(base) == 's') ++base;
     const auto radix = text.at(base);
-    if (radix == 'd') return Word(width, 0, decimal(std::string_view(text).substr(base + 1), width));
+    if (radix == 'd') {
+        const auto digits = std::string_view(text).substr(base + 1);
+        if (digits == "x") return Word::parse("x").resized(width, true);
+        if (digits == "z" || digits == "?") return Word::parse("z").resized(width, true);
+        return Word(width, 0, decimal(digits, width));
+    }
     const unsigned digit_width = radix == 'b' ? 1 : radix == 'o' ? 3 : radix == 'h' ? 4 : 0;
     if (digit_width == 0 || base + 1 == text.size()) throw std::invalid_argument("invalid four-state radix");
     std::string bits;
@@ -335,10 +372,10 @@ void prune_unused_undriven_storage(lowering::TIRModule& model) {
 }
 
 std::vector<const lowering::TIREquation*> schedule_combinational(const lowering::TIRModule& model) {
-    if (model.semantic_profile != frontend::kFourStateProfile || model.clocks.size() > 1 ||
+    if (model.semantic_profile != frontend::kFourStateProfile ||
         (!model.next_state_equations.empty() && model.clocks.empty()) ||
         !model.history_guards.empty()) {
-        throw std::invalid_argument("expected a supported single-clock or combinational four-state model");
+        throw std::invalid_argument("expected a supported four-state model");
     }
     if (!model.clocks.empty()) {
         std::map<std::string, const TypedExpression*> drivers;
@@ -347,7 +384,7 @@ std::vector<const lowering::TIREquation*> schedule_combinational(const lowering:
         std::set<std::string> visited;
         const auto references_clock = [&](const auto& self, const TypedExpression& expression) -> bool {
             if (expression.kind == "signal") {
-                if (expression.value == model.clocks.front()) return true;
+                if (std::find(model.clocks.begin(), model.clocks.end(), expression.value) != model.clocks.end()) return true;
                 const auto driver = drivers.find(expression.value);
                 return driver != drivers.end() && visited.insert(expression.value).second &&
                     self(self, *driver->second);
@@ -406,7 +443,10 @@ Frame initialized_state(const lowering::TIRModule& model) {
     Frame state;
     for (const auto& signal : model.signals) {
         if (signal.role == "state" || signal.role == "history_data") {
-            state.emplace(signal.name, Word(static_cast<unsigned>(signal.width), lowering::PackedValue::all_ones(signal.width), 0));
+            const auto width = static_cast<unsigned>(signal.width);
+            auto unknown = lowering::PackedValue::all_ones(width);
+            state.emplace(signal.name, signal.unpacked_array ? Word::storage(width, std::move(unknown), 0)
+                                                              : Word(width, std::move(unknown), 0));
         }
     }
     return state;
@@ -537,17 +577,35 @@ std::string disable_reset_marker(const lowering::TIRModule& model, const lowerin
         frontend::InputDiagnosticKind::Unsupported);
 }
 
-Frame advance_state(const lowering::TIRModule& model, const Frame& sample) {
+bool clock_edge(const Frame& previous, const Frame& current, const std::string& clock, bool falling) {
+    const auto edge_level = falling ? Logic::Zero : Logic::One;
+    const auto prior_level = falling ? Logic::One : Logic::Zero;
+    return truth(previous.at(clock)) == prior_level && truth(current.at(clock)) == edge_level;
+}
+
+Frame advance_state(const lowering::TIRModule& model, const Frame& sample, const Frame* previous) {
     Frame next;
-    const auto mixed = model.four_state_mixed_edges();
+    const bool explicit_clocks = model.clocks.size() > 1;
+    if (explicit_clocks && !previous) throw std::invalid_argument("four-state replay requires previous clock levels");
+    const auto mixed = !explicit_clocks && model.four_state_mixed_edges();
     const bool falling = mixed && truth(sample.at(model.clocks.front())) == Logic::Zero;
     for (const auto& equation : model.next_state_equations) {
         const auto& reset = equation.four_state_async_reset;
         const bool asynchronous = mixed && reset &&
             (truth(sample.at(reset->signal)) == (reset->active_high ? Logic::One : Logic::Zero) ||
              truth(sample.at(lowering::four_state_reset_marker(reset->signal))) == Logic::One);
-        auto value = !mixed || equation.falling_edge == falling || asynchronous ?
-            evaluate(equation.expression, sample) : sample.at(equation.target);
+        bool triggered = !mixed || equation.falling_edge == falling || asynchronous;
+        if (explicit_clocks) {
+            triggered = clock_edge(*previous, sample, equation.four_state_clock, equation.falling_edge);
+            if (reset) {
+                const auto active = reset->active_high ? Logic::One : Logic::Zero;
+                const auto reset_edge = truth(previous->at(reset->signal)) != active &&
+                    truth(sample.at(reset->signal)) == active;
+                const auto pulse = truth(sample.at(lowering::four_state_reset_marker(reset->signal))) == Logic::One;
+                triggered = triggered || reset_edge || pulse;
+            }
+        }
+        auto value = triggered ? evaluate(equation.expression, sample) : sample.at(equation.target);
         if (value.width() != equation.target_width || !next.emplace(equation.target, std::move(value)).second) {
             throw std::invalid_argument("invalid four-state next-state equation");
         }

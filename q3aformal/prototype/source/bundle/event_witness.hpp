@@ -19,6 +19,7 @@ struct EventWitnessLocation {
     std::uint64_t domain_sample = 0;
     std::size_t frame_count = 0;
     bool open_assumption = false;
+    std::string cross_attribution;
 };
 
 // The indexed trace owns signal values. The schedule holds the source-bound

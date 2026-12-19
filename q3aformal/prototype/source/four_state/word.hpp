@@ -21,6 +21,9 @@ public:
     Word(unsigned width, lowering::PackedValue meta, lowering::PackedValue data);
 
     static Word parse(std::string_view bits);
+    // Flattened unpacked storage uses the backing capacity. Source packed words
+    // and user-provided stimulus still use max_width.
+    static Word storage(unsigned width, lowering::PackedValue meta, lowering::PackedValue data);
     unsigned width() const noexcept { return width_; }
     const lowering::PackedValue& meta() const noexcept { return meta_; }
     const lowering::PackedValue& data() const noexcept { return data_; }
@@ -32,6 +35,8 @@ public:
     Word slice(unsigned least_bit, unsigned width) const;
 
 private:
+    struct StorageTag {};
+    Word(StorageTag, unsigned width, lowering::PackedValue meta, lowering::PackedValue data);
     unsigned width_;
     lowering::PackedValue meta_;
     lowering::PackedValue data_;

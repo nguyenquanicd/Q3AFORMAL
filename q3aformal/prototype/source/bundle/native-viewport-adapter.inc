@@ -34,7 +34,7 @@ q3a::debug::WaveViewport read_native_wave_viewport(const VerifiedDebugSession& s
         if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), before, title.data(), length) != length)
             throw std::runtime_error("cannot decode trace signal name");
         const auto width = signal.at("width").number();
-        if (width == 0 || width > lowering::PackedValue::max_width) throw std::runtime_error("invalid trace signal width");
+        if (width == 0 || width > lowering::PackedValue::max_storage_width) throw std::runtime_error("invalid trace signal width");
         q3a::debug::WaveSignal lane{std::move(title), static_cast<unsigned>(width), {}};
         for (const auto& entry : signal.at("changes").array()) {
             const auto& change = entry.array();

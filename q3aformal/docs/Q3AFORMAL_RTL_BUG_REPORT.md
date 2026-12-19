@@ -116,6 +116,20 @@ $property = 'dut.if_stage_i.IbexInstrAddrUnknown'
 
 A replay-validated secure Ibex counterexample shows an unknown instruction fetch address at sample 5 with `WritebackStage=1` and `ResetAll=0`. The empty writeback stage exposes an unreset `wb_count_q` as a speculative retirement count. The value contaminates a `minstret` read, reaches the next `JALR` through forwarding, and triggers the original `IbexInstrAddrUnknown` assertion. The same stimulus passes that assertion with `ResetAll=1`. The independent `ResetAll=1` search reached its resource limit. The design sources were left intact.
 
+### Đối chiếu trên bản Windows đã cài / Installed Windows recheck
+
+Bản build `5be477c7f9ebbf6a027a096165912d3101ccb802c61d335edbbdc6cc943e01e6` dựng lại đúng mô hình Secure Ibex `FPV_ON=1`, `ResetAll=0` và phát lại cả năm phản ví dụ gốc ở giới hạn 5 bước. Trong cả năm waveform, mẫu 4 đọc CSR `0xB02` (`MINSTRET`) khi `wb_count_q=X`. Mẫu 5 vi phạm assertion tương ứng. Kết quả tái hiện cùng đường lan truyền giá trị chưa khởi tạo đã mô tả ở trên. Phạm vi kết luận là snapshot và cấu hình đã kiểm tra.
+
+The installed Windows build regenerated the same Secure Ibex model and replayed all five previous counterexamples at the five-step bound. All five waveforms show `wb_count_q=X` while the design reads CSR `0xB02` (`MINSTRET`) at sample 4. The named assertion fails at sample 5. The archived waveform hashes and sampled values are recorded in `known-counterexample-triage.json`.
+
+| Assertion | RTL và dòng / RTL and line | Quan sát ở mẫu 5 / Observation at sample 5 |
+| --- | --- | --- |
+| `IbexInstrAddrUnknown` | `ibex_if_stage.sv:809` | Địa chỉ fetch có X khi `instr_req_o` hoạt động / Unknown fetch address during a request. |
+| `IbexBranchDecisionValid` | `ibex_id_stage.sv:1128` | Quyết định nhánh có X / Unknown branch decision. |
+| `IbexDataOffsetKnown` | `ibex_load_store_unit.sv:611` | Offset của truy cập bộ nhớ có X / Unknown data offset. |
+| `IbexDataAddrUnknown` | `ibex_load_store_unit.sv:619` | Địa chỉ dữ liệu có X khi gửi yêu cầu / Unknown data address during a request. |
+| `IbexCsrWdataIntKnown` | `ibex_core.sv:1170` | Dữ liệu ghi CSR nội bộ có X / Unknown internal CSR write data. |
+
 ## CANFD-RTL-001 — Chân phát giữ mức dominant sau khi EML báo bus-off
 
 | Hạng mục | Kết quả |
@@ -177,3 +191,35 @@ python q3aformal/build/can-o2-watch-grow/busoff-pin-boundary/run-eml.py
 ```
 
 Chứng cứ gồm [manifest EML](../build/can-o2-watch-grow/busoff-pin-boundary/eml.q3a), [waveform](../build/can-o2-watch-grow/busoff-pin-boundary/eml-cover-wave.vcd), [bảng kiểm tra độc lập waveform](../build/can-o2-watch-grow/busoff-pin-boundary/eml-waveform-audit.json), [kết quả phát lại](../build/can-o2-watch-grow/busoff-pin-boundary/eml-cover-prior-replay.json) và [phản ví dụ cổng BSP](../build/can-o2-watch-grow/busoff-pin-boundary/pin-assertion-replay.json).
+
+
+## CANFD-RTL-002 — CDC-ready tồn tại sau reset lệch trên snapshot cũ
+
+**Trạng thái / Status**
+
+Tái hiện trên snapshot CAN FD đóng băng. Bản RTL hiện tại đã sửa theo DEC-182.
+
+Reproduced on the frozen CAN FD snapshot. DEC-182 corrects both observed schedules in the current RTL.
+
+**Vị trí / Location**
+
+`rtl/m_canfd_rst.sv:47–70` nối từng chân reset riêng vào bộ đồng bộ. Các khối đăng ký ready tại dòng 94–110 chỉ nhận reset nội bộ của miền tương ứng.
+
+```systemverilog
+.i_rst_n_src (i_rst_n_can)
+.i_rst_n_src (i_rst_n_bus)
+```
+
+**Kịch bản / Scenario**
+
+Cho một miền chạy trước để trạng thái ready được đồng bộ sang miền kia. Assert reset của miền này muộn hơn. Khi hai chân reset đã nhả, miền vừa reset còn chờ các cạnh lấy mẫu để nhả reset nội bộ. Miền kia có thể giữ ready cũ. Trong phản ví dụ BUS ở bước 14, `o_ready_bus=1` trong khi `o_rst_n_can=0`. Phản ví dụ CAN đối xứng xuất hiện ở bước 16. Cả hai lịch được phát lại bằng Icarus Verilog từ cùng trạng thái ban đầu và đầu vào.
+
+An early-running domain exports a ready indication before the peer's reset reaches all local state. After a skewed reset assertion and release, the receiving domain can retain that stale indication while the peer's synchronized reset is still active. The BUS and CAN cases reproduce at global steps 14 and 16 respectively.
+
+**Đối chứng / Control**
+
+Bản RTL hiện tại đưa `w_rst_n_any` vào cả hai bộ đồng bộ tại dòng 58 và 66, thực hiện REQ-RESET-002. Cả hai lịch phản ví dụ trên đều qua kiểm tra ready/reset khi chạy lại trên RTL hiện tại. Các lượt kiểm tra giữ nguyên mã RTL của cả hai phiên bản.
+
+The current implementation feeds both synchronizers with the combined reset required by REQ-RESET-002. Both archived counterexample schedules pass the readiness check on that implementation. Formal controls also reached both ready outputs, asserted each raw pin separately, and revalidated that both resets asserted and both ready outputs cleared at step 13. The frozen source reproduced the opposite result under the same schedules.
+
+[Hồ sơ CAN/BUS / CAN/BUS evidence](Q3AFORMAL_CAN_OPTIMIZATION_ROADMAP.md#canbus-round-trip-through-the-real-clock-domain-crossing-and-memory-arbiter)

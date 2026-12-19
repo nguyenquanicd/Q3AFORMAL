@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
-#include <deque>
 #include <limits>
 #include <new>
 #include <sstream>
@@ -168,136 +167,232 @@ std::size_t literal_index(Literal literal) {
     return variable * 2 + (literal < 0 ? 1 : 0);
 }
 
-bool rup(const Formula& formula, std::uint32_t variables, const Clause& candidate,
-         MemoryPoller& memory) {
-    using WatchId = std::uint32_t;
-    constexpr auto no_watch = std::numeric_limits<WatchId>::max();
-    struct Watch {
-        WatchId next;
-        std::uint32_t position;
-    };
-    // Each non-unit clause has two fixed watch slots. Its index and the
-    // opposite watch slot can both be recovered from either slot's ID.
-    if (formula.size() > static_cast<std::size_t>(no_watch) / 2) {
-        throw ResourceLimitError("DRAT checker watch index limit exceeded");
+// Clause indices and watch slots remain stable across proof records.
+class RupDatabase {
+public:
+    RupDatabase(Formula& formula, std::uint32_t variables, MemoryPoller& memory)
+        : formula_(formula), memory_(memory) {
+        const auto slots = std::uint64_t{variables} + 1;
+        memory_.check(slots * (sizeof(std::int8_t) + sizeof(Literal) + 2 * sizeof(WatchId)) +
+            formula_.size() * (2 * sizeof(Watch) + sizeof(bool)));
+        assignment_.assign(static_cast<std::size_t>(slots), -1);
+        trail_.reserve(static_cast<std::size_t>(slots));
+        heads_.assign(static_cast<std::size_t>(slots) * 2, no_watch);
+        check_clause_index(formula_.size());
+        watches_.reserve(formula_.size() * 2);
+        live_.reserve(formula_.size());
+        for (std::size_t row = 0; row < formula_.size(); ++row) attach(row);
     }
-    const auto slots = std::uint64_t{variables} + 1;
-    memory.check(slots * (sizeof(std::int8_t) + sizeof(Literal) + 2 * sizeof(WatchId)) +
-                 formula.size() * (2 * sizeof(Watch)));
-    std::vector<std::int8_t> assignment(static_cast<std::size_t>(variables) + 1, -1);
-    std::deque<Literal> propagation_queue;
-    const auto enqueue = [&](Literal literal) {
-        const auto variable = static_cast<std::size_t>(
-            literal < 0 ? -static_cast<std::int64_t>(literal) : literal);
-        const auto wanted = static_cast<std::int8_t>(literal > 0 ? 1 : 0);
-        auto& current = assignment[variable];
-        if (current < 0) {
-            current = wanted;
-            propagation_queue.push_back(literal);
+
+    bool rup(const Clause& candidate) {
+        if (!roots_valid_) rebuild_roots();
+        if (root_conflict_) return true;
+        const auto root_size = trail_.size();
+        bool conflict = false;
+        for (const auto literal : candidate) {
+            if (!enqueue(-literal)) {
+                conflict = true;
+                break;
+            }
+        }
+        if (!conflict) conflict = propagate(root_size);
+        rollback(root_size);
+        return conflict;
+    }
+
+    bool rat(const Clause& candidate) {
+        // Any literal may be the RAT pivot. The input may have been normalized.
+        for (const auto pivot : candidate) {
+            bool valid = true;
+            for (std::size_t row = 0; row < formula_.size(); ++row) {
+                memory_.poll();
+                if (!live_[row]) continue;
+                const auto& clause = formula_[row];
+                if (!std::binary_search(clause.begin(), clause.end(), -pivot, literal_less)) continue;
+                Clause resolvent;
+                memory_.poll((candidate.size() + clause.size()) * sizeof(Literal));
+                resolvent.reserve(candidate.size() + clause.size());
+                for (const auto literal : candidate) {
+                    if (literal != pivot) resolvent.push_back(literal);
+                }
+                for (const auto literal : clause) {
+                    if (literal != -pivot) resolvent.push_back(literal);
+                }
+                resolvent = normalize(std::move(resolvent));
+                if (!tautological(resolvent) && !rup(resolvent)) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (valid) return true;
+        }
+        return false;
+    }
+
+    void add(Clause clause) {
+        check_clause_index(formula_.size() + 1);
+        memory_.poll(append_allocation(formula_));
+        formula_.push_back(std::move(clause));
+        attach(formula_.size() - 1);
+    }
+
+    bool erase(const Clause& clause) {
+        for (std::size_t row = 0; row < formula_.size(); ++row) {
+            memory_.poll();
+            if (!live_[row] || formula_[row] != clause) continue;
+            live_[row] = false;
+            roots_valid_ = false;
+            if (clause.empty()) --empty_clauses_;
+            Clause{}.swap(formula_[row]);
             return true;
         }
-        return current == wanted;
+        return false;
+    }
+
+private:
+    using WatchId = std::uint32_t;
+    static constexpr auto no_watch = std::numeric_limits<WatchId>::max();
+    struct Watch {
+        WatchId next = no_watch;
+        std::uint32_t position = 0;
     };
 
-    for (const auto literal : candidate) {
-        if (!enqueue(static_cast<Literal>(-literal))) return true;
+    static void check_clause_index(std::size_t count) {
+        if (count > static_cast<std::size_t>(no_watch) / 2)
+            throw ResourceLimitError("DRAT checker watch index limit exceeded");
     }
 
-    std::vector<WatchId> watch_heads(static_cast<std::size_t>(slots) * 2, no_watch);
-    std::vector<Watch> watches(formula.size() * 2);
-    for (std::size_t clause_index = 0; clause_index < formula.size(); ++clause_index) {
-        memory.poll();
-        const auto& clause = formula[clause_index];
-        if (clause.empty()) return true;
-        if (clause.size() == 1) {
-            if (!enqueue(clause.front())) return true;
-            continue;
+    void attach(std::size_t row) {
+        memory_.poll(append_allocation(live_));
+        live_.push_back(true);
+        // Two slots per row let a watch recover both its clause and peer.
+        if (watches_.capacity() - watches_.size() < 2) {
+            const auto capacity = std::max(watches_.size() + 2, watches_.capacity() * 2);
+            memory_.check(std::uint64_t{capacity} * sizeof(Watch));
+            watches_.reserve(capacity);
         }
-        for (std::uint32_t position = 0; position < 2; ++position) {
-            const auto watch_id = static_cast<WatchId>(2 * clause_index + position);
-            auto& head = watch_heads[literal_index(clause[position])];
-            watches[watch_id] = {head, position};
-            head = watch_id;
-        }
-    }
-
-    while (!propagation_queue.empty()) {
-        const auto assigned_literal = propagation_queue.front();
-        propagation_queue.pop_front();
-        const auto falsified_literal = static_cast<Literal>(-assigned_literal);
-        auto* link = &watch_heads[literal_index(falsified_literal)];
-        while (*link != no_watch) {
-            memory.poll();
-            const auto watch_id = *link;
-            const auto& clause = formula[watch_id / 2];
-            auto& watch = watches[watch_id];
-            const auto other_position = watches[watch_id ^ 1U].position;
-            if (clause[watch.position] != falsified_literal) {
-                throw std::runtime_error("internal DRAT checker watch-list invariant failed");
+        watches_.resize(watches_.size() + 2);
+        const auto& clause = formula_[row];
+        const auto root_size = trail_.size();
+        const bool have_roots = roots_valid_ && !root_conflict_;
+        if (clause.empty()) {
+            ++empty_clauses_;
+            root_conflict_ = true;
+        } else if (clause.size() == 1) {
+            memory_.poll(append_allocation(units_));
+            units_.push_back(static_cast<WatchId>(row));
+            if (have_roots) root_conflict_ = !enqueue(clause.front()) || propagate(root_size);
+        } else {
+            std::size_t first = 0;
+            std::size_t second = 1;
+            if (have_roots) {
+                while (first < clause.size() && literal_false(assignment_, clause[first])) ++first;
+                if (first == clause.size()) {
+                    root_conflict_ = true;
+                    first = 0;
+                } else {
+                    second = first + 1;
+                    while (second < clause.size() && literal_false(assignment_, clause[second])) ++second;
+                }
             }
-
-            const auto other_literal = clause[other_position];
-            if (literal_true(assignment, other_literal)) {
-                link = &watch.next;
-                continue;
-            }
-
-            bool moved_watch = false;
-            for (std::size_t replacement = 0; replacement < clause.size(); ++replacement) {
-                if (replacement == other_position || replacement == watch.position) continue;
-                if (literal_false(assignment, clause[replacement])) continue;
-                // The replacement cannot be the falsified literal. Unlink
-                // from this list before inserting at the destination head.
-                *link = watch.next;
-                auto& head = watch_heads[literal_index(clause[replacement])];
-                watch = {head, static_cast<std::uint32_t>(replacement)};
-                head = watch_id;
-                moved_watch = true;
-                break;
-            }
-            if (moved_watch) continue;
-
-            if (literal_false(assignment, other_literal) || !enqueue(other_literal)) {
-                return true;
-            }
-            link = &watch.next;
+            const bool root_unit = second == clause.size();
+            if (root_unit) second = first == 0 ? 1 : 0;
+            link(static_cast<WatchId>(2 * row), clause[first], static_cast<std::uint32_t>(first));
+            link(static_cast<WatchId>(2 * row + 1), clause[second], static_cast<std::uint32_t>(second));
+            if (root_unit) root_conflict_ = !enqueue(clause[first]) || propagate(root_size);
         }
     }
-    return false;
-}
 
-bool rat(const Formula& formula, std::uint32_t variables, const Clause& candidate,
-         MemoryPoller& memory) {
-    if (candidate.empty()) return false;
-    // A DRAT addition is RAT if at least one of its literals is a valid pivot.
-    // The chosen pivot is not encoded in the proof line, so the checker must
-    // search the full candidate clause instead of assuming the first literal.
-    for (const auto pivot : candidate) {
-        bool pivot_valid = true;
-        for (const auto& existing : formula) {
-            memory.poll();
-            if (!std::binary_search(existing.begin(), existing.end(), -pivot, literal_less)) {
-                continue;
-            }
-            Clause resolvent;
-            memory.poll((candidate.size() + existing.size()) * sizeof(Literal));
-            resolvent.reserve(candidate.size() + existing.size());
-            for (const auto literal : candidate) {
-                if (literal != pivot) resolvent.push_back(literal);
-            }
-            for (const auto literal : existing) {
-                if (literal != -pivot) resolvent.push_back(literal);
-            }
-            resolvent = normalize(std::move(resolvent));
-            if (!tautological(resolvent) && !rup(formula, variables, resolvent, memory)) {
-                pivot_valid = false;
-                break;
+    void link(WatchId id, Literal literal, std::uint32_t position) {
+        auto& head = heads_[literal_index(literal)];
+        watches_[id] = {head, position};
+        head = id;
+    }
+
+    bool enqueue(Literal literal) {
+        auto& current = assignment_[literal_index(literal) / 2];
+        const auto value = static_cast<std::int8_t>(literal > 0);
+        if (current >= 0) return current == value;
+        current = value;
+        trail_.push_back(literal);
+        return true;
+    }
+
+    void rollback(std::size_t size) {
+        for (auto index = size; index < trail_.size(); ++index)
+            assignment_[literal_index(trail_[index]) / 2] = -1;
+        trail_.resize(size);
+    }
+
+    void rebuild_roots() {
+        rollback(0);
+        roots_valid_ = true;
+        root_conflict_ = empty_clauses_ != 0;
+        if (root_conflict_) return;
+        for (const auto row : units_) {
+            memory_.poll();
+            if (live_[row] && !enqueue(formula_[row].front())) {
+                root_conflict_ = true;
+                return;
             }
         }
-        if (pivot_valid) return true;
+        root_conflict_ = propagate(0);
     }
-    return false;
-}
+
+    bool propagate(std::size_t head) {
+        for (; head < trail_.size(); ++head) {
+            memory_.poll();
+            const auto falsified = static_cast<Literal>(-trail_[head]);
+            auto* next = &heads_[literal_index(falsified)];
+            std::size_t scanned = 0;
+            while (*next != no_watch) {
+                // Propagation uses preallocated storage. Check long watch lists
+                // periodically so a single variable cannot defer cancellation.
+                if (++scanned % 4096 == 0) memory_.check();
+                const auto id = *next;
+                auto& watch = watches_[id];
+                const auto row = id / 2;
+                if (!live_[row]) {
+                    *next = watch.next;
+                    continue;
+                }
+
+                const auto& clause = formula_[row];
+                const auto peer = watches_[id ^ 1U].position;
+                const auto other = clause[peer];
+                if (literal_true(assignment_, other)) {
+                    next = &watch.next;
+                    continue;
+                }
+
+                std::size_t replacement = 0;
+                while (replacement < clause.size() &&
+                    (replacement == peer || replacement == watch.position ||
+                     literal_false(assignment_, clause[replacement]))) ++replacement;
+                if (replacement < clause.size()) {
+                    *next = watch.next;
+                    link(id, clause[replacement], static_cast<std::uint32_t>(replacement));
+                } else {
+                    if (!enqueue(other)) return true;
+                    next = &watch.next;
+                }
+            }
+        }
+        return false;
+    }
+
+    Formula& formula_;
+    MemoryPoller& memory_;
+    std::vector<std::int8_t> assignment_;
+    std::vector<Literal> trail_;
+    std::vector<WatchId> heads_;
+    std::vector<Watch> watches_;
+    std::vector<bool> live_;
+    std::vector<WatchId> units_;
+    std::size_t empty_clauses_ = 0;
+    bool roots_valid_ = false;
+    bool root_conflict_ = false;
+};
 
 struct ProofRecord {
     bool deletion = false;
@@ -366,6 +461,7 @@ CheckResult verify_drat_records(std::istream& cnf_input,
         MemoryPoller memory(limits);
         memory.check();
         auto formula = parse_dimacs(cnf_input, limits, memory);
+        RupDatabase database(formula.clauses, formula.variables, memory);
         bool derived_empty = false;
         std::uint64_t checked_records = 0;
         std::uint64_t total_literals = 0;
@@ -390,21 +486,16 @@ CheckResult verify_drat_records(std::istream& cnf_input,
                                             formula.variables, total_literals, limits, memory);
             ++checked_records;
             if (record.deletion) {
-                const auto found = std::find(
-                    formula.clauses.begin(), formula.clauses.end(), record.clause);
-                if (found == formula.clauses.end()) {
-                    throw std::runtime_error("deletion record names a clause not in the database");
+                if (!database.erase(record.clause)) {
+                    throw std::runtime_error("DRAT line " + std::to_string(line_number) + ": deletion record names a clause not in the database");
                 }
-                formula.clauses.erase(found);
                 continue;
             }
-            if (!rup(formula.clauses, formula.variables, record.clause, memory) &&
-                !rat(formula.clauses, formula.variables, record.clause, memory)) {
-                throw std::runtime_error("added clause is neither RUP nor RAT");
+            if (!database.rup(record.clause) && !database.rat(record.clause)) {
+                throw std::runtime_error("DRAT line " + std::to_string(line_number) + ": added clause is neither RUP nor RAT");
             }
             derived_empty = record.clause.empty();
-            memory.poll(append_allocation(formula.clauses));
-            formula.clauses.push_back(std::move(record.clause));
+            database.add(std::move(record.clause));
         }
         if (declared_records && checked_records != *declared_records) {
             throw std::runtime_error("proof_records does not match the artifact body");

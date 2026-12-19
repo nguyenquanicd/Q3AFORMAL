@@ -2,6 +2,7 @@
 #include "assertion_parts.hpp"
 #include "../lowering/event_mask_source.hpp"
 #include "../lowering/sequence_monitor.hpp"
+#include "../replay/property_replay.hpp"
 
 #include "proof_artifact.hpp"
 #include "transition_encoder.hpp"
@@ -1218,8 +1219,51 @@ private:
     std::optional<std::size_t> feasible_prefix_bound_;
 };
 
+constexpr std::string_view kEventHistoryInvariant = "@q3a:event-history";
+
+const TypedExpression* event_history_predicate(const lowering::TIRModule& model,
+                                                const lowering::TIRProperty& property) {
+    if (!lowering::is_event_mask_profile(model.semantic_profile) || property.kind != "assert" ||
+        property.consequent || !lowering::is_same_sample_sequence(property.antecedent) ||
+        property.antecedent.terms.size() != 1) return nullptr;
+    const auto guarded = [](const TypedExpression& node) {
+        return node.kind == "binary" && node.value == "||" && node.operands.size() == 2;
+    };
+    const auto* predicate = &property.antecedent.terms.front().predicate;
+    if (guarded(*predicate)) {
+        const auto& disable = predicate->operands.front();
+        if (disable.kind == "signal" && disable.value.compare(0, 14, "__q3a_disable_") == 0)
+            predicate = &predicate->operands.back();
+    }
+    if (!guarded(*predicate)) return nullptr;
+    const auto& negated = predicate->operands.front();
+    if (negated.kind != "unary" || negated.value != "!" || negated.operands.size() != 1) return nullptr;
+    const auto& edge = negated.operands.front();
+    if (edge.kind != "signal" || edge.value.compare(0, 12, "__q3a_event_") != 0) return nullptr;
+    const auto& body = predicate->operands.back();
+    const auto has_history = [&](const auto& self, const TypedExpression& node) -> bool {
+        return node.kind == "history_ref" || std::any_of(node.operands.begin(), node.operands.end(),
+            [&](const auto& child) { return self(self, child); });
+    };
+    return has_history(has_history, body) ? &body : nullptr;
+}
+
+const TypedExpression* required_event_history_predicate(const Problem& problem) {
+    const auto& properties = problem.original.properties;
+    const auto target = std::find_if(properties.begin(), properties.end(),
+        [&](const auto& property) { return property.name == problem.property; });
+    if (target != properties.end()) {
+        if (const auto* body = event_history_predicate(problem.original, *target)) return body;
+    }
+    throw std::invalid_argument("certificate does not identify a sampled Event Mask history assertion");
+}
+
 void validate_invariant_signal(const Problem& problem, std::string_view name) {
     if (name.empty()) return;
+    if (name == kEventHistoryInvariant) {
+        (void)required_event_history_predicate(problem);
+        return;
+    }
     const auto& signals = problem.original.signals;
     const auto signal = std::find_if(signals.begin(), signals.end(),
         [&](const auto& item) { return item.name == name; });
@@ -1234,7 +1278,9 @@ void build_obligation(Query& query, const Problem& problem,
     if (!invariant_signal.empty()) {
         const auto add_predicate = [&](std::size_t frame, bool require) {
             const auto& signals = query.encoder.frames().at(frame);
-            const auto bit = signals.at(std::string(invariant_signal)).front();
+            const auto bit = invariant_signal == kEventHistoryInvariant
+                ? query.encoder.encode_query_predicate(frame, *required_event_history_predicate(problem))
+                : signals.at(std::string(invariant_signal)).front();
             const auto& startup = problem.prepared.startup_state;
             if (startup.empty()) {
                 query.solver.add_clause({require ? bit : -bit});
@@ -1292,6 +1338,83 @@ Clause add_parity_safety_goals(Query& query, const Problem& problem) {
     failures.reserve(parts.size());
     for (const auto& part : parts) failures.push_back(-query.encoder.encode_query_predicate(0, part));
     if (!failures.empty()) query.solver.add_clause(failures);
+    return failures;
+}
+
+Clause add_source_consecution_goals(Query& query, const Problem& problem, std::string_view invariant_signal) {
+    if (invariant_signal.empty() || invariant_signal == kEventHistoryInvariant ||
+        !problem.prepared.startup_state.empty() || !lowering::is_event_mask_profile(problem.model.semantic_profile))
+        return {};
+
+    std::map<std::string, const TypedExpression*> aliases;
+    for (const auto& equation : problem.model.combinational_equations) {
+        if (equation.target_width == 1) aliases.emplace(equation.target, &equation.expression);
+    }
+    const auto invariant = aliases.find(std::string(invariant_signal));
+    if (invariant == aliases.end()) return {};
+
+    constexpr std::size_t limit = 1024;
+    using Parts = std::vector<TypedExpression>;
+    std::size_t visited = 0;
+    bool split_equality = false;
+    const auto split = [&](const auto& self, const TypedExpression& expr, unsigned depth) -> Parts {
+        if (++visited > 8192 || depth == 48 || expr.width != 1) return {expr};
+        if (expr.kind == "signal") {
+            const auto found = aliases.find(expr.value);
+            if (found == aliases.end()) return {expr};
+            auto parts = self(self, *found->second, depth + 1);
+            return parts.size() > 1 ? std::move(parts) : Parts{expr};
+        }
+        if (expr.kind != "binary" || expr.operands.size() != 2) return {expr};
+        const auto& lhs = expr.operands[0];
+        const auto& rhs = expr.operands[1];
+        if (expr.value == "==" && lhs.width > 1 && lhs.width <= limit && lhs.width == rhs.width) {
+            split_equality = true;
+            problem.memory.check();
+            Parts parts;
+            parts.reserve(static_cast<std::size_t>(lhs.width));
+            for (std::uint64_t bit = 0; bit < lhs.width; ++bit) {
+                auto equality = expr;
+                for (auto& operand : equality.operands) {
+                    const auto location = operand.location;
+                    operand = {"select", "bit", 1, false, location,
+                        {std::move(operand), {"constant", std::to_string(bit), 32, false, location, {}}}};
+                }
+                parts.push_back(std::move(equality));
+            }
+            return parts;
+        }
+        if (expr.value != "&&" && expr.value != "||") return {expr};
+        auto left = self(self, lhs, depth + 1);
+        auto right = self(self, rhs, depth + 1);
+        if (expr.value == "&&") {
+            if (left.size() + right.size() > limit) return {expr};
+            left.insert(left.end(), std::make_move_iterator(right.begin()), std::make_move_iterator(right.end()));
+            return left;
+        }
+        // Distribute OR over one conjunctive operand. Distributing both
+        // would multiply the goal count while proving the same predicate.
+        const auto index = left.size() >= right.size() ? 0U : 1U;
+        auto parts = index == 0 ? std::move(left) : std::move(right);
+        if (parts.size() == 1) return {expr};
+        for (auto& part : parts) {
+            auto guarded = expr;
+            guarded.operands[index] = std::move(part);
+            part = std::move(guarded);
+        }
+        return parts;
+    };
+    const auto parts = split(split, *invariant->second, 0);
+    if (!split_equality || parts.size() <= 1) return {};
+    Clause failures;
+    failures.reserve(parts.size());
+    for (const auto& part : parts) {
+        problem.memory.check();
+        failures.push_back(-query.encoder.encode_query_predicate(1, part));
+    }
+    // The next-state invariant is the conjunction of these parts: each
+    // failed part supplies one way to satisfy the original negative goal.
+    query.solver.add_clause(failures);
     return failures;
 }
 
@@ -1414,7 +1537,7 @@ Invariant read_invariant(const Problem& problem, const std::string& digest,
     auto header = invariant_header(problem, digest, invariant_signal, property_cone);
     std::string actual(header.size(), '\0');
     if (!input.read(actual.data(), actual.size()) || actual != header) {
-        throw std::runtime_error("PDR certificate model or property identity does not match");
+        throw CertificateIdentityMismatch{};
     }
     if (!invariant_signal.empty() && input.peek() != std::char_traits<char>::eof()) {
         throw std::runtime_error("source invariant certificate contains unexpected state clauses");
@@ -1463,26 +1586,6 @@ checker::ArtifactMetadata metadata(std::size_t id, const std::string& model,
     return {std::string("pdr-") + kObligations[id], checker::kCheckerId, model, query};
 }
 
-checker::CheckerLimits checker_limits(const MemoryBudget& memory) {
-    checker::CheckerLimits limits;
-    // PDR certificate CNFs can exceed the checker's conservative standalone
-    // variable ceiling. This call site always supplies MemoryBudget, and the
-    // checker estimates the assignment/watch storage and checks that budget
-    // before allocating it in rup(). Keep the signed DRAT literal format as
-    // the hard representational ceiling; let the active host/job budget decide
-    // whether a particular proof is safe to check.
-    limits.maximum_variables = static_cast<std::uint32_t>(
-        std::numeric_limits<Literal>::max());
-    // PDR can emit larger CNFs than the standalone checker defaults. The
-    // clause/literal parser polls MemoryBudget while growing its vectors; the
-    // watch-list representation imposes the additional clause ceiling.
-    limits.maximum_cnf_clauses =
-        std::numeric_limits<std::uint32_t>::max() / 2;
-    limits.maximum_cnf_literals = std::numeric_limits<std::uint64_t>::max();
-    limits.check_memory = [&memory](std::uint64_t pending) { memory.check(pending); };
-    return limits;
-}
-
 void check_result(const checker::CheckResult& result) {
     if (result.accepted) return;
     if (result.resource_limited) throw SearchLimit{"proof_checker", result.message};
@@ -1492,12 +1595,19 @@ void check_result(const checker::CheckResult& result) {
 CertificateObligation check_certificate_obligation(WriteLockedInput& cnf, const std::filesystem::path& path,
     const checker::ArtifactMetadata& identity, const MemoryBudget& memory) {
     WriteLockedInput artifact(path);
-    check_result(checker::verify_drat_artifact(cnf.stream(), artifact.stream(), identity, checker_limits(memory)));
+    auto limits = checker::artifact_checker_limits(identity.query_kind);
+    limits.check_memory = [&memory](std::uint64_t pending) { memory.check(pending); };
+    check_result(checker::verify_drat_artifact(cnf.stream(), artifact.stream(), identity, limits));
     artifact.rewind();
     return {identity.query_kind, identity.query_sha256, sha256_stream(artifact.stream())};
 }
 
 } // namespace
+
+std::string_view event_history_invariant(const lowering::TIRModule& model,
+                                         const lowering::TIRProperty& property) {
+    return event_history_predicate(model, property) ? kEventHistoryInvariant : std::string_view{};
+}
 
 BoundedCone project_bounded_model(const lowering::TIRModule& model, std::string_view property,
                                   const std::vector<std::string_view>& extra_roots) {
@@ -1618,10 +1728,207 @@ Result search(const lowering::TIRModule& model, const std::string& property,
     return combined;
 }
 
+static Result refine_state(const lowering::TIRModule& model, const std::string& property,
+    std::size_t maximum_depth, std::size_t maximum_search_queries, const MemoryBudget& memory,
+    std::size_t minimum_feasibility_bound, const lowering::EventStateBindings* event_bindings) {
+    constexpr std::size_t maximum_rounds = 4;
+    // Keep most of the Event Mask budget available for the exact fallback.
+    const auto pilot_budget = event_bindings ? maximum_search_queries / 8 : maximum_search_queries;
+    const auto goal = std::find_if(model.properties.begin(), model.properties.end(),
+        [&](const auto& check) { return check.name == property && check.kind == "assert"; });
+    if (goal == model.properties.end() || pilot_budget < 4)
+        return search(model, property, maximum_depth, maximum_search_queries, memory, minimum_feasibility_bound);
+
+    // A cut replaces a next-state function with a fresh input. Every
+    // concrete execution embeds in the abstract system by choosing that
+    // input to equal the concrete next value. State and initial numbering
+    // remain unchanged, so a candidate invariant can be checked on source.
+    const auto targets = [&] {
+        auto cone = build_search_cone(model, property, std::nullopt);
+        std::unordered_set<std::string> names;
+        for (auto& equation : cone.model.next_state_equations) names.insert(std::move(equation.target));
+        return names;
+    }();
+    std::unordered_set<std::string_view> state;
+    std::set<std::string> names;
+    for (const auto& signal : model.signals) {
+        names.insert(signal.name);
+        if (signal.role == "state" || signal.role == "output_state") state.insert(signal.name);
+    }
+    std::vector<std::size_t> cuts;
+    for (std::size_t i = 0; i < model.next_state_equations.size(); ++i) {
+        const auto& equation = model.next_state_equations[i];
+        if (!targets.count(equation.target) || !state.count(equation.target)) continue;
+        if (event_bindings) {
+            // Keep global clock history and reset scheduling in the abstract model.
+            const auto owner = event_bindings->state_domains.find(equation.target);
+            if (owner == event_bindings->state_domains.end() || owner->second == lowering::kGlobalEventStep)
+                continue;
+        }
+        cuts.push_back(i);
+    }
+    if (cuts.empty())
+        return search(model, property, maximum_depth, maximum_search_queries, memory, minimum_feasibility_bound);
+
+    Result stats{Status::Unknown, 0, {}};
+    const auto account = [&](const Result& step) {
+        stats.search_queries += step.search_queries;
+        stats.search_cnf_builds += step.search_cnf_builds;
+    };
+    const auto publish = [&](Result result) {
+        result.search_queries = stats.search_queries;
+        result.search_cnf_builds = stats.search_cnf_builds;
+        result.abstraction_rounds = stats.abstraction_rounds;
+        result.spurious_candidates = stats.spurious_candidates;
+        result.restored_equations = stats.restored_equations;
+        result.abstraction_checks = stats.abstraction_checks;
+        return result;
+    };
+
+    const auto bounded = [&](const lowering::TIRModule& input, std::size_t depth, bool violation,
+                              std::vector<std::size_t>* mismatches = nullptr) {
+        ++stats.search_queries;
+        ++stats.search_cnf_builds;
+        ++stats.abstraction_checks;
+        sat::Solver solver([&](std::uint64_t bytes) { memory.check(bytes); },
+            sat::use_compact_bmc_clause_storage(depth));
+        sat::TransitionCnfEncoder encoder(solver, input);
+        encoder.encode(depth, true, sat::use_compact_bmc_frame_aliasing(depth));
+        encoder.constrain_assumptions();
+        std::optional<sat::TransitionCnfEncoder::AssertionQuery> query;
+        if (violation) {
+            query.emplace(encoder.add_assertion_violation(property));
+            solver.add_clause(query->violation_literals);
+        }
+        sat::Limits limits;
+        limits.decisions = 100000;
+        limits.propagations = 4000000;
+        const auto witness = solver.solve_incremental(limits);
+        if (witness.status != sat::Status::Satisfiable || !mismatches) return witness.status;
+
+        const auto holds = [&](Literal literal) {
+            const auto index = literal < 0 ? -static_cast<std::int64_t>(literal) : literal;
+            const auto bit = witness.assignment.at(static_cast<std::size_t>(index));
+            if (bit < 0) throw std::logic_error("state refinement witness has an unassigned bit");
+            return bit == (literal > 0 ? 1 : 0);
+        };
+        const auto match = std::find_if(query->violation_literals.begin(), query->violation_literals.end(), holds);
+        if (match == query->violation_literals.end())
+            throw std::logic_error("state refinement witness has no violating sample");
+        const auto end = query->violation_frames.at(
+            static_cast<std::size_t>(match - query->violation_literals.begin()));
+        const auto sample = [&](std::size_t frame) {
+            replay::Frame values;
+            encoder.frames().at(frame).for_each([&](const auto& name, auto bits) {
+                lowering::PackedValue value(bits.size(), 0);
+                for (std::size_t bit = 0; bit < bits.size(); ++bit)
+                    if (holds(bits[bit])) value.set_bit(bit);
+                values.emplace(name, std::move(value));
+            });
+            return values;
+        };
+        auto previous = sample(0);
+        for (std::size_t frame = 1; frame <= end; ++frame) {
+            memory.check();
+            auto current = sample(frame);
+            for (const auto index : cuts) {
+                const auto& equation = model.next_state_equations[index];
+                const auto expected = replay::evaluate_packed(equation.expression, previous);
+                if (expected != current.at(equation.target)) mismatches->push_back(index);
+            }
+            if (!mismatches->empty()) break;
+            previous = std::move(current);
+        }
+        return witness.status;
+    };
+
+    std::vector<std::string> inputs(model.next_state_equations.size());
+    for (const auto index : cuts) {
+        const auto stem = "__q3a_refine_" + std::to_string(index);
+        auto name = stem;
+        for (std::size_t suffix = 1; !names.insert(name).second; ++suffix)
+            name = stem + "_" + std::to_string(suffix);
+        inputs[index] = std::move(name);
+    }
+    for (std::size_t round = 0; round < maximum_rounds && !cuts.empty(); ++round) {
+        const auto remaining = pilot_budget - stats.search_queries;
+        if (remaining < 4) break;
+        try {
+            memory.check();
+            auto abstract = model;
+            for (const auto index : cuts) {
+                auto& equation = abstract.next_state_equations[index];
+                const auto& name = inputs[index];
+                abstract.signals.push_back({name, equation.target_width, equation.expression.is_signed,
+                                            "input", equation.location});
+                equation.expression = {"signal", name, equation.target_width, equation.expression.is_signed,
+                                       equation.location, {}};
+            }
+            ++stats.abstraction_rounds;
+            auto candidate = search(abstract, property, maximum_depth, remaining / 2, memory,
+                                    minimum_feasibility_bound);
+            account(candidate);
+            if (candidate.status == Status::Inconsistent) {
+                if (bounded(model, candidate.depth, false) == sat::Status::Unsatisfiable)
+                    return publish(std::move(candidate));
+                break;
+            }
+            if (candidate.status == Status::InvariantFound || candidate.status == Status::CounterexampleCandidate) {
+                const bool violation = candidate.status == Status::CounterexampleCandidate;
+                const auto prefix = candidate.feasible_prefix_bound.value_or(minimum_feasibility_bound);
+                if (violation && prefix > candidate.depth) break;
+                const auto bound = violation ? candidate.depth : prefix;
+                const auto concrete = bounded(model, bound, violation);
+                if (concrete == sat::Status::Satisfiable) {
+                    candidate.feasible_prefix_bound = bound;
+                    return publish(std::move(candidate));
+                }
+                if (concrete == sat::Status::Unknown) break;
+                if (!violation) return publish({Status::Inconsistent, bound, {}});
+                ++stats.spurious_candidates;
+                std::vector<std::size_t> mismatches;
+                bounded(abstract, bound, true, &mismatches);
+                if (mismatches.empty()) break;
+                stats.restored_equations += mismatches.size();
+                cuts.erase(std::remove_if(cuts.begin(), cuts.end(), [&](std::size_t index) {
+                    return std::binary_search(mismatches.begin(), mismatches.end(), index);
+                }), cuts.end());
+            } else {
+                break;
+            }
+        } catch (const MemoryBudgetExceeded&) {
+            break;
+        }
+    }
+    if (stats.search_queries >= maximum_search_queries) {
+        stats.status = Status::ResourceLimited;
+        stats.limit_reason = "search_queries";
+        return stats;
+    }
+    auto exact = search(model, property, maximum_depth, maximum_search_queries - stats.search_queries,
+                        memory, minimum_feasibility_bound);
+    account(exact);
+    return publish(std::move(exact));
+}
+
+Result search_with_state_refinement(const lowering::TIRModule& model, const std::string& property,
+    std::size_t maximum_depth, std::size_t maximum_search_queries, const MemoryBudget& memory,
+    std::size_t minimum_feasibility_bound) {
+    return refine_state(model, property, maximum_depth, maximum_search_queries, memory,
+                        minimum_feasibility_bound, nullptr);
+}
+
+Result search_with_event_state_refinement(const lowering::EventMaskModel& model, const std::string& property,
+    std::size_t maximum_depth, std::size_t maximum_search_queries, const MemoryBudget& memory,
+    std::size_t minimum_feasibility_bound) {
+    return refine_state(model.transition, property, maximum_depth, maximum_search_queries, memory,
+                        minimum_feasibility_bound, &model);
+}
+
 std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, const std::string& property,
              const Invariant& invariant, const std::filesystem::path& directory,
              const MemoryBudget& memory, std::string_view run_configuration,
-             CertificateLimit* limit, std::string_view invariant_signal) {
+             CertificateLimit* limit, std::string_view invariant_signal, bool speculative) {
     if (limit) *limit = {};
     const Problem problem(model, property, memory);
     validate_invariant_signal(problem, invariant_signal);
@@ -1632,6 +1939,20 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
             if (limit) *limit = {status.status == sat::Status::Unsatisfiable ?
                 "inconsistent_initial_environment" : "sat_unknown", nullptr};
             return std::nullopt;
+        }
+        // A speculative source invariant must honor the environment
+        // feasibility check of ordinary PDR before publishing a proof.
+        if (speculative && problem.prepared.assumption_horizon != 0) {
+            sat::Solver solver([&](std::uint64_t bytes) { memory.check(bytes); });
+            sat::TransitionCnfEncoder original(solver, problem.original);
+            original.encode(problem.prepared.assumption_horizon);
+            original.constrain_assumptions();
+            const auto prefix = solver.solve(proof_limits(problem.model));
+            if (prefix.status != sat::Status::Satisfiable) {
+                if (limit) *limit = {prefix.status == sat::Status::Unsatisfiable
+                    ? "inconsistent_initial_environment" : "sat_unknown", nullptr};
+                return std::nullopt;
+            }
         }
     }
     CheckedCertificate certificate{model_hash(problem), {}, {}};
@@ -1654,8 +1975,9 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
                 id == 2);
             obligation = kObligations[id];
             build_obligation(query, problem, invariant, id, invariant_signal);
-            const auto lane_failures = id == 2 && invariant_signal.empty()
-                ? add_parity_safety_goals(query, problem) : Clause{};
+            const auto lane_failures = id == 1 && !speculative
+                ? add_source_consecution_goals(query, problem, invariant_signal)
+                : id == 2 && invariant_signal.empty() ? add_parity_safety_goals(query, problem) : Clause{};
             const auto prefix = staging.path() / kObligations[id];
             auto cnf_path = prefix;
             cnf_path += ".cnf";
@@ -1671,7 +1993,7 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
             std::fstream body(body_path, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
             if (!body) throw std::runtime_error("cannot stage PDR proof records");
             auto limits = proof_limits(certificate_cone ? certificate_cone->model : problem.model);
-            if (!invariant_signal.empty()) {
+            if (!invariant_signal.empty() && !speculative) {
                 // Guided checking makes only three proof queries. Give each
                 // more room while retaining memory, time and artifact caps.
                 limits.decisions = 1000000;
@@ -1704,8 +2026,12 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
                 const auto lane = query.solver.solve_with_temporary_clause({failure}, limits);
                 if (lane.status == sat::Status::Unknown)
                     throw SearchLimit{lane.limit_reason ? lane.limit_reason : "sat_unknown"};
+                if ((speculative || !invariant_signal.empty()) && lane.status == sat::Status::Satisfiable) {
+                    if (limit) *limit = {"invariant_obligation_satisfiable", obligation};
+                    return std::nullopt;
+                }
                 if (lane.status != sat::Status::Unsatisfiable || lane.proof_record_count == 0)
-                    throw std::runtime_error("PDR invariant failed a bitwise safety obligation");
+                    throw std::runtime_error("PDR invariant failed a decomposed proof obligation");
                 query.solver.add_clause({-failure});
             }
             active_failure = 0;
@@ -1713,7 +2039,7 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
             if (proof.status == sat::Status::Unknown) {
                 throw SearchLimit{proof.limit_reason ? proof.limit_reason : "sat_unknown"};
             }
-            if (!invariant_signal.empty() && proof.status == sat::Status::Satisfiable) {
+            if ((speculative || !invariant_signal.empty()) && proof.status == sat::Status::Satisfiable) {
                 if (limit) *limit = {"invariant_obligation_satisfiable", obligation};
                 return std::nullopt;
             }
@@ -1729,6 +2055,9 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
             body.close();
             if (!body) throw std::runtime_error("cannot close staged PDR proof");
             std::filesystem::remove(body_path);
+            // The checker reads the staged CNF. Release the solver's in-memory copy first.
+            query.encoder.release_frame_storage();
+            query.solver.release_clause_storage();
             certificate.obligations.push_back(check_certificate_obligation(cnf, artifact_path, identity, memory));
         }
         std::ofstream invariant_out(staging.path() / "invariant.txt", std::ios::binary);
@@ -1855,13 +2184,16 @@ std::optional<CheckedCertificate> verify(const lowering::TIRModule& model, const
             proof_path += ".q3adrat";
             WriteLockedInput cnf(cnf_path);
             const auto supplied = sha256_stream(cnf.stream());
-            if (supplied != expected && id == 2 && invariant_signal.empty() &&
-                !add_parity_safety_goals(query, problem).empty()) {
-                expected = query_digest();
+            if (supplied != expected) {
+                const auto split = id == 1 ? add_source_consecution_goals(query, problem, invariant_signal)
+                    : id == 2 && invariant_signal.empty() ? add_parity_safety_goals(query, problem) : Clause{};
+                if (!split.empty()) expected = query_digest();
             }
             if (supplied != expected)
                 throw std::runtime_error("saved PDR query differs from the regenerated obligation");
             cnf.rewind();
+            query.encoder.release_frame_storage();
+            query.solver.release_clause_storage();
             certificate.obligations.push_back(check_certificate_obligation(cnf, proof_path,
                 metadata(id, digest, expected), memory));
         }

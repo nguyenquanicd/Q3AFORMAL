@@ -70,6 +70,12 @@ Chạy `q3aformal-sourcecheck.exe gui` để mở GUI. Chọn **Open bundle** đ
 
 [R17 Cross-platform Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview) · [Earlier macOS qualification run / Lượt nghiệm thu macOS trước](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/46013581165) · [Specification](q3aformal/docs/Q3AFORMAL_SPECIFICATION.md) · [User Guide / Hướng dẫn sử dụng (English and Vietnamese)](q3aformal/USER_GUIDE.md) · [Review and optimization record / Hồ sơ review và tối ưu](q3aformal/docs/Q3AFORMAL_REVIEW_AND_OPTIMIZATION.md)
 
+### Current source integration / Bản tích hợp mã nguồn hiện tại
+
+- **Windows x64.** The development package passed the Four-State regression and reopened archived source-backed bundles. / Gói phát triển đã qua hồi quy Four-State và xác minh lại các bundle đã lưu từ mã nguồn.
+- **Ubuntu 24.04 x86-64.** The installed integration build passed all eight functional regression groups in a virtual machine outside WSL. / Bản tích hợp sau khi cài đặt đã đạt cả tám nhóm hồi quy chức năng trên máy ảo ngoài WSL.
+- **macOS 15 on Apple silicon and Intel.** The current source received a static compatibility review of the command-line build, package selection and installer. Runtime qualification of this source revision was skipped. Build one architecture per package and use the command-line tools and offline HTML waveform viewer. / Mã nguồn hiện tại đã được rà soát tĩnh về build dòng lệnh, chọn gói và trình cài đặt. Đợt này bỏ qua nghiệm thu khi chạy trên macOS. Mỗi gói build cho một kiến trúc, dùng công cụ dòng lệnh và trình xem waveform HTML ngoại tuyến. [macOS build guide / Hướng dẫn build macOS](q3aformal/docs/macos.md)
+
 ### macOS source compatibility / Tương thích mã nguồn trên macOS
 
 Q3AFORMAL targets macOS 15 on Apple silicon and Intel. It builds command-line proof and replay tools and exports offline HTML waveforms. Build for one architecture per archive. CPack names the archive from the CMake target architecture, and the installer selects it using the architecture of the running Python process. This revision received a static compatibility review. Native runtime qualification was skipped. [macOS build and installation guide](q3aformal/docs/macos.md)
@@ -109,6 +115,10 @@ A bounded pass applies to the checked bound. An unbounded proof requires a check
 The product proof profile already qualifies packed `typedef`/`enum`/`struct`, package packed types, automatic functions/tasks, finite procedural `for`, and selected generic `always` forms; see the per-construct matrix. Development profiles add separate support for fixed/unpacked arrays, memory, asynchronous-reset event schedules, and four-state values, each through its own commands and limits. The opt-in profile also supports untagged packed unions with equal-width members within its packed selection and assignment rules. Interface and modport support remains outside this profile. [Conformance matrix](q3aformal/prototype/corpus/conformance-matrix.csv) · [Development frontend profile](q3aformal/prototype/source/frontend/README.md) · [SystemVerilog compatibility review and real-design results](q3aformal/docs/Q3AFORMAL_REVIEW_AND_OPTIMIZATION.md#systemverilog-compatibility-and-real-design-qualification)
 
 Kết quả hữu hạn áp dụng đến độ sâu đã kiểm tra. Proof không giới hạn cần chứng chỉ đã xác minh với các giả định được ghi nhận. Profile sản phẩm hai trạng thái hỗ trợ các cấu trúc packed và một số phép toán, hàm hoặc tiến trình theo ma trận tương thích. Các profile phát triển có lệnh riêng cho bộ nhớ, reset bất đồng bộ và giá trị bốn trạng thái. [Ma trận tương thích](q3aformal/prototype/corpus/conformance-matrix.csv) · [Profile phát triển](q3aformal/prototype/source/frontend/README.md)
+
+The Windows and Ubuntu development builds check Four-State replay and bounded exact-output properties for separate binary clocks, including the original 1,024 × 32 SRAM. Coincident read and write edges share the same pre-edge state. Finite assertions can use separate clock domains, with one fixed sampling clock per property. [User Guide](q3aformal/USER_GUIDE.md#phát-lại-nhiều-clock--explicit-clock-replay)
+
+Bản phát triển Windows và Ubuntu hỗ trợ phát lại Four-State và kiểm tra hữu hạn giá trị đầu ra với các clock nhị phân độc lập, gồm SRAM gốc 1.024 × 32. Khi cạnh đọc và ghi trùng nhau, cả hai cùng dùng trạng thái trước cạnh. Các assertion hữu hạn có thể dùng các miền clock khác nhau, với một clock lấy mẫu cố định cho mỗi thuộc tính. [Hướng dẫn sử dụng](q3aformal/USER_GUIDE.md#phát-lại-nhiều-clock--explicit-clock-replay)
 
 ### Event Mask scan loops / Vòng lặp quét trong Event Mask
 

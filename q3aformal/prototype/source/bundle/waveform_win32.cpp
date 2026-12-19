@@ -56,7 +56,7 @@ void draw_text(HDC dc, const std::wstring& text, RECT box) {
 }
 
 void validate_signal(const WaveSignal& signal, const WaveViewport& view) {
-    if (signal.width == 0 || signal.width > lowering::PackedValue::max_width || signal.changes.empty() ||
+    if (signal.width == 0 || signal.width > lowering::PackedValue::max_storage_width || signal.changes.empty() ||
         signal.changes.front().frame != view.first) {
         throw std::invalid_argument("waveform lane lacks its checkpoint sample or width");
     }

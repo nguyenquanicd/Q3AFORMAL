@@ -71,7 +71,7 @@ bool truth(const PackedValue& value) { return value.any(); }
 PackedValue evaluate(
     const lowering::TypedExpression& expression, const Frame& frame) {
     const auto width = expression.width;
-    if (width == 0 || width > PackedValue::max_width)
+    if (width == 0 || width > PackedValue::max_storage_width)
         throw std::invalid_argument("invalid packed expression width during replay");
     if (expression.kind == "signal" || expression.kind == "history_ref") {
         const auto found = frame.find(expression.value);
@@ -654,6 +654,10 @@ std::uint64_t evaluate_word(const lowering::TypedExpression& expression, const F
     return evaluate(expression, frame).to_uint64();
 }
 
+Result validate_trace(const lowering::TIRModule& module, const FrameView& trace) {
+    return validate_decoded_trace(module, trace);
+}
+
 ActivationReplay validate_bounded_activation(const lowering::TIRModule& module, const FrameView& trace,
                                               const std::string& property_name) {
     try {
@@ -695,7 +699,7 @@ Result validate_bounded_cover(
 }
 
 static Result validate_bounded_property_view(const lowering::TIRModule& module, const FrameView& trace,
-    const std::string& property_name, std::size_t candidate_frame, bool cover) {
+    const std::string& property_name, std::size_t candidate_frame, bool cover, bool endpoint = false) {
     try {
         const auto trace_result = validate_decoded_trace(module, trace);
         if (!trace_result.validated) return trace_result;
@@ -709,13 +713,15 @@ static Result validate_bounded_property_view(const lowering::TIRModule& module, 
             return {false, cover ? "cover property disappeared before replay" :
                 "assertion property disappeared before replay"};
         }
-        const auto matches = cover ? cover_matches_at(*property, trace, candidate_frame) :
+        const auto matches = (cover || endpoint) ? cover_matches_at(*property, trace, candidate_frame) :
             assertion_fails_at(*property, trace, candidate_frame);
         if (!matches) {
-            return {false, cover ? "decoded trace does not reach the selected cover goal at its candidate frame" :
+            return {false, endpoint ? "decoded trace does not match the asserted endpoint" :
+                cover ? "decoded trace does not reach the selected cover goal at its candidate frame" :
                 "decoded trace does not violate the selected assertion at its candidate frame"};
         }
-        return {true, cover ? "transition equations, assumptions, and cover goal replayed" :
+        return {true, endpoint ? "transition equations, assumptions, and asserted endpoint replayed" :
+            cover ? "transition equations, assumptions, and cover goal replayed" :
             "transition equations, assumptions, and assertion failure replayed", has_open_boundary(module, *property)};
     } catch (const MemoryBudgetExceeded&) {
         throw;
@@ -729,6 +735,11 @@ static Result validate_bounded_property_view(const lowering::TIRModule& module, 
 Result validate_bounded_counterexample_view(const lowering::TIRModule& module, const FrameView& trace,
     const std::string& property_name, std::size_t candidate_frame) {
     return validate_bounded_property_view(module, trace, property_name, candidate_frame, false);
+}
+
+Result validate_bounded_endpoint_view(const lowering::TIRModule& module, const FrameView& trace,
+    const std::string& property_name, std::size_t candidate_frame) {
+    return validate_bounded_property_view(module, trace, property_name, candidate_frame, false, true);
 }
 
 Result validate_bounded_cover_view(const lowering::TIRModule& module, const FrameView& trace,

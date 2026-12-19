@@ -19,8 +19,20 @@ struct Query {
     std::size_t maximum_edges = kMaximumEdges;
 };
 
+struct ResolvedQuery {
+    lowering::TypedExpression request;
+    lowering::TypedExpression response;
+    bool nonoverlapped;
+    std::vector<std::string> justice;
+};
+
+// Add endpoint-monitor state for the selected liveness assertion only.
+void prepare_source_model(lowering::TIRModule& model, const Query& query);
+
+ResolvedQuery resolve_query(const lowering::TIRModule& model, const Query& query);
+
 struct Sample {
-    std::uint64_t packed_state;
+    std::size_t state_index;
     std::uint64_t packed_input;
     bool waiting;
     bool request;
@@ -30,6 +42,10 @@ struct Sample {
 struct SourceGraph {
     Graph graph;
     std::vector<Sample> samples;
+    // Interned design states stored in consecutive, least-significant-first words.
+    std::size_t state_words = 1;
+    std::vector<std::uint64_t> packed_states;
+    lowering::PackedValue packed_state(std::size_t index) const;
     // First name occupies the least significant bits.
     std::vector<const lowering::TIRSignal*> state_layout;
     std::vector<const lowering::TIRSignal*> input_layout;
@@ -40,7 +56,8 @@ struct SourceGraph {
 // A named assertion supplies both predicates and its implication alignment.
 // Direct signal mode checks the overlapped eventual-response property.
 SourceGraph build_source_graph(const lowering::TIRModule& model, const Query& query,
-                               const MemoryBudget& budget);
+                               const MemoryBudget& budget,
+                               std::size_t maximum_candidates = kMaximumEdges);
 
 // The caller initializes the frame dictionary with all model signals.
 void reconstruct_sample(const SourceGraph& source, Vertex vertex, replay::Frame& frame);

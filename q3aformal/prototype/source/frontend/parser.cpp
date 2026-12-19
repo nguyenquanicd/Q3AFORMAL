@@ -10,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace q3a::frontend {
@@ -110,7 +111,7 @@ public:
                 }
             }
             for (auto it : ordered_packages) {
-                restore_package_functions(it->first, it->second.function_tokens);
+                restore_package_members(it->first, it->second.member_tokens);
             }
         }
     }
@@ -118,6 +119,7 @@ public:
     SyntaxUnit run(bool allow_empty) {
         while (!at_end()) {
             if (at("module")) parse_module();
+            else if (at("checker") && profile_ == SyntaxProfile::EventMaskSynthesisDevelopment) parse_module(true);
             else if (at("typedef")) parse_typedef();
             else if (at("package")) parse_package();
             else if (at("import")) parse_type_import();
@@ -169,7 +171,7 @@ private:
     bool at(const std::string& text) const { return current().text == text; }
     bool property_check_at(std::size_t offset = 0) const {
         const auto& keyword = look(offset).text;
-        return keyword == "assert" || keyword == "assume" || keyword == "cover";
+        return keyword == "assert" || keyword == "assume" || keyword == "cover" || keyword == "restrict";
     }
     bool labeled_property_check() const {
         return current().kind == TokenKind::Identifier && look().text == ":" && property_check_at(2);
@@ -233,11 +235,23 @@ private:
         bool unpacked;
     };
 
+    using AssertionClock = AssertionClockSyntax;
+
+    struct AssertionDefaults {
+        std::map<std::string, AssertionClock> clocks;
+        std::optional<Token> default_clocking;
+        std::optional<AssertionClock> event;
+        std::optional<ExpressionSpan> disable;
+        std::optional<std::size_t> disable_token;
+    };
+
     struct GenerateScope {
+        AssertionDefaults assertions;
         std::map<std::string, PackedType> types;
         std::map<std::string, GenerateValue> values;
         std::vector<ParameterSyntax> constants;
         std::map<std::string, std::size_t> pending_dpi_exports;
+        std::size_t first_token = 0;
     };
 
     const PackedType* find_packed_type(const std::string& name, std::size_t* owner_depth = nullptr) const {
@@ -619,8 +633,9 @@ private:
     }
 
     void capture_type_bounds(PackedType& type, SourceLocation location,
-                             std::size_t scope, std::size_t use, bool at_declaration) {
-        auto& constants = scope ? generate_scopes_[scope - 1].constants : current_module_.localparams;
+                             std::size_t scope, std::size_t use, bool at_declaration,
+                             std::vector<ParameterSyntax>* owner = nullptr) {
+        auto& constants = owner ? *owner : scope ? generate_scopes_[scope - 1].constants : current_module_.localparams;
         std::map<std::pair<std::size_t, std::size_t>, ExpressionSpan> captured;
         const auto capture = [&](ExpressionSpan& bound) {
             if (!at_declaration) {
@@ -662,16 +677,18 @@ private:
             fail(name, "duplicate package '" + name.text + "'");
         }
         active_package_ = name.text;
+        package_let_order_ = 0;
         const auto first_constant = package_constants_.size();
-        std::vector<std::vector<Token>> function_tokens;
+        std::vector<std::vector<Token>> member_tokens;
         while (!at_end() && !at("endpackage")) {
             if (at("typedef")) parse_typedef();
             else if (at("parameter") || at("localparam")) parse_parameter_declaration(true);
-            else if (at("function")) {
+            else if (at("function") || at("let")) {
                 const auto first = index_;
-                parse_function();
+                if (at("let")) parse_module_let();
+                else parse_function();
                 if (external_packages_) {
-                    function_tokens.emplace_back(tokens_.begin() + first, tokens_.begin() + index_);
+                    member_tokens.emplace_back(tokens_.begin() + first, tokens_.begin() + index_);
                 }
             } else {
                 fail(current(), "unsupported package member in the packed type, integral constant and automatic function subset",
@@ -683,11 +700,18 @@ private:
             const auto end_name = expect_identifier("endpackage label");
             if (end_name.text != name.text) fail(end_name, "endpackage label differs from declaration");
         }
+        const auto package_prefix = name.text + "::";
+        for (auto let = package_lets_.lower_bound(package_prefix); let != package_lets_.end() &&
+             let->first.compare(0, package_prefix.size(), package_prefix) == 0; ++let) {
+            if (package_types_.count(let->first) || package_constant_index_.count(let->first) ||
+                package_functions_.count(let->first))
+                fail(let->second.name, "let conflicts with package member '" + let->first + "'");
+        }
         if (external_packages_) {
             const auto order = external_packages_->size();
             auto& exported = (*external_packages_)[name.text];
             exported.declaration_order = order;
-            exported.function_tokens = std::move(function_tokens);
+            exported.member_tokens = std::move(member_tokens);
             const auto prefix = name.text + "::";
             for (auto type = package_types_.lower_bound(prefix);
                  type != package_types_.end() && type->first.compare(0, prefix.size(), prefix) == 0; ++type) {
@@ -718,16 +742,18 @@ private:
         declared_package_ = true;
     }
 
-    void restore_package_functions(const std::string& package,
+    void restore_package_members(const std::string& package,
                                    const std::vector<std::vector<Token>>& declarations) {
         const auto original_index = index_;
         const auto original_end = source_end_;
         active_package_ = package;
+        package_let_order_ = 0;
         for (const auto& declaration : declarations) {
             index_ = append_tokens(declaration).first_token;
             source_end_ = tokens_.size();
             tokens_.push_back(Token{TokenKind::End, {}, declaration.back().location});
-            parse_function();
+            if (at("let")) parse_module_let();
+            else parse_function();
         }
         index_ = original_index;
         source_end_ = original_end;
@@ -738,6 +764,7 @@ private:
         expect("import");
         auto& scope = current_module_active_ ? packed_types_ : unit_packed_types_;
         auto& imports = current_module_active_ ? module_imports_ : unit_imports_;
+        auto& let_wildcards = current_module_active_ ? module_let_wildcards_ : unit_let_wildcards_;
         do {
             const auto package = expect_identifier("import package");
             if (!package_names_.count(package.text)) {
@@ -763,6 +790,7 @@ private:
                 imports.emplace(name, origin);
             };
             if (accept("*")) {
+                let_wildcards.insert(package.text);
                 for (auto type = package_types_.lower_bound(prefix);
                      type != package_types_.end() && type->first.compare(0, prefix.size(), prefix) == 0; ++type) {
                     import(type->first.substr(prefix.size()), true);
@@ -781,7 +809,7 @@ private:
                 const auto name = expect_identifier("imported member");
                 const auto origin = prefix + name.text;
                 if (!package_types_.count(origin) && !package_constant_index_.count(origin) &&
-                    !package_functions_.count(origin)) {
+                    !package_functions_.count(origin) && !package_lets_.count(origin)) {
                     fail(name, "package contains no member '" + name.text + "'");
                 }
                 import(name.text, false);
@@ -801,6 +829,7 @@ private:
         remember(current_module_.signals);
         for (const auto& memory : current_module_.memories) declared.insert(memory.element.name);
         for (const auto& function : current_module_.functions) declared.insert(function.first);
+        for (const auto& let : module_lets_) declared.insert(let.first);
         for (const auto& value : package_constants_) current_module_.localparams.push_back(value);
         current_module_.functions.insert(package_functions_.begin(), package_functions_.end());
         auto imports = unit_imports_;
@@ -1027,11 +1056,20 @@ private:
         for (const auto& item : current_module_.generate_items) check_generate(check_generate, item);
     }
 
-    void parse_module() {
+    void parse_module(bool checker = false) {
         const auto first = index_;
-        const auto module_token = expect("module");
-        const auto name = expect_identifier("module name");
+        const auto module_token = expect(checker ? "checker" : "module");
+        const auto name = expect_identifier(checker ? "checker name" : "module name");
+        const std::string end_keyword = checker ? "endchecker" : "endmodule";
         current_module_ = ParsedModule{};
+        checker_event_names_.clear();
+        module_assertion_defaults_ = {};
+        module_lets_.clear();
+        module_let_wildcards_.clear();
+        module_let_values_.clear();
+        generated_lets_.clear();
+        let_captures_.clear();
+        generated_assertion_defaults_.clear();
         legacy_ports_.clear();
         pending_inout_literals_.clear();
         wire_names_.clear();
@@ -1042,30 +1080,34 @@ private:
         current_module_.location = module_token.location;
         current_module_.first_token = first;
         current_module_active_ = true;
-        while (at("import")) parse_type_import();
-        has_parameter_port_list_ = accept("#");
+        while (!checker && at("import")) parse_type_import();
+        has_parameter_port_list_ = !checker && accept("#");
         if (has_parameter_port_list_) {
             expect("(");
             parse_parameter_port_list();
             expect(")");
         }
         if (accept("(")) {
-            if (at("input") || at("output") || at("inout") || at(")")) parse_port_list();
+            if (checker) parse_checker_ports();
+            else if (at("input") || at("output") || at("inout") || at(")")) parse_port_list();
             else parse_legacy_port_list();
             expect(")");
         }
         expect(";");
 
-        while (!at_end() && !at("endmodule")) {
+        while (!at_end() && !at(end_keyword)) {
+            if (checker) validate_checker_item();
             parse_module_item();
         }
-        expect("endmodule");
+        expect(end_keyword);
         if (accept(":")) {
-            const auto label = expect_identifier("endmodule label");
+            const auto label = expect_identifier(end_keyword + " label");
             if (label.text != current_module_.name) {
-                fail(label, "endmodule label does not match module '" + current_module_.name + "'");
+                fail(label, end_keyword + " label does not match " + module_token.text + " '" + current_module_.name + "'");
             }
         }
+        if (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment) resolve_module_assertion_defaults();
+        if (profile_ == SyntaxProfile::LivenessDevelopment) specialize_liveness_property_checks();
         resolve_legacy_ports();
         for (const auto& [port, span] : pending_inout_literals_) {
             if (current_module_.ports.at(port).direction == PortDirection::Inout) continue;
@@ -1074,7 +1116,10 @@ private:
             }
         }
         add_module_package_members();
-        if (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment) infer_implicit_wires();
+        if (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment) {
+            expand_module_lets();
+            infer_implicit_wires();
+        }
         expand_wildcard_port_connections();
         validate_wire_drivers();
         validate_enum_storage();
@@ -1105,6 +1150,11 @@ private:
                 throw ParseError(location, "subprogram conflicts with module declaration '" + name + "'");
             }
         };
+        for (const auto& [name, definition] : module_lets_) {
+            check_subprogram(name, definition.name.location);
+            if (current_module_.functions.count(name) || current_module_.tasks.count(name))
+                fail(definition.name, "let conflicts with subprogram '" + name + "'");
+        }
         for (const auto& [name, function] : current_module_.functions) {
             check_subprogram(name, function.result.location);
         }
@@ -1418,6 +1468,55 @@ private:
         }
     }
 
+    void parse_checker_ports() {
+        if (at(")")) return;
+        std::optional<PackedType> inherited_type;
+        do {
+            if (accept("input")) inherited_type.reset();
+            if (at("logic")) inherited_type = parse_packed_type();
+            else if (accept("event")) {
+                inherited_type = PackedType{};
+                inherited_type->scalar = ScalarType::CheckerEvent;
+            }
+            if (!inherited_type || at("output") || at("inout") || at("untyped") || packed_type_at()) {
+                fail(current(), "Event Mask checker formals require typed packed logic or event inputs",
+                     InputDiagnosticKind::Unsupported);
+            }
+            const auto name = expect_identifier("checker input name");
+            if (at("[")) {
+                fail(current(), "unpacked checker inputs are outside the Event Mask profile",
+                     InputDiagnosticKind::Unsupported);
+            }
+            const auto& type = *inherited_type;
+            std::optional<ExpressionSpan> default_value;
+            if (accept("=")) {
+                if (type.scalar == ScalarType::CheckerEvent || at("$inferred_disable")) {
+                    const auto start = index_;
+                    if (type.scalar == ScalarType::CheckerEvent && !at("$inferred_clock"))
+                        fail(current(), "checker event defaults require $inferred_clock in the Event Mask profile",
+                             InputDiagnosticKind::Unsupported);
+                    advance();
+                    if (accept("(")) expect(")");
+                    default_value = ExpressionSpan{start, index_};
+                } else {
+                    default_value = parse_constant_expression_span();
+                }
+            }
+            if (type.scalar == ScalarType::CheckerEvent) checker_event_names_.insert(name.text);
+            current_module_.ports.push_back(PortSyntax{name.text, name.location, PortDirection::Input,
+                type.scalar, type.is_signed, type.range, {}, {}, type.additional_ranges, {}, default_value, {}});
+        } while (accept(","));
+    }
+
+    void validate_checker_item() const {
+        const auto kind = labeled_property_check() ? 2U : 0U;
+        if ((property_check_at(kind) && look(kind + 1).text == "property") ||
+            at("property") || at("sequence") || at("let") || at("localparam") || at("clocking") ||
+            (at("default") && (look().text == "clocking" || look().text == "disable"))) return;
+        fail(current(), "'" + current().text + "' is outside the Event Mask static checker body profile",
+             InputDiagnosticKind::Unsupported);
+    }
+
     void parse_port_list() {
         while (!at(")")) {
             if (!at("input") && !at("output") && !at("inout")) {
@@ -1521,6 +1620,1260 @@ private:
         }
     }
 
+    void parse_assertion_clocking(AssertionDefaults& scope, std::size_t source) {
+        const bool is_default = accept("default");
+        const auto location = expect("clocking");
+        std::optional<Token> name;
+        if (!at("@")) name = expect_identifier("clocking block name");
+        if (is_default) {
+            if (scope.default_clocking) fail(location, "duplicate default clocking in this scope");
+            scope.default_clocking = name.value_or(location);
+            if (name && accept(";")) return;
+        }
+        bool falling = false;
+        const auto clock = parse_event_control(nullptr, &falling, nullptr, true);
+        const AssertionClock event{clock, falling, source};
+        expect(";");
+        if (!at("endclocking")) {
+            fail(current(), "clocking block items and skews are outside the Event Mask assertion profile",
+                 InputDiagnosticKind::Unsupported);
+        }
+        advance();
+        if (accept(":")) {
+            const auto label = expect_identifier("clocking block end label");
+            if (!name || label.text != name->text) fail(label, "endclocking label differs from declaration");
+        }
+        if (name && !scope.clocks.emplace(name->text, event).second) {
+            fail(*name, "duplicate clocking block '" + name->text + "'");
+        }
+        if (is_default) scope.event = event;
+    }
+
+    void parse_default_disable(AssertionDefaults& scope, std::size_t source) {
+        const auto keyword = expect("default");
+        expect("disable");
+        expect("iff");
+        if (scope.disable) fail(keyword, "duplicate default disable iff in this scope");
+        allow_case_equality_ = true;
+        in_disable_condition_ = true;
+        scope.disable = parse_expression_span();
+        in_disable_condition_ = false;
+        scope.disable_token = source;
+        allow_case_equality_ = false;
+        expect(";");
+    }
+
+    struct SvaEventActual {
+        Token edge;
+        Token clock;
+    };
+
+    using InferredClock = std::optional<SvaEventActual>;
+
+    struct SvaClockFlow {
+        InferredClock current;
+        std::vector<InferredClock> scopes{};
+    };
+
+    InferredClock explicit_sva_clock(std::size_t first, std::size_t end) const {
+        if (end - first < 5 || tokens_[first].text != "@" || tokens_[first + 1].text != "(" ||
+            (tokens_[first + 2].text != "posedge" && tokens_[first + 2].text != "negedge") ||
+            tokens_[first + 4].text != ")") return std::nullopt;
+        return SvaEventActual{tokens_[first + 2], tokens_[first + 3]};
+    }
+
+    bool advance_sva_clock(SvaClockFlow& flow, std::size_t& index, std::size_t end,
+                           std::vector<Token>& output) const {
+        if (auto event = explicit_sva_clock(index, end)) {
+            flow.current = std::move(event);
+            output.insert(output.end(), tokens_.begin() + index, tokens_.begin() + index + 5);
+            index += 4;
+            return true;
+        }
+        if (tokens_[index].text == "(") flow.scopes.push_back(flow.current);
+        if (tokens_[index].text == ")" && !flow.scopes.empty()) {
+            flow.current = std::move(flow.scopes.back());
+            flow.scopes.pop_back();
+        }
+        return false;
+    }
+
+    bool inferred_clock_default(ExpressionSpan span) const {
+        if (span.first_token >= span.after_last_token) return false;
+        const auto first = span.first_token;
+        const auto size = span.after_last_token - first;
+        return tokens_[first].text == "$inferred_clock" && (size == 1 ||
+            (size == 3 && tokens_[first + 1].text == "(" && tokens_[first + 2].text == ")"));
+    }
+
+    InferredClock inference_at_check(PropertyCheckSyntax& check,
+                                     const std::optional<AssertionClock>& default_clock) {
+        if (!check.clock && !default_clock) return std::nullopt;
+        const auto event = check.clock
+            ? AssertionClock{*check.clock, check.falling_edge, check.default_clock_token}
+            : *default_clock;
+        Token clock{TokenKind::Identifier, event.signal, check.location};
+        if (event.declaration) {
+            if (*event.declaration == current_module_.first_token) {
+                clock.property_declaration_scope = true;
+            } else {
+                clock.text = "$q3a_inferred_clock_" + std::to_string(*event.declaration);
+                check.inferred_clock_bindings.emplace(clock.text, ScopedAssertionClock{
+                    event.signal, *event.declaration});
+            }
+        }
+        return SvaEventActual{{TokenKind::Identifier, event.falling ? "negedge" : "posedge", check.location},
+                               std::move(clock)};
+    }
+
+    struct SvaUntypedActual {
+        ExpressionSpan expression;
+        std::string endpoint_alias;
+        std::vector<Token> property;
+    };
+
+    struct SvaArgumentBindings {
+        std::map<std::string, std::string> names;
+        std::map<std::string, SvaEventActual> events;
+        std::map<std::string, std::vector<Token>> properties;
+        std::map<std::string, SvaUntypedActual> untyped;
+        std::vector<SequenceDeclarationSyntax> sequences;
+    };
+
+    SvaEventActual bind_sva_event(ExpressionSpan span, bool declaration_scope, const Token& formal) {
+        while (span.after_last_token - span.first_token >= 2 &&
+               tokens_[span.first_token].text == "(" && tokens_[span.after_last_token - 1].text == ")") {
+            ++span.first_token;
+            --span.after_last_token;
+        }
+        const auto first = span.first_token;
+        if (span.after_last_token - first != 2 ||
+            (tokens_[first].text != "posedge" && tokens_[first].text != "negedge") ||
+            tokens_[first + 1].kind != TokenKind::Identifier)
+            fail(formal, "event actual requires posedge or negedge of a single named clock",
+                 InputDiagnosticKind::Unsupported);
+        auto clock = tokens_[first + 1];
+        clock.property_declaration_scope |= declaration_scope;
+        return {tokens_[first], std::move(clock)};
+    }
+
+    ExpressionSpan unwrap_sva_parentheses(ExpressionSpan span) const {
+        while (span.after_last_token - span.first_token >= 2 && tokens_[span.first_token].text == "(") {
+            std::size_t depth = 1;
+            auto end = span.first_token + 1;
+            for (; end < span.after_last_token; ++end) {
+                if (tokens_[end].text == "(") ++depth;
+                if (tokens_[end].text == ")" && --depth == 0) break;
+            }
+            if (end + 1 != span.after_last_token) break;
+            ++span.first_token;
+            --span.after_last_token;
+        }
+        return span;
+    }
+
+    struct SvaPropertyCall {
+        const PropertyDeclarationSyntax* declaration;
+        ExpressionSpan arguments;
+        std::size_t after_call;
+    };
+
+    std::optional<std::size_t> sva_call_after(std::size_t open, std::size_t limit) const {
+        std::size_t depth = 1;
+        for (auto i = open + 1; i < limit; ++i) {
+            if (tokens_[i].text == "(") ++depth;
+            if (tokens_[i].text == ")" && --depth == 0) return i + 1;
+        }
+        return std::nullopt;
+    }
+
+    std::optional<SvaPropertyCall> sva_property_call_at(std::size_t first, std::size_t limit) const {
+        const auto& name = tokens_[first];
+        if (name.kind != TokenKind::Identifier) return std::nullopt;
+        const auto found = std::find_if(current_module_.property_declarations.begin(),
+            current_module_.property_declarations.end(), [&](const auto& property) {
+                return property.name == name.text;
+            });
+        if (found == current_module_.property_declarations.end()) return std::nullopt;
+        const auto next = first + 1;
+        if (next < limit && tokens_[next].text == "(") {
+            if (const auto after = sva_call_after(next, limit))
+                return SvaPropertyCall{&*found, {next + 1, *after - 1}, *after};
+            return std::nullopt;
+        }
+        return SvaPropertyCall{&*found, {next, next}, next};
+    }
+
+    std::optional<SvaEventActual> sva_property_event(const PropertyDeclarationSyntax& target,
+        const SvaArgumentBindings& bindings, const Token& name) {
+        if (target.clock.empty() || target.clock_from_module_default) return std::nullopt;
+        if (const auto actual = bindings.events.find(target.clock); actual != bindings.events.end())
+            return actual->second;
+        if (const auto actual = bindings.untyped.find(target.clock); actual != bindings.untyped.end()) {
+            if (target.clock_requires_event_actual)
+                return bind_sva_event(actual->second.expression, false, name);
+            const auto span = actual->second.expression;
+            if (span.after_last_token - span.first_token != 1 ||
+                tokens_[span.first_token].kind != TokenKind::Identifier)
+                fail(name, "an edge on an untyped clock formal requires a single named clock actual",
+                     InputDiagnosticKind::Unsupported);
+            return SvaEventActual{{TokenKind::Identifier, target.falling_edge ? "negedge" : "posedge",
+                                   target.location}, tokens_[span.first_token]};
+        }
+        if (bindings.names.count(target.clock) || bindings.properties.count(target.clock))
+            fail(name, "only an event or untyped formal can supply the property sampling event",
+                 InputDiagnosticKind::Unsupported);
+        auto clock = Token{TokenKind::Identifier, target.clock, target.location};
+        clock.property_declaration_scope = true;
+        return SvaEventActual{{TokenKind::Identifier, target.falling_edge ? "negedge" : "posedge",
+                               target.location}, std::move(clock)};
+    }
+
+    static std::vector<Token> wrap_sva_property(std::vector<Token> body, const SourceLocation& location,
+                                                 const std::optional<SvaEventActual>& event = std::nullopt) {
+        using Kind = TokenKind;
+        std::vector<Token> result{{Kind::Symbol, "$q3a_property_actual", location}, {Kind::Symbol, "(", location}};
+        if (event) {
+            result.push_back({Kind::Symbol, "@", location});
+            result.push_back({Kind::Symbol, "(", location});
+            result.push_back(event->edge);
+            result.push_back(event->clock);
+            result.push_back({Kind::Symbol, ")", location});
+        }
+        result.insert(result.end(), std::make_move_iterator(body.begin()), std::make_move_iterator(body.end()));
+        result.push_back({Kind::Symbol, ")", location});
+        return result;
+    }
+
+    std::vector<Token> instantiate_sva_property(const SvaPropertyCall& call, const Token& name,
+        GenerateSyntax* generated, std::vector<SequenceDeclarationSyntax>& sequences,
+        const std::vector<std::string>& ancestors, const InferredClock& inference) {
+        if (ancestors.size() >= 128 || std::find(ancestors.begin(), ancestors.end(), name.text) != ancestors.end())
+            fail(name, "recursive or excessively nested named property actual '" + name.text + "'",
+                 InputDiagnosticKind::Unsupported);
+        const auto& target = *call.declaration;
+        if (!target.locals.empty())
+            fail(name, "a named property actual with local variables is outside Event Mask",
+                 InputDiagnosticKind::Unsupported);
+        const auto inherited = module_assertion_defaults_.disable;
+        if (target.disable_iff && (!inherited ||
+            inherited->first_token != target.disable_iff->first_token))
+            fail(name, "a named property actual cannot introduce a nested disable iff",
+                 InputDiagnosticKind::Unsupported);
+        auto path = ancestors;
+        path.push_back(name.text);
+        auto bindings = bind_sva_arguments(name, call.arguments, target, "property", generated, path, inference);
+        const auto event = sva_property_event(target, bindings, name);
+        const auto body = substitute_sva_arguments(target.sequence, bindings, generated != nullptr,
+                                                   generated == nullptr);
+        sequences.insert(sequences.end(), std::make_move_iterator(bindings.sequences.begin()),
+                         std::make_move_iterator(bindings.sequences.end()));
+        return wrap_sva_property(expand_sva_property_references(body, generated, sequences, path, event ? event : inference),
+                                 name.location, event);
+    }
+
+    std::vector<Token> expand_sva_property_references(ExpressionSpan span, GenerateSyntax* generated,
+        std::vector<SequenceDeclarationSyntax>& sequences, const std::vector<std::string>& path,
+        const InferredClock& inference) {
+        std::vector<Token> result;
+        SvaClockFlow flow{inference};
+        for (auto i = span.first_token; i < span.after_last_token; ++i) {
+            if (advance_sva_clock(flow, i, span.after_last_token, result)) continue;
+            const auto name = tokens_[i];
+            if (name.kind == TokenKind::Symbol && name.text == "$q3a_property_actual" &&
+                i + 1 < span.after_last_token && tokens_[i + 1].text == "(") {
+                const auto after = sva_call_after(i + 1, span.after_last_token);
+                if (!after) fail(name, "malformed supplied property");
+                result.insert(result.end(), tokens_.begin() + i, tokens_.begin() + *after);
+                i = *after - 1;
+            } else if (const auto call = (i == span.first_token ||
+                (tokens_[i - 1].text != "." && tokens_[i - 1].text != "::"))
+                    ? sva_property_call_at(i, span.after_last_token) : std::nullopt) {
+                auto expanded = instantiate_sva_property(*call, name, generated, sequences, path, flow.current);
+                result.insert(result.end(), std::make_move_iterator(expanded.begin()),
+                              std::make_move_iterator(expanded.end()));
+                i = call->after_call - 1;
+            } else {
+                result.push_back(name);
+            }
+            if (result.size() > 10000)
+                fail(name, "property specialization exceeds 10000 tokens", InputDiagnosticKind::Unsupported);
+        }
+        return result;
+    }
+
+    std::vector<Token> bind_sva_property(ExpressionSpan actual, bool declared, const Token& formal,
+        GenerateSyntax* generated, std::vector<SequenceDeclarationSyntax>& sequences,
+        const std::vector<std::string>& path, const InferredClock& inference) {
+        actual = unwrap_sva_parentheses(actual);
+        if (actual.first_token == actual.after_last_token)
+            fail(formal, "property actual requires a property expression");
+        if (generated && declared) {
+            std::vector<Token> decorated(tokens_.begin() + actual.first_token,
+                                         tokens_.begin() + actual.after_last_token);
+            for (auto& token : decorated) token.property_declaration_scope = true;
+            actual = append_tokens(decorated);
+        }
+        if (const auto call = sva_property_call_at(actual.first_token, actual.after_last_token);
+            call && call->after_call == actual.after_last_token) {
+            const auto name = tokens_[actual.first_token];
+            return instantiate_sva_property(*call, name, generated, sequences, path, inference);
+        }
+        auto expanded = expand_sva_property_references(actual, generated, sequences, path, inference);
+        if (expanded.front().kind == TokenKind::Symbol && expanded.front().text == "$q3a_property_actual" &&
+            tokens_[actual.first_token].text == "$q3a_property_actual" &&
+            sva_call_after(actual.first_token + 1, actual.after_last_token) == actual.after_last_token)
+            return expanded;
+        return wrap_sva_property(std::move(expanded), formal.location);
+    }
+
+    bool untyped_property_actual(ExpressionSpan span) const {
+        const auto first = span.first_token;
+        const auto& head = tokens_[first];
+        if (head.text == "$q3a_property_actual" || head.text == "if" || head.text == "not" ||
+            head.text == "strong" || head.text == "weak" || head.text == "accept_on" ||
+            head.text == "reject_on" || head.text == "sync_accept_on" || head.text == "sync_reject_on")
+            return true;
+        if (const auto call = sva_property_call_at(first, span.after_last_token);
+            call && call->after_call == span.after_last_token)
+            return true;
+        std::size_t depth = 0;
+        for (auto i = first; i < span.after_last_token; ++i) {
+            const auto& token = tokens_[i].text;
+            if (token == "(" || token == "[" || token == "{") ++depth;
+            else if ((token == ")" || token == "]" || token == "}") && depth) --depth;
+            else if (!depth && (token == "|->" || token == "|=>" || token == "implies" ||
+                                token == "until" || token == "until_with")) return true;
+        }
+        return false;
+    }
+
+    bool uses_sva_sequence_method(ExpressionSpan span, const std::string& name) const {
+        for (auto i = span.first_token; i < span.after_last_token; ++i) {
+            if (tokens_[i].text != name) continue;
+            auto member = i + 1;
+            if (member + 1 < span.after_last_token && tokens_[member].text == "(" &&
+                tokens_[member + 1].text == ")") member += 2;
+            if (member + 1 < span.after_last_token && tokens_[member].text == "." &&
+                (tokens_[member + 1].text == "triggered" || tokens_[member + 1].text == "matched"))
+                return true;
+        }
+        return false;
+    }
+
+    std::vector<std::optional<ExpressionSpan>> read_sva_actuals(
+        const Token& name, ExpressionSpan call, const std::vector<SvaFormalSyntax>& formals,
+        const std::string& kind) const {
+        std::vector<ExpressionSpan> arguments;
+        const auto closing = call.after_last_token;
+        auto first = call.first_token;
+        std::size_t depth = 0;
+        for (auto i = first; i < closing; ++i) {
+            const auto& token = tokens_[i];
+            if (token.text == "(" || token.text == "[" || token.text == "[*" ||
+                token.text == "{" || token.text == "'{") ++depth;
+            else if (token.text == ")" || token.text == "]" || token.text == "}") {
+                if (depth == 0) fail(token, "unexpected closing delimiter in assertion actual arguments");
+                --depth;
+            } else if (token.text == "," && depth == 0) {
+                arguments.push_back({first, i});
+                first = i + 1;
+            }
+        }
+        if (closing > call.first_token) arguments.push_back({first, closing});
+
+        std::vector<std::optional<ExpressionSpan>> actuals(formals.size());
+        std::size_t positional = 0;
+        bool seen_named = false;
+        for (auto argument : arguments) {
+            std::size_t index = positional;
+            if (argument.first_token != argument.after_last_token && tokens_[argument.first_token].text == ".") {
+                seen_named = true;
+                if (argument.after_last_token - argument.first_token < 4 ||
+                    tokens_[argument.first_token + 2].text != "(" ||
+                    tokens_[argument.after_last_token - 1].text != ")")
+                    fail(tokens_[argument.first_token], "invalid named " + kind + " argument");
+                const auto& formal = tokens_[argument.first_token + 1];
+                const auto found = std::find_if(formals.begin(), formals.end(),
+                    [&](const auto& candidate) { return candidate.port.name == formal.text; });
+                if (found == formals.end())
+                    fail(formal, "unknown named argument '" + formal.text + "' for " + kind + " '" + name.text + "'");
+                index = static_cast<std::size_t>(found - formals.begin());
+                argument = {argument.first_token + 3, argument.after_last_token - 1};
+            } else {
+                if (seen_named) fail(name, "positional " + kind + " actual may not follow a named association");
+                if (positional == formals.size())
+                    fail(name, "argument count does not match " + kind + " '" + name.text + "'");
+                ++positional;
+            }
+            if (actuals[index])
+                fail(name, "duplicate argument for " + kind + " formal '" + formals[index].port.name + "'");
+            actuals[index] = argument;
+        }
+        return actuals;
+    }
+
+    template <typename Declaration>
+    SvaArgumentBindings bind_sva_arguments(
+        const Token& name, ExpressionSpan call, const Declaration& target,
+        const std::string& kind, GenerateSyntax* generated = nullptr,
+        const std::vector<std::string>& property_path = {}, const InferredClock& inference = std::nullopt,
+        bool local_declaration = false) {
+        const auto actuals = read_sva_actuals(name, call, target.formals, kind);
+        SvaArgumentBindings bindings;
+        const auto spelling = [](std::string text, SourceLocation location, TokenKind kind = TokenKind::Symbol) {
+            return Token{kind, std::move(text), std::move(location)};
+        };
+        for (std::size_t i = 0; i < actuals.size(); ++i) {
+            const auto& formal = target.formals[i].port;
+            const auto kind_of_formal = target.formals[i].kind;
+            auto actual = actuals[i].value_or(ExpressionSpan{0, 0});
+            bool defaulted = actual.first_token == actual.after_last_token;
+            if (defaulted) {
+                const auto fallback = target.formal_defaults.find(formal.name);
+                if (fallback == target.formal_defaults.end())
+                    fail(name, "missing arguments for " + kind + " '" + name.text + "': '" + formal.name + "'");
+                actual = fallback->second;
+            }
+            if (defaulted && inferred_clock_default(actual)) {
+                if (!inference)
+                    fail(name, "$inferred_clock requires a sampling event at this assertion call",
+                         InputDiagnosticKind::Unsupported);
+                actual = append_tokens({inference->edge, inference->clock});
+                defaulted = false;
+            }
+            for (auto j = actual.first_token; j < actual.after_last_token; ++j) {
+                const auto& token = tokens_[j];
+                const bool member = j > actual.first_token &&
+                    (tokens_[j - 1].text == "." || tokens_[j - 1].text == "::");
+                const bool qualified = j + 1 < actual.after_last_token && tokens_[j + 1].text == "::";
+                if (defaulted && !member && !qualified && std::any_of(target.formals.begin(), target.formals.end(),
+                    [&](const auto& candidate) { return candidate.port.name == token.text; })) {
+                    fail(token, kind + " default expressions that reference other formals are outside Event Mask",
+                         InputDiagnosticKind::Unsupported);
+                }
+                if (kind_of_formal == SvaFormalKind::Sequence &&
+                    (token.text == "|->" || token.text == "|=>" || token.text == "implies" ||
+                     token.text == "until" || token.text == "until_with"))
+                    fail(token, "sequence actual requires a sequence expression",
+                         InputDiagnosticKind::Unsupported);
+                if (kind_of_formal == SvaFormalKind::Packed &&
+                    (token.text == "$past" || is_sampled_value_function(token.text) ||
+                    token.text == "first_match" || token.text == "##" || token.text == "@"))
+                    fail(token, kind + " packed actual arguments require ordinary expressions in Event Mask",
+                         InputDiagnosticKind::Unsupported);
+            }
+            if (kind_of_formal == SvaFormalKind::Event) {
+                const Token port_name{TokenKind::Identifier, formal.name, formal.location};
+                bindings.events.emplace(formal.name, bind_sva_event(actual, !generated || defaulted, port_name));
+                continue;
+            }
+            if (kind_of_formal == SvaFormalKind::Property) {
+                const Token port_name{TokenKind::Identifier, formal.name, formal.location};
+                auto value = bind_sva_property(actual, defaulted, port_name, generated,
+                                               bindings.sequences, property_path, inference);
+                bindings.properties.emplace(formal.name, std::move(value));
+                continue;
+            }
+            const auto body = [&] {
+                if constexpr (std::is_same_v<Declaration, SequenceDeclarationSyntax>) return target.body;
+                else return target.sequence;
+            }();
+            const bool untyped = kind_of_formal == SvaFormalKind::Untyped;
+            const bool endpoint = untyped && uses_sva_sequence_method(body, formal.name);
+            const bool temporal = kind_of_formal == SvaFormalKind::Sequence || endpoint;
+            if (untyped) {
+                actual = unwrap_sva_parentheses(actual);
+                if (actual.first_token == actual.after_last_token)
+                    fail(name, "untyped actual requires an expression");
+                if (generated && defaulted) {
+                    std::vector<Token> source(tokens_.begin() + actual.first_token,
+                                              tokens_.begin() + actual.after_last_token);
+                    for (auto& token : source) token.property_declaration_scope = true;
+                    actual = append_tokens(source);
+                }
+                auto value = SvaUntypedActual{actual, {}, {}};
+                if (untyped_property_actual(actual))
+                    value.property = bind_sva_property(actual, false, name, generated,
+                                                       bindings.sequences, property_path, inference);
+                bindings.untyped.emplace(formal.name, std::move(value));
+                if (!endpoint) continue;
+            }
+            auto alias = (temporal ? "__q3a_sequence_actual_" : "__q3a_property_arg_") +
+                std::to_string(tokens_.size());
+            const auto declared = [&](const auto& list) {
+                return std::any_of(list.begin(), list.end(), [&](const auto& item) { return item.name == alias; });
+            };
+            while (declared(current_module_.signals) || declared(current_module_.ports) ||
+                   declared(current_module_.localparams) || declared(current_module_.parameters) ||
+                   (temporal && (declared(current_module_.sequence_declarations) ||
+                                 declared(current_module_.property_declarations))))
+                alias += '_';
+            if (endpoint) bindings.untyped.at(formal.name).endpoint_alias = alias;
+            else bindings.names.emplace(formal.name, alias);
+            if (temporal) {
+                std::vector<Token> source(tokens_.begin() + actual.first_token,
+                                          tokens_.begin() + actual.after_last_token);
+                if (!generated || defaulted)
+                    for (auto& token : source) token.property_declaration_scope = true;
+                bindings.sequences.push_back({std::move(alias), formal.location, append_tokens(source)});
+                continue;
+            }
+            PackedType type{formal.type, formal.is_signed, formal.packed_range, std::nullopt,
+                            {}, formal.additional_packed_ranges};
+            if (generated && !local_declaration) capture_type_bounds(type, formal.location, 0, tokens_.size(), true);
+            std::vector<ParameterSyntax> local_type_queries;
+            auto cast = spelling(alias, name.location, TokenKind::Identifier);
+            cast.packed_cast = std::make_shared<PackedCastType>(PackedCastType{
+                register_type_width_query(type, formal.location, tokens_.size(), true, 0, {},
+                    local_declaration ? &local_type_queries : nullptr),
+                std::nullopt, type.is_signed, {}});
+            std::vector<Token> source{std::move(cast), spelling("'", name.location), spelling("(", name.location)};
+            for (auto j = actual.first_token; j < actual.after_last_token; ++j) {
+                auto token = tokens_[j];
+                if (generated && defaulted && !local_declaration) token.property_declaration_scope = true;
+                source.push_back(std::move(token));
+            }
+            source.push_back(spelling(")", name.location));
+            const auto value = append_tokens(source);
+            const auto destination = append_tokens({spelling(alias, name.location, TokenKind::Identifier)});
+            SignalSyntax signal{std::move(alias), formal.location, formal.type, formal.is_signed,
+                std::move(type.range), std::nullopt, {}, false, std::move(type.additional_ranges)};
+            ContinuousAssignmentSyntax assignment{destination, value, name.location};
+            if (generated) {
+                GenerateSyntax node;
+                node.location = name.location;
+                node.first_token = destination.first_token;
+                node.after_last_token = destination.after_last_token;
+                node.declarations.push_back(std::move(signal));
+                node.constants = std::move(local_type_queries);
+                node.assignment = std::move(assignment);
+                generated->body.push_back(std::move(node));
+            } else {
+                current_module_.signals.push_back(std::move(signal));
+                current_module_.continuous_assignments.push_back(std::move(assignment));
+            }
+        }
+        return bindings;
+    }
+
+    ExpressionSpan substitute_sva_arguments(ExpressionSpan expression,
+        const SvaArgumentBindings& bindings, bool generated, bool module_aliases = false) {
+        std::vector<Token> expanded;
+        for (auto i = expression.first_token; i < expression.after_last_token; ++i) {
+            auto token = tokens_[i];
+            const auto binding = bindings.names.find(token.text);
+            const bool member = i > expression.first_token &&
+                (tokens_[i - 1].text == "." || tokens_[i - 1].text == "::");
+            if (!member && token.kind == TokenKind::Identifier) {
+                if (const auto untyped = bindings.untyped.find(token.text); untyped != bindings.untyped.end()) {
+                    const auto& actual = untyped->second;
+                    if (!actual.endpoint_alias.empty() &&
+                        uses_sva_sequence_method({i, std::min(i + 5, expression.after_last_token)}, token.text)) {
+                        token.text = actual.endpoint_alias;
+                        token.property_declaration_scope = module_aliases;
+                        expanded.push_back(std::move(token));
+                    } else if (!actual.property.empty()) {
+                        expanded.insert(expanded.end(), actual.property.begin(), actual.property.end());
+                    } else {
+                        const auto first = actual.expression.first_token;
+                        const auto last = actual.expression.after_last_token;
+                        const bool edge = tokens_[first].text == "posedge" || tokens_[first].text == "negedge";
+                        const bool group = last - first > 1 && !edge;
+                        if (group) expanded.push_back({TokenKind::Symbol, "(", token.location});
+                        expanded.insert(expanded.end(), tokens_.begin() + first, tokens_.begin() + last);
+                        if (group) expanded.push_back({TokenKind::Symbol, ")", token.location});
+                    }
+                    if (expanded.size() > 10000)
+                        fail(token, "assertion specialization exceeds 10000 tokens", InputDiagnosticKind::Unsupported);
+                    continue;
+                }
+                if (const auto property = bindings.properties.find(token.text); property != bindings.properties.end()) {
+                    if (expanded.size() + property->second.size() > 10000)
+                        fail(token, "property specialization exceeds 10000 tokens", InputDiagnosticKind::Unsupported);
+                    expanded.insert(expanded.end(), property->second.begin(), property->second.end());
+                    continue;
+                }
+                if (const auto event = bindings.events.find(token.text); event != bindings.events.end()) {
+                    if (i > expression.first_token &&
+                        (tokens_[i - 1].text == "posedge" || tokens_[i - 1].text == "negedge"))
+                        fail(token, "an event formal already specifies its edge", InputDiagnosticKind::Unsupported);
+                    expanded.push_back(event->second.edge);
+                    expanded.push_back(event->second.clock);
+                    continue;
+                }
+            }
+            if (!member && binding != bindings.names.end() && token.kind == TokenKind::Identifier) {
+                token.text = binding->second;
+                token.property_declaration_scope = module_aliases;
+            } else if (generated) {
+                token.property_declaration_scope = true;
+            }
+            expanded.push_back(std::move(token));
+        }
+        return append_tokens(expanded);
+    }
+
+    struct LocalLivenessProperty {
+        GenerateSyntax* declaration;
+        const std::set<std::string>* values;
+        const std::set<std::string>* assertions;
+    };
+
+    std::string capture_liveness_value(GenerateSyntax& owner, const std::string& name) {
+        if (owner.body.empty()) {
+            GenerateSyntax captures;
+            captures.kind = GenerateKind::Let;
+            captures.first_token = owner.first_token;
+            captures.location = owner.location;
+            owner.body.push_back(std::move(captures));
+        }
+        auto& captures = owner.body.front().body;
+        if (std::none_of(captures.begin(), captures.end(), [&](const auto& entry) {
+                return entry.variable == name;
+            })) {
+            GenerateSyntax value;
+            value.variable = name;
+            captures.push_back(std::move(value));
+        }
+        return std::string(let_capture_prefix) + std::to_string(owner.first_token) + "/" + name;
+    }
+
+    PropertyDeclarationSyntax capture_liveness_declaration(const LocalLivenessProperty& binding) {
+        auto& owner = *binding.declaration;
+        auto captured = *owner.property_declaration;
+        const auto capture_expression = [&](ExpressionSpan span, bool property_body) {
+            std::vector<Token> rewritten;
+            for (auto i = span.first_token; i < span.after_last_token; ++i) {
+                auto token = tokens_[i];
+                const bool qualified = (i > span.first_token &&
+                    (tokens_[i - 1].text == "." || tokens_[i - 1].text == "::")) ||
+                    (i + 1 < span.after_last_token && tokens_[i + 1].text == "::");
+                if (token.kind == TokenKind::Identifier && !qualified && !token.property_declaration_scope &&
+                    std::none_of(captured.formals.begin(), captured.formals.end(), [&](const auto& formal) {
+                        return formal.port.name == token.text;
+                    })) {
+                    if (binding.values->count(token.text)) {
+                        token.text = capture_liveness_value(owner, token.text);
+                    } else if (property_body && binding.assertions->count(token.text)) {
+                        token.text = std::string(liveness_lexical_prefix) + std::to_string(owner.first_token) +
+                            "/" + token.text;
+                    } else {
+                        token.property_declaration_scope = true;
+                    }
+                }
+                rewritten.push_back(std::move(token));
+            }
+            return append_tokens(rewritten);
+        };
+        captured.sequence = capture_expression(captured.sequence, true);
+        for (auto& [name, span] : captured.formal_defaults)
+            span = capture_expression(span, false);
+        for (auto& formal : captured.formals) {
+            auto& port = formal.port;
+            PackedType type{port.type, port.is_signed, port.packed_range, std::nullopt, {},
+                            port.additional_packed_ranges};
+            capture_type_bounds(type, port.location, 0, tokens_.size(), true, &owner.constants);
+            port.packed_range = std::move(type.range);
+            port.additional_packed_ranges = std::move(type.additional_ranges);
+        }
+        if (captured.disable_iff) captured.disable_iff = capture_expression(*captured.disable_iff, false);
+        return captured;
+    }
+
+    std::vector<SequenceDeclarationSyntax> specialize_property_call(PropertyCheckSyntax& check, GenerateSyntax* generated,
+        std::optional<ExpressionSpan> default_disable, const InferredClock& inference,
+        const std::set<std::string>& caller_clock_declarations,
+        const PropertyDeclarationSyntax* local_target = nullptr,
+        const LocalLivenessProperty* enclosing_target = nullptr) {
+        if (!check.sequence) return {};
+        const auto span = unwrap_sva_parentheses(*check.sequence);
+        const auto length = span.after_last_token - span.first_token;
+        if (length == 0 || (length != 1 && (length < 3 || tokens_[span.first_token + 1].text != "(" ||
+            sva_call_after(span.first_token + 1, span.after_last_token) != span.after_last_token))) return {};
+        const auto name = tokens_[span.first_token];
+        const auto* target = local_target;
+        if (!target) {
+            const auto found = std::find_if(current_module_.property_declarations.begin(),
+                current_module_.property_declarations.end(), [&](const auto& declared) {
+                    return declared.name == name.text;
+                });
+            if (found == current_module_.property_declarations.end()) return {};
+            target = &*found;
+        }
+        if (target->formals.empty() && !caller_clock_declarations.count(target->name)) return {};
+        const auto unsupported = [&](const std::string& reason) {
+            fail(name, reason, InputDiagnosticKind::Unsupported);
+        };
+        const bool liveness = profile_ == SyntaxProfile::LivenessDevelopment;
+        if (!target->locals.empty()) unsupported(liveness
+            ? "parameterized liveness properties do not support local variables"
+            : "parameterized properties with local variables are outside Event Mask");
+        std::optional<PropertyDeclarationSyntax> captured;
+        if (enclosing_target) {
+            captured = capture_liveness_declaration(*enclosing_target);
+            target = &*captured;
+        }
+        const auto arguments = length == 1
+            ? ExpressionSpan{span.after_last_token, span.after_last_token}
+            : ExpressionSpan{span.first_token + 2, span.after_last_token - 1};
+        auto bindings = bind_sva_arguments(name, arguments, *target, "property", generated, {name.text}, inference,
+                                           local_target != nullptr);
+        const auto event = sva_property_event(*target, bindings, name);
+        if (event) {
+            const bool falling = event->edge.text == "negedge";
+            if (check.clock && (*check.clock != event->clock.text || check.falling_edge != falling))
+                unsupported("parameterized property call specifies conflicting sampling clocks");
+            const bool declared = enclosing_target || (!local_target && event->clock.property_declaration_scope);
+            check.require_caller_clock_match = generated && declared && check.clock.has_value();
+            check.clock = event->clock.text;
+            check.falling_edge = falling;
+            if (enclosing_target) {
+                auto& owner = *enclosing_target->declaration;
+                owner.assertion_default = true;
+                check.default_clock_token = owner.first_token;
+            } else if (generated && declared) {
+                check.default_clock_token = current_module_.first_token;
+            }
+        }
+        const bool local_disable = target->disable_iff && (!default_disable ||
+            target->disable_iff->first_token != default_disable->first_token);
+        if (check.disable_iff && local_disable)
+            unsupported("parameterized property call specifies two disable iff guards");
+        if (!check.disable_iff) {
+            check.disable_iff = target->disable_iff;
+            if (generated && !local_target && check.disable_iff && !local_disable)
+                check.default_disable_token = current_module_.first_token;
+        }
+
+        const bool module_binding = generated && !local_target;
+        const auto body = substitute_sva_arguments(target->sequence, bindings, module_binding);
+        check.sequence = liveness ? body : append_tokens(expand_sva_property_references(
+            body, generated, bindings.sequences, {name.text}, event ? event : inference));
+        check.property_reference.reset();
+        if (local_disable)
+            check.disable_iff = substitute_sva_arguments(*target->disable_iff, bindings, module_binding);
+        return std::move(bindings.sequences);
+    }
+
+    void specialize_liveness_property_checks() {
+        const std::set<std::string> caller_clock_declarations;
+        std::vector<PropertyDeclarationSyntax> instances;
+        struct OperandBinding {
+            const PropertyDeclarationSyntax* declaration = nullptr;
+            const LocalLivenessProperty* local = nullptr;
+            const LocalLivenessProperty* enclosing = nullptr;
+        };
+        const auto lookup_module = [&](const Token& name) -> OperandBinding {
+            const auto found = std::find_if(current_module_.property_declarations.begin(),
+                current_module_.property_declarations.end(), [&](const auto& property) {
+                    return property.name == name.text;
+                });
+            return found == current_module_.property_declarations.end() ? OperandBinding{} : OperandBinding{&*found};
+        };
+        const auto specialize_operands = [&](ExpressionSpan span, GenerateSyntax* site, const auto& lookup) {
+            std::set<const PropertyDeclarationSyntax*> active;
+            unsigned count = 0;
+            const auto expand = [&](const auto& self, ExpressionSpan body) -> ExpressionSpan {
+                std::vector<Token> expanded;
+                bool changed = false;
+                for (auto i = body.first_token; i < body.after_last_token; ++i) {
+                    auto name = tokens_[i];
+                    const auto binding = name.kind == TokenKind::Identifier && (i == body.first_token ||
+                        (tokens_[i - 1].text != "." && tokens_[i - 1].text != "::"))
+                        ? lookup(name) : OperandBinding{};
+                    if (!binding.declaration || binding.declaration->formals.empty()) {
+                        expanded.push_back(std::move(name));
+                        continue;
+                    }
+                    auto after = i + 1;
+                    if (after < body.after_last_token && tokens_[after].text == "(") {
+                        const auto closing = sva_call_after(after, body.after_last_token);
+                        if (!closing) fail(name, "unterminated liveness property call");
+                        after = *closing;
+                    }
+                    if (++count > 128 || active.size() >= 32 || !active.insert(binding.declaration).second)
+                        fail(name, "recursive or excessively nested parameterized liveness property '" + name.text + "'",
+                             InputDiagnosticKind::Unsupported);
+                    PropertyCheckSyntax selection;
+                    selection.location = name.location;
+                    selection.sequence = ExpressionSpan{i, after};
+                    specialize_property_call(selection, site, std::nullopt, std::nullopt, caller_clock_declarations,
+                        binding.local ? binding.declaration : nullptr, binding.enclosing);
+                    const auto sequence = self(self, *selection.sequence);
+                    active.erase(binding.declaration);
+                    // A parameterless declaration keeps the existing named
+                    // property clock checks and temporal lowering.
+                    const auto token = tokens_.size();
+                    name.text = "@q3a.liveness-property/" + std::to_string(token);
+                    name.property_declaration_scope = !site;
+                    auto clock = selection.clock.value_or("");
+                    if (site && selection.default_clock_token && !clock.empty()) {
+                        clock = binding.enclosing
+                            ? capture_liveness_value(*binding.enclosing->declaration, clock)
+                            : "@q3a.module-clock/" + clock;
+                    }
+                    PropertyDeclarationSyntax instance{name.text, name.location, std::move(clock), sequence,
+                                                       selection.disable_iff, selection.falling_edge};
+                    if (site) {
+                        GenerateSyntax node;
+                        node.location = name.location;
+                        node.first_token = append_tokens({name}).first_token;
+                        node.after_last_token = node.first_token + 1;
+                        node.property_declaration = std::move(instance);
+                        site->body.push_back(std::move(node));
+                    } else {
+                        // Reserve a token even when all nested arguments are defaulted.
+                        append_tokens({name});
+                        instances.push_back(std::move(instance));
+                    }
+                    expanded.push_back(std::move(name));
+                    i = after - 1;
+                    changed = true;
+                }
+                if (changed && expanded.size() > 10000)
+                    fail(tokens_[body.first_token], "liveness property specialization exceeds 10000 tokens",
+                         InputDiagnosticKind::Unsupported);
+                return changed ? append_tokens(expanded) : body;
+            };
+            return expand(expand, span);
+        };
+        for (auto& check : current_module_.property_checks) {
+            specialize_property_call(check, nullptr, std::nullopt, std::nullopt, caller_clock_declarations);
+            if (!check.sequence) continue;
+            if (!check.property_reference) {
+                check.sequence = specialize_operands(*check.sequence, nullptr, lookup_module);
+                continue;
+            }
+            const auto span = *check.sequence;
+            if (span.after_last_token - span.first_token > 3)
+                fail(tokens_[span.first_token], "named liveness property arguments require a packed formal declaration",
+                     InputDiagnosticKind::Unsupported);
+            check.sequence.reset();
+        }
+        for (auto& declaration : current_module_.property_declarations)
+            if (declaration.formals.empty())
+                declaration.sequence = specialize_operands(declaration.sequence, nullptr, lookup_module);
+        current_module_.property_declarations.insert(current_module_.property_declarations.end(),
+            std::make_move_iterator(instances.begin()), std::make_move_iterator(instances.end()));
+        const auto introduces_scope = [](const GenerateSyntax& item) {
+            return item.kind == GenerateKind::Block || item.kind == GenerateKind::Loop;
+        };
+        const auto collect_names = [&](const auto& self, const std::vector<GenerateSyntax>& items,
+                                       std::set<std::string>& assertions, std::set<std::string>& values) -> void {
+            // A conditional declaration can shadow an enclosing name before
+            // its branch is selected. Leave ambiguous references to elaboration.
+            for (const auto& item : items) {
+                if (introduces_scope(item)) continue;
+                if (item.property_declaration) assertions.insert(item.property_declaration->name);
+                if (item.sequence_declaration) assertions.insert(item.sequence_declaration->name);
+                for (const auto& signal : item.declarations) values.insert(signal.name);
+                for (const auto& parameter : item.constants) values.insert(parameter.name);
+                self(self, item.body, assertions, values);
+                self(self, item.else_body, assertions, values);
+            }
+        };
+        using LocalProperties = std::map<std::string, LocalLivenessProperty, std::less<>>;
+        std::map<std::size_t, const LocalProperties*> active_binding_scopes;
+        const auto specialize_generated = [&](const auto& self, GenerateSyntax& item,
+            const std::set<std::string>& inherited_assertions, const std::set<std::string>& inherited_values,
+            const LocalProperties& enclosing_properties, const std::set<std::string>* lexical_scope) -> void {
+            std::set<std::string> local_assertions, local_values;
+            const auto* assertions = &inherited_assertions;
+            const auto* values = &inherited_values;
+            LocalProperties local_properties;
+            const auto* properties = &enclosing_properties;
+            if (introduces_scope(item)) {
+                collect_names(collect_names, item.body, local_assertions, local_values);
+                collect_names(collect_names, item.else_body, local_assertions, local_values);
+                if (item.kind == GenerateKind::Loop) local_values.insert(item.variable);
+                for (const auto& [name, binding] : enclosing_properties)
+                    if (!local_assertions.count(name) && !local_values.count(name))
+                        local_properties.emplace(name, binding);
+                for (const auto& name : inherited_assertions)
+                    if (!local_values.count(name)) local_assertions.insert(name);
+                for (const auto& name : inherited_values)
+                    if (!local_assertions.count(name)) local_values.insert(name);
+                assertions = &local_assertions;
+                values = lexical_scope = &local_values;
+                for (auto& child : item.body) {
+                    if (child.property_declaration)
+                        local_properties.emplace(child.property_declaration->name,
+                            LocalLivenessProperty{&child, values, assertions});
+                }
+                properties = &local_properties;
+                for (auto& child : item.body)
+                    if (child.property_declaration)
+                        active_binding_scopes.emplace(child.first_token, properties);
+            }
+            const auto lookup = [&](const Token& name) -> OperandBinding {
+                if (name.property_declaration_scope) return lookup_module(name);
+                const auto anchored = liveness_lexical_name(name.text);
+                const auto* lookup_properties = properties;
+                auto spelling = std::string_view(name.text);
+                if (anchored) {
+                    const auto owner = active_binding_scopes.find(anchored->first);
+                    if (owner == active_binding_scopes.end())
+                        fail(name, "liveness assertion declaration scope is unavailable");
+                    lookup_properties = owner->second;
+                    spelling = anchored->second;
+                }
+                const auto target = lookup_properties->find(spelling);
+                if (target != lookup_properties->end()) {
+                    const auto& binding = target->second;
+                    return {&*binding.declaration->property_declaration, &binding,
+                            binding.values == lexical_scope ? nullptr : &binding};
+                }
+                if (anchored) return {};
+                return assertions->count(name.text) || values->count(name.text) ? OperandBinding{} : lookup_module(name);
+            };
+            if (item.property_check && item.property_check->sequence) {
+                auto& check = *item.property_check;
+                const auto span = unwrap_sva_parentheses(*check.sequence);
+                if (span.first_token < span.after_last_token) {
+                    const auto binding = lookup(tokens_[span.first_token]);
+                    if (binding.declaration)
+                        specialize_property_call(check, &item, std::nullopt, std::nullopt, caller_clock_declarations,
+                            binding.local ? binding.declaration : nullptr, binding.enclosing);
+                }
+                if (!check.property_reference)
+                    check.sequence = specialize_operands(*check.sequence, &item, lookup);
+            } else if (item.property_declaration && item.property_declaration->formals.empty() &&
+                       item.property_declaration->name.rfind("@q3a.liveness-property/", 0) != 0) {
+                item.property_declaration->sequence =
+                    specialize_operands(item.property_declaration->sequence, &item, lookup);
+            }
+            for (auto& child : item.body) self(self, child, *assertions, *values, *properties, lexical_scope);
+            for (auto& child : item.else_body) self(self, child, *assertions, *values, *properties, lexical_scope);
+            if (introduces_scope(item)) {
+                for (const auto& child : item.body)
+                    if (child.property_declaration) active_binding_scopes.erase(child.first_token);
+            }
+        };
+        std::set<std::string> outer_assertions, outer_values;
+        collect_names(collect_names, current_module_.generate_items, outer_assertions, outer_values);
+        for (auto& item : current_module_.generate_items)
+            specialize_generated(specialize_generated, item, outer_assertions, outer_values, {}, nullptr);
+    }
+
+    struct SequenceCallSite {
+        PropertyCheckSyntax* check;
+        GenerateSyntax* aliases;
+        std::optional<AssertionClock> default_clock;
+        InferredClock inference;
+        std::vector<SequenceDeclarationSyntax> actual_sequences;
+    };
+
+    std::set<std::string> sva_caller_clock_declarations() const {
+        std::set<std::string> dependent;
+        std::vector<std::pair<std::string_view, ExpressionSpan>> bodies;
+        const auto remember = [&](const auto& declaration, ExpressionSpan body) {
+            if (std::any_of(declaration.formal_defaults.begin(), declaration.formal_defaults.end(),
+                    [&](const auto& fallback) { return inferred_clock_default(fallback.second); }))
+                dependent.insert(declaration.name);
+            bodies.emplace_back(declaration.name, body);
+        };
+        for (const auto& sequence : current_module_.sequence_declarations) remember(sequence, sequence.body);
+        for (const auto& property : current_module_.property_declarations) remember(property, property.sequence);
+        if (dependent.empty()) return dependent;
+
+        // Parameterless wrappers can depend on the clock of the enclosing call.
+        bool added;
+        do {
+            added = false;
+            for (const auto& [name, span] : bodies) {
+                const std::string declaration(name);
+                if (dependent.count(declaration)) continue;
+                for (auto i = span.first_token; i < span.after_last_token; ++i) {
+                    const auto& token = tokens_[i];
+                    if (token.kind == TokenKind::Identifier && dependent.count(token.text) &&
+                        (i == span.first_token || (tokens_[i - 1].text != "." && tokens_[i - 1].text != "::"))) {
+                        dependent.insert(declaration);
+                        added = true;
+                        break;
+                    }
+                }
+            }
+        } while (added);
+        return dependent;
+    }
+
+    void specialize_sequence_calls(std::vector<SequenceCallSite>& sites,
+                                   const std::set<std::string>& caller_clock_declarations) {
+        std::map<std::string, const SequenceDeclarationSyntax*> declarations;
+        for (const auto& sequence : current_module_.sequence_declarations)
+            if (!sequence.formals.empty() || caller_clock_declarations.count(sequence.name))
+                declarations.emplace(sequence.name, &sequence);
+        if (declarations.empty() && std::none_of(sites.begin(), sites.end(),
+                [](const auto& site) { return !site.actual_sequences.empty(); })) return;
+        std::vector<SequenceDeclarationSyntax> instances;
+        using Instances = std::map<std::vector<std::string>, std::string>;
+        Instances module_instances;
+        std::set<std::string> active;
+        const auto expand = [&](const auto& self, ExpressionSpan span, bool has_locals,
+                                GenerateSyntax* generated, Instances& instantiated,
+                                const InferredClock& inference, std::size_t depth = 0) -> ExpressionSpan {
+            if (depth >= 128)
+                fail(tokens_[span.first_token], "sequence specialization nesting exceeds 128");
+            std::vector<Token> expanded;
+            bool changed = false;
+            SvaClockFlow flow{inference};
+            for (auto i = span.first_token; i < span.after_last_token; ++i) {
+                if (advance_sva_clock(flow, i, span.after_last_token, expanded)) continue;
+                const auto name = tokens_[i];
+                if (name.kind != TokenKind::Identifier ||
+                    (i != span.first_token && (tokens_[i - 1].text == "." || tokens_[i - 1].text == "::"))) {
+                    expanded.push_back(name);
+                    continue;
+                }
+                const auto found = declarations.find(name.text);
+                if (found == declarations.end()) {
+                    expanded.push_back(name);
+                    continue;
+                }
+                auto after = i + 1;
+                ExpressionSpan arguments{after, after};
+                if (after < span.after_last_token && tokens_[after].text == "(") {
+                    std::size_t depth = 1;
+                    arguments.first_token = ++after;
+                    for (; after < span.after_last_token; ++after) {
+                        if (tokens_[after].text == "(") ++depth;
+                        if (tokens_[after].text == ")" && --depth == 0) break;
+                    }
+                    arguments.after_last_token = after;
+                    if (after < span.after_last_token) ++after;
+                }
+                const auto& target = *found->second;
+                if (has_locals || !target.locals.empty())
+                    fail(name, "parameterized sequence calls with local variables are outside Event Mask",
+                         InputDiagnosticKind::Unsupported);
+                std::vector<std::string> key{name.text};
+                if (flow.current) {
+                    key.push_back(flow.current->edge.text);
+                    const auto& clock = flow.current->clock;
+                    key.push_back((clock.property_declaration_scope ? "D" : "C") + clock.text);
+                }
+                for (auto j = arguments.first_token; j < arguments.after_last_token; ++j) {
+                    const auto& argument = tokens_[j];
+                    key.push_back((argument.property_declaration_scope ? "D" : "C") + argument.text);
+                }
+                if (const auto cached = instantiated.find(key); cached != instantiated.end()) {
+                    auto instance = name;
+                    instance.text = cached->second;
+                    expanded.push_back(std::move(instance));
+                    i = after - 1;
+                    changed = true;
+                    continue;
+                }
+                if (active.count(name.text))
+                    fail(name, "recursive sequence call '" + name.text + "'");
+                auto bindings = bind_sva_arguments(name, arguments, target, "sequence", generated, {}, flow.current);
+                for (auto& actual : bindings.sequences) {
+                    actual.body = self(self, actual.body, false, generated, instantiated, flow.current, depth + 1);
+                    instances.push_back(std::move(actual));
+                }
+                active.insert(name.text);
+                auto body = substitute_sva_arguments(target.body, bindings, false, generated == nullptr);
+                body = self(self, body, false, generated, instantiated, flow.current, depth + 1);
+                if (instances.size() >= 10000)
+                    fail(name, "sequence specialization exceeds 10000 instances");
+                auto instance = name;
+                instance.text = "__q3a_sequence_instance_" + std::to_string(tokens_.size());
+                const auto declared = [&](const auto& list) {
+                    return std::any_of(list.begin(), list.end(), [&](const auto& item) {
+                        return item.name == instance.text;
+                    });
+                };
+                while (declared(current_module_.sequence_declarations) ||
+                       declared(current_module_.property_declarations) || declared(current_module_.signals) ||
+                       declared(current_module_.ports) || declared(current_module_.parameters) ||
+                       declared(current_module_.localparams))
+                    instance.text += '_';
+                instances.push_back({instance.text, target.location, body});
+                instantiated.emplace(std::move(key), instance.text);
+                active.erase(name.text);
+                expanded.push_back(std::move(instance));
+                i = after - 1;
+                changed = true;
+            }
+            return changed ? append_tokens(expanded) : span;
+        };
+        for (auto& sequence : current_module_.sequence_declarations)
+            if (sequence.formals.empty() && !caller_clock_declarations.count(sequence.name))
+                sequence.body = expand(expand, sequence.body, !sequence.locals.empty(), nullptr, module_instances, std::nullopt);
+        for (auto& property : current_module_.property_declarations) {
+            if (!property.formals.empty() || caller_clock_declarations.count(property.name)) continue;
+            InferredClock event;
+            if (!property.clock.empty())
+                event.emplace(SvaEventActual{
+                    {TokenKind::Identifier, property.falling_edge ? "negedge" : "posedge", property.location},
+                    {TokenKind::Identifier, property.clock, property.location}});
+            property.sequence = expand(expand, property.sequence, !property.locals.empty(), nullptr, module_instances, event);
+        }
+        for (auto& site : sites) {
+            Instances local_instances;
+            auto& cache = site.aliases ? local_instances : module_instances;
+            for (auto& actual : site.actual_sequences) {
+                actual.body = expand(expand, actual.body, false, site.aliases, cache, site.inference);
+                instances.push_back(std::move(actual));
+            }
+            site.check->sequence = expand(expand, *site.check->sequence, false, site.aliases, cache, site.inference);
+        }
+        current_module_.sequence_declarations.insert(current_module_.sequence_declarations.end(),
+            std::make_move_iterator(instances.begin()), std::make_move_iterator(instances.end()));
+    }
+
+    std::optional<AssertionClock> sequence_instance_clock(ExpressionSpan instance) const {
+        std::set<std::string> visited;
+        for (;;) {
+            instance = unwrap_sva_parentheses(instance);
+            if (instance.first_token == instance.after_last_token) return std::nullopt;
+            const auto first_token = instance.first_token;
+            if (instance.after_last_token - first_token > 7 &&
+                tokens_[first_token].text == "$q3a_property_actual" && tokens_[first_token + 2].text == "@" &&
+                tokens_[first_token + 3].text == "(" && tokens_[first_token + 6].text == ")" &&
+                (tokens_[first_token + 4].text == "posedge" || tokens_[first_token + 4].text == "negedge")) {
+                const auto& signal = tokens_[first_token + 5];
+                return AssertionClock{signal.text, tokens_[first_token + 4].text == "negedge",
+                    signal.property_declaration_scope ? std::optional{current_module_.first_token} : std::nullopt};
+            }
+            const auto size = instance.after_last_token - instance.first_token;
+            const auto first = instance.first_token;
+            if (size != 1 && (size != 3 || tokens_[first + 1].text != "(" ||
+                              tokens_[first + 2].text != ")")) return std::nullopt;
+            const auto& name = tokens_[first];
+            const auto named = std::find_if(current_module_.sequence_declarations.begin(),
+                current_module_.sequence_declarations.end(), [&](const auto& sequence) {
+                    return sequence.name == name.text;
+                });
+            if (named == current_module_.sequence_declarations.end() || !visited.insert(name.text).second)
+                return std::nullopt;
+            instance = unwrap_sva_parentheses(named->body);
+            const auto clock = instance.first_token;
+            if (instance.after_last_token - clock > 5 && tokens_[clock].text == "@" &&
+                tokens_[clock + 1].text == "(" && tokens_[clock + 4].text == ")" &&
+                (tokens_[clock + 2].text == "posedge" || tokens_[clock + 2].text == "negedge")) {
+                const auto& signal = tokens_[clock + 3];
+                return AssertionClock{signal.text, tokens_[clock + 2].text == "negedge",
+                    signal.property_declaration_scope ? std::optional{current_module_.first_token} : std::nullopt};
+            }
+        }
+    }
+
+    void resolve_module_assertion_defaults() {
+        struct EffectiveDefaults {
+            std::optional<AssertionClock> clock;
+            std::optional<ExpressionSpan> disable;
+            std::optional<std::size_t> disable_token;
+        };
+        std::vector<const AssertionDefaults*> scopes{&module_assertion_defaults_};
+        const auto resolve = [&](const AssertionDefaults& scope, EffectiveDefaults effective) {
+            if (scope.event) {
+                effective.clock = scope.event;
+            } else if (scope.default_clocking) {
+                const auto& name = *scope.default_clocking;
+                const auto found = std::find_if(scopes.rbegin(), scopes.rend(), [&](const auto* candidate) {
+                    return candidate->clocks.count(name.text) != 0;
+                });
+                if (found == scopes.rend()) fail(name, "unknown default clocking block '" + name.text + "'");
+                effective.clock = (*found)->clocks.at(name.text);
+            }
+            if (scope.disable) {
+                effective.disable = scope.disable;
+                effective.disable_token = scope.disable_token;
+            }
+            return effective;
+        };
+        const auto module = resolve(module_assertion_defaults_, {});
+        current_module_.default_assertion_clock = module.clock;
+        if (module.disable) current_module_.assertion_disable_expressions.emplace(*module.disable_token, *module.disable);
+        const auto bind_defaults = [](InstanceSyntax& instance, const EffectiveDefaults& defaults) {
+            instance.default_assertion_clock = defaults.clock;
+            instance.default_disable_token = defaults.disable_token;
+        };
+        for (auto& instance : current_module_.instances) bind_defaults(instance, module);
+        for (auto& property : current_module_.property_declarations) {
+            if (property.clock.empty() && module.clock) {
+                property.clock = module.clock->signal;
+                property.falling_edge = module.clock->falling;
+                property.clock_from_module_default = true;
+            }
+            if (!property.disable_iff) property.disable_iff = module.disable;
+        }
+
+        const auto caller_clock_declarations = sva_caller_clock_declarations();
+        std::vector<SequenceCallSite> sites;
+        const auto apply = [&](PropertyCheckSyntax& check, const EffectiveDefaults& defaults,
+                               GenerateSyntax* generated_item, bool in_block) {
+            if (check.property_reference && check.sequence) {
+                // A bare identifier can denote a property or a Boolean signal.
+                const auto target = std::find_if(current_module_.property_declarations.begin(),
+                    current_module_.property_declarations.end(), [&](const auto& declared) {
+                        return declared.name == *check.property_reference;
+                    });
+                const bool specialize_call = target != current_module_.property_declarations.end() &&
+                    (!target->formals.empty() || caller_clock_declarations.count(target->name));
+                if (!specialize_call) {
+                    const bool named_sequence = std::any_of(
+                        current_module_.sequence_declarations.begin(), current_module_.sequence_declarations.end(),
+                        [&](const auto& declared) { return declared.name == *check.property_reference; });
+                    if (target != current_module_.property_declarations.end() || (!defaults.clock && !named_sequence))
+                        check.sequence.reset();
+                    else
+                        check.property_reference.reset();
+                }
+            }
+            const auto inference = inference_at_check(check, defaults.clock);
+            auto actual_sequences = specialize_property_call(
+                check, in_block ? generated_item : nullptr, module.disable, inference, caller_clock_declarations);
+            if (generated_item && !check.sequence) {
+                throw ParseError(check.location, "generated property check requires an inline property",
+                                 InputDiagnosticKind::Unsupported);
+            }
+            if (!check.sequence) return;
+            sites.push_back({&check, generated_item, defaults.clock, inference_at_check(check, defaults.clock),
+                             std::move(actual_sequences)});
+            if (!check.disable_iff) {
+                check.disable_iff = defaults.disable;
+                check.default_disable_token = defaults.disable_token;
+            }
+        };
+        for (auto& check : current_module_.property_checks) apply(check, module, nullptr, false);
+        const auto inherit = [&](const auto& self, GenerateSyntax& item, EffectiveDefaults defaults,
+                                 bool in_block) -> void {
+            in_block |= item.kind == GenerateKind::Block || item.kind == GenerateKind::Loop;
+            const auto local = item.kind == GenerateKind::Block
+                ? generated_assertion_defaults_.find(item.first_token) : generated_assertion_defaults_.end();
+            if (local != generated_assertion_defaults_.end()) {
+                scopes.push_back(&local->second);
+                defaults = resolve(local->second, defaults);
+                if (local->second.disable)
+                    current_module_.assertion_disable_expressions.emplace(*local->second.disable_token,
+                                                                         *local->second.disable);
+            }
+            if (item.property_check) apply(*item.property_check, defaults, &item, in_block);
+            if (item.instance) bind_defaults(*item.instance, defaults);
+            for (auto& child : item.body) self(self, child, defaults, in_block);
+            for (auto& child : item.else_body) self(self, child, defaults, in_block);
+            if (local != generated_assertion_defaults_.end()) scopes.pop_back();
+        };
+        for (auto& item : current_module_.generate_items) inherit(inherit, item, module, false);
+        specialize_sequence_calls(sites, caller_clock_declarations);
+        for (const auto& site : sites) {
+            auto& check = *site.check;
+            if (check.clock) continue;
+            auto event = sequence_instance_clock(*check.sequence);
+            if (!event) event = site.default_clock;
+            if (!event) {
+                throw ParseError(check.location, "inline property requires an explicit, declared or default sampling clock",
+                                 InputDiagnosticKind::Unsupported);
+            }
+            check.clock = event->signal;
+            check.falling_edge = event->falling;
+            check.default_clock_token = event->declaration;
+        }
+    }
+
     void reject_unsupported_clocking_declaration() const {
         if (at("clocking") || ((at("default") || at("global")) && look().text == "clocking")) {
             const auto construct = at("clocking") ? std::string("clocking") : current().text + " clocking";
@@ -1529,8 +2882,440 @@ private:
         }
     }
 
+    std::optional<ExpressionSpan> parse_coverage_iff() {
+        if (!accept("iff")) return std::nullopt;
+        expect("(");
+        auto condition = parse_expression_span();
+        expect(")");
+        return condition;
+    }
+
+    ExpressionSpan parse_coverage_value(bool wildcard) {
+        if (wildcard && current().kind == TokenKind::Number) {
+            const auto& text = current().text;
+            const auto quote = text.find('\'');
+            if (quote != std::string::npos && text.find_first_of("xXzZ?", quote + 1) != std::string::npos) {
+                const auto first = index_;
+                advance();
+                return {first, index_};
+            }
+        }
+        return parse_expression_span();
+    }
+
+    std::vector<CoverageRangeSyntax> parse_coverage_ranges(bool wildcard) {
+        std::vector<CoverageRangeSyntax> ranges;
+        do {
+            if (accept("[")) {
+                const auto lower = parse_coverage_value(wildcard);
+                expect(":");
+                ranges.push_back({lower, parse_coverage_value(wildcard)});
+                expect("]");
+            } else {
+                ranges.push_back({parse_coverage_value(wildcard), std::nullopt});
+            }
+        } while (accept(","));
+        return ranges;
+    }
+
+    std::vector<CoverageTransitionStepSyntax> parse_coverage_transition(bool wildcard) {
+        expect("(");
+        std::vector<CoverageTransitionStepSyntax> path;
+        do {
+            CoverageTransitionStepSyntax stage{parse_coverage_ranges(wildcard), std::nullopt};
+            if (accept("[*")) {
+                const auto first = parse_expression_span();
+                std::optional<ExpressionSpan> last;
+                if (accept(":")) {
+                    if (at("$"))
+                        fail(current(), "unbounded transition bin repetition is unsupported",
+                             InputDiagnosticKind::Unsupported);
+                    last = parse_expression_span();
+                }
+                expect("]");
+                stage.repetition = CoverageRangeSyntax{first, last};
+            } else if (at("[") && (look().text == "->" || look().text == "=")) {
+                fail(current(), "transition bins currently support only bounded consecutive repetition",
+                     InputDiagnosticKind::Unsupported);
+            }
+            path.push_back(std::move(stage));
+        } while (accept("=>"));
+        expect(")");
+        if (path.size() == 1 && !path.front().repetition)
+            fail(current(), "transition bin requires a transition operator or repetition");
+        return path;
+    }
+
+    std::vector<CoverageCrossRangeSyntax> parse_cross_ranges() {
+        expect("{");
+        std::vector<CoverageCrossRangeSyntax> ranges;
+        do {
+            if (accept("[")) {
+                auto lower = accept("$") ? std::nullopt : std::optional{parse_coverage_value(false)};
+                expect(":");
+                auto upper = accept("$") ? std::nullopt : std::optional{parse_coverage_value(false)};
+                expect("]");
+                ranges.push_back({lower, upper});
+            } else {
+                const auto value = parse_coverage_value(false);
+                ranges.push_back({value, value});
+            }
+        } while (accept(","));
+        expect("}");
+        return ranges;
+    }
+
+    void parse_cross_matches(CoverageSelectionSyntax& node) {
+        if (!accept("matches")) return;
+        const bool parenthesized = accept("(");
+        node.all_matches = accept("$");
+        if (!node.all_matches) {
+            const auto first = index_;
+            parse_expression(parenthesized ? 0 : 3);
+            node.minimum_matches = ExpressionSpan{first, index_};
+        }
+        if (parenthesized) expect(")");
+    }
+
+    void parse_cross_set(CoverageSelectionSyntax& node, const std::vector<std::string>& points) {
+        if (accept("{")) {
+            expect("}");
+            return;
+        }
+        const auto first = index_;
+        const auto entries = parse_assignment_pattern(first, 0, true);
+        for (const auto& entry : entries) {
+            if (entry.key || entry.key_expression || entry.value || entry.nested.size() != points.size())
+                throw ParseError(entry.location, "cross set entries require a tuple with one value per coverpoint",
+                                 InputDiagnosticKind::Unsupported);
+            const bool named = entry.nested.front().key.has_value();
+            std::vector<ExpressionSpan> values(points.size());
+            for (std::size_t i = 0; i < points.size(); ++i) {
+                const auto& field = entry.nested[i];
+                if (!field.value || field.key.has_value() != named)
+                    throw ParseError(field.location, "cross set tuple requires constant positional or named fields",
+                                     InputDiagnosticKind::Unsupported);
+                std::size_t axis = i;
+                if (named) {
+                    const auto found = std::find(points.begin(), points.end(), *field.key);
+                    if (found == points.end() || values[found - points.begin()].after_last_token)
+                        throw ParseError(field.location, "unknown or duplicate cross set tuple field '" + *field.key + "'");
+                    axis = static_cast<std::size_t>(found - points.begin());
+                }
+                values[axis] = {field.value->first_token + first, field.value->after_last_token + first};
+            }
+            node.value_tuples.push_back(std::move(values));
+        }
+    }
+
+    std::size_t parse_cross_selection(const CoverageCrossSyntax& cross,
+        std::vector<CoverageSelectionSyntax>& nodes, unsigned depth = 0, int precedence = 0) {
+        using Kind = CoverageSelectionKind;
+        if (depth >= 64 || nodes.size() >= 4096)
+            fail(current(), "cross selection expression exceeds its syntax limit", InputDiagnosticKind::Unsupported);
+        const auto append = [&](CoverageSelectionSyntax node) {
+            if (nodes.size() >= 4096)
+                throw ParseError(node.location, "cross selection exceeds 4096 nodes", InputDiagnosticKind::Unsupported);
+            nodes.push_back(std::move(node));
+            return nodes.size() - 1;
+        };
+        const auto location = current().location;
+        std::size_t left;
+        if (accept("!")) {
+            const auto inner = parse_cross_selection(cross, nodes, depth + 1, 4);
+            left = append({Kind::Not, location, {}, {}, {}, inner, 0});
+        } else if (accept("(")) {
+            left = parse_cross_selection(cross, nodes, depth + 1);
+            expect(")");
+        } else if (accept("binsof")) {
+            expect("(");
+            auto point = expect_identifier("coverpoint in binsof").text;
+            std::optional<std::string> bin;
+            if (accept(".")) bin = expect_identifier("coverpoint bin in binsof").text;
+            expect(")");
+            auto ranges = accept("intersect") ? parse_cross_ranges() : std::vector<CoverageCrossRangeSyntax>{};
+            left = append({Kind::Binsof, location, std::move(point), std::move(bin), std::move(ranges)});
+        } else if (accept(cross.name)) {
+            left = append({Kind::All, location, {}, {}, {}});
+        } else if (at("'{") || (at("{") && look().text == "}")) {
+            CoverageSelectionSyntax node{Kind::Set, location, {}, {}, {}};
+            parse_cross_set(node, cross.points);
+            parse_cross_matches(node);
+            left = append(std::move(node));
+        } else {
+            fail(current(), "cross selector requires binsof, a cross name, a tuple set or a nested selection",
+                 InputDiagnosticKind::Unsupported);
+        }
+        while (precedence <= 3 && at("with")) {
+            const auto where = advance().location;
+            expect("(");
+            const auto filter = parse_expression_span();
+            expect(")");
+            CoverageSelectionSyntax node{Kind::With, where, {}, {}, {}, left};
+            node.filter = filter;
+            parse_cross_matches(node);
+            left = append(std::move(node));
+        }
+        while ((at("&&") && precedence <= 2) || (at("||") && precedence <= 1)) {
+            const auto op = advance();
+            const bool conjunction = op.text == "&&";
+            const auto right = parse_cross_selection(cross, nodes, depth + 1, conjunction ? 3 : 2);
+            left = append({conjunction ? Kind::And : Kind::Or, op.location, {}, {}, {}, left, right});
+        }
+        return left;
+    }
+
+    void parse_coverage_option(const Token& option, CoverageOptionsSyntax& options, bool group, bool point = false) {
+        std::optional<ExpressionSpan>* destination = nullptr;
+        if (option.text == "weight") destination = &options.weight;
+        else if (option.text == "at_least") destination = &options.at_least;
+        else if (group && option.text == "per_instance") destination = &options.per_instance;
+        else if ((group || point) && option.text == "auto_bin_max") destination = &options.auto_bin_max;
+        else if (option.text == "goal") destination = &options.goal;
+        else if ((group || point) && option.text == "detect_overlap") destination = &options.detect_overlap;
+        else fail(option, "unsupported coverage option '" + option.text + "'", InputDiagnosticKind::Unsupported);
+        if (*destination) fail(option, "duplicate coverage option '" + option.text + "'");
+        expect("=");
+        *destination = parse_expression_span();
+        expect(";");
+    }
+
+    void parse_coverage_type_option(CoverageOptionsSyntax& options, bool group) {
+        expect(".");
+        const auto option = expect_identifier("coverage type option name");
+        std::optional<ExpressionSpan>* destination = nullptr;
+        if (option.text == "weight") destination = &options.type_weight;
+        else if (option.text == "goal") destination = &options.type_goal;
+        else if (group && option.text == "merge_instances") destination = &options.merge_instances;
+        else fail(option, "unsupported coverage type option '" + option.text + "'", InputDiagnosticKind::Unsupported);
+        if (*destination) fail(option, "duplicate coverage type option '" + option.text + "'");
+        expect("=");
+        *destination = parse_constant_expression_span();
+        expect(";");
+    }
+
+    CoverageCrossSyntax parse_static_cross(const Token& label) {
+        std::vector<std::string> points{expect_identifier("first cross item").text};
+        expect(",");
+        do {
+            if (points.size() == 64)
+                fail(current(), "static cross exceeds 64 coverpoints", InputDiagnosticKind::Unsupported);
+            points.push_back(expect_identifier("cross item").text);
+        } while (accept(","));
+        const auto condition = parse_coverage_iff();
+        CoverageCrossSyntax cross{label.text, label.location, std::move(points), condition, {}, true, {}};
+        if (accept(";")) return cross;
+        if (!at("{"))
+            fail(current(), "a static cross expects coverpoint or signal names followed by ';' or a bin body",
+                 InputDiagnosticKind::Unsupported);
+        expect("{");
+        bool option_seen = false;
+        while (!at_end() && !at("}")) {
+            if (accept("type_option")) {
+                parse_coverage_type_option(cross.options, false);
+                continue;
+            }
+            if (accept("option")) {
+                expect(".");
+                const auto option = expect_identifier("cross option name");
+                if (option.text != "cross_retain_auto_bins") {
+                    parse_coverage_option(option, cross.options, false);
+                    continue;
+                }
+                if (option_seen) fail(option, "duplicate cross_retain_auto_bins option");
+                expect("=");
+                if (!at("0") && !at("1")) fail(current(), "cross_retain_auto_bins requires 0 or 1", InputDiagnosticKind::Unsupported);
+                cross.retain_automatic = advance().text == "1";
+                option_seen = true;
+                expect(";");
+                continue;
+            }
+            if (!at("bins") && !at("ignore_bins") && !at("illegal_bins"))
+                fail(current(), "unsupported cross bin declaration", InputDiagnosticKind::Unsupported);
+            const auto kind = at("bins") ? CoverageBinKind::Value
+                : at("ignore_bins") ? CoverageBinKind::Ignore : CoverageBinKind::Illegal;
+            advance();
+            const auto bin_name = expect_identifier("cross bin name");
+            expect("=");
+            CoverageCrossBinSyntax bin{kind, bin_name.text, bin_name.location, {}, {}};
+            parse_cross_selection(cross, bin.selection);
+            bin.iff = parse_coverage_iff();
+            if (!at(";"))
+                fail(current(), "unsupported cross bin selector suffix", InputDiagnosticKind::Unsupported);
+            expect(";");
+            cross.bins.push_back(std::move(bin));
+        }
+        expect("}");
+        accept(";");
+        return cross;
+    }
+
+    std::vector<CovergroupFormalSyntax> parse_covergroup_formals() {
+        std::vector<CovergroupFormalSyntax> formals;
+        if (!accept("(") || accept(")")) return formals;
+
+        bool integral = false;
+        bool is_signed = false;
+        std::optional<PackedRangeSyntax> range;
+        std::set<std::string> names;
+        do {
+            const bool direction = accept("input");
+            if (at("ref") || at("inout") || at("output") || at("const"))
+                fail(current(), "static covergroup constructor requires by-value inputs", InputDiagnosticKind::Unsupported);
+            const bool declared_type = at("int") || at("logic") || at("bit");
+            if (declared_type || direction || formals.empty() || at("signed") || at("unsigned") || at("[")) {
+                integral = declared_type && advance().text == "int";
+                is_signed = accept("signed");
+                if (!is_signed && !accept("unsigned")) is_signed = integral;
+                range = integral ? std::nullopt : parse_optional_range();
+            }
+            const auto name = expect_identifier("covergroup constructor formal name");
+            if (!names.insert(name.text).second) fail(name, "duplicate covergroup constructor formal");
+            std::optional<ExpressionSpan> fallback;
+            if (accept("=")) fallback = parse_constant_expression_span();
+            formals.push_back({name.text, name.location, range, is_signed, integral, fallback});
+        } while (accept(","));
+        expect(")");
+        return formals;
+    }
+
+    void parse_covergroup() {
+        const auto location = expect("covergroup").location;
+        if (profile_ != SyntaxProfile::ExpandedReleased && profile_ != SyntaxProfile::EventMaskSynthesisDevelopment)
+            throw ParseError(location, "static covergroup requires Q3A-P0-R0.10 or Event Mask Synthesis Development",
+                             InputDiagnosticKind::Unsupported);
+        const auto name = expect_identifier("covergroup name");
+        auto formals = parse_covergroup_formals();
+        if (!at("@"))
+            fail(current(), "covergroup requires an explicit positive-edge sampling event",
+                 InputDiagnosticKind::Unsupported);
+        CovergroupSyntax group{name.text, name.location, parse_event_control(), {}, {}, {}, std::move(formals)};
+        expect(";");
+        while (!at_end() && !at("endgroup")) {
+            if (accept("type_option")) {
+                parse_coverage_type_option(group.options, true);
+                continue;
+            }
+            if (accept("option")) {
+                expect(".");
+                parse_coverage_option(expect_identifier("covergroup option name"), group.options, true);
+                continue;
+            }
+            std::optional<Token> label;
+            if (look().text == ":") {
+                label = expect_identifier("coverage item name");
+                expect(":");
+            }
+            if (accept("cross")) {
+                if (!label)
+                    fail(current(), "a static cross requires an explicit label", InputDiagnosticKind::Unsupported);
+                group.crosses.push_back(parse_static_cross(*label));
+                continue;
+            }
+            if (!at("coverpoint"))
+                fail(current(), "expected static coverpoint or cross in covergroup", InputDiagnosticKind::Unsupported);
+            const auto point_location = advance().location;
+            const auto expression = parse_expression_span();
+            if (!label && expression.after_last_token == expression.first_token + 1 &&
+                    tokens_[expression.first_token].kind == TokenKind::Identifier)
+                label = tokens_[expression.first_token];
+            if (!label)
+                throw ParseError(point_location, "a coverpoint expression requires an explicit label",
+                                 InputDiagnosticKind::Unsupported);
+            CoverpointSyntax point{label->text, label->location, expression, parse_coverage_iff(), {}, {}};
+            if (accept(";")) {
+                group.points.push_back(std::move(point));
+                continue;
+            }
+            if (!at("{"))
+                fail(current(), "expected ';' or a coverpoint bin body");
+            expect("{");
+            while (!at_end() && !at("}")) {
+                if (accept("type_option")) {
+                    parse_coverage_type_option(point.options, false);
+                    continue;
+                }
+                if (accept("option")) {
+                    expect(".");
+                    parse_coverage_option(expect_identifier("coverpoint option name"), point.options, false, true);
+                    continue;
+                }
+                const bool wildcard = accept("wildcard");
+                if (!at("bins") && !at("ignore_bins") && !at("illegal_bins"))
+                    fail(current(), "unsupported coverpoint bin declaration", InputDiagnosticKind::Unsupported);
+                const auto kind = at("bins") ? CoverageBinKind::Value
+                    : at("ignore_bins") ? CoverageBinKind::Ignore : CoverageBinKind::Illegal;
+                advance();
+                const auto bin_name = expect_identifier("coverage bin name");
+                if (at("["))
+                    fail(current(), "coverage bin arrays are outside the static coverage profile",
+                         InputDiagnosticKind::Unsupported);
+                expect("=");
+                CoverageBinSyntax bin{kind, wildcard, bin_name.text, bin_name.location, {}, {}, std::nullopt};
+                if (at("default")) {
+                    const auto keyword = advance();
+                    if (kind == CoverageBinKind::Ignore)
+                        fail(keyword, "ignore_bins cannot specify default");
+                    if (wildcard)
+                        fail(keyword, "wildcard default bins are outside the static coverage profile",
+                             InputDiagnosticKind::Unsupported);
+                    bin.fallback = accept("sequence") ? CoverageDefault::Sequence : CoverageDefault::Value;
+                    if (std::any_of(point.bins.begin(), point.bins.end(), [&](const auto& other) {
+                            return other.fallback == bin.fallback;
+                        }))
+                        fail(keyword, "multiple default bins of the same kind are outside the static coverage profile",
+                             InputDiagnosticKind::Unsupported);
+                } else if (accept("{")) {
+                    bin.ranges = parse_coverage_ranges(wildcard);
+                    expect("}");
+                } else if (at("(")) {
+                    do { bin.transitions.push_back(parse_coverage_transition(wildcard)); } while (accept(","));
+                } else {
+                    fail(current(), "coverage bin requires explicit values, ranges or finite transitions",
+                         InputDiagnosticKind::Unsupported);
+                }
+                bin.iff = parse_coverage_iff();
+                expect(";");
+                point.bins.push_back(std::move(bin));
+            }
+            expect("}");
+            group.points.push_back(std::move(point));
+        }
+        expect("endgroup");
+        if (accept(":")) {
+            const auto end_name = expect_identifier("endgroup label");
+            if (end_name.text != group.name) fail(end_name, "endgroup label differs from declaration");
+        }
+        current_module_.covergroups.push_back(std::move(group));
+    }
+
+    void parse_covergroup_instance() {
+        auto type = advance().text;
+        const auto name = expect_identifier("covergroup instance name");
+        if (!accept("=") || !accept("new"))
+            fail(current(), "covergroup instance must use a static new initializer",
+                 InputDiagnosticKind::Unsupported);
+        std::vector<ExpressionSpan> arguments;
+        if (accept("(") && !accept(")")) {
+            do { arguments.push_back(parse_constant_expression_span()); } while (accept(","));
+            expect(")");
+        }
+        expect(";");
+        current_module_.covergroup_instances.push_back({name.text, name.location, std::move(type), std::move(arguments)});
+    }
+
     void parse_module_item() {
         parse_synthesis_attributes();
+        if (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment) {
+            if (at("clocking") || (at("default") && look().text == "clocking")) {
+                parse_assertion_clocking(module_assertion_defaults_, current_module_.first_token);
+                return;
+            }
+            if (at("default") && look().text == "disable") {
+                parse_default_disable(module_assertion_defaults_, current_module_.first_token);
+                return;
+            }
+        }
         reject_unsupported_clocking_declaration();
         if (!legacy_ports_.empty() && (at("input") || at("output") || at("inout"))) {
             parse_legacy_port_declaration();
@@ -1548,16 +3333,21 @@ private:
         } else if (at("initial") && (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment ||
                                     profile_ == SyntaxProfile::FourStateDevelopment)) {
             current_module_.generate_items.push_back(parse_startup_assertion());
+        } else if (at("covergroup")) {
+            parse_covergroup();
+        } else if (std::any_of(current_module_.covergroups.begin(), current_module_.covergroups.end(),
+                       [&](const auto& group) { return group.name == current().text; })) {
+            parse_covergroup_instance();
+        } else if (at("let")) {
+            parse_module_let();
         } else if (at("property")) {
             parse_property_declaration();
         } else if (at("sequence")) {
-            if (profile_ != SyntaxProfile::FourStateDevelopment) reject_sequence_declaration();
+            if (!supports_finite_sequence_composition()) reject_sequence_declaration();
             parse_sequence_declaration();
-        } else if (at("assert") || at("assume") || at("cover")) {
+        } else if (property_check_at()) {
             parse_property_check();
-        } else if (current().kind == TokenKind::Identifier && look().text == ":" &&
-                   (look(2).text == "assert" || look(2).text == "assume" ||
-                    look(2).text == "cover")) {
+        } else if (labeled_property_check()) {
             const auto label = advance();
             expect(":");
             parse_property_check(label);
@@ -1649,10 +3439,12 @@ private:
         active_subprogram_types_ = &subprogram_types;
         function_result_ = ExpressionSpan{result_token, result_token + 1};
         function.body.location = location;
+        procedural_let_parse_scopes_.emplace_back();
         parse_block_declarations(function.body);
         while (!at_end() && !at("endfunction")) {
             function.body.body.push_back(parse_statement());
         }
+        procedural_let_parse_scopes_.pop_back();
         function_result_.reset();
         active_subprogram_types_ = previous_subprogram_types;
         expect("endfunction");
@@ -1757,8 +3549,10 @@ private:
         active_subprogram_types_ = &subprogram_types;
         task.body.location = location;
         parsing_task_ = true;
+        procedural_let_parse_scopes_.emplace_back();
         parse_block_declarations(task.body);
         while (!at_end() && !at("endtask")) task.body.body.push_back(parse_statement());
+        procedural_let_parse_scopes_.pop_back();
         parsing_task_ = false;
         active_subprogram_types_ = previous_subprogram_types;
         expect("endtask");
@@ -2173,10 +3967,12 @@ private:
         block.location = begin.location;
         std::optional<std::string> label;
         if (accept(":")) label = expect_identifier("procedural block label").text;
+        procedural_let_parse_scopes_.emplace_back();
         parse_block_declarations(block);
         while (!at_end() && !at("end")) {
             block.body.push_back(parse_statement());
         }
+        procedural_let_parse_scopes_.pop_back();
         expect("end");
         if (accept(":")) {
             const auto& end_label = expect_identifier("end block label");
@@ -2186,7 +3982,18 @@ private:
     }
 
     void parse_block_declarations(StatementSyntax& block) {
-        while (packed_type_at() || at("int") || at("integer") || at("reg")) {
+        while (packed_type_at() || at("int") || at("integer") || at("reg") ||
+               (at("let") && !procedural_let_parse_scopes_.empty())) {
+            if (at("let")) {
+                const auto first = index_;
+                StatementSyntax marker;
+                marker.kind = StatementKind::LetDeclaration;
+                marker.location = current().location;
+                marker.expression = ExpressionSpan{first, first};
+                parse_module_let();
+                block.body.push_back(std::move(marker));
+                continue;
+            }
             auto declarations = parse_signal_declaration(SignalScope::Procedural,
                 function_result_ || parsing_task_ ? &block.body : nullptr);
             if (active_subprogram_types_) {
@@ -2314,7 +4121,11 @@ private:
             empty.location = advance().location;
             return empty;
         }
-        if (at("assert") || at("assume") || at("cover")) {
+        if (at("restrict")) {
+            fail(current(), "procedural restrict property is outside the supported RTL profile",
+                 InputDiagnosticKind::Unsupported);
+        }
+        if (property_check_at()) {
             fail(current(), "immediate procedural assertions are outside the supported RTL profile",
                  InputDiagnosticKind::Unsupported);
         }
@@ -2565,11 +4376,50 @@ private:
         return name;
     }
 
+    bool is_checker_event(const Token& token) const {
+        return current_module_active_ && checker_event_names_.count(token.text) != 0;
+    }
+
     std::string parse_event_control(std::optional<AsyncResetSyntax>* async_reset = nullptr,
-                                    bool* falling_edge = nullptr) {
+                                    bool* falling_edge = nullptr, bool* bare_event_formal = nullptr,
+                                    bool allow_checker_event = false) {
         expect("@");
+        if (is_checker_event(current())) {
+            if (!allow_checker_event)
+                fail(current(), "checker event input is supported only as a leading assertion or clocking event",
+                     InputDiagnosticKind::Unsupported);
+            return advance().text;
+        }
         expect("(");
         const auto edge = current();
+        if (!async_reset && falling_edge && sva_formals_in_scope_) {
+            const auto uses_event = [&](const Token& name, bool accepts_untyped) {
+                return std::any_of(sva_formals_in_scope_->begin(), sva_formals_in_scope_->end(),
+                    [&](const auto& formal) {
+                        return formal.port.name == name.text && (formal.kind == SvaFormalKind::Event ||
+                            (accepts_untyped && formal.kind == SvaFormalKind::Untyped));
+                    });
+            };
+            if (uses_event(edge, true)) {
+                if (bare_event_formal) *bare_event_formal = true;
+                advance();
+                expect(")");
+                *falling_edge = false;
+                return edge.text;
+            }
+            if ((at("posedge") || at("negedge")) && uses_event(look(), false))
+                fail(look(), "an event formal already specifies its edge", InputDiagnosticKind::Unsupported);
+        }
+        if (is_checker_event(edge)) {
+            if (!allow_checker_event)
+                fail(edge, "checker event input is supported only as a leading assertion or clocking event",
+                     InputDiagnosticKind::Unsupported);
+            advance();
+            expect(")");
+            return edge.text;
+        }
+        if ((at("posedge") || at("negedge")) && is_checker_event(look()))
+            fail(look(), "checker event input already carries a sampling edge", InputDiagnosticKind::Unsupported);
         const bool falling = accept("negedge");
         if (!falling) expect("posedge");
         const auto clock = current_module_active_ ? expect_identifier("edge clock").text
@@ -2610,7 +4460,7 @@ private:
     std::optional<ExpressionSpan> parse_disable_iff(std::string_view terminator) {
         if (!at("disable") || look().text != "iff") return std::nullopt;
         if (profile_ != SyntaxProfile::EventMaskSynthesisDevelopment &&
-                profile_ != SyntaxProfile::FourStateDevelopment) {
+            profile_ != SyntaxProfile::FourStateDevelopment && profile_ != SyntaxProfile::LivenessDevelopment) {
             fail(look(), "expected '" + std::string(terminator) + "', found 'iff'",
                  InputDiagnosticKind::Unsupported);
         }
@@ -2618,16 +4468,31 @@ private:
         advance();
         expect("(");
         allow_case_equality_ = true;
+        in_disable_condition_ = true;
         const auto condition = parse_expression_span();
+        in_disable_condition_ = false;
         allow_case_equality_ = false;
         expect(")");
         return condition;
     }
 
-    void parse_property_body(std::string_view terminator) {
+    bool at_property_abort(std::size_t offset = 0) const {
+        const auto& text = look(offset).text;
+        return text == "sync_accept_on" || text == "sync_reject_on" ||
+            text == "accept_on" || text == "reject_on";
+    }
+
+    bool at_sequence_strength(std::size_t offset = 0) const {
+        const auto& keyword = look(offset).text;
+        const auto& next = look(offset + 1).text;
+        return ((keyword == "strong" || keyword == "weak") && next == "(") ||
+            (keyword == "not" && (next == "strong" || next == "weak"));
+    }
+
+    void parse_property_body(std::string_view terminator, bool actual_argument = false) {
         std::size_t wrappers = 0;
         if (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment ||
-            profile_ == SyntaxProfile::FourStateDevelopment) {
+            profile_ == SyntaxProfile::FourStateDevelopment || profile_ == SyntaxProfile::LivenessDevelopment) {
             // Accept parentheses around a complete property, as used by
             // assertion macros. Do not consume a parenthesized operand.
             std::size_t boundary = tokens_.size();
@@ -2637,29 +4502,773 @@ private:
                 for (; end < boundary && depth != 0; ++end) {
                     if (tokens_[end].text == "(") ++depth;
                     if (tokens_[end].text == ")") --depth;
-                    if (tokens_[end].text == ";") break;
+                    const bool match_item = depth == 1 && tokens_[end].text == "," &&
+                        end + 2 < boundary && tokens_[end + 1].kind == TokenKind::Identifier &&
+                        tokens_[end + 2].text == "=";
+                    if (tokens_[end].text == ";" || match_item) break;
                 }
-                if (depth != 0 || (wrappers == 0 ? end >= boundary || tokens_[end].text != terminator :
-                    end != boundary)) break;
+                if (depth != 0 || (wrappers == 0 ? end >= boundary ||
+                    (tokens_[end].text != terminator && tokens_[end].text != "else" &&
+                     !(actual_argument && tokens_[end].text == ",")) : end != boundary)) break;
                 boundary = end - 1;
                 ++wrappers;
                 advance();
             }
         }
-        parse_sva_sequence(true);
+        if (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment && at("if")) {
+            if (++sva_conditional_depth_ > 32)
+                fail(current(), "conditional property exceeds the nesting limit", InputDiagnosticKind::Unsupported);
+            advance();
+            expect("(");
+            const auto previous = in_sva_;
+            in_sva_ = true;
+            parse_expression();
+            in_sva_ = previous;
+            expect(")");
+            parse_property_body(wrappers ? ")" : terminator, actual_argument);
+            if (accept("else")) parse_property_body(wrappers ? ")" : terminator, actual_argument);
+            --sva_conditional_depth_;
+        } else if (at_property_abort()) {
+            const auto keyword = advance();
+            const bool synchronous = keyword.text == "sync_accept_on" || keyword.text == "sync_reject_on";
+            if (profile_ != SyntaxProfile::EventMaskSynthesisDevelopment &&
+                (profile_ != SyntaxProfile::LivenessDevelopment || !synchronous))
+                fail(keyword, "property operator '" + keyword.text + "' requires a matching Event Mask or liveness profile",
+                    InputDiagnosticKind::Unsupported);
+            if (++sva_conditional_depth_ > 32)
+                fail(keyword, "property exceeds the nesting limit", InputDiagnosticKind::Unsupported);
+            expect("(");
+            const auto previous = in_sva_;
+            in_sva_ = true;
+            parse_expression();
+            in_sva_ = previous;
+            expect(")");
+            parse_property_body(wrappers ? ")" : terminator, actual_argument);
+            --sva_conditional_depth_;
+        } else if (profile_ != SyntaxProfile::LivenessDevelopment || !parse_liveness_temporal(wrappers ? ")" : terminator)) {
+            if (at_sequence_strength()) {
+                if (profile_ != SyntaxProfile::EventMaskSynthesisDevelopment)
+                    fail(current(), "explicit sequence strength requires the Event Mask synthesis profile",
+                         InputDiagnosticKind::Unsupported);
+                accept("not");
+                advance();
+                expect("(");
+                parse_sva_sequence(false);
+                expect(")");
+            } else {
+                parse_sva_sequence(true, wrappers ? ")" : terminator);
+                if (accept_property_operator()) parse_sva_sequence(false);
+            }
+        }
         for (; wrappers != 0; --wrappers) expect(")");
     }
 
-    void parse_sequence_declaration() {
+    std::vector<SvaLocalVariableSyntax> parse_sva_local_variables() {
+        std::vector<SvaLocalVariableSyntax> locals;
+        if (profile_ != SyntaxProfile::EventMaskSynthesisDevelopment || !current_module_active_)
+            return locals;
+        std::set<std::string> names;
+        while (packed_type_at() || at("int") || at("integer")) {
+            const auto type = parse_subprogram_type(true);
+            do {
+                const auto name = expect_identifier("SVA local variable name");
+                if (!names.insert(name.text).second)
+                    fail(name, "duplicate SVA local variable '" + name.text + "'");
+                if (at("["))
+                    fail(current(), "unpacked SVA local variables are outside this profile",
+                         InputDiagnosticKind::Unsupported);
+                auto variable = type;
+                variable.name = name.text;
+                variable.location = name.location;
+                std::optional<ExpressionSpan> initializer;
+                if (accept("=")) {
+                    const auto begin = index_;
+                    const bool previous = in_sva_;
+                    in_sva_ = true;
+                    parse_expression();
+                    in_sva_ = previous;
+                    initializer = ExpressionSpan{begin, index_};
+                }
+                locals.push_back({std::move(variable), initializer});
+            } while (accept(","));
+            expect(";");
+        }
+        return locals;
+    }
+
+    void parse_sva_match_items() {
+        while (accept(",")) {
+            const auto target = expect_identifier("SVA match item assignment target");
+            if (!at("="))
+                fail(target, "this profile recognizes whole-variable SVA match item assignments",
+                     InputDiagnosticKind::Unsupported);
+            advance();
+            parse_expression();
+        }
+    }
+
+    void parse_packed_assertion_actuals() {
+        do {
+            if (accept(".")) {
+                expect_identifier("named assertion argument");
+                expect("(");
+                if (!at(")")) parse_expression();
+                expect(")");
+            } else if (!at(",") && !at(")")) {
+                parse_expression();
+            }
+        } while (accept(","));
+    }
+
+    void parse_sva_actual_argument() {
+        std::size_t groups = 0;
+        while (look(groups).text == "(") ++groups;
+        const auto& first = look(groups);
+        if (first.text != "posedge" && first.text != "negedge") {
+            parse_property_body(")", true);
+            return;
+        }
+        for (std::size_t i = 0; i < groups; ++i) expect("(");
+        advance();
+        expect_identifier("event actual clock");
+        if (at("or") || at("iff") || (groups && at(",")))
+            fail(current(), "event actual requires a single unqualified clock edge",
+                 InputDiagnosticKind::Unsupported);
+        for (std::size_t i = 0; i < groups; ++i) expect(")");
+    }
+
+    void parse_sva_formals(std::vector<SvaFormalSyntax>& formals,
+        std::map<std::string, ExpressionSpan>& formal_defaults, const std::string& kind) {
+        std::set<std::string> names;
+        do {
+            auto formal_kind = SvaFormalKind::Untyped;
+            PortSyntax type;
+            if (accept("sequence")) formal_kind = SvaFormalKind::Sequence;
+            else if (accept("event")) formal_kind = SvaFormalKind::Event;
+            else if (kind == "property" && accept("property")) formal_kind = SvaFormalKind::Property;
+            else if (!accept("untyped") && (packed_type_at() || at("int") || at("integer"))) {
+                formal_kind = SvaFormalKind::Packed;
+                type = parse_subprogram_type(true);
+            }
+            if (kind == "let" && (formal_kind == SvaFormalKind::Sequence || formal_kind == SvaFormalKind::Event))
+                fail(current(), "let currently accepts expression formals in Event Mask",
+                     InputDiagnosticKind::Unsupported);
+            if (!type.packed_fields.empty() || type.enum_type)
+                fail(current(), "aggregate and enum " + kind + " formals are outside Event Mask",
+                     InputDiagnosticKind::Unsupported);
+            do {
+                const auto formal = expect_identifier(kind + " formal name");
+                if (!names.insert(formal.text).second)
+                    fail(formal, "duplicate " + kind + " formal '" + formal.text + "'");
+                if (at("["))
+                    fail(current(), "unpacked " + kind + " formals are outside Event Mask",
+                         InputDiagnosticKind::Unsupported);
+                if (accept("=")) {
+                    const auto start = index_;
+                    if (kind == "let") {
+                        parse_expression();
+                    } else if ((formal_kind == SvaFormalKind::Event || formal_kind == SvaFormalKind::Untyped) &&
+                        accept("$inferred_clock")) {
+                        if (accept("(")) expect(")");
+                    } else if (formal_kind == SvaFormalKind::Event || formal_kind == SvaFormalKind::Property ||
+                               formal_kind == SvaFormalKind::Untyped)
+                        parse_sva_actual_argument();
+                    else if (formal_kind == SvaFormalKind::Sequence) parse_sva_sequence(false);
+                    else parse_expression();
+                    formal_defaults.emplace(formal.text, ExpressionSpan{start, index_});
+                }
+                type.name = formal.text;
+                type.location = formal.location;
+                formals.push_back({type, formal_kind});
+                if (!accept(",")) break;
+                if (packed_type_at() || at("int") || at("integer") || at("sequence") ||
+                    at("event") || at("untyped") || (kind == "property" && at("property"))) break;
+            } while (true);
+        } while (!at(")"));
+        expect(")");
+    }
+
+    struct LetDefinition {
+        Token name;
+        std::size_t token = 0;
+        std::string package;
+        ExpressionSpan expression;
+        std::vector<SvaFormalSyntax> formals;
+        std::map<std::string, ExpressionSpan> formal_defaults;
+        std::vector<std::shared_ptr<const PackedCastType>> casts;
+    };
+
+    void parse_module_let() {
+        const auto first_token = index_;
+        const auto keyword = expect("let");
+        if (profile_ != SyntaxProfile::EventMaskSynthesisDevelopment)
+            fail(keyword, "let requires the Event Mask synthesis development profile",
+                 InputDiagnosticKind::Unsupported);
+        LetDefinition definition;
+        definition.token = first_token;
+        definition.name = expect_identifier("let name");
+        definition.package = active_package_;
+        const auto package_order = definition.package.empty() ? 0 : package_let_order_++;
+        const auto old_sva = std::exchange(in_sva_, true);
+        const auto old_let = std::exchange(in_let_declaration_, true);
+        if (accept("(") && !accept(")"))
+            parse_sva_formals(definition.formals, definition.formal_defaults, "let");
+        expect("=");
+        const auto first = index_;
+        const auto old_patterns = std::exchange(allow_runtime_assignment_pattern_, true);
+        parse_expression();
+        allow_runtime_assignment_pattern_ = old_patterns;
+        definition.expression = {first, index_};
+        expect(";");
+        in_sva_ = old_sva;
+        in_let_declaration_ = old_let;
+        for (const auto& formal : definition.formals) {
+            std::shared_ptr<const PackedCastType> cast;
+            if (formal.kind == SvaFormalKind::Packed) {
+                const auto& port = formal.port;
+                const PackedType type{port.type, port.is_signed, port.packed_range, std::nullopt,
+                                      {}, port.additional_packed_ranges};
+                const auto site = append_tokens({definition.name}).first_token;
+                const auto stable_name = definition.package.empty() ? std::string{} :
+                    definition.package + "::" + std::to_string(package_order) + "/" + port.name;
+                cast = std::make_shared<PackedCastType>(PackedCastType{
+                    register_type_width_query(type, port.location, site, true, std::nullopt, stable_name),
+                    std::nullopt, type.is_signed, {}});
+            }
+            definition.casts.push_back(std::move(cast));
+        }
+        const auto name = definition.name;
+        if (!procedural_let_parse_scopes_.empty()) {
+            if (!procedural_let_parse_scopes_.back().insert(name.text).second)
+                fail(name, "duplicate local let '" + name.text + "'");
+            procedural_lets_.emplace(first_token, std::move(definition));
+            return;
+        }
+        auto& declarations = !definition.package.empty() ? package_lets_ : generate_scopes_.empty()
+            ? module_lets_ : generated_lets_[generate_scopes_.back().first_token];
+        const auto qualified = definition.package.empty() ? name.text : definition.package + "::" + name.text;
+        if (!declarations.emplace(qualified, std::move(definition)).second)
+            fail(name, "duplicate let '" + qualified + "'");
+    }
+
+    const LetDefinition* imported_let(const Token& name, bool diagnose_ambiguity = true) const {
+        if (package_lets_.empty() || module_let_values_.count(name.text)) return nullptr;
+        const auto from = [&](const auto& imports) -> const std::string* {
+            const auto found = imports.find(name.text);
+            return found == imports.end() ? nullptr : &found->second;
+        };
+        const auto* origin = from(module_imports_);
+        if (!origin) origin = from(unit_imports_);
+        if (origin) {
+            const auto definition = package_lets_.find(*origin);
+            return definition == package_lets_.end() ? nullptr : &definition->second;
+        }
+        const LetDefinition* definition = nullptr;
+        const auto consider = [&](const auto& packages) {
+            for (const auto& package : packages) {
+                const auto found = package_lets_.find(package + "::" + name.text);
+                if (found == package_lets_.end()) continue;
+                if (diagnose_ambiguity && definition && definition != &found->second)
+                    fail(name, "ambiguous wildcard import of let '" + name.text + "'");
+                definition = &found->second;
+            }
+        };
+        consider(module_let_wildcards_);
+        consider(unit_let_wildcards_);
+        return definition;
+    }
+
+    using LetArguments = std::map<std::string, std::vector<Token>>;
+
+    struct LetScope {
+        const LetScope* parent;
+        const std::map<std::string, LetDefinition>* definitions;
+        std::set<std::string> values{};
+        bool procedural = false;
+    };
+
+    struct LetSite {
+        const LetScope* scope = nullptr;
+        std::optional<std::size_t> declaration = std::nullopt;
+        std::string_view package{};
+        bool at_declaration() const { return declaration.has_value(); }
+        bool module_declaration() const { return at_declaration() && !scope && package.empty(); }
+    };
+
+    struct LetExpansion {
+        const std::set<std::string>& shadowed;
+        std::vector<std::size_t> active{};
+        std::size_t budget = 10000;
+        bool changed = false;
+    };
+
+    void emit_let_token(std::vector<Token>& output, Token token, LetExpansion& expansion) const {
+        if (expansion.budget == 0)
+            fail(token, "let expansion exceeds 10000 tokens", InputDiagnosticKind::Unsupported);
+        --expansion.budget;
+        output.push_back(std::move(token));
+    }
+
+    std::vector<Token> expand_let_pattern(ExpressionSpan span, std::vector<AssignmentPatternEntry>& entries,
+        const LetArguments& bindings, LetExpansion& expansion, LetSite site) {
+        std::vector<Token> output;
+        auto cursor = span.first_token;
+        const auto copy_until = [&](std::size_t end) {
+            if (end < cursor || end > span.after_last_token)
+                fail(tokens_[span.first_token], "assignment pattern has invalid expression spans");
+            while (cursor < end) {
+                auto token = tokens_[cursor++];
+                if (site.module_declaration()) token.property_declaration_scope = true;
+                emit_let_token(output, std::move(token), expansion);
+            }
+        };
+        const auto expand_entry = [&](ExpressionSpan& relative) {
+            const ExpressionSpan source{span.first_token + relative.first_token,
+                                        span.first_token + relative.after_last_token};
+            copy_until(source.first_token);
+            if (source.after_last_token < source.first_token || source.after_last_token > span.after_last_token)
+                fail(tokens_[span.first_token], "assignment pattern has an invalid value span");
+            auto expanded = expand_let_tokens(source, bindings, expansion, site);
+            relative.first_token = output.size();
+            output.insert(output.end(), std::make_move_iterator(expanded.begin()),
+                std::make_move_iterator(expanded.end()));
+            relative.after_last_token = output.size();
+            cursor = source.after_last_token;
+        };
+        const auto visit = [&](const auto& self, std::vector<AssignmentPatternEntry>& list) -> void {
+            for (auto& entry : list) {
+                if (entry.key && entry.key_expression) {
+                    // The identifier spelling is a field name for packed structs.
+                    const auto end = span.first_token + entry.key_expression->after_last_token;
+                    copy_until(span.first_token + entry.key_expression->first_token);
+                    entry.key_expression->first_token = output.size();
+                    copy_until(end);
+                    entry.key_expression->after_last_token = output.size();
+                } else if (entry.key_expression) {
+                    expand_entry(*entry.key_expression);
+                }
+                if (entry.value) expand_entry(*entry.value);
+                self(self, entry.nested);
+            }
+        };
+        visit(visit, entries);
+        copy_until(span.after_last_token);
+        return output;
+    }
+
+    void validate_let_actual(const std::vector<Token>& actual, const std::set<std::string>& shadowed) const {
+        for (std::size_t i = 0; i < actual.size(); ++i) {
+            const auto& token = actual[i];
+            if (token.text == "##" || token.text == "|->" || token.text == "|=>" ||
+                token.text == "#-#" || token.text == "#=#")
+                fail(token, "let actual requires a value expression");
+            if (token.kind != TokenKind::Identifier || token.packed_cast ||
+                (!token.property_declaration_scope && shadowed.count(token.text)) ||
+                (i > 0 && (actual[i - 1].text == "." || actual[i - 1].text == "::")))
+                continue;
+            auto after = i + 1;
+            if (after + 1 < actual.size() && actual[after].text == "(" && actual[after + 1].text == ")")
+                after += 2;
+            if (after + 1 < actual.size() && actual[after].text == "." &&
+                (actual[after + 1].text == "triggered" || actual[after + 1].text == "matched"))
+                continue;
+            const auto has_name = [&](const auto& declarations) {
+                return std::any_of(declarations.begin(), declarations.end(),
+                    [&](const auto& declaration) { return declaration.name == token.text; });
+            };
+            if (has_name(current_module_.sequence_declarations) || has_name(current_module_.property_declarations))
+                fail(token, "let actual requires a value expression, not a named sequence or property");
+        }
+    }
+
+
+    std::vector<Token> expand_let_tokens(ExpressionSpan span, const LetArguments& bindings,
+        LetExpansion& expansion, LetSite site, bool skip_first_size_cast = false) {
+        std::vector<Token> output;
+        const auto emit = [&](Token token) { emit_let_token(output, std::move(token), expansion); };
+        const auto append = [&](std::vector<Token> part) {
+            output.insert(output.end(), std::make_move_iterator(part.begin()), std::make_move_iterator(part.end()));
+        };
+        for (auto i = span.first_token; i < span.after_last_token; ++i) {
+            auto token = tokens_[i];
+            if (token.assignment_pattern) {
+                auto pattern = *token.assignment_pattern;
+                if (pattern.token_count == 0 || pattern.token_count > span.after_last_token - i)
+                    fail(token, "assignment pattern exceeds its expression span");
+                const auto end = i + pattern.token_count;
+                auto rebuilt = expand_let_pattern({i, end}, pattern.entries, bindings, expansion, site);
+                pattern.token_count = rebuilt.size();
+                rebuilt.front().assignment_pattern = std::make_shared<const AssignmentPatternSyntax>(std::move(pattern));
+                append(std::move(rebuilt));
+                i = end - 1;
+                continue;
+            }
+            if (token.size_cast_prefix && !(skip_first_size_cast && i == span.first_token)) {
+                if (token.size_cast_prefix >= span.after_last_token - i)
+                    fail(token, "size cast prefix exceeds its expression span");
+                const auto end = i + token.size_cast_prefix;
+                auto width = expand_let_tokens({i, end}, bindings, expansion, site, true);
+                width.front().size_cast_prefix = width.size();
+                append(std::move(width));
+                i = end - 1;
+                continue;
+            }
+            const bool member = i > span.first_token &&
+                (tokens_[i - 1].text == "." || tokens_[i - 1].text == "::");
+            const bool package_member = i + 2 < span.after_last_token && tokens_[i + 1].text == "::";
+            if (site.module_declaration()) token.property_declaration_scope = true;
+            if (token.kind != TokenKind::Identifier || member || token.packed_cast) {
+                emit(std::move(token));
+                continue;
+            }
+            if (const auto formal = bindings.find(token.text); !package_member && formal != bindings.end()) {
+                for (const auto& actual : formal->second) emit(actual);
+                continue;
+            }
+            const LetDefinition* chosen = nullptr;
+            const LetScope* defining_scope = nullptr;
+            const LetScope* value_scope = nullptr;
+            const bool caller_shadow = !site.at_declaration() && !token.property_declaration_scope &&
+                expansion.shadowed.count(token.text);
+            if (package_member) {
+                const auto found = package_lets_.find(token.text + "::" + tokens_[i + 2].text);
+                if (found != package_lets_.end()) {
+                    chosen = &found->second;
+                    i += 2;
+                }
+            } else if (!caller_shadow || (site.scope && site.scope->procedural)) {
+                for (auto scope = token.property_declaration_scope ? nullptr : site.scope;
+                     scope; scope = scope->parent) {
+                    if (scope->definitions) {
+                        const auto found = scope->definitions->find(token.text);
+                        if (found != scope->definitions->end()) {
+                            chosen = &found->second;
+                            defining_scope = scope;
+                            break;
+                        }
+                    }
+                    if (scope->values.count(token.text)) {
+                        value_scope = scope;
+                        break;
+                    }
+                }
+                if (!chosen && !value_scope && !caller_shadow) {
+                    if (site.package.empty()) {
+                        const auto found = module_lets_.find(token.text);
+                        chosen = found != module_lets_.end() ? &found->second : imported_let(token);
+                    } else {
+                        const auto qualified = std::string(site.package) + "::" + token.text;
+                        const auto found = package_lets_.find(qualified);
+                        if (found != package_lets_.end()) chosen = &found->second;
+                        else if (site.at_declaration() && !token.text.empty() && token.text.front() != '$' &&
+                                 token.text.front() != '@' &&
+                                 !(i + 1 < span.after_last_token && tokens_[i + 1].text == "'"))
+                            token.text = qualified;
+                    }
+                }
+            }
+            if (!chosen) {
+                if (site.at_declaration() && site.scope && !site.scope->procedural && value_scope) {
+                    auto& captures = let_captures_[*site.declaration];
+                    captures.insert(token.text);
+                    token.text = std::string(let_capture_prefix) + std::to_string(*site.declaration) + "/" + token.text;
+                } else if (site.at_declaration() && !value_scope && site.package.empty()) {
+                    token.property_declaration_scope = true;
+                }
+                emit(std::move(token));
+                continue;
+            }
+            expansion.changed = true;
+            const auto& definition = *chosen;
+            const LetSite defined{defining_scope, definition.token, definition.package};
+            if (expansion.active.size() >= 32 ||
+                std::find(expansion.active.begin(), expansion.active.end(), definition.token) != expansion.active.end())
+                fail(token, "recursive or excessively nested let '" + token.text + "'",
+                     InputDiagnosticKind::Unsupported);
+            if (token.location.file == definition.name.location.file &&
+                token.location.byte_offset < definition.name.location.byte_offset)
+                fail(token, "let '" + token.text + "' must be declared before use");
+
+            ExpressionSpan call{i + 1, i + 1};
+            if (call.first_token < span.after_last_token && tokens_[call.first_token].text == "(") {
+                ++call.first_token;
+                call.after_last_token = call.first_token;
+                std::size_t parens = 1;
+                for (; call.after_last_token < span.after_last_token; ++call.after_last_token) {
+                    const auto& delimiter = tokens_[call.after_last_token].text;
+                    if (delimiter == "(") ++parens;
+                    else if (delimiter == ")" && --parens == 0) break;
+                }
+                if (parens != 0) fail(token, "unterminated argument list for let '" + token.text + "'");
+                i = call.after_last_token;
+            }
+            const auto actuals = read_sva_actuals(token, call, definition.formals, "let");
+            LetArguments expanded;
+            for (std::size_t formal_index = 0; formal_index < actuals.size(); ++formal_index) {
+                const auto& formal = definition.formals[formal_index].port;
+                const auto actual = actuals[formal_index];
+                const bool defaulted = !actual || actual->first_token == actual->after_last_token;
+                const auto fallback = definition.formal_defaults.find(formal.name);
+                if (defaulted && fallback == definition.formal_defaults.end())
+                    fail(token, "missing argument for let formal '" + formal.name + "'");
+                if (defaulted) expansion.active.push_back(definition.token);
+                auto value = expand_let_tokens(defaulted ? fallback->second : *actual,
+                    defaulted ? LetArguments{} : bindings, expansion, defaulted ? defined : site);
+                if (defaulted) expansion.active.pop_back();
+                validate_let_actual(value, expansion.shadowed);
+                std::vector<Token> replacement;
+                if (const auto& cast = definition.casts[formal_index]) {
+                    Token type{TokenKind::Identifier, cast->width_constant, token.location};
+                    type.packed_cast = cast;
+                    replacement.push_back(std::move(type));
+                    replacement.push_back({TokenKind::Symbol, "'", token.location});
+                }
+                // Keep a single untyped name intact for direct signal forms such as $bits(name).
+                if (!replacement.empty() || value.size() != 1) {
+                    replacement.push_back({TokenKind::Symbol, "(", token.location});
+                    for (auto& item : value) replacement.push_back(std::move(item));
+                    replacement.push_back({TokenKind::Symbol, ")", token.location});
+                } else {
+                    replacement = std::move(value);
+                }
+                expanded.emplace(formal.name, std::move(replacement));
+            }
+            expansion.active.push_back(definition.token);
+            auto body = expand_let_tokens(definition.expression, expanded, expansion, defined);
+            expansion.active.pop_back();
+            emit({TokenKind::Symbol, "(", token.location});
+            for (auto& part : body) emit(std::move(part));
+            emit({TokenKind::Symbol, ")", token.location});
+        }
+        return output;
+    }
+
+    void expand_module_lets() {
+        if (module_lets_.empty() && generated_lets_.empty() && package_lets_.empty() && procedural_lets_.empty()) return;
+        const auto remember = [&](const auto& declarations) {
+            for (const auto& item : declarations) module_let_values_.insert(item.name);
+        };
+        remember(current_module_.ports);
+        remember(current_module_.signals);
+        remember(current_module_.parameters);
+        remember(current_module_.localparams);
+        remember(current_module_.property_declarations);
+        remember(current_module_.sequence_declarations);
+        for (const auto& memory : current_module_.memories) module_let_values_.insert(memory.element.name);
+        for (const auto& function : current_module_.functions) module_let_values_.insert(function.first);
+        for (const auto& task : current_module_.tasks) module_let_values_.insert(task.first);
+        const LetScope* current_scope = nullptr;
+        std::string_view current_package;
+        const auto expand = [&](ExpressionSpan& span, const std::set<std::string>& shadowed,
+                                bool assertion = true, std::vector<AssignmentPatternEntry>* direct_pattern = nullptr) {
+            LetExpansion expansion{shadowed};
+            const bool has_direct_pattern = direct_pattern && !direct_pattern->empty();
+            auto entries = has_direct_pattern ? *direct_pattern : std::vector<AssignmentPatternEntry>{};
+            const LetSite site{current_scope, std::nullopt, current_package};
+            auto tokens = has_direct_pattern ? expand_let_pattern(span, entries, {}, expansion, site)
+                                             : expand_let_tokens(span, {}, expansion, site);
+            if (!expansion.changed) return;
+            if (has_direct_pattern) *direct_pattern = std::move(entries);
+            for (const auto& token : tokens) {
+                if (!assertion && (token.text == "$past" || token.text == "$sampled" ||
+                                   is_sampled_value_function(token.text))) {
+                    fail(token, "sampled-value function in let requires a concurrent assertion in Event Mask",
+                         InputDiagnosticKind::Unsupported);
+                }
+            }
+            span = append_tokens(tokens);
+        };
+        const auto expand_optional = [&](std::optional<ExpressionSpan>& span, const std::set<std::string>& shadowed) {
+            if (span) expand(*span, shadowed);
+        };
+        const auto expand_check = [&](PropertyCheckSyntax& check, const std::set<std::string>& shadowed) {
+            expand_optional(check.sequence, shadowed);
+            expand_optional(check.disable_iff, shadowed);
+        };
+        const auto expand_context_disable = [&](std::size_t declaration) {
+            const auto found = current_module_.assertion_disable_expressions.find(declaration);
+            if (found != current_module_.assertion_disable_expressions.end()) expand(found->second, {});
+        };
+        expand_context_disable(current_module_.first_token);
+        const auto declaration_scope = [](const auto& declaration, std::set<std::string> shadowed) {
+            for (const auto& formal : declaration.formals) shadowed.insert(formal.port.name);
+            for (const auto& local : declaration.locals) shadowed.insert(local.type.name);
+            return shadowed;
+        };
+        for (auto& property : current_module_.property_declarations) {
+            const auto names = declaration_scope(property, {});
+            expand(property.sequence, names);
+            expand_optional(property.disable_iff, names);
+        }
+        for (auto& sequence : current_module_.sequence_declarations)
+            expand(sequence.body, declaration_scope(sequence, {}));
+        for (auto& check : current_module_.property_checks) expand_check(check, {});
+        const auto expand_destination = [&](ExpressionSpan& span, std::set<std::string> names) {
+            if (span.first_token == span.after_last_token) return;
+            names.insert(tokens_[span.first_token].text);
+            expand(span, names, false);
+        };
+        const auto expand_continuous = [&](ContinuousAssignmentSyntax& assignment,
+                                           const std::set<std::string>& names) {
+            expand(assignment.expression, names, false, &assignment.assignment_pattern);
+            if (assignment.concatenated_targets.empty()) expand_destination(assignment.lvalue, names);
+            for (auto& target : assignment.concatenated_targets) expand_destination(target, names);
+        };
+        const auto expand_statement = [&](const auto& self, StatementSyntax& statement,
+                                           std::set<std::string> names) -> void {
+            const auto* parent = current_scope;
+            std::map<std::string, LetDefinition> definitions;
+            for (const auto& child : statement.body) {
+                if (child.kind != StatementKind::LetDeclaration) continue;
+                const auto& definition = procedural_lets_.at(child.expression->first_token);
+                definitions.emplace(definition.name.text, definition);
+            }
+            for (const auto& declaration : statement.local_declarations) {
+                if (definitions.count(declaration.name))
+                    throw ParseError(declaration.location, "local declaration conflicts with let '" + declaration.name + "'");
+                names.insert(declaration.name);
+            }
+            std::set<std::string> values;
+            for (const auto& declaration : statement.local_declarations) values.insert(declaration.name);
+            if (!parent || !parent->procedural) values.insert(names.begin(), names.end());
+            if (statement.loop && statement.loop->declares_variable) values.insert(statement.loop->variable);
+            if (statement.foreach_loop) {
+                for (const auto& index : statement.foreach_loop->indices)
+                    if (index) values.insert(*index);
+            }
+            const LetScope scope{parent, &definitions, std::move(values), true};
+            current_scope = &scope;
+            if (statement.loop) {
+                auto& loop = *statement.loop;
+                if (loop.declares_variable) names.insert(loop.variable);
+                expand(loop.initial, names, false);
+                expand(loop.condition, names, false);
+                if (loop.update) expand(*loop.update, names, false);
+            }
+            if (statement.foreach_loop) {
+                for (const auto& index : statement.foreach_loop->indices)
+                    if (index) names.insert(*index);
+            }
+            if (statement.expression) expand(*statement.expression, names, false);
+            if (statement.assignment) expand(*statement.assignment, names, false, &statement.assignment_pattern);
+            if (statement.nba_delay) expand(*statement.nba_delay, names, false);
+            if (statement.lvalue && statement.concatenated_targets.empty())
+                expand_destination(*statement.lvalue, names);
+            for (auto& target : statement.concatenated_targets) expand_destination(target, names);
+            if (statement.task_call) {
+                for (auto& argument : statement.task_call->arguments) expand(argument, names, false);
+            }
+            statement.body.erase(std::remove_if(statement.body.begin(), statement.body.end(), [](const auto& child) {
+                return child.kind == StatementKind::LetDeclaration;
+            }), statement.body.end());
+            for (auto& child : statement.body) self(self, child, names);
+            for (auto& child : statement.else_body) self(self, child, names);
+            for (auto& item : statement.case_items) {
+                for (auto& label : item.labels) expand(label, names, false);
+                for (auto& child : item.statements) self(self, child, names);
+            }
+            current_scope = parent;
+        };
+        const auto expand_function = [&](FunctionSyntax& function, std::set<std::string> names) {
+            names.insert(function.result.name);
+            for (const auto& input : function.inputs) names.insert(input.name);
+            for (const auto& child : function.body.body) {
+                if (child.kind != StatementKind::LetDeclaration) continue;
+                const auto& definition = procedural_lets_.at(child.expression->first_token);
+                if (names.count(definition.name.text))
+                    fail(definition.name, "function declaration conflicts with let '" + definition.name.text + "'");
+            }
+            const auto saved_package = std::exchange(current_package, function.package_name);
+            expand_statement(expand_statement, function.body, std::move(names));
+            current_package = saved_package;
+        };
+        for (auto& assignment : current_module_.continuous_assignments) expand_continuous(assignment, {});
+        for (auto& process : current_module_.processes) expand_statement(expand_statement, process.body, {});
+        for (auto& entry : current_module_.functions) expand_function(entry.second, {});
+        for (auto& entry : current_module_.tasks) {
+            auto& task = entry.second;
+            std::set<std::string> names;
+            for (auto& argument : task.arguments) {
+                names.insert(argument.value.name);
+                if (argument.default_value) expand(*argument.default_value, names, false);
+            }
+            for (const auto& child : task.body.body) {
+                if (child.kind != StatementKind::LetDeclaration) continue;
+                const auto& definition = procedural_lets_.at(child.expression->first_token);
+                if (names.count(definition.name.text))
+                    fail(definition.name, "task argument conflicts with let '" + definition.name.text + "'");
+            }
+            expand_statement(expand_statement, task.body, std::move(names));
+        }
+        const auto visit = [&](const auto& self, GenerateSyntax& item, const LetScope* parent,
+                               std::optional<std::string> genvar = std::nullopt) -> void {
+            LetScope scope{parent, nullptr};
+            if (genvar) scope.values.insert(*genvar);
+            if (item.kind == GenerateKind::Block) {
+                const auto found = generated_lets_.find(item.first_token);
+                if (found != generated_lets_.end()) scope.definitions = &found->second;
+                for (const auto& child : item.body) {
+                    for (const auto& signal : child.declarations) scope.values.insert(signal.name);
+                    for (const auto& constant : child.constants) scope.values.insert(constant.name);
+                    if (child.function) scope.values.insert(child.function->result.name);
+                    if (child.property_declaration) scope.values.insert(child.property_declaration->name);
+                    if (child.sequence_declaration) scope.values.insert(child.sequence_declaration->name);
+                }
+                if (scope.definitions) {
+                    for (const auto& entry : *scope.definitions) {
+                        if (scope.values.count(entry.first))
+                            fail(entry.second.name, "let conflicts with generate declaration '" + entry.first + "'");
+                    }
+                }
+                parent = &scope;
+            }
+            current_scope = parent;
+            if (item.assertion_default) expand_context_disable(item.first_token);
+            if (item.property_check) expand_check(*item.property_check, {});
+            if (item.assignment) expand_continuous(*item.assignment, {});
+            if (item.process) expand_statement(expand_statement, item.process->body, {});
+            if (item.function) expand_function(*item.function, {});
+            for (auto& child : item.body)
+                self(self, child, parent, item.kind == GenerateKind::Loop ? std::optional(item.variable) : std::nullopt);
+            for (auto& child : item.else_body) self(self, child, parent);
+        };
+        for (auto& item : current_module_.generate_items) visit(visit, item, nullptr);
+
+        const auto attach = [&](const auto& self, GenerateSyntax& item) -> void {
+            if (item.kind == GenerateKind::Let) {
+                if (const auto found = let_captures_.find(item.first_token); found != let_captures_.end()) {
+                    for (const auto& name : found->second) {
+                        GenerateSyntax capture;
+                        capture.variable = name;
+                        item.body.push_back(std::move(capture));
+                    }
+                }
+                return;
+            }
+            for (auto& child : item.body) self(self, child);
+            for (auto& child : item.else_body) self(self, child);
+        };
+        for (auto& item : current_module_.generate_items) attach(attach, item);
+    }
+
+    void parse_sequence_declaration(std::optional<SequenceDeclarationSyntax>* generated = nullptr) {
         const auto keyword = expect("sequence");
         const auto name = expect_identifier("sequence name");
+        std::vector<SvaFormalSyntax> formals;
+        std::map<std::string, ExpressionSpan> formal_defaults;
         if (accept("(") && !accept(")")) {
-            fail(current(), "named sequence parameters are outside the four-state development profile",
-                 InputDiagnosticKind::Unsupported);
+            if (!current_module_active_ || generate_depth_ != 0 ||
+                profile_ != SyntaxProfile::EventMaskSynthesisDevelopment)
+                fail(current(), "named sequence parameters require module scope in Event Mask",
+                     InputDiagnosticKind::Unsupported);
+            parse_sva_formals(formals, formal_defaults, "sequence");
         }
         expect(";");
+        auto locals = parse_sva_local_variables();
         const auto begin = index_;
+        sva_formals_in_scope_ = &formals;
         parse_sva_sequence(false);
+        sva_formals_in_scope_ = nullptr;
         const ExpressionSpan body{begin, index_};
         expect(";");
         expect("endsequence");
@@ -2667,43 +5276,77 @@ private:
             const auto end_name = expect_identifier("endsequence label");
             if (end_name.text != name.text) fail(end_name, "endsequence label differs from declaration");
         }
-        current_module_.sequence_declarations.push_back({name.text, keyword.location, body});
+        if (locals.empty() && generate_depth_ == 0 &&
+            (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment || profile_ == SyntaxProfile::LivenessDevelopment)) {
+            for (auto i = body.first_token; i < body.after_last_token; ++i)
+                tokens_[i].property_declaration_scope = true;
+        }
+        SequenceDeclarationSyntax declaration{name.text, keyword.location, body,
+            std::move(locals), std::move(formals), std::move(formal_defaults)};
+        if (generated) *generated = std::move(declaration);
+        else current_module_.sequence_declarations.push_back(std::move(declaration));
     }
 
-    void parse_property_declaration() {
+    void parse_property_declaration(std::optional<PropertyDeclarationSyntax>* generated = nullptr) {
         const auto keyword = expect("property");
         const auto name = expect_identifier("property name");
         const bool reusable = current_module_active_ && profile_ == SyntaxProfile::FourStateDevelopment;
-        if (reusable && accept("(") && !accept(")")) {
-            fail(current(), "named property parameters are outside the four-state development profile",
-                 InputDiagnosticKind::Unsupported);
+        const bool liveness = current_module_active_ && profile_ == SyntaxProfile::LivenessDevelopment;
+        const bool typed_formals = current_module_active_ && profile_ == SyntaxProfile::EventMaskSynthesisDevelopment;
+        std::vector<SvaFormalSyntax> formals;
+        std::map<std::string, ExpressionSpan> formal_defaults;
+        if ((reusable || liveness || typed_formals) && accept("(") && !accept(")")) {
+            if ((!typed_formals && !liveness) || (generate_depth_ != 0 && (!liveness || generate_scopes_.empty())))
+                fail(current(), profile_ == SyntaxProfile::FourStateDevelopment
+                    ? "named property parameters are outside the four-state profile"
+                    : "typed property parameters require module scope",
+                     InputDiagnosticKind::Unsupported);
+            parse_sva_formals(formals, formal_defaults, "property");
+            if (liveness && std::any_of(formals.begin(), formals.end(), [](const auto& formal) {
+                    return formal.kind != SvaFormalKind::Packed;
+                }))
+                fail(name, "named liveness properties require packed data formals",
+                     InputDiagnosticKind::Unsupported);
         }
         expect(";");
+        auto locals = parse_sva_local_variables();
         bool falling_edge = false;
         const bool edge_sampling = reusable || profile_ == SyntaxProfile::EventMaskSynthesisDevelopment;
-        const auto clock = reusable && !at("@") ? std::string{} :
-            parse_event_control(nullptr, edge_sampling ? &falling_edge : nullptr);
+        const bool infer_clock = reusable || liveness ||
+            (current_module_active_ && profile_ == SyntaxProfile::EventMaskSynthesisDevelopment);
+        sva_formals_in_scope_ = &formals;
+        bool bare_event_formal = false;
+        const auto clock = infer_clock && !at("@") ? std::string{} :
+            parse_event_control(nullptr, edge_sampling ? &falling_edge : nullptr, &bare_event_formal, true);
         const auto disabled = parse_disable_iff(";");
         const auto sequence_first = index_;
         parse_property_body(";");
+        sva_formals_in_scope_ = nullptr;
         const ExpressionSpan sequence{sequence_first, index_};
         if (!reusable || !at("endproperty")) expect(";");
         expect("endproperty");
-        if (reusable && accept(":")) {
+        if ((reusable || liveness) && accept(":")) {
             const auto end_name = expect_identifier("endproperty label");
             if (end_name.text != name.text) fail(end_name, "endproperty label differs from declaration");
         }
-        if (generate_depth_ == 0) {
+        PropertyDeclarationSyntax declaration{name.text, keyword.location, clock, sequence, disabled, falling_edge,
+            std::move(locals), std::move(formals), std::move(formal_defaults), bare_event_formal};
+        if (generated) {
+            *generated = std::move(declaration);
+        } else if (generate_depth_ == 0) {
+            if (liveness)
+                for (auto i = sequence.first_token; i < sequence.after_last_token; ++i)
+                    tokens_[i].property_declaration_scope = true;
             auto& declarations = current_module_active_
                 ? current_module_.property_declarations : standalone_declarations_;
-            declarations.push_back(
-                PropertyDeclarationSyntax{name.text, keyword.location, clock, sequence, disabled, falling_edge});
+            declarations.push_back(std::move(declaration));
         }
     }
 
     void parse_property_check(std::optional<Token> label = std::nullopt,
                               std::optional<PropertyCheckSyntax>* generated = nullptr) {
-        const auto keyword = advance(); // assert, assume, or cover
+        const auto keyword = advance();
+        const bool restriction = keyword.text == "restrict";
         expect("property");
         expect("(");
         PropertyCheckSyntax check;
@@ -2711,7 +5354,8 @@ private:
         if (label) check.label = label->text;
         if (keyword.text == "assert") {
             check.kind = PropertyCheckKind::Assert;
-        } else if (keyword.text == "assume") {
+        } else if (keyword.text == "assume" || restriction) {
+            // Formal restrictions constrain the same traces as assumptions.
             check.kind = PropertyCheckKind::Assume;
         } else {
             check.kind = PropertyCheckKind::Cover;
@@ -2719,21 +5363,41 @@ private:
         if (at("@")) {
             const bool edge_sampling = profile_ == SyntaxProfile::FourStateDevelopment ||
                 profile_ == SyntaxProfile::EventMaskSynthesisDevelopment;
-            check.clock = parse_event_control(nullptr, edge_sampling ? &check.falling_edge : nullptr);
+            check.clock = parse_event_control(nullptr, edge_sampling ? &check.falling_edge : nullptr, nullptr, true);
             check.disable_iff = parse_disable_iff(")");
             const auto sequence_first = index_;
             parse_property_body(")");
             check.sequence = ExpressionSpan{sequence_first, index_};
+        } else if (current_module_active_ && profile_ == SyntaxProfile::EventMaskSynthesisDevelopment) {
+            if (current().kind == TokenKind::Identifier && look().text == ")") {
+                const auto begin = index_;
+                check.property_reference = advance().text;
+                check.sequence = ExpressionSpan{begin, index_};
+            } else {
+                check.disable_iff = parse_disable_iff(")");
+                const auto begin = index_;
+                parse_property_body(")");
+                check.sequence = ExpressionSpan{begin, index_};
+            }
         } else {
+            const auto reference_first = index_;
             const auto reference = expect_identifier("property reference");
             check.property_reference = reference.text;
-            if (current_module_active_ && profile_ == SyntaxProfile::FourStateDevelopment &&
-                accept("(") && !accept(")")) {
-                fail(current(), "named property arguments are outside the four-state development profile",
-                     InputDiagnosticKind::Unsupported);
+            if (current_module_active_ && (profile_ == SyntaxProfile::FourStateDevelopment ||
+                profile_ == SyntaxProfile::LivenessDevelopment) && accept("(") && !accept(")")) {
+                if (profile_ != SyntaxProfile::LivenessDevelopment)
+                    fail(current(), "named property arguments are outside this development profile",
+                         InputDiagnosticKind::Unsupported);
+                parse_packed_assertion_actuals();
+                expect(")");
             }
+            if (current_module_active_ && profile_ == SyntaxProfile::LivenessDevelopment)
+                check.sequence = ExpressionSpan{reference_first, index_};
         }
         expect(")");
+        if (restriction && !at(";")) {
+            fail(current(), "restrict property requires ';' immediately after the property");
+        }
         if ((profile_ == SyntaxProfile::EventMaskSynthesisDevelopment ||
                 profile_ == SyntaxProfile::FourStateDevelopment) &&
             check.kind != PropertyCheckKind::Cover && at("else")) {
@@ -2742,7 +5406,8 @@ private:
             expect(";");
         }
         if (generated) {
-            if (!check.sequence) {
+            if (!check.sequence &&
+                !(profile_ == SyntaxProfile::LivenessDevelopment && check.property_reference)) {
                 fail(keyword, "generated property check requires an inline clocked property",
                      InputDiagnosticKind::Unsupported);
             }
@@ -2783,12 +5448,51 @@ private:
 
     bool supports_finite_sequence_composition() const {
         return profile_ == SyntaxProfile::FourStateDevelopment ||
-            profile_ == SyntaxProfile::EventMaskSynthesisDevelopment;
+            profile_ == SyntaxProfile::EventMaskSynthesisDevelopment ||
+            profile_ == SyntaxProfile::LivenessDevelopment;
     }
 
-    void parse_sva_sequence(bool allow_implication) {
+    bool property_operator_at(std::string_view keyword) const {
+        if (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment)
+            return keyword == "implies" || keyword == "until" || keyword == "until_with";
+        if (profile_ == SyntaxProfile::LivenessDevelopment)
+            return keyword == "until" || keyword == "until_with" ||
+                keyword == "s_until" || keyword == "s_until_with";
+        return false;
+    }
+
+    bool accept_property_operator() {
+        if (!property_operator_at(current().text)) return false;
+        advance();
+        return true;
+    }
+
+    bool parenthesized_property_operator() const {
+        if (!at("(")) return false;
+        std::size_t nesting = 1;
+        for (auto i = index_ + 1; i < tokens_.size(); ++i) {
+            const auto& text = tokens_[i].text;
+            if (property_operator_at(text)) return true;
+            if (text == ";" || (text == ")" && --nesting == 0)) return false;
+            if (text == "(") ++nesting;
+        }
+        return false;
+    }
+
+    void parse_sva_sequence(bool allow_implication, std::string_view property_terminator = {},
+                            bool stop_before_property_operator = false) {
         const bool previous = in_sva_;
         in_sva_ = true;
+        const auto sample_clock = [&]() {
+            if (!at("@")) return;
+            if (profile_ != SyntaxProfile::EventMaskSynthesisDevelopment || !current_module_active_) {
+                fail(current(), "explicit SVA clock handoff requires a module Event Mask property",
+                     InputDiagnosticKind::Unsupported);
+            }
+            bool falling = false;
+            parse_event_control(nullptr, &falling);
+        };
+        sample_clock();
         if (at("not")) {
             fail(current(), "SVA property operator 'not' is outside the finite sequence profile",
                  InputDiagnosticKind::Unsupported);
@@ -2804,39 +5508,147 @@ private:
             parse_repetition_suffix();
             while (accept("##")) {
                 parse_sva_sequence_delay();
+                sample_clock();
                 parse_expression();
                 parse_repetition_suffix();
             }
-        } while ((supports_finite_sequence_composition() &&
-                  (accept("or") || accept("and") || accept("intersect"))) ||
-                 (profile_ == SyntaxProfile::FourStateDevelopment &&
-                  (accept("within") || accept("throughout"))));
+        } while (supports_finite_sequence_composition() &&
+                 (accept("or") || accept("and") || accept("intersect") ||
+                  accept("within") || accept("throughout")));
         if (allow_implication && (at("|->") || at("|=>"))) {
             advance();
-            if (at("s_eventually")) {
-                if (profile_ != SyntaxProfile::LivenessDevelopment) {
-                    fail(current(), "s_eventually requires the liveness development profile",
-                         InputDiagnosticKind::Unsupported);
-                }
+            std::size_t wrappers = 0;
+            while (look(wrappers).text == "(") ++wrappers;
+            const auto after_clock = wrappers + 5;
+            auto keyword = after_clock;
+            while (look(keyword).text == "(") ++keyword;
+            const auto& response = look(keyword).text;
+            const bool nexttime = response == "nexttime" || response == "s_nexttime";
+            const bool finite_range = response == "eventually" || response == "s_always";
+            const bool event_liveness = profile_ == SyntaxProfile::EventMaskSynthesisDevelopment &&
+                look(wrappers).text == "@" && look(wrappers + 1).text == "(" &&
+                look(wrappers + 4).text == ")" &&
+                (nexttime || finite_range || response == "s_eventually" || response == "always");
+            if (event_liveness) {
+                for (std::size_t i = 0; i < wrappers; ++i) expect("(");
+                bool falling = false;
+                parse_event_control(nullptr, &falling);
+                for (auto i = after_clock; i < keyword; ++i) expect("(");
                 advance();
-                if (at("[")) {
-                    fail(current(), "ranged s_eventually is outside the liveness development profile",
-                         InputDiagnosticKind::Unsupported);
+                if (nexttime) {
+                    if (accept("[")) {
+                        parse_constant_bound("nexttime offset", true);
+                        expect("]");
+                    }
+                } else if (finite_range || at("[")) {
+                    parse_liveness_eventual_range(finite_range);
+                }
+                parse_expression();
+                for (auto i = after_clock; i < keyword; ++i) expect(")");
+                for (std::size_t i = 0; i < wrappers; ++i) expect(")");
+            } else if (!parse_liveness_temporal(property_terminator)) {
+                std::size_t operand = 0;
+                while (look(operand).text == "(") ++operand;
+                const bool event_property = profile_ == SyntaxProfile::EventMaskSynthesisDevelopment;
+                if (at_sequence_strength(operand) || at_property_abort(operand) ||
+                    (event_property && look(operand).text == "if") || parenthesized_property_operator()) {
+                    parse_property_body(property_terminator);
+                } else {
+                    parse_sva_sequence(false, {}, true);
+                    if (accept_property_operator()) parse_sva_sequence(false);
                 }
             }
-            parse_sva_sequence(false);
             if (at("|->") || at("|=>")) {
                 fail(current(), "chained SVA implications are outside the Phase 0 grammar",
                      InputDiagnosticKind::Unsupported);
             }
         }
         if (at("and") || at("or") || at("intersect") || at("throughout") ||
-            at("within") || at("iff") || at("implies") || at("until") ||
-            at("s_until") || at("until_with") || at("s_until_with")) {
+            at("within") || at("iff") ||
+            ((at("implies") || at("until") || at("until_with") || at("s_until") || at("s_until_with")) &&
+             (!property_operator_at(current().text) || (!stop_before_property_operator && !allow_implication)))) {
             fail(current(), "temporal operator '" + current().text + "' is outside the finite SVA profile",
                  InputDiagnosticKind::Unsupported);
         }
         in_sva_ = previous;
+    }
+
+    bool parse_liveness_temporal(std::string_view terminator) {
+        const bool nexttime = at("nexttime") || at("s_nexttime");
+        const bool temporal = nexttime || at("s_eventually") || at("eventually") || at("always") || at("s_always");
+        if (temporal && profile_ != SyntaxProfile::LivenessDevelopment)
+            fail(current(), current().text + " requires the liveness development profile",
+                 InputDiagnosticKind::Unsupported);
+        const bool finite_range_required = at("eventually") || at("s_always");
+        const bool strong_delay = profile_ == SyntaxProfile::LivenessDevelopment &&
+            at("strong") && look().text == "(";
+        if (!temporal && !strong_delay) return false;
+        const auto keyword = advance();
+        if (strong_delay) {
+            expect("(");
+            if (!accept("##")) {
+                parse_expression();
+                if (accept("[*")) {
+                    parse_constant_bound("liveness repetition lower bound", false);
+                    expect(":");
+                    if (!accept("$"))
+                        fail(current(), "liveness repetition requires an unbounded upper bound",
+                             InputDiagnosticKind::Unsupported);
+                    expect("]");
+                } else if (accept("[")) {
+                    expect("+");
+                    expect("]");
+                } else {
+                    fail(keyword, "liveness strong requires ##[m:$] or a positive unbounded repetition",
+                         InputDiagnosticKind::Unsupported);
+                }
+                expect("##");
+                if (current().kind != TokenKind::Number)
+                    fail(current(), "liveness repetition requires ##0 or ##1",
+                         InputDiagnosticKind::Unsupported);
+                validate_number(current(), {});
+                advance();
+            } else {
+                if (!at("["))
+                    fail(keyword, "liveness strong requires a leading ##[m:$] delay",
+                         InputDiagnosticKind::Unsupported);
+                parse_liveness_eventual_range();
+            }
+        } else if (nexttime) {
+            if (accept("[")) {
+                parse_constant_bound("nexttime offset", true);
+                expect("]");
+            }
+            std::size_t operand = 0;
+            while (look(operand).text == "(") ++operand;
+            const auto& head = look(operand).text;
+            if (head == "nexttime" || head == "s_nexttime" || head == "always" || head == "s_always" ||
+                head == "eventually" || head == "s_eventually" || at_sequence_strength(operand) ||
+                at_property_abort(operand) || parenthesized_property_operator()) {
+                if (++sva_conditional_depth_ > 32)
+                    fail(keyword, "nexttime property exceeds the nesting limit", InputDiagnosticKind::Unsupported);
+                parse_property_body(terminator);
+                --sva_conditional_depth_;
+                return true;
+            }
+        } else if (at("[")) {
+            parse_liveness_eventual_range(finite_range_required);
+        } else if (finite_range_required) {
+            fail(current(), keyword.text + " requires a finite range [m:n]");
+        }
+        parse_sva_sequence(false);
+        if (strong_delay) expect(")");
+        return true;
+    }
+
+    void parse_liveness_eventual_range(bool finite_range_required = false) {
+        expect("[");
+        parse_constant_bound("liveness delay lower bound", true);
+        expect(":");
+        if (finite_range_required && at("$"))
+            fail(current(), "this liveness operator requires a finite upper bound");
+        if (!accept("$")) parse_constant_bound("liveness delay upper bound", true);
+        expect("]");
     }
 
     void parse_sva_sequence_delay() {
@@ -2874,15 +5686,20 @@ private:
     }
 
     void parse_repetition_suffix() {
-        if (at("[") && (look().text == "->" || look().text == "=")) {
-            fail(look(), "goto and nonconsecutive repetition are outside the finite SVA profile",
-                 InputDiagnosticKind::Unsupported);
+        const bool counted = at("[") && (look().text == "->" || look().text == "=");
+        if (counted) {
+            if (profile_ != SyntaxProfile::EventMaskSynthesisDevelopment) {
+                fail(look(), "goto and nonconsecutive repetition require the Event Mask synthesis profile",
+                     InputDiagnosticKind::Unsupported);
+            }
+            advance();
+            advance();
         }
         if (at("[") && look().text == "+" && look(2).text == "]") {
             fail(look(), "unbounded repetition is outside the finite SVA profile",
                  InputDiagnosticKind::Unsupported);
         }
-        if (!accept("[*")) return;
+        if (!counted && !accept("[*")) return;
         if (at("]")) {
             fail(current(), "unbounded repetition is outside the finite SVA profile",
                  InputDiagnosticKind::Unsupported);
@@ -2990,8 +5807,30 @@ private:
         }
     }
 
+    bool assertion_default_at() const {
+        return profile_ == SyntaxProfile::EventMaskSynthesisDevelopment &&
+            (at("clocking") || (at("default") && (look().text == "clocking" || look().text == "disable")));
+    }
+
     std::optional<GenerateSyntax> parse_generate_item() {
+        if (at("covergroup"))
+            fail(current(), "covergroup in generate is outside the static coverage profile",
+                 InputDiagnosticKind::Unsupported);
         parse_synthesis_attributes();
+        if (assertion_default_at()) {
+            const bool local = !generate_scopes_.empty();
+            auto& defaults = local ? generate_scopes_.back().assertions : module_assertion_defaults_;
+            GenerateSyntax item;
+            item.first_token = index_;
+            item.location = current().location;
+            item.assertion_default = true;
+            const auto source = local ? index_ : current_module_.first_token;
+            if (at("default") && look().text == "disable") parse_default_disable(defaults, source);
+            else parse_assertion_clocking(defaults, source);
+            item.after_last_token = index_;
+            if (local) return item;
+            return std::nullopt;
+        }
         reject_unsupported_clocking_declaration();
         const auto first = index_;
         const auto location = current().location;
@@ -3017,8 +5856,9 @@ private:
             return node;
         }
         if (accept("case")) {
-            if (!synthesis && profile_ != SyntaxProfile::FourStateDevelopment) {
-                fail(tokens_[first], "generate case requires the event-mask or four-state development profile",
+            if (!synthesis && profile_ != SyntaxProfile::FourStateDevelopment &&
+                profile_ != SyntaxProfile::LivenessDevelopment) {
+                fail(tokens_[first], "generate case requires the event-mask, four-state or liveness development profile",
                      InputDiagnosticKind::Unsupported);
             }
             expect("(");
@@ -3076,6 +5916,18 @@ private:
         }
         if (at("begin")) {
             return parse_generate_branch();
+        }
+        if (at("let")) {
+            if (generate_scopes_.empty())
+                fail(current(), "a generated let requires a lexical generate block",
+                     InputDiagnosticKind::Unsupported);
+            GenerateSyntax item;
+            item.kind = GenerateKind::Let;
+            item.location = location;
+            item.first_token = first;
+            parse_module_let();
+            item.after_last_token = index_;
+            return item;
         }
         if (profile_ == SyntaxProfile::FourStateDevelopment && !generate_scopes_.empty()) {
             if (at("export")) {
@@ -3147,7 +5999,8 @@ private:
             }
             node.after_last_token = index_;
             return node;
-        } else if ((synthesis || profile_ == SyntaxProfile::FourStateDevelopment) &&
+        } else if ((synthesis || profile_ == SyntaxProfile::FourStateDevelopment ||
+                    profile_ == SyntaxProfile::LivenessDevelopment) &&
                    (property_check_at() || labeled_property_check())) {
             GenerateSyntax node;
             node.location = location;
@@ -3158,6 +6011,14 @@ private:
                 expect(":");
             }
             parse_property_check(label, &node.property_check);
+            node.after_last_token = index_;
+            return node;
+        } else if (profile_ == SyntaxProfile::LivenessDevelopment && (at("property") || at("sequence"))) {
+            GenerateSyntax node;
+            node.location = location;
+            node.first_token = first;
+            if (at("property")) parse_property_declaration(&node.property_declaration);
+            else parse_sequence_declaration(&node.sequence_declaration);
             node.after_last_token = index_;
             return node;
         } else if (at("sequence")) {
@@ -3331,7 +6192,7 @@ private:
         }
         const bool single_item_scope = (profile_ == SyntaxProfile::FourStateDevelopment ||
             profile_ == SyntaxProfile::EventMaskSynthesisDevelopment) &&
-            (at("typedef") || property_check_at() || labeled_property_check());
+            (at("typedef") || at("let") || property_check_at() || labeled_property_check() || assertion_default_at());
         if (!at("begin") && !single_item_scope) {
             auto item = parse_generate_item();
             if (!item) {
@@ -3352,6 +6213,7 @@ private:
         block.location = location;
         block.first_token = first;
         generate_scopes_.emplace_back();
+        generate_scopes_.back().first_token = first;
         if (!genvar.empty()) {
             generate_scopes_.back().values.emplace(genvar, GenerateValue{
                 {ScalarType::Integer, true, std::nullopt}, false});
@@ -3377,6 +6239,10 @@ private:
         if (!exports.empty())
             fail(tokens_[exports.begin()->second], "DPI-C export needs a supported stub in the same generate block",
                  InputDiagnosticKind::Unsupported);
+        auto& defaults = generate_scopes_.back().assertions;
+        if (defaults.default_clocking || defaults.disable || !defaults.clocks.empty()) {
+            generated_assertion_defaults_.emplace(first, std::move(defaults));
+        }
         generate_scopes_.pop_back();
         if (!single_item_scope) {
             expect("end");
@@ -3446,6 +6312,19 @@ private:
         instance.instance_name = instance_name.text;
         instance.parameter_overrides = std::move(parameter_overrides);
         expect("(");
+        const auto parse_actual = [&]() -> ExpressionSpan {
+            const auto begin = index_;
+            if (at(",") || at(")")) return {begin, begin};
+            if (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment && (at("posedge") || at("negedge"))) {
+                advance();
+                expect_identifier("checker event actual clock signal");
+                if (!at(",") && !at(")"))
+                    fail(current(), "checker event actual requires one scalar identifier without a qualifier",
+                         InputDiagnosticKind::Unsupported);
+                return {begin, index_};
+            }
+            return parse_expression_span();
+        };
         if (!at(")")) {
             do {
                 if (accept(".")) {
@@ -3459,7 +6338,7 @@ private:
                             connection.implicit_named = true;
                         } else {
                             expect("(");
-                            connection.actual = at(")") ? ExpressionSpan{index_, index_} : parse_expression_span();
+                            connection.actual = parse_actual();
                             expect(")");
                         }
                         instance.port_connections.push_back(std::move(connection));
@@ -3473,7 +6352,7 @@ private:
                 }
                 PortConnectionSyntax connection;
                 connection.location = current().location;
-                connection.actual = (at(",") || at(")")) ? ExpressionSpan{index_, index_} : parse_expression_span();
+                connection.actual = parse_actual();
                 instance.port_connections.push_back(std::move(connection));
             } while (accept(","));
         }
@@ -3500,14 +6379,21 @@ private:
 
     std::string register_type_width_query(const PackedType& type, const SourceLocation& location,
                                           std::size_t start, bool cast = false,
-                                          std::optional<std::size_t> owner_depth = std::nullopt) {
-        const auto name = std::string(type_width_prefix) + (active_package_.empty() ?
-            "module/" + current_module_.name : "package/" + active_package_ + "::") + "/" + std::to_string(start);
+                                          std::optional<std::size_t> owner_depth = std::nullopt,
+                                          std::string_view stable_package_name = {},
+                                          std::vector<ParameterSyntax>* local_constants = nullptr) {
+        const auto name = !stable_package_name.empty()
+            ? std::string(type_width_prefix) + "package-let/" + std::string(stable_package_name)
+            : std::string(type_width_prefix) + (active_package_.empty()
+                ? "module/" + current_module_.name : "package/" + active_package_ + "::") + "/" + std::to_string(start);
+        if (!stable_package_name.empty() && package_constant_index_.count(name)) return name;
         ParameterSyntax query{name, location, type.scalar, type.is_signed, std::nullopt, true,
             type.range, std::nullopt, initializer_order_.value_or(start), type.fields, {}, type.additional_ranges,
             std::nullopt, std::nullopt, true};
         const auto depth = owner_depth.value_or(generate_scopes_.size());
-        if (depth != 0) {
+        if (local_constants) {
+            local_constants->push_back(std::move(query));
+        } else if (depth != 0) {
             if (cast) query.enum_type = type.enum_type;
             generate_scopes_[depth - 1].constants.push_back(std::move(query));
         } else if (active_package_.empty()) current_module_.localparams.push_back(std::move(query));
@@ -3579,6 +6465,8 @@ private:
             fail(keyword, "$bits of a packed type requires module or package scope", InputDiagnosticKind::Unsupported);
         }
         expect("(");
+        if (is_checker_event(current()))
+            fail(current(), "checker event input has no packed data width", InputDiagnosticKind::Unsupported);
         std::optional<PackedType> expression_type;
         const bool expression_scope = active_subprogram_types_ || (current_module_active_ && active_package_.empty());
         bool unpacked_element = false;
@@ -3855,6 +6743,8 @@ private:
     }
 
     void parse_primary() {
+        if (is_checker_event(current()))
+            fail(current(), "checker event input cannot be read as a data value", InputDiagnosticKind::Unsupported);
         if (current().kind == TokenKind::Identifier && parse_packed_cast()) return;
         if (active_size_cast_prefix_ != index_ && parse_size_cast()) return;
         if (at("'{") && allow_runtime_assignment_pattern_) {
@@ -3930,6 +6820,13 @@ private:
                 expect(")");
                 return;
             }
+            if ((in_sva_ || in_disable_condition_) &&
+                profile_ == SyntaxProfile::EventMaskSynthesisDevelopment && accept("$sampled")) {
+                expect("(");
+                parse_expression();
+                expect(")");
+                return;
+            }
             if (current().text == "$past") {
                 parse_past_call();
                 return;
@@ -3954,7 +6851,9 @@ private:
             if (in_sva_ && supports_finite_sequence_composition() && accept("first_match")) {
                 expect("(");
                 parse_sva_sequence(false);
-                if (at(",")) {
+                if (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment && current_module_active_) {
+                    parse_sva_match_items();
+                } else if (at(",")) {
                     fail(current(), "first_match sequence match items are outside this profile",
                          InputDiagnosticKind::Unsupported);
                 }
@@ -3967,7 +6866,7 @@ private:
                 fail(current(), "temporal operator '" + current().text + "' is outside the finite SVA profile",
                      InputDiagnosticKind::Unsupported);
             }
-            const bool standalone = in_sva_ && !current_module_active_;
+            const bool standalone = in_sva_ && !current_module_active_ && !in_let_declaration_;
             if (!current().text.empty() && current().text.front() == '$' &&
                 !(standalone && at("$root"))) {
                 fail(current(), "unsupported system function " + current().text,
@@ -3979,22 +6878,50 @@ private:
                 if (index_ > first + 1) hierarchical_operands_.emplace(first, std::make_pair(index_, std::move(name)));
             } else {
                 const auto name = advance();
-                const bool allow_calls = current_module_active_ || function_result_.has_value();
+                const bool allow_calls = current_module_active_ || function_result_.has_value() || in_let_declaration_;
+                bool let_call = !at("::") && (module_lets_.count(name.text) ||
+                    (!active_package_.empty() && package_lets_.count(active_package_ + "::" + name.text)) ||
+                    (current_module_active_ && imported_let(name, false)) ||
+                    std::any_of(procedural_let_parse_scopes_.rbegin(), procedural_let_parse_scopes_.rend(),
+                        [&](const auto& scope) { return scope.count(name.text) != 0; }) ||
+                    std::any_of(generate_scopes_.rbegin(), generate_scopes_.rend(), [&](const auto& scope) {
+                        const auto declarations = generated_lets_.find(scope.first_token);
+                        return declarations != generated_lets_.end() && declarations->second.count(name.text);
+                    }));
                 if (accept("::")) {
                     const auto member = expect_identifier("package member");
                     const auto qualified = name.text + "::" + member.text;
+                    let_call = package_lets_.count(qualified) != 0;
                     if (allow_calls && at("(")) {
                         if (!package_names_.count(name.text)) fail(name, "unknown package '" + name.text + "'");
-                    } else if (!package_constant_index_.count(qualified)) {
+                    } else if (!package_constant_index_.count(qualified) && !let_call) {
                         fail(member, "unknown package constant '" + qualified + "'");
                     }
                 }
                 if (allow_calls && accept("(")) {
-                    if (!at(")")) {
+                    if (let_call || (in_sva_ && profile_ == SyntaxProfile::EventMaskSynthesisDevelopment)) {
+                        do {
+                            if (accept(".")) {
+                                expect_identifier(let_call ? "named let argument" : "named assertion argument");
+                                expect("(");
+                                if (!at(")")) {
+                                    if (let_call) parse_expression();
+                                    else parse_sva_actual_argument();
+                                }
+                                expect(")");
+                            } else if (!at(",") && !at(")")) {
+                                if (let_call) parse_expression();
+                                else parse_sva_actual_argument();
+                            }
+                        } while (accept(","));
+                    } else if (in_sva_ && profile_ == SyntaxProfile::LivenessDevelopment) {
+                        parse_packed_assertion_actuals();
+                    } else if (!at(")")) {
                         do { parse_expression(); } while (accept(","));
                     }
                     expect(")");
-                    return;
+                    if (!in_sva_ || !at(".") ||
+                        (look().text != "triggered" && look().text != "matched")) return;
                 }
             }
             while (at(".") || at("[")) {
@@ -4021,6 +6948,8 @@ private:
         if (accept("(")) {
             if (in_sva_) {
                 parse_sva_sequence(false);
+                if (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment && current_module_active_)
+                    parse_sva_match_items();
             } else {
                 parse_expression();
             }
@@ -4070,10 +6999,19 @@ private:
         expect("(");
         parse_expression();
         if (accept(",")) {
-            parse_constant_bound("$past delay", false);
+            if (!at(",") || profile_ != SyntaxProfile::EventMaskSynthesisDevelopment)
+                parse_constant_bound("$past delay", false);
             if (at(",")) {
-                fail(current(), "$past gating and alternate clocks are outside the finite SVA profile",
-                     InputDiagnosticKind::Unsupported);
+                if (profile_ != SyntaxProfile::EventMaskSynthesisDevelopment) {
+                    fail(current(), "$past gating requires Event Mask synthesis",
+                         InputDiagnosticKind::Unsupported);
+                }
+                advance();
+                if (!at(",")) parse_expression();
+                if (accept(",")) {
+                    bool falling = false;
+                    parse_event_control(nullptr, &falling);
+                }
             }
         }
         expect(")");
@@ -4128,11 +7066,19 @@ private:
         if (digits.empty()) {
             fail(token, "based literal has no digits");
         }
+        if (base == 'd' && profile_ == SyntaxProfile::FourStateDevelopment &&
+            std::string_view("xXzZ?").find(digits.front()) != std::string_view::npos) {
+            if (digits.find_first_not_of('_', 1) != std::string::npos) {
+                fail(token, "decimal X/Z literal requires one X or Z digit");
+            }
+            return;
+        }
         for (const char raw : digits) {
             if (raw == '_') continue;
             const char digit = static_cast<char>(std::tolower(
                 static_cast<unsigned char>(raw)));
-            if (quote == 0 && (digit == 'x' || digit == 'z' || digit == '?')) {
+            if (quote == 0 && profile_ != SyntaxProfile::FourStateDevelopment &&
+                (digit == 'x' || digit == 'z' || digit == '?')) {
                 fail(token, "unsized based literals require known digits in this profile",
                      InputDiagnosticKind::Unsupported);
             }
@@ -4169,6 +7115,8 @@ private:
     std::map<std::size_t, std::pair<std::size_t, std::string>> hierarchical_operands_;
     std::size_t index_ = 0;
     bool in_sva_ = false;
+    const std::vector<SvaFormalSyntax>* sva_formals_in_scope_ = nullptr;
+    bool in_disable_condition_ = false;
     bool allow_case_equality_ = false;
     bool in_constant_expression_ = false;
     std::optional<std::size_t> active_size_cast_prefix_;
@@ -4183,8 +7131,23 @@ private:
     bool has_parameter_port_list_ = false;
     std::size_t generate_depth_ = 0;
     std::size_t procedural_loop_depth_ = 0;
+    std::size_t sva_conditional_depth_ = 0;
     std::size_t packed_struct_depth_ = 0;
     ParsedModule current_module_;
+    std::set<std::string> checker_event_names_;
+    std::map<std::string, LetDefinition> module_lets_;
+    std::map<std::size_t, LetDefinition> procedural_lets_;
+    std::vector<std::set<std::string>> procedural_let_parse_scopes_;
+    std::map<std::size_t, std::map<std::string, LetDefinition>> generated_lets_;
+    std::map<std::size_t, std::set<std::string>> let_captures_;
+    std::map<std::string, LetDefinition> package_lets_;
+    std::set<std::string> unit_let_wildcards_;
+    std::set<std::string> module_let_wildcards_;
+    std::set<std::string> module_let_values_;
+    bool in_let_declaration_ = false;
+    std::size_t package_let_order_ = 0;
+    AssertionDefaults module_assertion_defaults_;
+    std::map<std::size_t, AssertionDefaults> generated_assertion_defaults_;
     std::optional<ExpressionSpan> function_result_;
     std::map<std::string, PackedType>* active_subprogram_types_ = nullptr;
     std::map<std::string, PackedType> active_local_types_;

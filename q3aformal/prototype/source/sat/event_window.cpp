@@ -17,7 +17,8 @@ bool holds(Literal literal, const std::vector<std::int8_t>& assignment) {
 EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
     const std::string& property, TransitionCnfEncoder& encoder, Solver& solver,
     const Limits& limits, bool witness_first,
-    const std::function<void(EventQuery)>& before_query, bool full_frames, EventGoals* goals) {
+    const std::function<void(EventQuery)>& before_query, bool full_frames, EventGoals* goals,
+    const EventQueryObserver& observe) {
     const auto& properties = model.transition.properties;
     const auto target = std::find_if(properties.begin(), properties.end(),
         [&](const auto& check) { return check.name == property; });
@@ -29,7 +30,9 @@ EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
     EventWindowResult result;
     const auto check_feasibility = [&]() {
         if (before_query) before_query(EventQuery::Feasibility);
-        const auto feasible = (goals ? solver.solve_incremental(limits) : solver.solve(limits)).status;
+        const auto answer = goals ? solver.solve_incremental(limits) : solver.solve(limits);
+        if (observe) observe(EventQuery::Feasibility, answer);
+        const auto feasible = answer.status;
         if (feasible == Status::Unsatisfiable) result.outcome = EventWindowOutcome::Inconsistent;
         return feasible == Status::Satisfiable;
     };
@@ -51,27 +54,48 @@ EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
         candidate_frames = std::move(query.violation_frames);
     }
     std::vector<Literal> pending_assumptions;
+    std::vector<const std::string*> assumption_names;
     const auto& last = encoder.frames().back();
     for (const auto& check : properties) {
         if (check.kind != "assume") continue;
         const auto pending = model.pending_at_boundary.find(check.name);
         if (pending != model.pending_at_boundary.end()) {
             pending_assumptions.push_back(last.at(pending->second).at(0));
+            assumption_names.push_back(&check.name);
         }
     }
     const auto solve_candidates = [&]() {
         if (candidates.empty()) return true;
         if (before_query) before_query(EventQuery::Property);
         auto answer = solver.solve_with_temporary_clause(candidates, limits, false, witness_first);
+        if (observe) observe(EventQuery::Property, answer);
         if (answer.status == Status::Unknown) return false;
         if (answer.status == Status::Satisfiable) {
+            const auto open_assumption = [&](const Result& witness) {
+                return std::any_of(pending_assumptions.begin(), pending_assumptions.end(),
+                    [&](const auto pending) { return holds(pending, witness.assignment); });
+            };
+            if (open_assumption(answer)) {
+                // A first hit may leave temporal assumptions unresolved even
+                // when a closed witness exists at the same bound.
+                if (before_query) before_query(EventQuery::Property);
+                const auto selector = static_cast<Literal>(solver.new_variable());
+                auto clause = candidates;
+                clause.push_back(-selector);
+                solver.add_clause(std::move(clause));
+                std::vector<Literal> assumptions{selector};
+                for (const auto pending : pending_assumptions) assumptions.push_back(-pending);
+                auto closed = solver.solve_incremental(limits, assumptions);
+                if (observe) observe(EventQuery::Property, closed);
+                solver.add_clause({-selector});
+                if (closed.status == Status::Satisfiable) answer = std::move(closed);
+            }
             const auto first = std::find_if(candidates.begin(), candidates.end(),
                 [&](const auto candidate) { return holds(candidate, answer.assignment); });
             if (first == candidates.end()) throw std::runtime_error("event window witness lacks a candidate");
             result.outcome = EventWindowOutcome::Witness;
             result.witness_frame = candidate_frames.at(static_cast<std::size_t>(first - candidates.begin()));
-            result.witness_has_open_assumption = std::any_of(pending_assumptions.begin(), pending_assumptions.end(),
-                [&](const auto pending) { return holds(pending, answer.assignment); });
+            result.witness_has_open_assumption = open_assumption(answer);
             result.assignment = std::move(answer.assignment);
             return false;
         }
@@ -99,9 +123,18 @@ EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
         result.outcome = EventWindowOutcome::Complete;
     } else {
         if (before_query) before_query(EventQuery::Boundary);
-        const auto boundary = solver.solve_with_temporary_clause(pending_assumptions, limits).status;
-        if (boundary == Status::Satisfiable) result.outcome = EventWindowOutcome::Incomplete;
-        if (boundary == Status::Unsatisfiable) result.outcome = EventWindowOutcome::Complete;
+        const auto boundary = solver.solve_with_temporary_clause(pending_assumptions, limits);
+        if (observe) observe(EventQuery::Boundary, boundary);
+        if (boundary.status == Status::Satisfiable) {
+            result.outcome = EventWindowOutcome::Incomplete;
+            result.boundary_target_pending = pending != model.pending_at_boundary.end() &&
+                holds(pending_assumptions.back(), boundary.assignment);
+            for (std::size_t i = 0; i < assumption_names.size(); ++i) {
+                if (holds(pending_assumptions[i], boundary.assignment))
+                    result.boundary_pending_assumptions.push_back(*assumption_names[i]);
+            }
+        }
+        if (boundary.status == Status::Unsatisfiable) result.outcome = EventWindowOutcome::Complete;
     }
     return result;
 }
@@ -109,7 +142,7 @@ EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
 EventWindowResult sweep_event_window(const lowering::EventMaskModel& model,
     const std::string& property, TransitionCnfEncoder& encoder, Solver& solver,
     std::uint64_t transitions, const Limits& limits, EventSweepStats& stats,
-    const std::function<void(EventQuery)>& before_query) {
+    const std::function<void(EventQuery)>& before_query, const EventQueryObserver& observe) {
     const auto& properties = model.transition.properties;
     const auto target = std::find_if(properties.begin(), properties.end(),
         [&](const auto& item) { return item.name == property; });
@@ -153,6 +186,7 @@ EventWindowResult sweep_event_window(const lowering::EventMaskModel& model,
 
         if (before_query) before_query(EventQuery::Prefix);
         const auto base = solver.solve_incremental(probe_limits);
+        if (observe) observe(EventQuery::Prefix, base);
         stats.reused_base_clauses += base.reused_clauses;
         if (base.status != Status::Satisfiable) continue;
         const auto selector = static_cast<Literal>(solver.new_variable());
@@ -163,6 +197,7 @@ EventWindowResult sweep_event_window(const lowering::EventMaskModel& model,
         // The selector is scoped to this query. Never retain clauses
         // learned under its assumption as unconditional base learning.
         const auto scoped = solver.solve_incremental(probe_limits, {selector});
+        if (observe) observe(EventQuery::Prefix, scoped);
         stats.reused_base_clauses += scoped.reused_clauses;
         solver.add_clause({-selector});
         if (scoped.status == Status::Unsatisfiable) {
@@ -176,7 +211,7 @@ EventWindowResult sweep_event_window(const lowering::EventMaskModel& model,
         stats.sat_variables = solver.variable_count();
         stats.sat_clauses = solver.clause_count();
     }
-    return classify_event_window(model, property, encoder, solver, limits, false, before_query, true, &goals);
+    return classify_event_window(model, property, encoder, solver, limits, false, before_query, true, &goals, observe);
 }
 
 } // namespace q3a::sat

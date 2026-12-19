@@ -800,6 +800,17 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
         throw std::runtime_error("bundle canonical model identity is invalid");
     }
 
+    std::string cross_path;
+    std::optional<lowering::TIRCoverageCross> source_cross;
+    for (const auto& artifact : artifacts) {
+        if (artifact.second.role != kCrossWitnessRole) continue;
+        const auto& result = manifest.at("result");
+        if (!cross_path.empty() || artifact.first != cross_witness_path(result.at("property").string()) ||
+            manifest.at("command").string() != "bmc" || result.at("status").string() != "COVERED")
+            throw std::runtime_error("invalid coverage cross witness artifact path or result");
+        cross_path = artifact.first;
+    }
+
     const bool compatible_source_pipeline =
         component_fingerprint_matches(manifest, "source_manager",
             q3a::build_info::kComponentHash_source_manager) &&
@@ -811,7 +822,7 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
             q3a::build_info::kComponentHash_lowering_sva);
     std::optional<std::vector<lowering::TIRSignal>> waveform_source_signals;
     const auto source_started = timing.start();
-    if (compatible_source_pipeline || require_source_model) {
+    if (compatible_source_pipeline || require_source_model || !cross_path.empty()) {
         q3a::ProjectInput source_project;
         source_project.profile_id = manifest.at("profile").at("id").string();
         const auto syntax_profile = frontend::project_syntax_profile(source_project.profile_id);
@@ -902,6 +913,14 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
         apply_initial_state_constraints(regenerated, source_project);
         if (q3a::sha256_hex(lowering::serialize_tir(regenerated)) != model_found->second.sha256) {
             throw std::runtime_error("regenerated T-IR differs from the saved model");
+        }
+        if (!cross_path.empty()) {
+            const auto& property = manifest.at("result").at("property").string();
+            const auto source = std::find_if(regenerated.coverage_crosses.begin(), regenerated.coverage_crosses.end(),
+                [&](const auto& cross) { return cross.targets.count(property) != 0; });
+            if (source == regenerated.coverage_crosses.end())
+                throw std::runtime_error("coverage cross witness does not name a source cross target");
+            source_cross.emplace(std::move(*source));
         }
         if (!vcd_path.empty()) waveform_source_signals.emplace(std::move(regenerated.signals));
         output << "Q3A_BUNDLE_SOURCE_MODEL VERIFIED\n";
@@ -1021,11 +1040,15 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
     }
     output << "Q3A_BUNDLE_MODEL_CONTEXT VERIFIED\n";
     const bool activation_witness = run_result.at("status").string() == "ACTIVATION_REACHED";
-    if (activation_witness && command != "bmc") {
-        throw std::runtime_error("activation witness requires the bounded replay command");
+    const bool endpoint_witness = run_result.at("status").string() == "ENDPOINT_REACHED";
+    if ((activation_witness || endpoint_witness) && command != "bmc") {
+        throw std::runtime_error("assertion reachability witness requires the bounded replay command");
     }
     const auto depth = run_result.at("bound").number();
     const auto archived_config = artifacts.find(kRunConfigurationPath);
+    if (endpoint_witness && archived_config == artifacts.end()) {
+        throw std::runtime_error("assertion endpoint bundle requires the original run configuration");
+    }
     if (batch_config && (archived_config == artifacts.end() || run_result.at("status").string() != batch_status)) {
         throw std::runtime_error("checkpoint result disagrees with the evidence bundle verdict");
     }
@@ -1055,9 +1078,12 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
             config.at("reset_initial_policy").string() != expected_reset_policy ||
             config.at("workers").number() != 1 || config.at("timeout_ms").number() > 86400000 ||
             (goal != (target->kind == "cover" ? "cover" : "safety") &&
-             !(goal == "activation" && target->kind == "assert" && engine == "pdr" &&
-               (activation_witness || contradiction))) ||
-            (activation_witness && goal != "activation")) {
+             !(goal == "activation" && target->kind == "assert" &&
+               ((engine == "bmc" && activation_witness) ||
+                (engine == "pdr" && (activation_witness || contradiction)))) &&
+             !(goal == "endpoint" && target->kind == "assert" && engine == "bmc" && endpoint_witness)) ||
+            (activation_witness && goal != "activation") ||
+            (endpoint_witness && goal != "endpoint")) {
             throw std::runtime_error("bundle run configuration does not match its model or property");
         }
         check_assumptions(config, "run configuration");
@@ -1295,7 +1321,7 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
         if (command != "k-induction" || *id == '\0') {
             throw std::runtime_error("induction witness has no matching SAT obligation");
         }
-        if (binary && entry.first != "properties/" + run_property + "/" + filename) {
+        if (binary && entry.first != property_artifact_prefix(run_property) + filename) {
             throw std::runtime_error("indexed induction witness path does not match its property");
         }
         auto& path = binary ? induction_files[id].index : induction_files[id].text;
@@ -1411,7 +1437,8 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
     }
     if (manifest.at("command").string() == "bmc") {
         const auto result_status = manifest.at("result").at("status").string();
-        const auto* expected_kind = activation_witness ? "assertion-activation" :
+        const auto* expected_kind = endpoint_witness ? "assertion-endpoint" :
+            activation_witness ? "assertion-activation" :
             result_status == "COVERED" ? "cover" : "assertion";
         bool trace_artifact_found = false;
         std::string trace_artifact_path;
@@ -1435,14 +1462,18 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
             trace_artifact_path = artifact.first;
             trace_artifact_found = true;
         }
+        if (!cross_path.empty() && !indexed_trace && !trace_artifact_found)
+            throw std::runtime_error("coverage cross witness requires a replay trace");
         if ((!capture_path.empty() || !vcd_path.empty()) && !indexed_trace && !trace_artifact_found) {
             throw std::runtime_error("waveform artifacts require a replay witness");
         }
-        if (activation_witness && (!indexed_trace || !trace_artifact_found || capture_path.empty())) {
-            throw std::runtime_error("activation bundle requires indexed and replay traces with signal capture");
+        if ((activation_witness || endpoint_witness) &&
+            (!indexed_trace || !trace_artifact_found || capture_path.empty())) {
+            throw std::runtime_error("assertion reachability bundle requires indexed and replay traces with signal capture");
         }
         if (indexed_trace || trace_artifact_found) {
-            if ((result_status != "BOUNDED_FAIL" && result_status != "COVERED" && !activation_witness) ||
+            if ((result_status != "BOUNDED_FAIL" && result_status != "COVERED" &&
+                 !activation_witness && !endpoint_witness) ||
                 manifest.at("result").at("algorithm").string() !=
                     "bounded-model-checking") {
                 throw std::runtime_error("BMC bundle result status or algorithm is invalid for witness replay");
@@ -1496,9 +1527,18 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
             const auto replay_frames = [&](const replay::FrameView& frames, std::size_t candidate) {
                 const auto evaluate_started = timing.start();
                 candidate_frame = candidate;
-                replay_result = result_status == "COVERED"
-                    ? replay::validate_bounded_cover_view(tir, frames, property_name, candidate)
+                replay_result = endpoint_witness
+                    ? replay::validate_bounded_endpoint_view(tir, frames, property_name, candidate)
+                    : result_status == "COVERED"
+                        ? replay::validate_bounded_cover_view(tir, frames, property_name, candidate)
                     : replay::validate_bounded_counterexample_view(query_model, frames, property_name, candidate);
+                if (replay_result.validated && source_cross) {
+                    const auto digest = q3a::sha256_generated([&](std::ostream& bytes) {
+                        write_cross_witness(bytes, tir, *source_cross, frames[candidate], property_name, candidate);
+                    });
+                    if (digest != artifacts.at(cross_path).sha256)
+                        throw std::runtime_error("coverage cross witness differs from the replayed source tuples");
+                }
                 rtl_and_property = timing.elapsed(evaluate_started);
                 if (replay_result.validated && !vcd_path.empty()) {
                     const auto waveform_started = timing.start();
@@ -1548,8 +1588,10 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
             const auto decode = timing.elapsed(decode_started) - rtl_and_property - consistency - waveform;
             if (!vcd_path.empty()) output << "Q3A_BUNDLE_VCD VERIFIED\n";
             if (indexed_trace) output << "Q3A_BUNDLE_INDEXED_TRACE VERIFIED\n";
+            if (source_cross) output << "Q3A_BUNDLE_CROSS_WITNESS VERIFIED\n";
             bmc_trace_validated = true;
             if (result_status == "BOUNDED_FAIL" || activation_witness) check_vacuity("NONVACUOUS");
+            if (endpoint_witness) check_vacuity("NOT_APPLICABLE");
             if (can_rebuild_queries) {
                 const auto query_started = timing.start();
                 check_boundary(replay_result.boundary_incomplete);
@@ -1559,8 +1601,10 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
                 sat::TransitionCnfEncoder encoder(solver, query_model);
                 encoder.encode(bound, true, sat::use_compact_bmc_frame_aliasing(bound));
                 encoder.constrain_assumptions();
-                const auto goal = result_status == "COVERED"
-                    ? encoder.add_cover_hit(property_name).hit_literals
+                const auto goal = endpoint_witness
+                    ? encoder.add_assertion_endpoint(property_name).hit_literals
+                    : result_status == "COVERED"
+                        ? encoder.add_cover_hit(property_name).hit_literals
                     : encoder.add_assertion_violation(property_name).violation_literals;
                 solver.add_clause(goal);
                 check_bmc_cnf(solver, *property_query);
@@ -1696,8 +1740,9 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
                << "Q3A_BUNDLE_SCOPE CHECKED_PROOF_FOR_SERIALIZED_TIR\n";
     }
     if (bmc_trace_validated) {
-        output << (activation_witness ? "Q3A_BUNDLE_SCOPE REPLAYED_ASSERTION_ACTIVATION_FOR_SERIALIZED_TIR\n"
-                                      : "Q3A_BUNDLE_SCOPE REPLAYED_BMC_WITNESS_FOR_SERIALIZED_TIR\n");
+        output << (endpoint_witness ? "Q3A_BUNDLE_SCOPE REPLAYED_ASSERTION_ENDPOINT_FOR_SERIALIZED_TIR\n"
+                    : activation_witness ? "Q3A_BUNDLE_SCOPE REPLAYED_ASSERTION_ACTIVATION_FOR_SERIALIZED_TIR\n"
+                                         : "Q3A_BUNDLE_SCOPE REPLAYED_BMC_WITNESS_FOR_SERIALIZED_TIR\n");
     }
     if (bmc_query_revalidated) {
         output << "Q3A_BUNDLE_SCOPE REEXECUTED_BOUNDED_QUERY_FOR_SERIALIZED_TIR\n";
@@ -1725,7 +1770,7 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
 
     if (!debug) return;
     std::string trace_path;
-    std::string obligation = activation_witness ? "activation" : "bounded";
+    std::string obligation = endpoint_witness ? "endpoint" : activation_witness ? "activation" : "bounded";
     if (command == "k-induction") {
         obligation = debug_options.obligation.empty()
             ? (status == "FAIL" ? "base" : "step")
@@ -2013,8 +2058,8 @@ std::optional<std::string> verify_pdr_run_configuration(const std::filesystem::p
 }
 
 void verify_batch_checkpoint(const std::filesystem::path& directory, const ProjectInput& project,
-    std::string_view payload, std::string_view engine, std::string_view property, std::uint64_t depth,
-    std::uint64_t timeout_ms, std::uint64_t memory_mib, std::uint64_t maximum_queries,
+    std::string_view payload, std::string_view engine, std::string_view property,
+    std::string_view goal, std::uint64_t depth, std::uint64_t timeout_ms, std::uint64_t memory_mib, std::uint64_t maximum_queries,
     std::uint64_t feasibility_frames, const lowering::TIRModule* pdr_model,
     const MemoryBudget& memory) {
     memory.check(payload.size());
@@ -2025,6 +2070,9 @@ void verify_batch_checkpoint(const std::filesystem::path& directory, const Proje
     const auto limit = config.at("search_private_limit_bytes").number();
     const auto* depth_key = engine == "pdr" ? "maximum_depth" :
         engine == "induction" ? "induction_depth" : "transition_count";
+    if (goal.empty()) goal = config.at("property_kind").string() == "cover" ? "cover" : "safety";
+    const bool activation = goal == "activation";
+    const bool reachability = activation || goal == "endpoint";
     if (result.at("schema_version").number() != 1 || result.at("exit_code").number() != 0 ||
         result.at("build_id").string() != q3a::build_info::kBuildId ||
         result.at("engine").string() != engine || result.at("timeout_ms").number() != timeout_ms ||
@@ -2033,22 +2081,31 @@ void verify_batch_checkpoint(const std::filesystem::path& directory, const Proje
         config.at("source_set_sha256").string() != project.input_hash ||
         config.at("project_manifest_sha256").string() != project.manifest_sha256 ||
         config.at("engine").string() != engine || config.at("property").string() != property ||
+        config.at("goal").string() != goal ||
+        (reachability && config.at("property_kind").string() != "assert") ||
         config.at(depth_key).number() != depth || config.at("timeout_ms").number() != timeout_ms ||
         limit == 0 || limit > memory_mib * 1024ULL * 1024ULL ||
         (engine == "pdr" && (config.at("maximum_search_queries").number() != maximum_queries ||
                            config.at("minimum_feasibility_bound").number() != feasibility_frames))) {
         throw std::runtime_error("checkpoint result does not identify the requested batch job");
     }
-    if (engine == "pdr" && (status == "PROVEN" || status == "UNREACHABLE")) {
+    if (engine == "pdr" &&
+        (status == "PROVEN" || status == "UNREACHABLE" || status == "ACTIVATION_UNREACHABLE")) {
         if (!pdr_model) throw std::runtime_error("checkpoint PDR model is unavailable");
         const auto& model = *pdr_model;
         const auto certificate_dir = directory / "certificate";
-        const auto certificate = pdr::verify(model, std::string(property), certificate_dir, memory);
-        if (!certificate || status != (config.at("property_kind").string() == "cover" ? "UNREACHABLE" : "PROVEN")) {
+        const auto name = std::string(property);
+        const auto expected = activation ? "ACTIVATION_UNREACHABLE" :
+            goal == "cover" ? "UNREACHABLE" : "PROVEN";
+        if (status != expected) throw std::runtime_error("checkpoint PDR verdict differs from its goal");
+        std::optional<lowering::TIRModule> query_model;
+        if (activation) query_model.emplace(pdr::activation_model(model, name));
+        const auto certificate = pdr::verify(query_model ? *query_model : model, name, certificate_dir, memory);
+        if (!certificate) {
             throw std::runtime_error("checkpoint PDR verdict could not be reestablished");
         }
         const auto verified = verify_pdr_run_configuration(certificate_dir, project, model,
-            std::string(property), false, *certificate, memory);
+            name, activation, *certificate, memory);
         const auto descriptor = read_file(detail::absolute_windows_file_path(
             certificate_dir / pdr::kCertificateRunConfigurationFile), 64ULL * 1024ULL * 1024ULL);
         const auto envelope = JsonParser(descriptor, "batch checkpoint certificate JSON").parse();
@@ -2064,6 +2121,9 @@ void verify_batch_checkpoint(const std::filesystem::path& directory, const Proje
             throw std::runtime_error("checkpoint result disagrees with the PDR certificate configuration");
         }
         return;
+    }
+    if (reachability && status != (activation ? "ACTIVATION_REACHED" : "ENDPOINT_REACHED")) {
+        throw std::runtime_error("checkpoint witness verdict differs from its assertion reachability goal");
     }
     const std::string_view bundle_status = engine == "pdr" && status == "FAIL"
         ? std::string_view("BOUNDED_FAIL") : std::string_view(status);
