@@ -14,7 +14,7 @@ if (($BatchProfile -or $CurrentProductProfile) -and !$PackageProfile) {
 $prototypeRoot = (Resolve-Path -LiteralPath $PrototypeDirectory).ProviderPath
 $windowsPath = [Environment]::GetFolderPath('Windows')
 $systemPath = [Environment]::SystemDirectory
-$objdumpPath = (Get-Command $Objdump -CommandType Application).Source
+$objdumpPath = (Get-Command $Objdump -CommandType Application | Select-Object -First 1).Source
 $allowedImports = @(
     'bcrypt.dll', 'kernel32.dll', 'ucrtbase.dll',
     'api-ms-win-crt-convert-l1-1-0.dll', 'api-ms-win-crt-filesystem-l1-1-0.dll',
