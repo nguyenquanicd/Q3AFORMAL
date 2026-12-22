@@ -54,7 +54,7 @@ Chạy `q3aformal-sourcecheck.exe gui` để mở GUI. Chọn **Open bundle** đ
 
 ## Version and documentation / Phiên bản và tài liệu
 
-**R18.1** is the current stable release for Windows x64, Ubuntu 24.04 x86-64 and macOS 15 Intel. / **R18.1** là bản ổn định mới nhất cho Windows x64, Ubuntu 24.04 x86-64 và macOS 15 Intel.
+**R18.1** is the current stable release for Windows x64, Ubuntu 24.04 x86-64 and macOS 15 on Apple silicon and Intel. / **R18.1** là bản ổn định mới nhất cho Windows x64, Ubuntu 24.04 x86-64 và macOS 15 trên Apple silicon và Intel.
 
 | Version / Phiên bản | Status / Trạng thái |
 | --- | --- |
@@ -73,7 +73,7 @@ Labels such as **R151** in the User Guide and review records name internal sourc
 | --- | --- | --- |
 | Windows x64 | [R18.1 Windows ZIP](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18.1/q3aformal-windows-x64.zip) | Native viewer or offline Hypertext Markup Language (HTML) / GUI native hoặc HTML ngoại tuyến |
 | Ubuntu 24.04 x86-64 | [R18.1 Linux archive](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18.1/q3aformal-linux-x64.tar.gz) | Offline HTML / HTML ngoại tuyến |
-| macOS 15, Apple silicon (arm64) | [R18 Preview macOS arm64 archive](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18-preview/q3aformal-macos-arm64.tar.gz) | Offline HTML / HTML ngoại tuyến |
+| macOS 15, Apple silicon (arm64) | [R18.1 macOS Apple silicon archive](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18.1/q3aformal-macos-arm64.tar.gz) | Offline HTML / HTML ngoại tuyến |
 | macOS 15, Intel (x86-64) | [R18.1 macOS Intel archive](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18.1/q3aformal-macos-x64.tar.gz) | Offline HTML / HTML ngoại tuyến |
 
 [R18.1 release page / Trang phát hành R18.1](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r18.1) · [Specification](q3aformal/docs/Q3AFORMAL_SPECIFICATION.md) · [User Guide / Hướng dẫn sử dụng (English and Vietnamese)](q3aformal/USER_GUIDE.md) · [Review and optimization record / Hồ sơ review và tối ưu](q3aformal/docs/Q3AFORMAL_REVIEW_AND_OPTIMIZATION.md)
@@ -90,7 +90,7 @@ Q3AFORMAL hỗ trợ build cho macOS 15 trên Apple silicon và Intel. Bản bui
 
 ### Package size and host resources / Dung lượng gói và tài nguyên máy
 
-R18.1 download sizes are 4.59 MiB for Windows x64, 3.55 MiB for Ubuntu x86-64 and 3.32 MiB for macOS Intel. / Dung lượng tải R18.1 là 4,59 MiB cho Windows x64, 3,55 MiB cho Ubuntu x86-64 và 3,32 MiB cho macOS Intel.
+R18.1 download sizes are 4.59 MiB for Windows x64, 3.55 MiB for Ubuntu x86-64, 3.32 MiB for macOS Intel and 3.21 MiB for macOS Apple silicon. / Dung lượng tải R18.1 là 4,59 MiB cho Windows x64, 3,55 MiB cho Ubuntu x86-64, 3,32 MiB cho macOS Intel và 3,21 MiB cho macOS Apple silicon.
 
 The figures below describe the R18 Preview packages, the older R16 package and small qualification workloads. Proof memory depends on the elaborated design, property, proof depth and solver search; the small-run readings are examples, not a guaranteed memory ceiling or a minimum-RAM specification.
 
@@ -137,12 +137,12 @@ Event Mask tái sử dụng chi phí ngân sách mở rộng của các biểu t
 ## Install / Cài đặt
 
 1. Download the R18.1 archive for your platform from the table above, together with [install.py](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18.1/install.py) and [INSTALL_SHA256SUMS](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18.1/INSTALL_SHA256SUMS). Save all three files in the same directory. Use files from one release only.
-2. On macOS, use native Python 3. On Apple silicon, use the R18 Preview arm64 archive with its matching installer and checksum file, or build from source. [macOS guide](q3aformal/docs/macos.md)
+2. On macOS, use Python 3 running natively on your Mac. The installer selects the archive for the architecture of the Python process. [macOS guide](q3aformal/docs/macos.md)
 3. From the directory containing these files, run `python install.py` on Windows or `python3 install.py` on Ubuntu and macOS. On Windows, `py -3 install.py` works with the Python launcher. The installer chooses the archive for the current operating system and processor architecture, checks its SHA-256 checksum and extracts it.
 
 The default installation directory is `%LOCALAPPDATA%\Q3AFORMAL` on Windows and `~/.local/opt/q3aformal` on Ubuntu and macOS. Use `--prefix PATH` to choose a new destination or `--assets-dir PATH` to locate the downloads elsewhere. For manual installation, verify the archive against `INSTALL_SHA256SUMS` and extract it to a writable directory. [Installation details](q3aformal/USER_GUIDE.md#3-cài-đặt-và-build)
 
-**Tiếng Việt.** Tải gói R18.1 đúng nền tảng trong bảng trên cùng `install.py` và `INSTALL_SHA256SUMS` của R18.1, rồi đặt cả ba tệp trong một thư mục. Trên macOS, dùng Python 3 chạy native. Với Apple silicon, dùng gói R18 Preview arm64 kèm trình cài và tệp checksum cùng bản, hoặc build từ mã nguồn. Chạy `python install.py` trên Windows hoặc `python3 install.py` trên Ubuntu và macOS. Trình cài tự nhận hệ điều hành và kiến trúc, xác minh SHA-256 rồi giải nén.
+**Tiếng Việt.** Tải gói R18.1 đúng nền tảng trong bảng trên cùng `install.py` và `INSTALL_SHA256SUMS` của R18.1, rồi đặt cả ba tệp trong một thư mục. Trên macOS, dùng Python 3 chạy native. Chạy `python install.py` trên Windows hoặc `python3 install.py` trên Ubuntu và macOS. Trình cài tự nhận hệ điều hành và kiến trúc, xác minh SHA-256 rồi giải nén.
 
 Thư mục mặc định là `%LOCALAPPDATA%\Q3AFORMAL` trên Windows và `~/.local/opt/q3aformal` trên Ubuntu/macOS. Dùng `--prefix PATH` để đổi nơi cài hoặc `--assets-dir PATH` để chỉ định nơi tải gói. Khi cài thủ công, kiểm tra SHA-256 với `INSTALL_SHA256SUMS` trước khi giải nén. [Hướng dẫn cài đặt](q3aformal/USER_GUIDE.md#3-cài-đặt-và-build)
 
@@ -283,6 +283,8 @@ Người có quyền ghi vào repository có thể chọn **Run workflow**, ch�
 ## Release qualification / Nghiệm thu bản phát hành
 
 **R18.1.** Each installed Windows x64, Ubuntu 24.04 x86-64 and macOS 15 Intel package passed 22 RTL probes and six focused R18 regressions with development profiles disabled. The full Unix CLI regression passed, and 23 of 23 SymbiYosys comparisons matched. This includes the bounded `p_rooted` check at 60 transitions with a 60-second timeout and a revalidated invariant. [Package qualification](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/51180289934)
+
+**macOS 15 Apple silicon.** The installed R18.1 arm64 package passed 22 RTL probes, six focused R18 regressions and the quick-start checks for proofs, witness revalidation and HTML waveforms on native macOS 26. A separate build from the same tag passed the full Unix CLI regression. / Gói R18.1 arm64 đã cài qua 22 ca RTL, 6 ca hồi quy R18 và các bước chạy thử để kiểm tra proof, witness và waveform HTML trên macOS 26. Hồi quy Unix CLI đầy đủ cũng đạt trên một bản build riêng từ cùng tag. [CI arm64](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/51196930764)
 
 **R18 Preview (older).** The release page lists the workflow runs for the Windows, Ubuntu and macOS packages. The Ubuntu run includes all 15 Phase 2 benchmark runs. [Release page](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r18-preview) · [Linux benchmark verdict](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18-preview/linux-x86-64-verdict.json)
 
