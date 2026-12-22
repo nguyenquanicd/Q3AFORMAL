@@ -1,7 +1,7 @@
 //! Verify Rust k-induction proofs and witnesses against regenerated queries.
 
 use crate::bmc_witness::{
-    recompile_source_snapshot, validate_assumption_names, validate_property_signals,
+    ReplayedBmcDebugSession, ReplayedIndexedTrace, debug_session, recompile_source_snapshot, validate_assumption_names, validate_property_signals,
     validate_result_document,
 };
 use crate::{BUNDLE_SCHEMA, VerifiedBundle, verify_integrity};
@@ -55,6 +55,44 @@ pub struct VerifiedInductionProof {
     pub step_witness_frame: Option<u64>,
 }
 
+/// An indexed trace bound to a formally replayed induction obligation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplayedInductionDebugWitness {
+    pub run_id: String,
+    pub property: String,
+    pub result_status: String,
+    pub model_sha256: String,
+    pub depth: u64,
+    pub obligation: String,
+    pub candidate_frame: u64,
+    pub frame_count: u64,
+    pub debug_session: ReplayedBmcDebugSession,
+}
+
+enum DebugObligation<'a> {
+    Default,
+    Explicit(&'a str),
+}
+
+/// Resolve a replayed indexed witness for the requested induction obligation.
+/// A missing obligation on an owned bundle is an error, not a partial replay.
+pub fn verify_induction_indexed_debug_witness(
+    bundle: &VerifiedBundle,
+    obligation: Option<&str>,
+) -> Option<Result<ReplayedInductionDebugWitness, String>> {
+    if !recognizes_manifest(bundle.manifest(), false) {
+        return None;
+    }
+    let selection = match obligation {
+        None => DebugObligation::Default,
+        Some(id @ ("base" | "step")) => DebugObligation::Explicit(id),
+        Some(_) => return Some(Err("debug obligation requires base or step".to_owned())),
+    };
+    Some(verify(bundle, false, Some(selection)).and_then(|(_, witness)| {
+        witness.ok_or_else(|| "debug requires a replayed indexed witness for the selected obligation".to_owned())
+    }))
+}
+
 /// Verify a proof-only bundle, preserving the original entry point.
 pub fn verify_induction_proven_bundle(
     directory: &Path,
@@ -82,19 +120,21 @@ fn verify_induction(
         return None;
     }
     let manifest = parse(std::str::from_utf8(&bytes).ok()?).ok()?;
-    let result = manifest.at("result").ok()?;
-    let status = string(result, "status").ok()?;
-    let depth = result.at("bound").ok()?.number().ok()?;
-    if string(&manifest, "schema_version").ok()? != BUNDLE_SCHEMA
-        || string(&manifest, "command").ok()? != ALGORITHM
-        || !matches_induction_status(status, depth, proof_only)
-        || !string(manifest.at("build").ok()?, "id")
-            .ok()?
-            .starts_with("q3aformal-rust-")
-    {
+    if !recognizes_manifest(&manifest, proof_only) {
         return None;
     }
-    Some(verify_integrity(directory).and_then(|bundle| verify(&bundle, proof_only)))
+    Some(verify_integrity(directory).and_then(|bundle| verify(&bundle, proof_only, None).map(|(proof, _)| proof)))
+}
+
+fn recognizes_manifest(manifest: &JsonValue, proof_only: bool) -> bool {
+    let identified = || -> Result<bool, String> {
+        let result = manifest.at("result")?;
+        Ok(string(manifest, "schema_version")? == BUNDLE_SCHEMA
+            && string(manifest, "command")? == ALGORITHM
+            && string(manifest.at("build")?, "id")?.starts_with("q3aformal-rust-")
+            && matches_induction_status(string(result, "status")?, result.at("bound")?.number()?, proof_only))
+    };
+    identified().unwrap_or(false)
 }
 
 fn matches_induction_status(status: &str, depth: u64, proof_only: bool) -> bool {
@@ -102,7 +142,11 @@ fn matches_induction_status(status: &str, depth: u64, proof_only: bool) -> bool 
         || (!proof_only && (status == "FAIL" || status == format!("NOT_{depth}_INDUCTIVE")))
 }
 
-fn verify(bundle: &VerifiedBundle, proof_only: bool) -> Result<VerifiedInductionProof, String> {
+fn verify(
+    bundle: &VerifiedBundle,
+    proof_only: bool,
+    debug: Option<DebugObligation<'_>>,
+) -> Result<(VerifiedInductionProof, Option<ReplayedInductionDebugWitness>), String> {
     let manifest = bundle.manifest();
     if !string(manifest.at("build")?, "id")?.starts_with("q3aformal-rust-") {
         return Err("bundle does not identify a Rust induction producer".to_owned());
@@ -266,10 +310,10 @@ fn verify(bundle: &VerifiedBundle, proof_only: bool) -> Result<VerifiedInduction
         return Err("regenerated induction result disagrees with the saved status".to_owned());
     }
     let feasibility_bound = generated.initial_feasibility.transitions;
-    let incomplete =
-        induction_assertion_horizon(&model, property).map_err(|error| error.to_string())? != 0
-            || bounded_assumptions_boundary_incomplete(&model, feasibility_bound)
-                .map_err(|error| error.to_string())?;
+    let horizon = induction_assertion_horizon(&model, property).map_err(|error| error.to_string())?;
+    let incomplete = horizon != 0
+        || bounded_assumptions_boundary_incomplete(&model, feasibility_bound)
+            .map_err(|error| error.to_string())?;
     require_string(
         result,
         "boundary_obligations",
@@ -356,9 +400,7 @@ fn verify(bundle: &VerifiedBundle, proof_only: bool) -> Result<VerifiedInduction
         }
     }
     let witness_count = witness_frames.iter().flatten().count();
-    if witness_count != 0 {
-        verify_capture(bundle, &model, property)?;
-    }
+    let capture = (witness_count != 0).then(|| verify_capture(bundle, &model, property)).transpose()?;
     let ordinary = [
         "project_manifest",
         "rtl_source",
@@ -396,7 +438,38 @@ fn verify(bundle: &VerifiedBundle, proof_only: bool) -> Result<VerifiedInduction
     {
         return Err("induction bundle contains unexpected evidence".to_owned());
     }
-    Ok(VerifiedInductionProof {
+    let debug_witness = if let Some(selection) = debug {
+        let id = match selection {
+            DebugObligation::Default if status == "FAIL" => "base",
+            DebugObligation::Default => "step",
+            DebugObligation::Explicit(id) => id,
+        };
+        let step = id == "step";
+        let candidate_frame = witness_frames[usize::from(step)]
+            .ok_or_else(|| "debug requires a replayed indexed witness for the selected obligation".to_owned())?;
+        let (captured_signals, default_signals) = capture
+            .ok_or_else(|| "replayed induction witness is missing a validated waveform capture".to_owned())?;
+        let path = format!("properties/{property_name}/{id}.trace.q3atrace");
+        let sha256 = bundle.artifacts().get(&path)
+            .ok_or_else(|| "replayed induction witness is missing its indexed trace".to_owned())?.sha256.clone();
+        let debug_session = debug_session(bundle, &model, property, ReplayedIndexedTrace {
+            path, sha256, captured_signals, default_signals,
+        })?;
+        Some(ReplayedInductionDebugWitness {
+            run_id: run_id.to_owned(),
+            property: property_name.to_owned(),
+            result_status: status.to_owned(),
+            model_sha256: model_hash.to_owned(),
+            depth,
+            obligation: id.to_owned(),
+            candidate_frame,
+            frame_count: depth + horizon + u64::from(step),
+            debug_session,
+        })
+    } else {
+        None
+    };
+    let proof = VerifiedInductionProof {
         run_id: run_id.to_owned(),
         property: property_name.to_owned(),
         model_sha256: model_hash.to_owned(),
@@ -407,7 +480,8 @@ fn verify(bundle: &VerifiedBundle, proof_only: bool) -> Result<VerifiedInduction
         result_status: status.to_owned(),
         base_witness_frame: witness_frames[0],
         step_witness_frame: witness_frames[1],
-    })
+    };
+    Ok((proof, debug_witness))
 }
 
 struct WitnessIdentity<'a> {
@@ -572,7 +646,7 @@ fn verify_capture(
     bundle: &VerifiedBundle,
     model: &TIRModule,
     property: &TIRProperty,
-) -> Result<(), String> {
+) -> Result<(Vec<String>, Vec<String>), String> {
     let capture = json_artifact(bundle, "trace/capture.json", "waveform_capture")?;
     require_string(&capture, "schema", "Q3A-WAVEFORM-CAPTURE-1")?;
     require_string(&capture, "property", &property.name)?;
@@ -589,7 +663,7 @@ fn verify_capture(
     if signals.len() != selected.len() {
         return Err("saved induction waveform capture signal count differs".to_owned());
     }
-    for (saved, index) in signals.iter().zip(selected) {
+    for (saved, &index) in signals.iter().zip(&selected) {
         let expected = &model.signals[index];
         require_string(saved, "name", &expected.name)?;
         require_string(saved, "role", &expected.role)?;
@@ -597,7 +671,20 @@ fn verify_capture(
             return Err("saved induction waveform capture signal width differs".to_owned());
         }
     }
-    Ok(())
+    let captured_signals = selected
+        .into_iter()
+        .map(|index| model.signals[index].name.clone())
+        .collect::<Vec<_>>();
+    let mut default_signals = Vec::new();
+    for name in requested.into_iter().chain(captured_signals.iter().map(String::as_str)) {
+        if !default_signals.iter().any(|selected| selected == name) {
+            default_signals.push(name.to_owned());
+            if default_signals.len() == 8 {
+                break;
+            }
+        }
+    }
+    Ok((captured_signals, default_signals))
 }
 
 fn verify_run_configuration(

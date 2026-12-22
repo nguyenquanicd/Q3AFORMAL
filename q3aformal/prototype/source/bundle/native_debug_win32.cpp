@@ -892,7 +892,7 @@ struct Window {
             const auto control_index = SendMessageW(signals, LB_GETCURSEL, 0, 0);
             const auto& name = control_index < 0 ? selected.front() :
                 session->view.signals.at(signal_rows.at(static_cast<std::size_t>(control_index))).name;
-            const auto found = session->find_transition(name, viewport.cursor, action == NextChange);
+            const auto found = bundle::find_native_wave_change(*session, name, viewport.cursor, action == NextChange);
             if (found) read(*found > span / 2 ? *found - span / 2 : 0, *found);
             else SetWindowTextW(location, action == NextChange ? L"No later transition." : L"No earlier transition.");
             break;
@@ -1269,9 +1269,14 @@ int run_native_debug(const bundle::VerifiedDebugSession& session, const std::fil
         SendMessageW(handle, WM_COMMAND, Radix, 0);
         const bool radix = original_radix != state.viewport.radix;
         bool change = session.frame_count == 1;
-        for (std::size_t index = 0; index < session.view.signals.size(); ++index) {
+        for (std::size_t index = 0; !change && index < session.view.signals.size(); ++index) {
             const auto& name = session.view.signals[index].name;
-            const auto expected = session.find_transition(name, 0, true);
+            const auto sampling = session.view.sampling_lanes.find(name);
+            if (sampling != session.view.sampling_lanes.end() && sampling->second == bundle::SamplingLane::MaskHigh)
+                continue;
+            const auto expected = sampling != session.view.sampling_lanes.end() &&
+                sampling->second == bundle::SamplingLane::EverySample
+                ? std::optional<std::uint64_t>{1} : session.find_transition(name, 0, true);
             if (!expected) continue;
             state.read(0, 0);
             SendMessageW(state.signals, LB_SETCURSEL, index, 0);

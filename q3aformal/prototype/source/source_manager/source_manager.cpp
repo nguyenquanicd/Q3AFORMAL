@@ -1,6 +1,7 @@
 #include "source_manager.hpp"
 #include "write_locked_input.hpp"
 #include "../bundle/windows_file_path.hpp"
+#include "../elaborator/elaborator.hpp"
 #include "../frontend/preprocessor.hpp"
 #include "../frontend/parser.hpp"
 #include "../lowering/lowering.hpp"
@@ -409,7 +410,7 @@ void apply_startup_reset_constraints(lowering::TIRModule& model, const ProjectIn
     if (project.startup_resets.empty()) return;
     const auto& steps = project.startup_reset_steps;
     if (model.clocks.size() != 1 ||
-        (events ? (model.semantic_profile != frontend::kEventMaskSynthesisProfile || steps.empty()) :
+        (events ? (!frontend::is_event_mask_synthesis_profile(model.semantic_profile) || steps.empty()) :
             (model.semantic_profile != kProfileId && model.semantic_profile != frontend::kExpandedTwoStateProfile))) {
         throw std::invalid_argument("event-mask reset requires reset_step entries; product reset requires one clock");
     }
@@ -489,14 +490,32 @@ void apply_startup_reset_constraints(lowering::TIRModule& model, const ProjectIn
         drivers.emplace(model.combinational_equations[index].target, index);
     std::map<std::string, std::string> previous_state;
     auto previous_levels = pre_reset_levels;
+    std::map<std::string_view, const lowering::TIRInitialValue*> declarations;
+    for (const auto& initial : model.initial_values) {
+        if (initial.from_declaration) declarations.emplace(initial.signal, &initial);
+    }
     for (const auto& equation : source_next) {
         const auto& signal = *symbols.at(equation.target);
         if (signal.role != "state") continue;
+        const auto declaration = declarations.find(signal.name);
         const auto level = pre_reset_levels.find(signal.name);
-        const auto copy = add_signal(signal, level == pre_reset_levels.end() ? "input" : "internal");
+        const bool constant = level != pre_reset_levels.end() || declaration != declarations.end();
+        const auto copy = add_signal(signal, constant ? "internal" : "input");
         previous_state.emplace(signal.name, copy);
-        if (level != pre_reset_levels.end()) drive_level(copy, signal, level->second);
+        if (level != pre_reset_levels.end()) {
+            drive_level(copy, signal, level->second);
+        } else if (declaration != declarations.end()) {
+            const auto& initial = *declaration->second;
+            model.combinational_equations.push_back({copy, signal.width,
+                {"literal", elaboration::packed_literal_text(initial.value, signal.is_signed), signal.width,
+                 signal.is_signed, initial.location, {}}, initial.location});
+            if (signal.width == 1) previous_levels.emplace(signal.name, initial.value.bit(0));
+        }
     }
+    // Declaration initializers take effect before the scheduled reset image.
+    // The visible first sample observes the resulting post-reset state.
+    model.initial_values.erase(std::remove_if(model.initial_values.begin(), model.initial_values.end(),
+        [](const auto& initial) { return initial.from_declaration; }), model.initial_values.end());
     if (previous_state.empty() && !projected_startup)
         throw std::invalid_argument("reset requires clocked RTL state");
 
@@ -1282,6 +1301,14 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
                        value == "compact-v3" || value == "compact-v4" || value == "compact-v5" ||
                        value == "compact-v6" || value == "compact-v7" || value == "compact-v8")) {
                 project.event_cnf_encoding = value;
+            } else if (key == "loop_expansion_nodes") {
+                std::size_t nodes = 0;
+                const auto parsed = std::from_chars(value.data(), value.data() + value.size(), nodes);
+                if (parsed.ec != std::errc() || parsed.ptr != value.data() + value.size() ||
+                    nodes == 0 || nodes > 262144) {
+                    manifest_error(statement_file, statement_line, "loop_expansion_nodes must be in 1..262144");
+                }
+                project.loop_expansion_nodes = nodes;
             } else if (key == "engine" && (value == "bmc" || value == "induction" || value == "pdr" || value == "auto")) {
                 project.default_engine = value;
             } else if (key == "property" && std::all_of(value.begin(), value.end(), [](unsigned char ch) {
@@ -1378,36 +1405,41 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
         throw std::runtime_error(canonical_manifest.filename().u8string() +
                                  ": missing top declaration");
     }
-    if (project.allow_undriven_packed && project.profile_id != frontend::kEventMaskSynthesisProfile) {
+    const bool synthesis = frontend::is_event_mask_synthesis_profile(project.profile_id);
+    if (project.allow_undriven_packed && !synthesis) {
         throw std::runtime_error(canonical_manifest.filename().u8string() +
             ": option undriven_packed unconstrained requires the event-mask synthesis profile");
     }
-    if (!project.event_cnf_encoding.empty() && project.profile_id != frontend::kEventMaskSynthesisProfile) {
+    if (!project.event_cnf_encoding.empty() && !synthesis) {
         throw std::runtime_error(canonical_manifest.filename().u8string() +
             ": option event_cnf " + project.event_cnf_encoding + " requires the event-mask synthesis profile");
     }
-    if (project.slice_startup_image && (project.profile_id != frontend::kEventMaskSynthesisProfile ||
+    if (project.loop_expansion_nodes != 0 && !synthesis) {
+        throw std::runtime_error(canonical_manifest.filename().u8string() +
+            ": option loop_expansion_nodes requires the event-mask synthesis profile");
+    }
+    if (project.slice_startup_image && (!synthesis ||
                                        project.startup_resets.empty())) {
         throw std::runtime_error(canonical_manifest.filename().u8string() +
             ": option startup_image sliced-v1 requires event-mask synthesis resets");
     }
-    if (!project.input_domains.empty() && project.profile_id != frontend::kEventMaskSynthesisProfile) {
+    if (!project.input_domains.empty() && !synthesis) {
         throw std::runtime_error(canonical_manifest.filename().u8string() +
             ": input_domain declarations require the event-mask synthesis development profile");
     }
     if (!project.startup_resets.empty() && project.profile_id != kProfileId &&
         project.profile_id != frontend::kExpandedTwoStateProfile &&
-        project.profile_id != frontend::kEventMaskSynthesisProfile) {
+        !synthesis) {
         throw std::runtime_error(canonical_manifest.filename().u8string() +
             ": reset declarations require a product or event-mask synthesis proof profile");
     }
     if ((!project.startup_reset_steps.empty() &&
-         (project.startup_resets.empty() || project.profile_id != frontend::kEventMaskSynthesisProfile)) ||
+         (project.startup_resets.empty() || !synthesis)) ||
         (!project.startup_resets.empty() && !project.initial_resets.empty())) {
         throw std::runtime_error(canonical_manifest.filename().u8string() +
             ": reset_step requires an event-mask reset declaration and cannot be combined with initial_reset");
     }
-    if (!project.initial_resets.empty() && project.profile_id != frontend::kEventMaskSynthesisProfile) {
+    if (!project.initial_resets.empty() && !synthesis) {
         throw std::runtime_error(canonical_manifest.filename().u8string() +
             ": initial_reset declarations require the event-mask synthesis development profile");
     }

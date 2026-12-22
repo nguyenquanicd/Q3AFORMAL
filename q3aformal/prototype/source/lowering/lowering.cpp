@@ -264,6 +264,7 @@ struct SubprogramScope {
     std::string_view generate_path{};
     std::string_view packed_read_instance{};
     bool function_body = false;
+    std::size_t loop_expansion_nodes = 0;
 };
 
 struct SubprogramExpansion {
@@ -1606,7 +1607,8 @@ private:
 
     TypedExpression lower_known_packed_index(const TypedExpression& storage, TypedExpression index,
             const frontend::PackedBounds& bounds, const frontend::SourceLocation& location,
-            std::uint64_t element_width, const std::vector<PackedValue>* table) const {
+            std::uint64_t element_width, const std::vector<PackedValue>* table,
+            bool compact_lanes = false) const {
         normalize_expression_context(index);
         const auto [lower, upper] = std::minmax(bounds.first, bounds.second);
         // An exact unsigned selector covers every element in this range.
@@ -1615,7 +1617,8 @@ private:
         const bool complete_domain = !table && !index.is_signed && index.width != 0 && index.width <= 12 && lower == 0 &&
             static_cast<std::uint64_t>(upper) + 1 == (std::uint64_t{1} << index.width) &&
             storage.width == (static_cast<std::uint64_t>(upper) + 1) * element_width;
-        if (packed_reads_ != PackedReadEncoding::Legacy && complete_domain) {
+        if (packed_reads_ != PackedReadEncoding::Legacy && packed_reads_ != PackedReadEncoding::LegacyAligned &&
+            complete_domain) {
             return {"packed_element", bounds.first < bounds.second ? "ascending" : "descending",
                 element_width, false, location, {storage, std::move(index)}};
         }
@@ -1678,7 +1681,9 @@ private:
         };
         auto value = [&] {
             const auto count = frontend::packed_extent(bounds);
-            if (table || packed_reads_ != PackedReadEncoding::Checked || count != storage.width / element_width ||
+            if (table || (!compact_lanes && packed_reads_ != PackedReadEncoding::Checked &&
+                          packed_reads_ != PackedReadEncoding::CheckedAligned) ||
+                count != storage.width / element_width ||
                 storage.width % element_width != 0 || count <= 1) {
                 return select(select, first, last);
             }
@@ -1715,6 +1720,30 @@ private:
         }
         normalize_expression_context(base);
         if (width == 1) return lower_variable_packed_bit(storage, std::move(base), bounds, location, stride);
+        if (uses_aligned_packed_reads(packed_reads_) && !resolving_destination_ && stride == 1 && selection.increasing &&
+            bounds.second == 0 && bounds.first >= 0 && static_cast<std::uint64_t>(bounds.first) + 1 == storage.width &&
+            (width & (width - 1)) == 0 && storage.width % width == 0 &&
+            base.kind == "binary" && base.value == "*") {
+            const auto aligned_factor = [&](const TypedExpression& operand) {
+                try {
+                    return static_cast<std::uint64_t>(constant_integer(operand)) % width == 0;
+                } catch (const LoweringError&) {
+                    return false;
+                }
+            };
+            if (std::any_of(base.operands.begin(), base.operands.end(), aligned_factor)) {
+                std::uint64_t shift = 0;
+                for (auto lanes = width; lanes > 1; lanes >>= 1) ++shift;
+                // Divide the evaluated bit address, retaining SV multiplication width and signedness.
+                // Each aligned lane is either wholly in range or wholly invalid.
+                const auto address_width = base.width;
+                const auto address_signed = base.is_signed;
+                TypedExpression lane{"binary", address_signed ? ">>>" : ">>", address_width, address_signed,
+                    location, {std::move(base), {"constant", std::to_string(shift), 32, false, location, {}}}};
+                return lower_known_packed_index(storage, std::move(lane),
+                    {static_cast<std::int64_t>(storage.width / width - 1), 0}, location, width, nullptr, true);
+            }
+        }
         // Keep label arithmetic independent of the width and signedness of the
         // base expression. A label just outside either end must not wrap back.
         if (base.width > PackedValue::max_width - 2) {
@@ -2303,21 +2332,36 @@ TypedExpression write_process_destination(TypedExpression value,
 
 struct ProcessExpansion {
     std::size_t remaining = 4096;
-    static constexpr std::size_t node_limit = 65536;
+    static constexpr std::size_t default_node_limit = 65536;
+    static constexpr std::size_t hard_node_limit = 262144;
+    const std::size_t node_limit;
     bool reuse_packed_slices = false;
     std::string_view target;
+
+    explicit ProcessExpansion(std::size_t limit = 0, bool record_over_budget = false)
+        : node_limit(record_over_budget ? hard_node_limit : (limit != 0 ? limit : default_node_limit)),
+          remaining_nodes(node_limit), diagnostic_limit(limit != 0 ? limit : default_node_limit),
+          record_over_budget(record_over_budget) {}
 
     void check_expression(const TypedExpression& expression, const frontend::SourceLocation& location) {
         auto physical_nodes = node_limit;
         check_node(expression, location, physical_nodes, 0);
+        if (record_over_budget && !first_over_budget &&
+            (node_limit - physical_nodes > diagnostic_limit || node_limit - remaining_nodes > diagnostic_limit)) {
+            first_over_budget = location;
+        }
     }
+
+    std::optional<frontend::SourceLocation> first_over_budget;
 
 private:
     struct TermSize {
         std::size_t nodes;
         std::size_t relative_depth;
     };
-    std::size_t remaining_nodes = node_limit;
+    std::size_t remaining_nodes;
+    const std::size_t diagnostic_limit;
+    const bool record_over_budget;
     std::map<std::string, TermSize> charged_loop_terms;
     std::size_t loop_term_cache_bytes = 0;
 
@@ -2325,7 +2369,7 @@ private:
                                const char* budget) const {
         auto message = std::string("expanded procedural loop expression exceeds the size limit (") + budget + ")";
         if (!target.empty()) message += " for state '" + std::string(target) + "'";
-        throw LoweringError(location, message, frontend::InputDiagnosticKind::Unsupported);
+        throw ProcessExpansionLimit(location, message, frontend::InputDiagnosticKind::Unsupported);
     }
 
     std::size_t check_node(const TypedExpression& expression, const frontend::SourceLocation& location,
@@ -3729,7 +3773,7 @@ TypedExpression lower_whole_array_value(const TIRSignal& destination,
                             ? cell((slice->offset + bit - overlap.offset) / stride) : unknown(lane));
                     }
                 } else {
-                    if (source_count > ProcessExpansion::node_limit / selected_count)
+                    if (source_count > ProcessExpansion::default_node_limit / selected_count)
                         throw LoweringError(location, "indexed unpacked slice exceeds the procedural expansion limit",
                                             frontend::InputDiagnosticKind::Unsupported);
                     const auto& range = *slice->indexed_range;
@@ -4491,7 +4535,7 @@ TypedExpression lower_packed_process_write(const frontend::StatementSyntax& stat
         const auto valid = write_enable(base);
         const auto count = frontend::packed_extent(dimension.bounds);
         const auto direction = dimension.bounds.first >= dimension.bounds.second ? 1 : -1;
-        if (guards.size() * count > ProcessExpansion::node_limit / range.count) {
+        if (guards.size() * count > ProcessExpansion::default_node_limit / range.count) {
             throw LoweringError(location, "indexed struct pattern exceeds the procedural expansion limit",
                                 frontend::InputDiagnosticKind::Unsupported);
         }
@@ -4825,10 +4869,10 @@ TypedExpression lower_process_statement(
     TypedExpression fallback, bool four_state = false,
     ProcessExpansion* expansion = nullptr,
     CombinationalEnvironment* local_environment = nullptr) {
-    ProcessExpansion local_expansion;
-    auto& budget = expansion ? *expansion : local_expansion;
     CombinationalEnvironment initial_environment;
     auto& environment = local_environment ? *local_environment : initial_environment;
+    ProcessExpansion local_expansion(environment.subprograms ? environment.subprograms->loop_expansion_nodes : 0);
+    auto& budget = expansion ? *expansion : local_expansion;
     if (!expansion) {
         budget.target = target;
         budget.reuse_packed_slices = environment.subprograms && environment.subprograms->dynamic_packed_reads;
@@ -5296,7 +5340,7 @@ void lower_combinational_statement(
     const std::map<std::string, TIRConstant>& constants,
     CombinationalEnvironment& environment, bool four_state = false,
     ProcessExpansion* expansion = nullptr) {
-    ProcessExpansion local_expansion;
+    ProcessExpansion local_expansion(environment.subprograms ? environment.subprograms->loop_expansion_nodes : 0);
     auto& budget = expansion ? *expansion : local_expansion;
     if (!can_continue(environment)) return;
     if (is_loop_jump(statement.kind)) {
@@ -5312,6 +5356,10 @@ void lower_combinational_statement(
         return;
     }
     if (statement.kind == frontend::StatementKind::For || statement.kind == frontend::StatementKind::Foreach) {
+        // Earlier iterations retain their assigned slices in the accumulated value.
+        // In the retry, charge the cumulative budget only once per repeated slice.
+        budget.reuse_packed_slices |= environment.subprograms &&
+            uses_aligned_packed_reads(environment.subprograms->packed_reads);
         const auto* writer = environment.loop_value_writer;
         const bool share_values = writer && contains_procedural_branch(statement.body.front());
         const auto finish_value = [&](const std::string& name, CombinationalEnvironment& active) {
@@ -7549,15 +7597,24 @@ static const frontend::ProcessSyntax* find_generated_process(
 
 static TIRModule lower_event_domain_equations_impl(const std::vector<frontend::SyntaxUnit>& units,
     const elaboration::ElaborationResult& design, EventStateBindings& bindings,
-    PackedReadEncoding packed_reads, bool attach_standalone, const std::function<void()>& checkpoint);
+    PackedReadEncoding packed_reads, bool attach_standalone, const std::function<void()>& checkpoint,
+    bool isolate_comb_loop_limits = false);
 
 static TIRModule lower_module(
     const std::vector<frontend::SyntaxUnit>& source_units,
     const elaboration::ElaborationResult& elaborated,
     HierarchyReferences* references, bool attach_standalone,
     EventStateBindings* event_bindings = nullptr, PackedReadEncoding packed_reads = PackedReadEncoding::Legacy,
-    const std::function<void()>& checkpoint = {}) {
+    const std::function<void()>& checkpoint = {}, bool isolate_comb_loop_limits = false) {
     if (checkpoint) checkpoint();
+    const auto record_loop_violation = [&](const ProcessExpansion& expansion,
+                                            const std::set<std::string>& targets,
+                                            const std::map<std::string, TIRSignal>& symbols) {
+        if (!expansion.first_over_budget) return;
+        LoopExpansionViolation violation{*expansion.first_over_budget, {}};
+        for (const auto& target : targets) violation.targets.insert(symbols.at(target).name);
+        event_bindings->loop_expansion_violations.push_back(std::move(violation));
+    };
     const frontend::ParsedModule* selected = nullptr;
     const frontend::SyntaxUnit* selected_unit = nullptr;
     std::size_t matches = 0;
@@ -7608,10 +7665,15 @@ static TIRModule lower_module(
     const bool four_state = result.semantic_profile == frontend::kFourStateProfile;
     std::set<std::string> four_state_integers;
     const bool dynamic_packed_reads = event_bindings &&
-        result.semantic_profile == frontend::kEventMaskSynthesisProfile;
+        frontend::is_event_mask_synthesis_profile(result.semantic_profile);
     result.input_hash = elaborated.input_hash;
     result.name = elaborated.top.name;
     std::map<std::string, TIRSignal> signals;
+    const auto add_declaration_initializer = [&](const TIRSignal& signal, const elaboration::TypedSignal& source) {
+        if (source.initial_value) {
+            result.initial_values.emplace_back(signal.name, *source.initial_value, source.location, true);
+        }
+    };
     const auto copy_signal_layout = [](TIRSignal& signal, const elaboration::TypedSignal& source) {
         signal.packed_left_index = source.packed_left_index;
         signal.packed_right_index = source.packed_right_index;
@@ -7626,6 +7688,7 @@ static TIRModule lower_module(
         TIRSignal signal{port.name, port.width, port.is_signed, role,
                          port.location};
         copy_signal_layout(signal, port);
+        add_declaration_initializer(signal, port);
         signals.emplace(signal.name, signal);
         result.signals.push_back(std::move(signal));
     }
@@ -7696,6 +7759,7 @@ static TIRModule lower_module(
             throw LoweringError(source_signal.location,
                 "duplicate signal name in the elaborated symbol table");
         }
+        add_declaration_initializer(signal, source_signal);
         result.signals.push_back(std::move(signal));
     }
     for (const auto& scope : elaborated.top.generate_scopes) {
@@ -8001,7 +8065,7 @@ static TIRModule lower_module(
     const auto& process_reads = process_read_symbols.empty() ? signals : process_read_symbols;
 
     const SubprogramScope top_functions{selected->functions, selected->tasks, constants, {}, dynamic_packed_reads,
-        dynamic_packed_reads ? &signals : nullptr, packed_reads};
+        dynamic_packed_reads ? &signals : nullptr, packed_reads, nullptr, {}, {}, false, elaborated.loop_expansion_nodes};
     for (const auto& process : selected->processes) {
         if (checkpoint) checkpoint();
         if (process.kind == frontend::ProcessKind::AlwaysLatch) {
@@ -8072,8 +8136,10 @@ static TIRModule lower_module(
                     signal.width, signal.is_signed, signal.location, {}});
                 environment.assigned.emplace(name, ProcessCoverage{});
             }
+            ProcessExpansion expansion(elaborated.loop_expansion_nodes, isolate_comb_loop_limits);
             lower_combinational_statement(process.body, process_targets,
-                selected_unit->tokens, process_reads, constants, environment, four_state);
+                selected_unit->tokens, process_reads, constants, environment, four_state, &expansion);
+            record_loop_violation(expansion, process_targets, signals);
             for (const auto& target : process_targets) {
                 const auto& signal = signals.at(target);
                 if (!dynamic_packed_reads && !four_state && !product_struct_driver(signal)) continue;
@@ -8262,7 +8328,8 @@ static TIRModule lower_module(
         if (!scoped_read_symbols.empty()) scoped_read_symbols.insert(process_signals.begin(), process_signals.end());
         const auto& scoped_reads = scoped_read_symbols.empty() ? process_signals : scoped_read_symbols;
         const SubprogramScope functions{selected->functions, selected->tasks, constants, {}, dynamic_packed_reads,
-            dynamic_packed_reads ? &signals : nullptr, packed_reads, &top_generated_functions, scope.path};
+            dynamic_packed_reads ? &signals : nullptr, packed_reads, &top_generated_functions, scope.path,
+            {}, false, elaborated.loop_expansion_nodes};
         if (process->kind == frontend::ProcessKind::AlwaysLatch) {
             lower_latch(*process, process_signals, process_constants, functions);
             continue;
@@ -8333,8 +8400,10 @@ static TIRModule lower_module(
             combinational = make_environment();
             if (share_process_loop_values(*process))
                 combinational.loop_value_writer = &emit_generated_loop_value;
+            ProcessExpansion expansion(elaborated.loop_expansion_nodes, isolate_comb_loop_limits);
             lower_combinational_statement(process->body, targets, selected_unit->tokens,
-                scoped_reads, process_constants, combinational, four_state);
+                scoped_reads, process_constants, combinational, four_state, &expansion);
+            record_loop_violation(expansion, targets, process_signals);
         }
         CombinationalEnvironment sensitivity_values;
         for (const auto& name : targets) {
@@ -8958,7 +9027,7 @@ static TIRModule lower_module(
                 std::string_view generate_path) {
             const SubprogramScope functions{module.functions, module.tasks, module_constants, {},
                 dynamic_packed_reads, dynamic_packed_reads ? &module_signals : nullptr,
-                packed_reads, &module_generated_functions, generate_path};
+                packed_reads, &module_generated_functions, generate_path, {}, false, elaborated.loop_expansion_nodes};
             if (assignment.concatenated_targets.empty()) {
                 lower_assignment(assignment, assignment_constants, assignment_signals, functions);
                 return;
@@ -9110,6 +9179,7 @@ static TIRModule lower_module(
             if (scope.declared_signal) declared_packed_signals.insert(scope.declared_signal->name);
         }
     }
+    std::size_t next_array_element = 0;
     const auto emit_packed_driver = [&](const std::string& target_name, PackedBitDrivers& drivers) {
         const auto missing = std::find_if(drivers.bits.begin(),
             drivers.bits.end(), [](const auto& bit) { return !bit.has_value(); });
@@ -9145,6 +9215,59 @@ static TIRModule lower_module(
             operands.push_back(TypedExpression{"undriven_packed", target_name, end - first, false, location,
                 {{"constant", std::to_string(first), 32, false, location, {}}}});
             end = first;
+        }
+        // Keep individual continuous array elements in the dependency graph
+        // when the assignments read earlier elements of the same array.
+        const auto reads_target = [&](const auto& self, const TypedExpression& node) -> bool {
+            return (node.kind == "signal" && node.value == target_name) ||
+                std::any_of(node.operands.begin(), node.operands.end(),
+                    [&](const auto& operand) { return self(self, operand); });
+        };
+        if (signal->second.unpacked_array && !signal->second.packed_dimensions.empty() &&
+            missing == drivers.bits.end() &&
+            std::any_of(operands.begin(), operands.end(), [&](const auto& node) { return reads_target(reads_target, node); })) {
+            const auto count = frontend::packed_extent(signal->second.packed_dimensions.front().bounds);
+            if (count == 0 || count > operands.size() || operands.size() % count != 0) {
+                throw LoweringError(drivers.location, "invalid unpacked array element layout");
+            }
+            const auto stride = operands.size() / count;
+            std::vector<TypedExpression> elements;
+            elements.reserve(count);
+            for (std::size_t element = 0; element < count; ++element) {
+                std::string name;
+                do {
+                    name = "__q3a_array_element_" + std::to_string(next_array_element++);
+                } while (signals.count(name) || constants.count(name));
+                result.signals.emplace_back(name, stride, false, "internal", drivers.location);
+                elements.push_back(TypedExpression{"signal", name, stride, false, drivers.location, {}});
+            }
+            const auto replace_element_read = [&](const auto& self, TypedExpression& node) -> void {
+                if (node.kind == "select" && node.operands.size() == 2 &&
+                    node.operands[0].kind == "signal" && node.operands[0].value == target_name &&
+                    node.operands[1].kind == "constant") {
+                    const auto& value = node.operands[1].value;
+                    std::size_t offset = 0;
+                    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), offset);
+                    if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() &&
+                        offset / stride < count && node.width <= stride - offset % stride) {
+                        node.operands[0] = elements[offset / stride];
+                        node.operands[1].value = std::to_string(offset % stride);
+                        return;
+                    }
+                }
+                for (auto& operand : node.operands) self(self, operand);
+            };
+            for (std::size_t element = count; element-- != 0;) {
+                const auto first = operands.begin() + (count - 1 - element) * stride;
+                std::vector<TypedExpression> bits(std::make_move_iterator(first),
+                                                  std::make_move_iterator(first + stride));
+                for (auto& bit : bits) replace_element_read(replace_element_read, bit);
+                auto element_value = stride == 1 ? std::move(bits.front()) :
+                    TypedExpression{"concatenation", "{}", stride, false, drivers.location, std::move(bits)};
+                result.combinational_equations.push_back(
+                    {elements[element].value, stride, std::move(element_value), drivers.location});
+            }
+            operands.assign(elements.rbegin(), elements.rend());
         }
         auto expression = operands.size() == 1
             ? std::move(operands.front())
@@ -9648,7 +9771,7 @@ static TIRModule lower_module(
         };
         const SubprogramScope connection_functions{selected->functions, selected->tasks, constants, {},
             dynamic_packed_reads, dynamic_packed_reads ? &signals : nullptr,
-            packed_reads, &top_generated_functions, instance_scope};
+            packed_reads, &top_generated_functions, instance_scope, {}, false, elaborated.loop_expansion_nodes};
         const auto lower_child_input = [&](const elaboration::TypedSignal& formal,
                 const elaboration::ElaboratedConnection& connection,
                 const frontend::PortConnectionSyntax& syntax_connection) -> TypedExpression {
@@ -9847,6 +9970,7 @@ static TIRModule lower_module(
             nested_elaboration.profile_id = elaborated.profile_id;
             nested_elaboration.input_hash = elaborated.input_hash;
             nested_elaboration.allow_undriven_packed = elaborated.allow_undriven_packed;
+            nested_elaboration.loop_expansion_nodes = elaborated.loop_expansion_nodes;
             nested_elaboration.top.name = instance.module_type;
             nested_elaboration.top.parameters = instance.parameters;
             nested_elaboration.top.localparams = instance.localparams;
@@ -9858,7 +9982,8 @@ static TIRModule lower_module(
             HierarchyReferences nested_references;
             EventStateBindings nested_events;
             auto nested_model = event_bindings
-                ? lower_event_domain_equations_impl(source_units, nested_elaboration, nested_events, packed_reads, false, checkpoint)
+                ? lower_event_domain_equations_impl(source_units, nested_elaboration, nested_events,
+                    packed_reads, false, checkpoint, isolate_comb_loop_limits)
                 : lower_module(source_units, nested_elaboration, references ? &nested_references : nullptr, false,
                     nullptr, packed_reads);
             for (auto parameter : nested_model.parameters) {
@@ -10002,6 +10127,14 @@ static TIRModule lower_module(
                 signals.emplace(flattened.name, flattened);
                 result.signals.push_back(std::move(flattened));
             }
+            for (auto& violation : nested_events.loop_expansion_violations) {
+                LoopExpansionViolation flattened{std::move(violation.location), {}};
+                for (const auto& target : violation.targets) {
+                    const auto output = nested_outputs.find(target);
+                    flattened.targets.insert(output == nested_outputs.end() ? instance.instance_name + "." + target : output->second);
+                }
+                event_bindings->loop_expansion_violations.push_back(std::move(flattened));
+            }
             for (auto& equation : nested_model.combinational_equations) {
                 const auto output = nested_outputs.find(equation.target);
                 if (output != nested_outputs.end()) {
@@ -10052,6 +10185,13 @@ static TIRModule lower_module(
                 }
                 return name;
             };
+            for (auto& initial : nested_model.initial_values) {
+                if (!initial.from_declaration) continue;
+                const auto output = nested_outputs.find(initial.signal);
+                initial.signal = output == nested_outputs.end()
+                    ? instance.instance_name + "." + initial.signal : output->second;
+                result.initial_values.push_back(std::move(initial));
+            }
             for (auto& equation : nested_model.next_state_equations) {
                 const auto formal_target = equation.target;
                 const auto output = nested_outputs.find(equation.target);
@@ -10204,6 +10344,7 @@ static TIRModule lower_module(
                 const std::string kind = generated ? "generated hierarchical signal" : "hierarchical signal";
                 throw LoweringError(local_signal.location, "duplicate " + kind + " name '" + name + "'");
             }
+            add_declaration_initializer(flattened, local_signal);
             result.signals.push_back(flattened);
             if (!child_signals.emplace(local_signal.name, std::move(flattened)).second) {
                 throw LoweringError(local_signal.location,
@@ -10229,6 +10370,7 @@ static TIRModule lower_module(
                     signal.is_signed = formal.is_signed;
                     copy_signal_layout(signal, formal);
                 }
+                add_declaration_initializer(signal, formal);
                 return child_signals.emplace(formal.name, std::move(signal)).second;
             });
         if (references) {
@@ -10278,7 +10420,7 @@ static TIRModule lower_module(
 
         const SubprogramScope child_functions{child_module->functions, child_module->tasks, child_constants,
             {}, dynamic_packed_reads, dynamic_packed_reads ? &child_signals : nullptr, packed_reads, nullptr, {},
-            instance.instance_name};
+            instance.instance_name, false, elaborated.loop_expansion_nodes};
         for (const auto& child_process : child_module->processes) {
             if (checkpoint) checkpoint();
             if (child_process.kind == frontend::ProcessKind::AlwaysFF) {
@@ -10422,8 +10564,10 @@ static TIRModule lower_module(
                 }
                 environment.assigned.emplace(name, ProcessCoverage{});
             }
+            ProcessExpansion expansion(elaborated.loop_expansion_nodes, isolate_comb_loop_limits);
             lower_combinational_statement(child_process.body, child_targets,
-                child_unit->tokens, child_signals, child_constants, environment);
+                child_unit->tokens, child_signals, child_constants, environment, false, &expansion);
+            record_loop_violation(expansion, child_targets, child_signals);
             for (const auto& key : child_targets) {
                 const auto& signal = child_signals.at(key);
                 if (dynamic_packed_reads || product_struct_driver(signal))
@@ -10682,7 +10826,7 @@ static TIRModule lower_module(
         group.name = selected->name;
         group.property_checks.push_back(std::move(check));
         const SubprogramScope functions{selected->functions, selected->tasks, constants, {}, dynamic_packed_reads, nullptr,
-            packed_reads, &top_generated_functions, scope.path};
+            packed_reads, &top_generated_functions, scope.path, {}, false, elaborated.loop_expansion_nodes};
         if (!four_state) result.clocks.assign(1, clock);
         const auto start = result.next_state_equations.size();
         lower_top_checks(result, group, *selected_unit, visible, local_constants, {}, nullptr,
@@ -10759,7 +10903,7 @@ static TIRModule lower_module(
             auto [visible, local_constants] = generated_symbols(scope.path, scope.genvar_values,
                 scope.scoped_constants, scope.location, elaborated.top.generate_scopes, signals, constants);
             const SubprogramScope functions{selected->functions, selected->tasks, constants, {}, true, nullptr,
-                packed_reads, &top_generated_functions, scope.path};
+                packed_reads, &top_generated_functions, scope.path, {}, false, elaborated.loop_expansion_nodes};
             CombinationalEnvironment values;
             values.subprograms = &functions;
             std::optional<bool> truth;
@@ -10811,7 +10955,7 @@ static TIRModule lower_module(
                 }
                 with_procedural_locals(*check.setup, selected_unit->tokens, visible, local_constants, values, four_state,
                     [&](const auto& lookup) {
-                        ProcessExpansion expansion;
+                        ProcessExpansion expansion(elaborated.loop_expansion_nodes);
                         for (const auto& step : check.setup->body)
                             lower_combinational_statement(step, targets, selected_unit->tokens, lookup,
                                 local_constants, values, four_state, &expansion);
@@ -10842,6 +10986,12 @@ static TIRModule lower_module(
         if (signal.implicit_wire && !driven_targets.count(signal.name) && !sequential_targets.count(signal.name)) {
             throw LoweringError(signal.location, "implicit wire '" + signal.name + "' has no driver",
                                 frontend::InputDiagnosticKind::Unsupported);
+        }
+    }
+    for (const auto& initial : result.initial_values) {
+        if (initial.from_declaration && !sequential_targets.count(initial.signal)) {
+            throw LoweringError(initial.location, "declaration initializer requires a sequential state variable: " +
+                initial.signal, frontend::InputDiagnosticKind::Unsupported);
         }
     }
     for (const auto& signal : result.signals) {
@@ -10982,7 +11132,8 @@ static void fold_static_event_aliases(TIRModule& model, const EventStateBindings
 
 static TIRModule lower_event_domain_equations_impl(const std::vector<frontend::SyntaxUnit>& units,
     const elaboration::ElaborationResult& design, EventStateBindings& bindings,
-    PackedReadEncoding packed_reads, bool attach_standalone, const std::function<void()>& checkpoint) {
+    PackedReadEncoding packed_reads, bool attach_standalone, const std::function<void()>& checkpoint,
+    bool isolate_comb_loop_limits) {
     const frontend::ParsedModule* selected = nullptr;
     const frontend::SyntaxUnit* source_unit = nullptr;
     for (const auto& unit : units) {
@@ -11001,7 +11152,7 @@ static TIRModule lower_event_domain_equations_impl(const std::vector<frontend::S
     HierarchyReferences hierarchy_references;
     auto model = lower_module(units, design,
         &hierarchy_references, has_standalone,
-        &collected, packed_reads, checkpoint);
+        &collected, packed_reads, checkpoint, isolate_comb_loop_limits);
     if (!selected->property_checks.empty()) {
         std::map<std::string, std::string> declaration_clocks;
         for (const auto& declaration : selected->property_declarations) {
@@ -11012,7 +11163,7 @@ static TIRModule lower_event_domain_equations_impl(const std::vector<frontend::S
         auto domains = model.clocks;
         std::map<std::string, TIRSignal> signals;
         for (const auto& signal : model.signals) signals.emplace(signal.name, signal);
-        const bool synthesis = model.semantic_profile == frontend::kEventMaskSynthesisProfile;
+        const bool synthesis = frontend::is_event_mask_synthesis_profile(model.semantic_profile);
         std::map<std::string, frontend::ParsedModule> groups;
         for (std::size_t i = 0; i < selected->property_checks.size(); ++i) {
             auto check = selected->property_checks[i];
@@ -11046,14 +11197,14 @@ static TIRModule lower_event_domain_equations_impl(const std::vector<frontend::S
             model.clocks.assign(1, clock);
             const auto first_generated_state = model.next_state_equations.size();
             lower_top_checks(model, group, *source_unit, signals, constants, {}, &hierarchy_references,
-                model.semantic_profile == frontend::kEventMaskSynthesisProfile, packed_reads);
+                frontend::is_event_mask_synthesis_profile(model.semantic_profile), packed_reads);
             for (auto i = first_generated_state; i < model.next_state_equations.size(); ++i) {
                 collected.state_domains.emplace(model.next_state_equations[i].target, clock);
             }
         }
         model.clocks = domains;
     }
-    if (model.semantic_profile == frontend::kEventMaskSynthesisProfile) {
+    if (frontend::is_event_mask_synthesis_profile(model.semantic_profile)) {
         materialize_function_locals(model);
         fold_static_event_aliases(model, collected);
         for (auto* equations : {&model.combinational_equations, &model.next_state_equations}) {
@@ -11077,8 +11228,9 @@ static TIRModule lower_event_domain_equations_impl(const std::vector<frontend::S
 
 TIRModule lower_event_domain_equations(const std::vector<frontend::SyntaxUnit>& units,
     const elaboration::ElaborationResult& design, EventStateBindings& bindings, PackedReadEncoding packed_reads,
-    const std::function<void()>& checkpoint) {
-    return lower_event_domain_equations_impl(units, design, bindings, packed_reads, true, checkpoint);
+    const std::function<void()>& checkpoint, bool isolate_comb_loop_limits) {
+    return lower_event_domain_equations_impl(units, design, bindings, packed_reads, true, checkpoint,
+        isolate_comb_loop_limits);
 }
 
 void attach_exact_memory_source_properties(TIRModule& model, const frontend::SyntaxUnit& unit,

@@ -59,6 +59,11 @@ q3a::debug::WaveViewport read_native_wave_viewport(const VerifiedDebugSession& s
     std::uint64_t first, std::uint64_t last, std::uint64_t cursor,
     const std::vector<std::string>& selected);
 
+#ifdef _WIN32
+std::optional<std::uint64_t> find_native_wave_change(const VerifiedDebugSession& session,
+    const std::string& name, std::uint64_t cursor, bool forward);
+#endif
+
 void write_verified_debug_page(const std::filesystem::path& bundle_directory,
                                const DebugOptions& options, std::ostream& output);
 

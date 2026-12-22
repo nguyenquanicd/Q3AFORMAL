@@ -1335,7 +1335,7 @@ fn verify_bmc_witness(
     }))
 }
 
-fn debug_session(
+pub(super) fn debug_session(
     bundle: &VerifiedBundle,
     model: &TIRModule,
     property: &TIRProperty,

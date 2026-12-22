@@ -13,7 +13,7 @@ case "$(uname -m)" in
   *) exit 1 ;;
 esac
 cargo fetch --locked --target "$rust_target" --manifest-path rust/app/Cargo.toml
-cmake -S q3aformal -B q3aformal/build/macos -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="$(uname -m)" -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
+cmake -S q3aformal -B q3aformal/build/macos -DCMAKE_BUILD_TYPE=Release -DQ3A_BUILD_DEVELOPMENT_PROFILES=OFF -DCMAKE_OSX_ARCHITECTURES="$(uname -m)" -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
 cmake --build q3aformal/build/macos --parallel 3
 ctest --test-dir q3aformal/build/macos --output-on-failure
 cpack --config q3aformal/build/macos/CPackConfig.cmake -B q3aformal/dist
@@ -21,7 +21,7 @@ cpack --config q3aformal/build/macos/CPackConfig.cmake -B q3aformal/dist
 
 For a single-architecture cross-build, install the requested Rust target with `rustup target add aarch64-apple-darwin` or `rustup target add x86_64-apple-darwin`. Fetch dependencies for that target, then pass the matching `-DCMAKE_OSX_ARCHITECTURES=arm64` or `-DCMAKE_OSX_ARCHITECTURES=x86_64` in a separate build directory. Run CTest and the resulting installer on a host that can execute the target binaries.
 
-This produces `q3aformal-macos-arm64.tar.gz` or `q3aformal-macos-x64.tar.gz`. A package downloaded from the macOS qualification workflow includes the installer and checksum manifest. With the three files in one directory, run `python3 install.py`. Use a native Python process so the architecture reported to the installer matches the machine. The default location is `~/.local/opt/q3aformal`. Choose a fresh directory with `--prefix` when testing multiple builds. The packages are development builds from the repository workflow. The R17 Preview release assets cover Windows and Linux.
+This produces `q3aformal-macos-arm64.tar.gz` or `q3aformal-macos-x64.tar.gz`. Keep the archive beside `install.py` and `INSTALL_SHA256SUMS` and run `python3 install.py`. Use a native Python process so the architecture reported to the installer matches the machine. The default location is `~/.local/opt/q3aformal`. Choose a fresh directory with `--prefix` when testing multiple builds. The release build exposes the `Q3A-EVENT-MASK-R18` profile through `check-events` and `prove-events`.
 
 For a local build, change to `q3aformal/dist` and use `shasum -a 256 <archive-name> > INSTALL_SHA256SUMS` to record the archive digest. Then run the native Rust installer from the repository root. It selects the macOS archive that matches its own architecture and verifies the recorded digest before publishing to the new installation directory.
 

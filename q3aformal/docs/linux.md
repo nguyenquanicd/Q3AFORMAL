@@ -12,7 +12,7 @@ Use CMake 3.20 or later, a C++17 compiler, and the Rust stable toolchain with Ca
 
 ~~~sh
 cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path rust/app/Cargo.toml
-cmake -S q3aformal -B q3aformal/build/linux -DCMAKE_BUILD_TYPE=Release
+cmake -S q3aformal -B q3aformal/build/linux -DCMAKE_BUILD_TYPE=Release -DQ3A_BUILD_DEVELOPMENT_PROFILES=OFF
 cmake --build q3aformal/build/linux --parallel 2
 ctest --test-dir q3aformal/build/linux --output-on-failure
 cpack --config q3aformal/build/linux/CPackConfig.cmake -B q3aformal/dist

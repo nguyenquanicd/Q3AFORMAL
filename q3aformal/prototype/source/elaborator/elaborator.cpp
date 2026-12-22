@@ -336,6 +336,9 @@ private:
                 continue;
             }
             auto right = parse_expression(precedence + 1);
+            // Multiplication uses the SystemVerilog expression width even when both
+            // operands are unsized decimal literals.
+            if (tokens_[position].text == "*") saw_typed_operand_ = true;
             auto type = precedence <= 2 || precedence == 6 || precedence == 7
                 ? boolean_type : precedence == 8 || precedence == 11 ? left.type : merge_types(left.type, right.type);
             type.enum_type.reset();
@@ -844,6 +847,15 @@ private:
                 fail("signed overflow in constant subtraction");
             }
             return lhs - rhs;
+        }
+        if (op == "*") {
+            constexpr auto min = std::numeric_limits<std::int64_t>::min();
+            constexpr auto max = std::numeric_limits<std::int64_t>::max();
+            if ((lhs > 0 && (rhs > max / lhs || rhs < min / lhs)) ||
+                (lhs < 0 && ((rhs > 0 && lhs < min / rhs) || (rhs < 0 && lhs < max / rhs)))) {
+                fail("signed overflow in constant multiplication");
+            }
+            return lhs * rhs;
         }
         if (op == "&") return lhs & rhs;
         if (op == "|") return lhs | rhs;
@@ -1590,6 +1602,20 @@ ConstantValue resolve_initializer(const std::vector<frontend::Token>& tokens,
     return destination.width == 0 ? initializer.infer() : initializer.initialize(destination);
 }
 
+template <typename Declaration>
+TypedSignal elaborate_module_signal(const Declaration& declaration, frontend::PortDirection direction, bool is_port,
+    const std::vector<frontend::Token>& tokens, const Environment& environment, const ConstantTypes& types) {
+    auto signal = elaborate_packed_signal(declaration, direction, is_port, tokens, environment, types);
+    if (declaration.initializer) {
+        ConstantType destination{signal.width, signal.is_signed};
+        destination.enum_type = signal.enum_type;
+        const auto value = resolve_initializer(tokens, *declaration.initializer, environment, types,
+            std::move(destination), signal.location);
+        signal.initial_value = constant_bits(value.value, value.type);
+    }
+    return signal;
+}
+
 ConstantType declared_constant_type(const frontend::ParameterSyntax& declaration,
                                     const std::vector<frontend::Token>& tokens,
                                     const Environment& environment, const ConstantTypes& types) {
@@ -1981,6 +2007,12 @@ void resolve_generate_node(
         if (node.elaboration_fatal) {
             throw ElaborationError(node.location, "active elaboration $fatal" +
                 (node.elaboration_fatal->empty() ? std::string{} : ": " + *node.elaboration_fatal));
+        }
+        for (const auto& check : node.startup_parameter_checks) {
+            if (ConstantExpression(tokens, check.failure_condition, environment, &types).evaluate(false) != 0) {
+                throw ElaborationError(check.location, "startup parameter check triggered $fatal" +
+                    (check.message.empty() ? std::string{} : ": " + check.message));
+            }
         }
         if (node.function) {
             const auto& name = node.function->result.name;
@@ -2546,7 +2578,7 @@ void elaborate_direct_instances(
                     "module '" + child->name + "' declares duplicate port '" +
                     port.name + "'");
             }
-            result.ports.push_back(elaborate_packed_signal(port, port.direction, true,
+            result.ports.push_back(elaborate_module_signal(port, port.direction, true,
                 child_unit->tokens, child_environment, child_types));
         }
         for (const auto& signal : child->signals) {
@@ -2555,7 +2587,7 @@ void elaborate_direct_instances(
                     "module '" + child->name +
                     "' declares a duplicate port/signal '" + signal.name + "'");
             }
-            result.signals.push_back(elaborate_packed_signal(signal, frontend::PortDirection::Input, false,
+            result.signals.push_back(elaborate_module_signal(signal, frontend::PortDirection::Input, false,
                 child_unit->tokens, child_environment, child_types));
         }
         for (const auto& memory : child->memories) {
@@ -2841,7 +2873,7 @@ ElaborationResult elaborate_top(
             throw ElaborationError(port.location,
                                    "duplicate port declaration '" + port.name + "'");
         }
-        elaborated.ports.push_back(elaborate_packed_signal(port, port.direction, true, tokens, environment, constant_types));
+        elaborated.ports.push_back(elaborate_module_signal(port, port.direction, true, tokens, environment, constant_types));
         (void)resolve_port_default(port, elaborated.ports.back(), tokens, environment, constant_types);
     }
     for (const auto& signal : selected->signals) {
@@ -2849,7 +2881,7 @@ ElaborationResult elaborate_top(
             throw ElaborationError(signal.location,
                                    "duplicate port/signal declaration '" + signal.name + "'");
         }
-        elaborated.signals.push_back(elaborate_packed_signal(signal, frontend::PortDirection::Input, false,
+        elaborated.signals.push_back(elaborate_module_signal(signal, frontend::PortDirection::Input, false,
             tokens, environment, constant_types));
     }
 

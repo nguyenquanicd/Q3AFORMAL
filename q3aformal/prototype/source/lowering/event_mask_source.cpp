@@ -697,7 +697,24 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
     auto packed_reads = PackedReadEncoding::Legacy;
     if (cnf_encoding == "compact-v5") packed_reads = PackedReadEncoding::Complete;
     if (cnf_encoding == "compact-v6" || cnf_encoding == "compact-v7") packed_reads = PackedReadEncoding::Checked;
-    model = lower_event_domain_equations(units, design, result, packed_reads, checkpoint);
+    try {
+        model = lower_event_domain_equations(units, design, result, packed_reads, checkpoint);
+    } catch (const ProcessExpansionLimit&) {
+        if (!frontend::is_event_mask_synthesis_profile(design.profile_id)) throw;
+        // Keep the original TIR for designs that the previous lowering could accept.
+        const auto aligned = packed_reads == PackedReadEncoding::Checked ? PackedReadEncoding::CheckedAligned :
+            packed_reads == PackedReadEncoding::Complete ? PackedReadEncoding::CompleteAligned :
+            PackedReadEncoding::LegacyAligned;
+        result = EventMaskModel{};
+        try {
+            model = lower_event_domain_equations(units, design, result, aligned, checkpoint);
+        } catch (const ProcessExpansionLimit&) {
+            // Recover exact equations up to the hard model limit. The caller
+            // checks which goals depend on the recorded over-budget outputs.
+            result = EventMaskModel{};
+            model = lower_event_domain_equations(units, design, result, aligned, checkpoint, true);
+        }
+    }
     if (checkpoint) checkpoint();
     model.cnf_encoding = cnf_encoding;
     materialize_invalid_reads(result.transition, &result);
@@ -711,14 +728,14 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
     if (derived_clocks) validate_derived_clocks(result, signals);
     const std::set<std::string> clocks(model.clocks.begin(), model.clocks.end());
     const auto* clock_read = first_clock_read(model, clocks);
-    if (clock_read && design.profile_id != frontend::kEventMaskSynthesisProfile) {
+    if (clock_read && !frontend::is_event_mask_synthesis_profile(design.profile_id)) {
         throw LoweringError(clock_read->location,
             "event-mask clock cannot also be read as data: " + clock_read->value,
             frontend::InputDiagnosticKind::Unsupported);
     }
 
     const auto reset_sources = resolve_reset_aliases(result, clocks, signals,
-        design.profile_id == frontend::kEventMaskSynthesisProfile);
+        frontend::is_event_mask_synthesis_profile(design.profile_id));
     if (signals.count(kGlobalEventStep)) {
         throw std::invalid_argument("the global event step name conflicts with an RTL signal");
     }
@@ -1086,8 +1103,8 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
         auto& domain = result.state_domains.at(state);
         domain = falling_domain(domain);
     }
-    model.semantic_profile = design.profile_id == frontend::kEventMaskSynthesisProfile
-        ? frontend::kEventMaskSynthesisProfile : kFreeEventMaskProfile;
+    model.semantic_profile = frontend::is_event_mask_synthesis_profile(design.profile_id)
+        ? design.profile_id : kFreeEventMaskProfile;
     model.clocks.assign(1, kGlobalEventStep);
     return result;
 }

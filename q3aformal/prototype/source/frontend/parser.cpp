@@ -1057,7 +1057,10 @@ private:
             }
         }
         add_module_package_members();
-        if (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment) infer_implicit_wires();
+        if (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment) {
+            infer_combinational_arrays();
+            infer_implicit_wires();
+        }
         expand_wildcard_port_connections();
         validate_wire_drivers();
         validate_enum_storage();
@@ -1266,6 +1269,56 @@ private:
         }
     }
 
+    void infer_combinational_arrays() {
+        if (current_module_.memories.empty()) return;
+        std::set<std::string> combinational;
+        std::set<std::string> other_writes;
+        const auto add_target = [&](ExpressionSpan span, std::set<std::string>& names,
+                                    const std::set<std::string>& locals) {
+            const auto& name = tokens_[span.first_token].text;
+            if (!locals.count(name)) names.insert(name);
+        };
+        const auto visit_statement = [&](const auto& self, const StatementSyntax& statement,
+                                          std::set<std::string>& names, std::set<std::string> locals) -> void {
+            for (const auto& local : statement.local_declarations) locals.insert(local.name);
+            if (statement.loop && statement.loop->declares_variable) locals.insert(statement.loop->variable);
+            if (statement.lvalue) add_target(*statement.lvalue, names, locals);
+            for (const auto& span : statement.concatenated_targets) add_target(span, names, locals);
+            for (const auto& child : statement.body) self(self, child, names, locals);
+            for (const auto& child : statement.else_body) self(self, child, names, locals);
+            for (const auto& item : statement.case_items)
+                for (const auto& child : item.statements) self(self, child, names, locals);
+        };
+        const auto visit_process = [&](const ProcessSyntax& process) {
+            auto& names = process.kind == ProcessKind::AlwaysComb ? combinational : other_writes;
+            visit_statement(visit_statement, process.body, names, {});
+        };
+        const auto visit_assignment = [&](const ContinuousAssignmentSyntax& assignment) {
+            add_target(assignment.lvalue, combinational, {});
+            for (const auto& span : assignment.concatenated_targets) add_target(span, combinational, {});
+        };
+        for (const auto& process : current_module_.processes) visit_process(process);
+        for (const auto& assignment : current_module_.continuous_assignments) visit_assignment(assignment);
+        // Keep candidates referenced by generated processes on their existing path until elaboration
+        // resolves the active branch and local declaration bindings.
+        const auto visit_generate = [&](const auto& self, const GenerateSyntax& node) -> void {
+            if (node.process) visit_statement(visit_statement, node.process->body, other_writes, {});
+            for (const auto& child : node.body) self(self, child);
+            for (const auto& child : node.else_body) self(self, child);
+        };
+        for (const auto& node : current_module_.generate_items) visit_generate(visit_generate, node);
+        auto& memories = current_module_.memories;
+        const auto first_array = std::stable_partition(memories.begin(), memories.end(), [&](const auto& memory) {
+            const auto& name = memory.element.name;
+            return !combinational.count(name) || other_writes.count(name);
+        });
+        for (auto array = first_array; array != memories.end(); ++array) {
+            array->element.unpacked_range = array->index_range;
+            current_module_.signals.push_back(std::move(array->element));
+        }
+        memories.erase(first_array, memories.end());
+    }
+
     void infer_implicit_wires() {
         std::set<std::string> declared;
         const auto collect_names = [&](const auto& declarations) {
@@ -1280,7 +1333,11 @@ private:
             if (span.after_last_token != span.first_token + 1) return;
             const auto& token = tokens_[span.first_token];
             if (token.kind != TokenKind::Identifier || token.text.front() == '$' ||
-                find_packed_type(token.text) || !declared.insert(token.text).second) return;
+                find_packed_type(token.text) || declared.count(token.text)) return;
+            if (token.implicit_net_disabled) {
+                fail(token, "implicit net '" + token.text + "' is forbidden by default_nettype none");
+            }
+            declared.insert(token.text);
             SignalSyntax signal;
             signal.name = token.text;
             signal.location = token.location;
@@ -1397,6 +1454,11 @@ private:
         }
     }
 
+    bool supports_variable_initialization() const {
+        return profile_ == SyntaxProfile::Released || profile_ == SyntaxProfile::ExpandedReleased ||
+            profile_ == SyntaxProfile::EventMaskSynthesisDevelopment;
+    }
+
     void parse_port_list() {
         while (!at(")")) {
             if (!at("input") && !at("output") && !at("inout")) {
@@ -1422,13 +1484,16 @@ private:
                 const auto unpacked_range = parse_array_range();
                 std::optional<ExpressionSpan> default_value;
                 std::vector<AssignmentPatternEntry> default_pattern;
+                std::optional<ExpressionSpan> initializer;
                 if (at("=")) {
                     const auto assignment = advance();
-                    if (direction != PortDirection::Input) {
-                        fail(assignment, "port defaults are supported only for input ports",
+                    if (direction == PortDirection::Output && !net && !unpacked_range &&
+                        supports_variable_initialization()) {
+                        initializer = parse_constant_initializer_span(token_order(port));
+                    } else if (direction != PortDirection::Input) {
+                        fail(assignment, "port initialization requires a supported packed output variable",
                              InputDiagnosticKind::Unsupported);
-                    }
-                    if (at("'{")) {
+                    } else if (at("'{")) {
                         const auto start = index_;
                         default_pattern = parse_assignment_pattern(start, 0, true);
                         default_value = ExpressionSpan{start, index_};
@@ -1438,7 +1503,7 @@ private:
                 }
                 current_module_.ports.push_back(PortSyntax{port.text, port.location, direction, packed.scalar,
                     packed.is_signed, packed.range, packed.fields, packed.enum_type, packed.additional_ranges,
-                    unpacked_range, default_value, std::move(default_pattern)});
+                    unpacked_range, default_value, std::move(default_pattern), initializer});
             };
             parse_port();
             if (!accept(",")) {
@@ -1522,6 +1587,8 @@ private:
             parse_falling_edge_display();
         } else if (at("always_comb") || at("always_ff") || at("always") || at("always_latch")) {
             current_module_.processes.push_back(parse_process());
+        } else if (at("initial") && starts_startup_parameter_check()) {
+            current_module_.generate_items.push_back(parse_startup_parameter_checks());
         } else if (at("initial") && (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment ||
                                     profile_ == SyntaxProfile::FourStateDevelopment)) {
             current_module_.generate_items.push_back(parse_startup_assertion());
@@ -2047,13 +2114,18 @@ private:
             }
             const auto port = module_scope ? legacy_ports_.find(name.text) : legacy_ports_.end();
             if (port != legacy_ports_.end() && (wire || reg)) {
+                if (at("=")) {
+                    fail(current(), "non-ANSI port redeclaration initializers are outside the modeled profile",
+                         InputDiagnosticKind::Unsupported);
+                }
                 if (port->second.redeclaration) fail(name, "duplicate non-ANSI port storage redeclaration");
                 port->second.redeclaration = std::move(declaration);
                 port->second.redeclared_reg = reg;
                 continue;
             }
             if (generate_aggregates || procedural_aggregates ||
-                (module_scope && profile_ == SyntaxProfile::FourStateDevelopment)) {
+                (module_scope && (profile_ == SyntaxProfile::ExpandedReleased ||
+                                  profile_ == SyntaxProfile::FourStateDevelopment))) {
                 declaration.unpacked_range = parse_array_range();
             } else if (module_scope && (profile_ == SyntaxProfile::ExactMemoryDevelopment ||
                 profile_ == SyntaxProfile::EventMaskDevelopment || profile_ == SyntaxProfile::EventMaskSynthesisDevelopment)) {
@@ -2072,6 +2144,13 @@ private:
                         continue;
                     }
                 }
+            }
+            if (module_scope && !wire && accept("=")) {
+                if (!supports_variable_initialization() || declaration.unpacked_range) {
+                    fail(name, "declaration initialization requires a supported packed two-state model",
+                         InputDiagnosticKind::Unsupported);
+                }
+                declaration.initializer = parse_constant_initializer_span(token_order(name));
             }
             declarations.push_back(std::move(declaration));
         } while (accept(","));
@@ -3058,6 +3137,7 @@ private:
                 return std::nullopt;
             }
         }
+        if (at("initial") && starts_startup_parameter_check()) return parse_startup_parameter_checks();
         if (at("initial") && (synthesis || profile_ == SyntaxProfile::FourStateDevelopment))
             return parse_startup_assertion();
         if (at("$fatal") && (synthesis || profile_ == SyntaxProfile::FourStateDevelopment)) {
@@ -3157,6 +3237,55 @@ private:
         node.first_token = first;
         node.after_last_token = index_;
         return node;
+    }
+
+    bool starts_startup_parameter_check() const {
+        auto cursor = index_ + 1;
+        if (tokens_[cursor].text == "begin") {
+            ++cursor;
+            if (tokens_[cursor].text == ":") cursor += 2;
+        }
+        if (cursor + 1 >= source_end_ || tokens_[cursor].text != "if" ||
+            tokens_[cursor + 1].text != "(") return false;
+        std::size_t depth = 1;
+        cursor += 2;
+        while (cursor < source_end_ && depth != 0) {
+            const auto& token = tokens_[cursor++].text;
+            if (token == "(") ++depth;
+            else if (token == ")") --depth;
+        }
+        if (cursor < source_end_ && tokens_[cursor].text == "begin") ++cursor;
+        return cursor < source_end_ && tokens_[cursor].text == "$fatal";
+    }
+
+    GenerateSyntax parse_startup_parameter_checks() {
+        GenerateSyntax item;
+        item.first_token = index_;
+        item.location = expect("initial").location;
+        const bool block = accept("begin");
+        std::optional<std::string> label;
+        if (block && accept(":")) label = expect_identifier("startup block label").text;
+        do {
+            expect("if");
+            expect("(");
+            const auto condition = parse_constant_expression_span();
+            expect(")");
+            const bool branch_block = accept("begin");
+            const auto fatal = current().location;
+            auto message = parse_elaboration_fatal();
+            if (branch_block) expect("end");
+            item.startup_parameter_checks.push_back({fatal, condition, std::move(message)});
+        } while (block && at("if"));
+        if (block) {
+            expect("end");
+            if (accept(":")) {
+                const auto& end_label = expect_identifier("startup end block label");
+                if (!label || end_label.text != *label)
+                    fail(end_label, "startup end block label differs from declaration");
+            }
+        }
+        item.after_last_token = index_;
+        return item;
     }
 
     GenerateSyntax parse_startup_assertion() {
@@ -3581,13 +3710,16 @@ private:
         if (end >= source_end_ || tokens_[end].text != "'") return false;
         if (!tokens_[start].packed_cast) {
             std::size_t owner_depth = 0;
-            const auto* type = find_packed_type(name, &owner_depth);
+            const bool builtin_int = name == "int";
+            const PackedType int_type{ScalarType::Integer, true, std::nullopt, std::nullopt, {}, {}};
+            const auto* type = builtin_int ? &int_type : find_packed_type(name, &owner_depth);
             if (!type) return false;
-            const bool product_enum_cast = profile_ == SyntaxProfile::ExpandedReleased && type->enum_type;
+            const bool product_cast = profile_ == SyntaxProfile::ExpandedReleased &&
+                (builtin_int || type->enum_type);
             if ((profile_ != SyntaxProfile::EventMaskSynthesisDevelopment &&
-                 profile_ != SyntaxProfile::FourStateDevelopment && !product_enum_cast) ||
+                 profile_ != SyntaxProfile::FourStateDevelopment && !product_cast) ||
                 (active_package_.empty() && !current_module_active_)) {
-                fail(current(), "static packed casts require module or package scope and a supporting profile (R0.10 for enum casts)",
+                fail(current(), "static packed casts require module or package scope and a supporting profile (R0.10 for int and enum casts)",
                      InputDiagnosticKind::Unsupported);
             }
             const auto location = current().location;

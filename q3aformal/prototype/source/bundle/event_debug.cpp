@@ -51,6 +51,7 @@ VerifiedDebugSession open_event_debug_session(const std::filesystem::path& direc
     for (const auto& [domain, signal] : model.edge_signals) {
         view.clocks.push_back(domain);
         view.groups["Clock edges"].push_back(signal);
+        view.sampling_lanes.emplace(signal, SamplingLane::MaskHigh);
         select(signal);
     }
     for (const auto& [clock, history] : model.clock_history) {

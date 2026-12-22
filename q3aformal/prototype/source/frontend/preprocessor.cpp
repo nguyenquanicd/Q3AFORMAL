@@ -453,7 +453,7 @@ PreprocessedUnit Preprocessor::tokenize_unit_with_expansions(const std::string& 
 
 std::vector<Token> Preprocessor::tokenize_unit_impl(const std::string& source, const std::string& path,
     std::vector<MacroExpansion>* expansions) {
-    if (source.find('`') == std::string::npos) return tokenize(source, path);
+    if (!implicit_net_disabled_ && source.find('`') == std::string::npos) return tokenize(source, path);
     std::vector<Token> output;
     auto steps_remaining = kMaxExpandedTokens;
     output.push_back(process(source, path, output, 0, expansions, steps_remaining));
@@ -473,7 +473,11 @@ Token Preprocessor::process(const std::string& source, const std::string& path,
             throw ParseError(token.location, "macro quotation and token paste require a macro expansion");
         }
         if (token.text != "`") {
-            if (active()) append_token(output, token);
+            if (active()) {
+                auto emitted = token;
+                emitted.implicit_net_disabled = implicit_net_disabled_;
+                append_token(output, std::move(emitted));
+            }
             continue;
         }
         if (!macro_name(tokens[index]) || !adjacent(token, tokens[index])) {
@@ -489,15 +493,30 @@ Token Preprocessor::process(const std::string& source, const std::string& path,
             read_timescale(tokens, index, token.location, active());
             continue;
         }
+        if (name == "default_nettype") {
+            const auto argument = index;
+            while (index + 1 < tokens.size() && tokens[index].location.line == token.location.line) ++index;
+            if (!active()) continue;
+            if (index - argument != 1 || !macro_name(tokens[argument])) {
+                throw ParseError(token.location, "default_nettype requires one net type");
+            }
+            const auto& type = tokens[argument];
+            if (type.text != "none" && type.text != "wire") {
+                throw ParseError(type.location, "default_nettype supports only none and wire",
+                    InputDiagnosticKind::Unsupported);
+            }
+            implicit_net_disabled_ = type.text == "none";
+            continue;
+        }
         if (!conditional && !definition && !include) {
             if (!active()) continue;
-            if (name == "default_nettype" ||
-                name == "line" || name == "resetall" || name == "undefineall" ||
+            if (name == "line" || name == "resetall" || name == "undefineall" ||
                 name == "pragma") {
                 throw ParseError(token.location, "unsupported preprocessor directive: " + name,
                     InputDiagnosticKind::Unsupported);
             }
             invocation.location = token.location;
+            const auto first = output.size();
             if (expansions) {
                 MacroExpansion used{MacroUse::SourceTokens, token.location, output.size(), 0, {}};
                 StepSink sink{used.steps, steps_remaining};
@@ -506,6 +525,9 @@ Token Preprocessor::process(const std::string& source, const std::string& path,
                 expansions->push_back(std::move(used));
             } else {
                 expand(invocation, tokens, index, expansion_stack, output, 0, nullptr);
+            }
+            if (implicit_net_disabled_) {
+                for (auto i = first; i < output.size(); ++i) output[i].implicit_net_disabled = true;
             }
             continue;
         }

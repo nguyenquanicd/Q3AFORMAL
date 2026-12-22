@@ -859,8 +859,9 @@ Result Solver::solve(const Limits& limits,
     return solve_internal(limits, assumptions, nullptr);
 }
 
-Result Solver::solve_incremental() {
-    return solve_internal({}, {}, &retained_clauses_, true, &incremental_phase_);
+Result Solver::solve_incremental(const Limits& limits) {
+    if (limits.record_drat_proof) return solve(limits);
+    return solve_internal(limits, {}, &retained_clauses_, true, &incremental_phase_);
 }
 
 Result Solver::solve_internal(const Limits& limits, const std::vector<Literal>& assumptions,

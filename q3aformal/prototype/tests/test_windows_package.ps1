@@ -57,6 +57,20 @@ try {
         $zip.GetEntry('README.md').Delete()
     } 'Package is missing required members*'
 
+    if ($verified.schema -cin 'Q3AFORMAL-WINDOWS-PACKAGE-4', 'Q3AFORMAL-WINDOWS-PACKAGE-5',
+        'Q3AFORMAL-WINDOWS-PACKAGE-6', 'Q3AFORMAL-WINDOWS-PACKAGE-7') {
+        Check-Mutation 'missing-reference' {
+            param($zip)
+            $zip.GetEntry('prototype/bin/q3aformal-sourcecheck-reference.exe').Delete()
+        } 'Package is missing required members*'
+    }
+    if ($verified.schema -cin 'Q3AFORMAL-WINDOWS-PACKAGE-6', 'Q3AFORMAL-WINDOWS-PACKAGE-7') {
+        Check-Mutation 'missing-archive-verifier' {
+            param($zip)
+            $zip.GetEntry('prototype/bin/q3aformal-install.exe').Delete()
+        } 'Package is missing required members*'
+    }
+
     if ($verified.schema -ceq 'Q3AFORMAL-WINDOWS-PACKAGE-2') {
         Check-Mutation 'missing-batch-plan' {
             param($zip)
@@ -77,7 +91,8 @@ try {
         } 'Package is missing required members*'
     }
 
-    if ($verified.schema -ceq 'Q3AFORMAL-WINDOWS-PACKAGE-3') {
+    if ($verified.schema -cin 'Q3AFORMAL-WINDOWS-PACKAGE-3', 'Q3AFORMAL-WINDOWS-PACKAGE-5',
+        'Q3AFORMAL-WINDOWS-PACKAGE-7') {
         Check-Mutation 'missing-four-state-manifest' {
             param($zip)
             $zip.GetEntry('prototype/four-state-cover.q3a').Delete()
@@ -97,7 +112,7 @@ try {
                 $entry.SetLength(0)
                 $entry.Write($bytes, 0, $bytes.Length)
             } finally { $entry.Dispose() }
-        } 'The four-state package roster requires the four-state build capability.'
+        } 'The *four-state* roster requires the four-state build capability.'
     }
 
     if ($verified.channel -ceq 'development-preview') {

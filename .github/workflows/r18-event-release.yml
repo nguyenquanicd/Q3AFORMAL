@@ -1,0 +1,92 @@
+name: R18 event release qualification
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/r18-event-release]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: r18-event-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            rust: aarch64-apple-darwin
+            platform: macos-arm64
+          - runner: macos-15-intel
+            arch: x86_64
+            rust: x86_64-apple-darwin
+            platform: macos-x64
+          - runner: ubuntu-24.04
+            arch: x86_64
+            rust: x86_64-unknown-linux-gnu
+            platform: linux-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build the tagged configuration
+        env:
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.rust }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          git tag r18-event-profile-preview "$GITHUB_SHA"
+          cargo fetch --locked --target "$TARGET" --manifest-path rust/app/Cargo.toml
+          args=()
+          if [[ "$(uname -s)" == Darwin ]]; then
+            sw_vers
+            args+=("-DCMAKE_OSX_ARCHITECTURES=$ARCH" "-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0")
+          fi
+          cmake -S q3aformal -B "$RUNNER_TEMP/build" -DCMAKE_BUILD_TYPE=Release \
+            -DQ3A_BUILD_DEVELOPMENT_PROFILES=OFF "${args[@]}"
+          cmake --build "$RUNNER_TEMP/build" --parallel 3
+          ctest --test-dir "$RUNNER_TEMP/build" --output-on-failure
+      - name: Verify both installers and qualify the installed executable
+        env:
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.rust }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          distribution="$RUNNER_TEMP/distribution"
+          cpack --config "$RUNNER_TEMP/build/CPackConfig.cmake" -B "$distribution"
+          package="q3aformal-$PLATFORM.tar.gz"
+          cp install.py "$distribution"
+          (
+            cd "$distribution"
+            shasum -a 256 "$package" > INSTALL_SHA256SUMS
+            python3 install.py --prefix "$RUNNER_TEMP/python-installed"
+          )
+          installer="$RUNNER_TEMP/build/rust-target/$TARGET/release/q3aformal-install"
+          "$installer" --verify-only --assets-dir "$distribution"
+          "$installer" --assets-dir "$distribution" --prefix "$RUNNER_TEMP/installed"
+          diff -r "$RUNNER_TEMP/python-installed" "$RUNNER_TEMP/installed"
+          if [[ "$(uname -s)" == Darwin ]]; then
+            for executable in q3aformal-sourcecheck q3aformal-sourcecheck-reference q3aformal-proofcheck q3aformal-install; do
+              test "$(lipo -archs "$RUNNER_TEMP/installed/prototype/bin/$executable")" = "$ARCH"
+            done
+          fi
+          python3 -B q3aformal/prototype/tests/qualify_r18_release.py \
+            "$RUNNER_TEMP/installed" "$RUNNER_TEMP/qualification" | tee "$distribution/qualification.log"
+          cp "$RUNNER_TEMP/qualification/rtl/verdict.json" "$distribution/rtl-verdict.json"
+          cp "$RUNNER_TEMP/build/Testing/Temporary/LastTest.log" "$distribution/ctest.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: q3aformal-r18-${{ matrix.platform }}
+          path: ${{ runner.temp }}/distribution/
+          if-no-files-found: error

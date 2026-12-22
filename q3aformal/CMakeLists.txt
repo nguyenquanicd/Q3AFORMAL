@@ -18,8 +18,11 @@ file(GLOB_RECURSE sources CONFIGURE_DEPENDS "${src}/*.cpp")
 list(FILTER sources EXCLUDE REGEX "_win32[.]cpp$|/platform_support[.]cpp$")
 file(GLOB_RECURSE identity_sources CONFIGURE_DEPENDS
     "${src}/*.cpp" "${src}/*.hpp" "${src}/*.inc" "${checker}/*.cpp" "${checker}/*.hpp")
-set(features Q3A_ENABLE_DEVELOPMENT_MEMORY Q3A_ENABLE_DEVELOPMENT_EVENT_MASK
-    Q3A_ENABLE_DEVELOPMENT_SAMPLED_VALUES Q3A_ENABLE_DEVELOPMENT_LIVENESS Q3A_ENABLE_DEVELOPMENT_FOUR_STATE)
+option(Q3A_BUILD_DEVELOPMENT_PROFILES "Enable the development formal profiles" ON)
+if(Q3A_BUILD_DEVELOPMENT_PROFILES)
+    set(features Q3A_ENABLE_DEVELOPMENT_MEMORY Q3A_ENABLE_DEVELOPMENT_EVENT_MASK
+        Q3A_ENABLE_DEVELOPMENT_SAMPLED_VALUES Q3A_ENABLE_DEVELOPMENT_LIVENESS Q3A_ENABLE_DEVELOPMENT_FOUR_STATE)
+endif()
 set(identity "${CMAKE_CURRENT_BINARY_DIR}/q3a_build_info.hpp")
 set(identity_rust_manifest "${CMAKE_CURRENT_SOURCE_DIR}/../rust/build-identity/Cargo.toml")
 set(identity_rust_source "${CMAKE_CURRENT_SOURCE_DIR}/../rust/build-identity/src/main.rs")
@@ -110,7 +113,9 @@ add_library(q3a-proof-core STATIC "${checker}/drat_checker.cpp" "${checker}/drat
 target_include_directories(q3a-proof-core PUBLIC ${includes})
 add_executable(q3aformal-sourcecheck-reference ${sources} "${identity}")
 add_dependencies(q3aformal-sourcecheck-reference q3a-build-identity)
-target_compile_definitions(q3aformal-sourcecheck-reference PRIVATE ${features})
+if(features)
+    target_compile_definitions(q3aformal-sourcecheck-reference PRIVATE ${features})
+endif()
 target_link_libraries(q3aformal-sourcecheck-reference PRIVATE q3a-proof-core)
 # Cross builds cannot execute the target during compilation. The shipped
 # reference executable still serves the version route for those builds.
@@ -168,9 +173,11 @@ install(FILES ../LICENSE DESTINATION .)
 
 enable_testing()
 if(Python3_Interpreter_FOUND)
-    add_test(NAME unix-cli COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/prototype/tests/test_linux_cli.py"
-        "${rust_sourcecheck_binary}" "${rust_proofcheck_binary}")
+    if(Q3A_BUILD_DEVELOPMENT_PROFILES)
+        add_test(NAME unix-cli COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/prototype/tests/test_linux_cli.py"
+            "${rust_sourcecheck_binary}" "${rust_proofcheck_binary}")
+    endif()
 
     add_test(NAME manifest-filelists COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/prototype/tests/test_manifest_filelists.py"

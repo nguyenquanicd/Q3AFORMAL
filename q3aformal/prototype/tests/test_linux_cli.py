@@ -475,7 +475,9 @@ endmodule
     limited = claim("dev-prove-events", project, "--property", "p_reset",
                     "--output-dir", root / "limited-proof", "--max-queries", "1", cwd=root, code=1)
     assert limited["status"] == "RESOURCE_LIMIT"
-    assert limited["stop_detail"] == {"stage": "pdr_search", "reason": "search_queries"}
+    assert limited["stop_detail"] == {
+        "stage": "pdr_search", "reason": "search_queries", "reached": 1, "limit": 1,
+    }
     limited_bmc = claim("dev-check-events", project, "--property", "p_reset",
                         "--output-dir", root / "limited-bmc", "--frames", "2", cwd=root, code=1,
                         env=dict(os.environ, Q3A_MEMORY_RESERVE_MIB=str(1 << 30)))
@@ -2725,6 +2727,495 @@ endmodule
                                  "--output-dir", root / "wrong-profile", "--frames", "0"], cwd=root,
                                 capture_output=True, encoding="utf-8", timeout=60)
     assert bad_option.returncode == 2 and "requires the event-mask synthesis profile" in bad_option.stderr
+
+
+def event_induction_project(root):
+    root.mkdir()
+    project = project_from(root, "event_counter", """
+module event_counter(input logic clk, clk_other, rst_n, en, output logic other_state);
+    logic [15:0] cnt;
+    logic hidden, exposed;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) begin
+            cnt <= '0;
+            hidden <= 1'b0;
+            exposed <= 1'b0;
+        end else begin
+            if (en) cnt <= cnt == 16'd999 ? '0 : cnt + 1'b1;
+            hidden <= hidden;
+            exposed <= hidden;
+        end
+    always_ff @(posedge clk_other) other_state <= en;
+    p_range: assert property (@(posedge clk) disable iff (!rst_n) cnt < 16'd1000);
+    p_exposed: assert property (@(posedge clk) disable iff (!rst_n) !exposed);
+    p_bad_delay: assert property (@(posedge clk) disable iff (!rst_n) en |=> cnt == 16'hffff);
+    c_exposed: cover property (@(posedge clk) disable iff (!rst_n) exposed);
+endmodule
+""")
+    uninitialized = project.read_text(encoding="utf-8") + (
+        "option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT\n")
+    project.write_text(uninitialized, encoding="utf-8")
+    return project, uninitialized
+
+
+def event_k_induction(cwd):
+    root = cwd / "event-k-induction"
+    project, uninitialized = event_induction_project(root)
+
+    def prove(property_name, evidence, k=1, code=0):
+        return claim("dev-prove-events", project, "--engine", "induction", "--k", str(k),
+                     "--property", property_name, "--output-dir", evidence, cwd=root, code=code)
+
+    fail = root / "uninitialized"
+    result = prove("p_range", fail)
+    assert result["status"] == "FAIL" and result["witness_revalidated"], result
+    assert claim("dev-verify-events", project, "--property", "p_range", "--evidence-dir", fail,
+                 cwd=root)["status"] == "REVALIDATED"
+
+    project.write_text(uninitialized + "reset rst_n active_low cycles 1 clock clk\nreset_step clk\n",
+                       encoding="utf-8")
+    proof = root / "proof"
+    result = prove("p_range", proof)
+    assert result["status"] == "PROVEN", result
+    assert result["engine"] == "induction" and result["k"] == 1, result
+    for artifact in ("event-induction.txt", "base.cnf", "base.q3adrat", "step.cnf", "step.q3adrat"):
+        assert (proof / artifact).is_file(), artifact
+    verified = claim("dev-verify-event-proof", project, "--property", "p_range", "--evidence-dir", proof,
+                     cwd=root)
+    assert verified["status"] == "PROOF_REVALIDATED", verified
+    assert verified["certificate_model_sha256"] == result["certificate_model_sha256"]
+    (proof / "step.q3adrat").write_bytes(b"invalid certificate\n")
+    rejected = claim("dev-verify-event-proof", project, "--property", "p_range", "--evidence-dir", proof,
+                     cwd=root, code=2)
+    assert rejected["status"] == "REJECTED", rejected
+
+    result = prove("p_exposed", root / "step-sat", code=1)
+    assert result["status"] == "INCONCLUSIVE", result
+    assert result["stop_detail"]["reason"] == "not_k_inductive", result
+
+    result = prove("p_bad_delay", root / "temporal-fail", k=2)
+    assert result["status"] == "FAIL" and result["witness_revalidated"], result
+    assert result["global_step"] >= 1, result
+
+
+def event_proof_portfolio(cwd):
+    root = cwd / "event-proof-portfolio"
+    project, uninitialized = event_induction_project(root)
+
+    def prove(property_name, evidence, *options, code=0):
+        return claim("dev-prove-events", project, "--engine", "portfolio", "--k", "1",
+                     "--property", property_name, "--output-dir", evidence, *options, cwd=root, code=code)
+
+    witness = root / "bounded-witness"
+    failure = prove("p_range", witness, "--timeout-ms", "15000")
+    assert failure["status"] == "FAIL" and failure["witness_revalidated"], failure
+    assert failure["engine"] == "portfolio" and failure["resolved_engine"] == "bmc", failure
+    assert failure["attempts"] == ["bmc"], failure
+    assert claim("dev-verify-events", project, "--property", "p_range", "--evidence-dir", witness,
+                 cwd=root)["status"] == "REVALIDATED"
+
+    project.write_text(uninitialized + "reset rst_n active_low cycles 1 clock clk\nreset_step clk\n",
+                       encoding="utf-8")
+    for property_name, status, stages, marker in (
+        ("p_range", "PROVEN", ["bmc", "induction"], "event-induction.txt"),
+        ("p_exposed", "PROVEN", ["bmc", "induction", "pdr"], "invariant.txt"),
+        ("c_exposed", "UNREACHABLE", ["bmc", "pdr"], "invariant.txt"),
+    ):
+        proof = root / property_name
+        result = prove(property_name, proof)
+        assert result["status"] == status and result["engine"] == "portfolio", result
+        assert result["resolved_engine"] == stages[-1] and result["attempts"] == stages, result
+        assert (proof / marker).is_file(), proof
+        verified = claim("dev-verify-event-proof", project, "--property", property_name, "--evidence-dir", proof,
+                         cwd=root)
+        assert verified["status"] == "PROOF_REVALIDATED", verified
+        assert verified["certificate_model_sha256"] == result["certificate_model_sha256"]
+
+    limited = root / "limited-pdr"
+    result = prove("p_exposed", limited, "--max-queries", "1", code=1)
+    assert result["status"] == "RESOURCE_LIMIT" and result["engine"] == "portfolio", result
+    assert result["attempts"] == ["bmc", "induction", "pdr"] and "resolved_engine" not in result, result
+    assert result["stop_detail"]["reason"] == "search_queries" and not limited.exists(), result
+
+    cancel = root / "cancel"
+    cancel.write_text("cancel\n", encoding="utf-8")
+    cancelled = root / "cancelled"
+    result = prove("p_range", cancelled, "--cancel-file", cancel, code=1)
+    assert result["status"] == "CANCELLED" and not cancelled.exists(), result
+
+
+def declaration_initializers(cwd):
+    root = cwd / "declaration-initializers"
+    root.mkdir()
+    source = """
+module init_counter #(parameter int W = 8)(input logic clk, rst, en,
+                                          output logic [7:0] q = 4'she, output logic flag = '1);
+    logic [W-1:0] cnt = '0;
+    logic [7:0] extended = -3'sd2;
+    logic [3:0] cropped = 8'hb5;
+    logic [W-1:0] filled = '1;
+    always_ff @(posedge clk) begin
+        if (rst) cnt <= '0;
+        else if (en) cnt <= (cnt == 8'd5) ? '0 : cnt + 1'b1;
+        extended <= extended;
+        cropped <= cropped;
+        filled <= filled;
+        q <= q;
+        flag <= flag;
+    end
+    p_range: assert property (@(posedge clk) cnt < 8'd6);
+    p_bits: assert property (@(posedge clk) extended == 8'hfe && cropped == 4'h5 && filled == 8'hff
+        && q == 8'hfe && flag);
+endmodule
+"""
+    project = project_from(root, "init_counter", source)
+    manifest = project.read_text(encoding="utf-8") + "option profile Q3A-P0-R0.10\n"
+    project.write_text(manifest, encoding="utf-8")
+    for name in ("p_range", "p_bits"):
+        evidence = root / name
+        result = claim("prove", project, "--engine", "pdr", "--property", name,
+                       "--evidence-dir", evidence, cwd=root)
+        assert result["status"] == "PROVEN", result
+        assert "Q3A_PDR_CERTIFICATE VERIFIED" in run(
+            "verify-pdr", project, "--property", name, "--evidence-dir", evidence, cwd=root)
+
+    rtl = root / "init_counter.sv"
+    rtl.write_text(source.replace("cnt = '0", "cnt = 8'd6"), encoding="utf-8")
+    witness = root / "initial-failure"
+    result = claim("prove", project, "--engine", "bmc", "--property", "p_range", "--frames", "0",
+                   "--bundle-dir", witness, cwd=root)
+    assert result["status"] == "BOUNDED_FAIL", result
+    assert "Q3A_BUNDLE_STATUS REVALIDATED" in run(
+        "--verify-bundle", witness, "--require-source-model", cwd=root)
+
+    def rejects(label, diagnostic):
+        command = (SOURCE, "prove", project, "--engine", "pdr", "--property", "p_range",
+                   "--evidence-dir", root / label)
+        rejected = subprocess.run(command, cwd=root, capture_output=True, encoding="utf-8", timeout=60)
+        assert rejected.returncode == 2 and diagnostic in rejected.stdout + rejected.stderr, rejected
+        result = json.loads(rejected.stdout)
+        assert result["status"] in {"SETUP_ERROR", "ELABORATION_ERROR", "UNSUPPORTED"}, result
+        assert not (root / label).exists()
+
+    rtl.write_text(source, encoding="utf-8")
+    project.write_text(manifest + "initial cnt 0\n", encoding="utf-8")
+    rejects("duplicate-initial", "frame-zero constraint: cnt")
+    project.write_text(manifest, encoding="utf-8")
+    rtl.write_text(source.replace("cnt = '0", "cnt = en"), encoding="utf-8")
+    rejects("nonconstant-initial", "constant expression references unresolved name 'en'")
+    rtl.write_text(source.replace("    logic [3:0] cropped", "    logic not_state = '0;\n    logic [3:0] cropped"),
+                   encoding="utf-8")
+    rejects("nonstate-initial", "declaration initializer requires a sequential state variable: not_state")
+
+    event = project_from(root, "init_event", """
+module init_child(input logic clk, rst_n, output logic q = 1'b1, output logic kept, captured);
+    logic retained = 1'b1;
+    assign kept = retained;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) q <= '0;
+        else q <= q;
+    always_ff @(posedge clk) begin
+        retained <= retained;
+        captured <= q;
+    end
+endmodule
+module init_event(input logic clk, rst_n);
+    logic q, kept, captured;
+    init_child u_child (.clk(clk), .rst_n(rst_n), .q(q), .kept(kept), .captured(captured));
+    p_retained: assert property (@(posedge clk) kept);
+    p_before_reset: assert property (@(posedge clk) q);
+    p_after_reset: assert property (@(posedge clk) !q && kept);
+    p_preimage: assert property (@(posedge clk) captured);
+endmodule
+""")
+    event_manifest = event.read_text(encoding="utf-8") + (
+        "option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT\n")
+    event.write_text(event_manifest, encoding="utf-8")
+    before = claim("dev-check-events", event, "--property", "p_before_reset", "--frames", "0",
+                   "--output-dir", root / "before-reset", cwd=root, code=1)
+    assert before["bounded_status"] == "BOUNDED_PASS", before
+    startup_manifest = event_manifest + "reset rst_n active_low cycles 1 clock clk\nreset_step clk\n"
+    for label, extra_manifest, options in (
+        ("startup-full", "", ()),
+        ("startup-sliced", "option startup_image sliced-v1\n", ("--model", "cone")),
+    ):
+        event.write_text(startup_manifest + extra_manifest, encoding="utf-8")
+        after = claim("dev-check-events", event, "--property", "p_preimage", "--frames", "0",
+                      "--output-dir", root / label, *options, cwd=root, code=1)
+        assert after["bounded_status"] == "BOUNDED_PASS", after
+    event.write_text(startup_manifest, encoding="utf-8")
+    for label in ("p_after_reset", "p_retained"):
+        proof = root / label
+        result = claim("dev-prove-events", event, "--property", label, "--output-dir", proof, cwd=root)
+        assert result["status"] == "PROVEN", result
+        result = claim("dev-verify-event-proof", event, "--property", label, "--evidence-dir", proof, cwd=root)
+        assert result["status"] == "PROOF_REVALIDATED", result
+
+
+def event_pdr_invariant_seed(cwd):
+    root = cwd / "event-pdr-invariant-seed"
+    root.mkdir()
+    original = """
+module seed_top(input logic clk, enable, output logic spare);
+    logic held;
+    always_ff @(posedge clk) held <= held;
+    assign spare = enable;
+    p_safe: assert property (@(posedge clk) !held);
+    c_unreachable: cover property (@(posedge clk) held != '0);
+endmodule
+"""
+    revised = original.replace(
+        "    assign spare = enable;\n", ""
+    ).replace(
+        "    always_ff @(posedge clk) held <= held;",
+        "    always_ff @(posedge clk) spare <= enable;\n"
+        "    always_ff @(posedge clk) held <= held & 1'b1;",
+    )
+    project = project_from(root, "seed_top", original)
+    with project.open("a", encoding="utf-8") as manifest:
+        manifest.write("option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT\ninitial held 0\n")
+    rtl = root / "seed_top.sv"
+
+    def prove(directory, *options, property_name="p_safe"):
+        return claim("dev-prove-events", project, "--property", property_name, "--output-dir", directory,
+                     *options, cwd=root)
+
+    def verify(directory, code=0, property_name="p_safe"):
+        return claim("dev-verify-event-proof", project, "--property", property_name, "--evidence-dir", directory,
+                     cwd=root, code=code)
+
+    def check_bmc(directory, seed, frames, code=1):
+        return claim("dev-check-events", project, "--property", "p_safe", "--output-dir", directory,
+                     "--frames", str(frames), "--search", "incremental", "--seed-invariant", seed,
+                     cwd=root, code=code)
+
+    seed = root / "previous"
+    baseline = prove(seed)
+    assert baseline["status"] == "PROVEN" and verify(seed)["status"] == "PROOF_REVALIDATED", baseline
+    cover_seed = root / "previous-cover"
+    assert prove(cover_seed, property_name="c_unreachable")["status"] == "UNREACHABLE"
+
+    rtl.write_text(revised, encoding="utf-8")
+    assert verify(seed, code=2)["status"] == "REJECTED"
+    fresh = root / "fresh"
+    accepted = prove(fresh, "--seed-invariant", seed, "--max-queries", "1")
+    assert accepted["status"] == "PROVEN" and accepted["invariant_seed"]["status"] == "ACCEPTED", accepted
+    assert accepted["certificate_model_sha256"] != baseline["certificate_model_sha256"], accepted
+    checked = verify(fresh)
+    assert checked["status"] == "PROOF_REVALIDATED", checked
+    assert checked["certificate_model_sha256"] == accepted["certificate_model_sha256"], checked
+
+    bounded_dir = root / "bounded-seed"
+    bounded = check_bmc(bounded_dir, seed, frames=2)
+    assert bounded["invariant_seed"]["status"] == "ACCEPTED", bounded
+    assert bounded["bounded_status"] == "BOUNDED_PASS" and bounded["global_frames"] == 3, bounded
+    assert bounded["incremental_bmc"]["invariant_closed_goals"] == 3, bounded
+    assert not bounded_dir.exists(), bounded
+
+    fresh_cover = root / "fresh-cover"
+    accepted_cover = prove(fresh_cover, "--seed-invariant", cover_seed, "--max-queries", "1",
+                           property_name="c_unreachable")
+    assert accepted_cover["status"] == "UNREACHABLE", accepted_cover
+    assert accepted_cover["invariant_seed"]["status"] == "ACCEPTED", accepted_cover
+    assert verify(fresh_cover, property_name="c_unreachable")["status"] == "PROOF_REVALIDATED"
+
+    legacy = root / "legacy"
+    legacy.mkdir()
+    for artifact in seed.iterdir():
+        if artifact.name in {"invariant.txt", "run-configuration.json"} or artifact.suffix in {".cnf", ".q3adrat"}:
+            shutil.copyfile(artifact, legacy / artifact.name)
+    fallback = prove(root / "legacy-fallback", "--seed-invariant", legacy)
+    assert fallback["status"] == "PROVEN" and fallback["invariant_seed"]["status"] == "UNAVAILABLE", fallback
+
+    missing = check_bmc(root / "bounded-legacy", legacy, frames=2)
+    assert missing["bounded_status"] == "BOUNDED_PASS" and missing["invariant_seed"]["status"] == "UNAVAILABLE", missing
+    assert missing["incremental_bmc"]["invariant_closed_goals"] == 0, missing
+
+    rtl.write_text(revised.replace("logic held;", "logic [1:0] held;"), encoding="utf-8")
+    resized = root / "resized"
+    fallback = prove(resized, "--seed-invariant", seed)
+    assert fallback["status"] == "PROVEN" and fallback["invariant_seed"]["status"] == "UNAVAILABLE", fallback
+    assert verify(resized)["status"] == "PROOF_REVALIDATED"
+
+    rtl.write_text(revised.replace("held <= held & 1'b1;", "held <= enable;"), encoding="utf-8")
+    witness = root / "unsafe"
+    failure = prove(witness, "--seed-invariant", seed)
+    assert failure["status"] == "FAIL" and failure["invariant_seed"]["status"] == "REJECTED", failure
+    assert failure["witness_revalidated"] and not (witness / "invariant.txt").exists(), failure
+    assert claim("dev-verify-events", project, "--property", "p_safe", "--evidence-dir", witness,
+                 cwd=root)["status"] == "REVALIDATED"
+
+    bounded_witness = root / "unsafe-bounded"
+    bounded_failure = check_bmc(bounded_witness, seed, frames=2, code=0)
+    assert bounded_failure["status"] == "FAIL" and bounded_failure["invariant_seed"]["status"] == "REJECTED", bounded_failure
+    assert bounded_failure["witness_revalidated"] and bounded_failure["incremental_bmc"]["invariant_closed_goals"] == 0
+    assert claim("dev-verify-events", project, "--property", "p_safe", "--evidence-dir", bounded_witness,
+                 cwd=root)["status"] == "REVALIDATED"
+
+    source_with_temporal_assumption = rtl.read_text(encoding="utf-8").replace(
+        "endmodule", "    a_clear: assume property (@(posedge clk) held |=> !held);\nendmodule")
+    rtl.write_text(source_with_temporal_assumption, encoding="utf-8")
+    boundary_witness = root / "pending-seed-assumption"
+    pending = check_bmc(boundary_witness, seed, frames=1)
+    assert pending["status"] == "WITNESS_PENDING_ASSUMPTION" and pending["witness_revalidated"], pending
+    assert pending["invariant_seed"]["status"] == "UNAVAILABLE", pending
+    assert claim("dev-verify-events", project, "--property", "p_safe", "--evidence-dir", boundary_witness,
+                 cwd=root, code=1)["status"] == "WITNESS_PENDING_ASSUMPTION"
+
+
+def incremental_event_bmc(cwd):
+    root = cwd / "incremental-event-bmc"
+    root.mkdir()
+    project = project_from(root, "incremental_counter", """
+module incremental_counter(input logic clk);
+    logic [2:0] q;
+    always_ff @(posedge clk) q <= q + 3'd1;
+    p_next: assert property (@(posedge clk) q == 3'd0 |=> q == 3'd1);
+    p_bad: assert property (@(posedge clk) q == 3'd2 |=> q == 3'd4);
+    c_hit: cover property (@(posedge clk) q == 3'd2 ##1 q == 3'd3);
+endmodule
+""")
+    with project.open("a", encoding="utf-8") as manifest:
+        manifest.write("option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT\ninitial q 0\n")
+
+    for name, options in (("default", ()), ("incremental", ("--search", "incremental")),
+                          ("cone", ("--search", "incremental", "--model", "cone"))):
+        clean_dir = root / f"clean-{name}"
+        clean = claim("dev-check-events", project, "--property", "p_next", "--frames", "6",
+                      "--output-dir", clean_dir, *options, cwd=root, code=1)
+        assert clean["bounded_status"] == "BOUNDED_PASS", clean
+        assert clean["status"] == "BOUNDED_INCOMPLETE" and clean["stop_detail"]["reason"] == "pending_boundary", clean
+        if name != "default":
+            assert clean["search"] == "incremental", clean
+            sweep = clean["incremental_bmc"]
+            assert sweep["encoded_transitions"] == 6 and sweep["prefix_queries"] > 0, clean
+        assert not clean_dir.exists(), clean_dir
+
+        for property_name, status in (("p_bad", "FAIL"), ("c_hit", "COVERED")):
+            witness = root / f"{property_name}-{name}"
+            result = claim("dev-check-events", project, "--property", property_name, "--frames", "6",
+                           "--output-dir", witness, *options, cwd=root)
+            assert result["status"] == status and result["witness_revalidated"], result
+            reopened = claim("dev-verify-events", project, "--property", property_name, "--evidence-dir",
+                             witness, cwd=root)
+            assert reopened["status"] == "REVALIDATED" and reopened["global_step"] == result["global_step"], reopened
+
+        blocked = root / f"no-clock-{name}"
+        missed = claim("dev-check-events", project, "--property", "c_hit", "--frames", "6",
+                       "--cover-input-pattern", "clk=0000000", "--output-dir", blocked, *options, cwd=root, code=1)
+        assert missed["status"] == "PATTERN_MISS" and not blocked.exists(), missed
+        assert missed["stop_detail"]["reason"] == "input_pattern_miss", missed
+
+    timed = claim("dev-check-events", project, "--property", "p_next", "--frames", "10000",
+                  "--search", "incremental", "--timeout-ms", "1", "--output-dir", root / "timed",
+                  cwd=root, code=1)
+    assert timed["status"] == "TIMEOUT" and not (root / "timed").exists(), timed
+    stop = timed["stop_detail"]
+    assert stop["reason"] == "wall_time" and stop["reached"] >= stop["limit"] == 1 and stop["unit"] == "ms", timed
+
+    distinct = claim("dev-check-events", project, "--property", "p_next", "--frames", "6",
+                     "--search", "incremental", "--exit-codes", "distinct",
+                     "--output-dir", root / "distinct", cwd=root, code=4)
+    assert distinct["bounded_status"] == "BOUNDED_PASS" and distinct["exit_code"] == 4, distinct
+    assert distinct["stop_detail"]["reason"] == "pending_boundary", distinct
+
+    source = root / "incremental_counter.sv"
+    source.write_text(source.read_text(encoding="utf-8").replace(
+        "endmodule", "    a_next: assume property (@(posedge clk) q == 3'd3 |=> q == 3'd4);\nendmodule"),
+        encoding="utf-8")
+    pending = root / "pending-assumption"
+    result = claim("dev-check-events", project, "--property", "p_bad", "--frames", "3", "--search", "incremental",
+                   "--output-dir", pending, cwd=root, code=1)
+    assert result["status"] == "WITNESS_PENDING_ASSUMPTION" and result["witness_revalidated"], result
+    assert result["stop_detail"]["reason"] == "pending_assumption", result
+    reopened = claim("dev-verify-events", project, "--property", "p_bad", "--evidence-dir", pending,
+                     cwd=root, code=1)
+    assert reopened["status"] == "WITNESS_PENDING_ASSUMPTION" and reopened["global_step"] == result["global_step"], reopened
+    assert reopened["stop_detail"]["reason"] == "pending_assumption", reopened
+
+
+def development_profile_diagnostics(cwd):
+    root = cwd / "development-diagnostics"
+    root.mkdir()
+    missing = root / "missing.q3a"
+    for command, options, stage in (
+        ("dev-prove-memory", ("--property", "p", "--output-dir", root / "evidence", "--max-cells", "4"),
+         "memory_proof"),
+        ("dev-check-liveness", ("--property", "p"), "liveness"),
+        ("dev-lower-four-state", (), "four_state_model"),
+        ("dev-eval-four-state", (), "four_state_eval"),
+        ("dev-prove-four-state", ("--property", "p", "--evidence-dir", root / "evidence", "--steps", "1"),
+         "four_state_query"),
+    ):
+        result = claim(command, missing, *options, cwd=root, code=2)
+        assert result["status"] == "REJECTED", result
+        assert result["stop_detail"] == {"stage": stage, "reason": "rejected_input"}, result
+        diagnostic, = result["diagnostics"]
+        assert diagnostic["severity"] == "error" and diagnostic["message"], result
+
+
+def product_comb_unpacked_arrays(cwd):
+    root = cwd / "product-comb-unpacked-array"
+    root.mkdir()
+    project = project_from(root, "array_chain", """
+module array_chain(input logic clk, input logic [7:0] data, output logic [7:0] q);
+    logic [7:0] stage [2:0];
+    always_comb begin
+        stage[0] = data;
+        for (int i = 0; i < 2; i++)
+            stage[i + 1] = stage[i] + 8'd3;
+    end
+    always_ff @(posedge clk) q <= stage[2];
+    c_sum: cover property (@(posedge clk) data == 8'd7 ##1 q == 8'd13);
+    p_sum: assert property (@(posedge clk) data == 8'd7 |=> q == 8'd13);
+endmodule
+""")
+    with project.open("a", encoding="utf-8") as manifest:
+        manifest.write("option profile Q3A-P0-R0.10\n")
+    witness = root / "sum-witness"
+    hit = claim("prove", project, "--engine", "bmc", "--property", "c_sum", "--frames", "2",
+                "--bundle-dir", witness, cwd=root)
+    assert hit["status"] == "COVERED", hit
+    assert "Q3A_BUNDLE_STATUS REVALIDATED" in run(
+        "--verify-bundle", witness, "--require-source-model", cwd=root)
+    proof = root / "sum-proof"
+    safe = claim("prove", project, "--engine", "pdr", "--property", "p_sum",
+                 "--evidence-dir", proof, cwd=root)
+    assert safe["status"] == "PROVEN", safe
+    assert "Q3A_PDR_CERTIFICATE VERIFIED" in run(
+        "verify-pdr", project, "--property", "p_sum", "--evidence-dir", proof, cwd=root)
+    bounded = claim("prove", project, "--engine", "bmc", "--property", "p_sum", "--frames", "2",
+                    "--exit-codes", "distinct", cwd=root, code=4)
+    assert bounded["status"] == "BOUNDED_PASS" and bounded["exit_code"] == 4, bounded
+    sweep = run("bmc-sweep", project, "--property", "p_sum", "--frames", "2",
+                "--exit-codes", "distinct", cwd=root, code=4)
+    for row in map(json.loads, sweep.splitlines()):
+        assert row["status"] == "BOUNDED_PASS" and row["exit_code"] == 4, row
+    miss = claim("bmc-sweep", project, "--property", "c_sum", "--frames", "0", cwd=root, code=1)
+    assert miss["stop_detail"]["reason"] == "no_witness_in_bound", miss
+    for command in (("prove", project, "--engine", "bmc"), ("bmc-sweep", project)):
+        rejected = claim(*command, "--property", "missing", "--frames", "0", cwd=root, code=2)
+        assert rejected["stop_detail"]["reason"] == "rejected_input", rejected
+        assert "unknown assertion or cover" in rejected["diagnostics"][0]["message"], rejected
+
+    rtl = root / "array_chain.sv"
+    source = rtl.read_text(encoding="utf-8")
+    start, end = source.index("    always_comb"), source.index("    always_ff")
+    continuous = source[:start].replace("logic [7:0] stage", "wire [7:0] stage") + """
+    assign stage[0] = data;
+    assign stage[1] = stage[0] + 8'd3;
+    assign stage[2] = stage[1] + 8'd3;
+""" + source[end:]
+    rtl.write_text(continuous, encoding="utf-8")
+    assigned = root / "assign-proof"
+    assert claim("prove", project, "--engine", "pdr", "--property", "p_sum",
+                 "--evidence-dir", assigned, cwd=root)["status"] == "PROVEN"
+    assert "Q3A_PDR_CERTIFICATE VERIFIED" in run(
+        "verify-pdr", project, "--property", "p_sum", "--evidence-dir", assigned, cwd=root)
+    rtl.write_text(continuous.replace("assign stage[0] = data;", "assign stage[0] = stage[2];"), encoding="utf-8")
+    feedback = claim("prove", project, "--engine", "bmc", "--property", "p_sum",
+                     "--frames", "2", cwd=root, code=2)
+    assert "combinational dependency cycle" in feedback["diagnostics"][0]["message"], feedback
 
 
 def compact_event_certificates(cwd):
@@ -6105,6 +6596,99 @@ endmodule
         assert rejected.returncode == 2 and diagnostic in rejected.stderr, rejected.stderr
 
 
+def event_aligned_select_in_combinational_array(cwd):
+    root = cwd / "event-aligned-select-array"
+    root.mkdir()
+    project = project_from(root, "select_array", """
+module select_array(input logic clk, input logic signed [7:0] idx,
+                    input logic [(65536*65536)+8*64-1:65536*65536] data, output logic [7:0] q);
+    logic [7:0] stages [63:0];
+    always_comb begin
+        for (int i = 0; i < 64; i++) stages[i] = data[8*idx +: 8];
+    end
+    always_ff @(posedge clk) q <= stages[63];
+    p_valid: assert property (@(posedge clk) (idx >= 0 && idx < 64) |=>
+        q == 8'($past(data) >> (8*$past(idx))));
+    c_outside: cover property (@(posedge clk) idx == -1 ##1 q == 8'ha5);
+    c_unrelated: cover property (@(posedge clk) idx == -1);
+endmodule
+""")
+    with project.open("a", encoding="utf-8") as manifest:
+        manifest.write("option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT\n")
+
+    clean = claim("dev-check-events", project, "--property", "p_valid", "--frames", "4",
+                  "--output-dir", root / "clean", cwd=root, code=1)
+    assert clean["bounded_status"] == "BOUNDED_PASS", clean
+    assert clean["status"] == "BOUNDED_INCOMPLETE" and clean["stop_detail"]["reason"] == "pending_boundary", clean
+    witness = root / "outside"
+    assert claim("dev-check-events", project, "--property", "c_outside", "--frames", "4",
+                 "--output-dir", witness, cwd=root)["status"] == "COVERED"
+    assert claim("dev-verify-events", project, "--property", "c_outside", "--evidence-dir", witness,
+                 cwd=root)["status"] == "REVALIDATED"
+    manifest = project.read_text(encoding="utf-8")
+    project.write_text(manifest + "option loop_expansion_nodes 1\n", encoding="utf-8")
+    capped = claim("dev-check-events", project, "--property", "p_valid", "--frames", "4",
+                   "--output-dir", root / "capped", cwd=root, code=2)
+    diagnostic, = capped["diagnostics"]
+    assert diagnostic["code"] == "Q3A_LOWERING_ERROR" and "in the property cone" in diagnostic["message"], capped
+    unrelated = root / "unrelated"
+    assert claim("dev-check-events", project, "--property", "c_unrelated", "--frames", "1",
+                 "--output-dir", unrelated, cwd=root)["status"] == "COVERED"
+    assert claim("dev-verify-events", project, "--property", "c_unrelated", "--evidence-dir", unrelated,
+                 cwd=root)["status"] == "REVALIDATED"
+    source_path = root / "select_array.sv"
+    source = source_path.read_text(encoding="utf-8")
+    source_path.write_text(source.replace("endmodule", "a_dep: assume property (@(posedge clk) q == 0);\nendmodule"),
+                           encoding="utf-8")
+    assumed = claim("dev-check-events", project, "--property", "c_unrelated", "--frames", "1",
+                    "--output-dir", root / "assumed", cwd=root, code=2)
+    assert "in the property cone" in assumed["diagnostics"][0]["message"], assumed
+    source_path.write_text(source, encoding="utf-8")
+    project.write_text(manifest + "option loop_expansion_nodes 131072\n", encoding="utf-8")
+    enlarged = claim("dev-check-events", project, "--property", "p_valid", "--frames", "4",
+                     "--output-dir", root / "enlarged", cwd=root, code=1)
+    assert enlarged["bounded_status"] == "BOUNDED_PASS", enlarged
+    project.write_text(manifest, encoding="utf-8")
+    (root / "select_array.sv").write_text("module select_array(input logic clk; endmodule\n", encoding="utf-8")
+    rejected = claim("dev-check-events", project, "--property", "p_valid", "--frames", "4",
+                     "--output-dir", root / "bad", cwd=root, code=2)
+    diagnostic, = rejected["diagnostics"]
+    assert diagnostic["code"] == "Q3A_PARSE_ERROR" and diagnostic["location"]["line"] == 1, rejected
+
+    hierarchy = root / "hierarchy"
+    hierarchy.mkdir()
+    nested = project_from(hierarchy, "select_top", """
+module select_leaf(input logic [511:0] data, input logic [7:0] idx, output logic [7:0] value);
+    logic [7:0] stages [63:0];
+    always_comb begin
+        for (int i = 0; i < 64; i++) stages[i] = data[8*idx +: 8];
+        value = stages[63];
+    end
+endmodule
+module select_mid(input logic [511:0] data, input logic [7:0] idx, output logic [7:0] value);
+    select_leaf leaf(.data(data), .idx(idx), .value(value));
+endmodule
+module select_top(input logic clk, input logic [511:0] data, input logic [7:0] idx, output logic [7:0] q);
+    wire [7:0] selected;
+    select_mid mid(.data(data), .idx(idx), .value(selected));
+    always_ff @(posedge clk) q <= selected;
+    c_dependent: cover property (@(posedge clk) idx == 1 ##1 q == 8'ha5);
+    c_unrelated: cover property (@(posedge clk) idx == 1);
+endmodule
+""")
+    with nested.open("a", encoding="utf-8") as manifest:
+        manifest.write("option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT\n"
+                       "option loop_expansion_nodes 1\n")
+    dependent = claim("dev-check-events", nested, "--property", "c_dependent", "--frames", "2",
+                      "--output-dir", hierarchy / "dependent", cwd=hierarchy, code=2)
+    assert "in the property cone" in dependent["diagnostics"][0]["message"], dependent
+    nested_witness = hierarchy / "unrelated"
+    assert claim("dev-check-events", nested, "--property", "c_unrelated", "--frames", "2",
+                 "--output-dir", nested_witness, cwd=hierarchy)["status"] == "COVERED"
+    assert claim("dev-verify-events", nested, "--property", "c_unrelated", "--evidence-dir", nested_witness,
+                 cwd=hierarchy)["status"] == "REVALIDATED"
+
+
 def fixed_array_queries(cwd):
     workspace = cwd / "fixed-array-queries"
     workspace.mkdir()
@@ -6432,6 +7016,10 @@ endmodule
         assert claim("dev-prove-four-state", *args, *extra, cwd=workspace)["status"] == status
         replay = claim("dev-verify-four-state", *args, cwd=workspace)
         assert replay["status"] == status and replay["source_replayed"], replay
+    distinct = claim("dev-prove-four-state", project, "--property", "Simple_A", "--evidence-dir",
+                     workspace / "distinct", "--steps", "1", "--exit-codes", "distinct",
+                     cwd=workspace, code=4)
+    assert distinct["status"] == "BOUNDED_PASS" and distinct["exit_code"] == 4, distinct
     blocked = claim("dev-prove-four-state", project, "--property", "Blocked_C",
                     "--evidence-dir", workspace / "blocked", "--steps", "1", cwd=workspace, code=1)
     assert blocked["status"] == "NOT_FOUND_WITHIN_BOUND", blocked
@@ -8557,6 +9145,13 @@ with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     dynamic_packed_writes(root)
     undriven_packed_projection(root)
     compact_event_certificates(root)
+    event_k_induction(root)
+    event_proof_portfolio(root)
+    declaration_initializers(root)
+    event_pdr_invariant_seed(root)
+    incremental_event_bmc(root)
+    product_comb_unpacked_arrays(root)
+    development_profile_diagnostics(root)
     canonical_parity_certificates(root)
     specialized_safety_certificates(root)
     compact_long_event_window(root)
@@ -8615,6 +9210,7 @@ with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     static_startup_assertions(root)
     named_startup_programs(root)
     fixed_array_queries(root)
+    event_aligned_select_in_combinational_array(root)
     generated_integer_signals(root)
     leading_sva_delays(root)
     four_state_unknown_detection(root)

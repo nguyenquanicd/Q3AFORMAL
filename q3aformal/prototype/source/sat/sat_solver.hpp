@@ -90,7 +90,7 @@ public:
                  const std::vector<Literal>& assumptions = {}) const;
     // Reuse learned consequences across permanent clause additions only.
     // Standalone proofs use the original CNF.
-    Result solve_incremental();
+    Result solve_incremental(const Limits& limits = {});
 
     // Optionally seed this query with globally entailed clauses and preferred
     // decision phases. Optional goal ordering prefers the last live literal.

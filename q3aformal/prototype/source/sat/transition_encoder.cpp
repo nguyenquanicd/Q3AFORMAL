@@ -967,7 +967,7 @@ void TransitionCnfEncoder::encode(
     std::string_view frame_local_assertion) {
     if (incremental_) throw std::logic_error("cannot replace an incremental transition encoding");
     if (startup != StartupFrameUse::EveryFrame && (!initialize_history_validity || !compact_bounded_frames ||
-                                  module_.semantic_profile != frontend::kEventMaskSynthesisProfile))
+                                  !frontend::is_event_mask_synthesis_profile(module_.semantic_profile)))
         throw std::logic_error("frame-zero startup storage requires a compact event synthesis base query");
     if (!allocation_masks.empty() && startup != StartupFrameUse::ReducedQuery)
         throw std::logic_error("projected signal allocation requires reduced event search");
@@ -1007,11 +1007,19 @@ void TransitionCnfEncoder::encode(
         startup, retained_frame_signals, allocation_masks, consume, input_patterns, input_seed);
 }
 
-void TransitionCnfEncoder::extend_bounded(std::uint64_t transition_count) {
+void TransitionCnfEncoder::extend_bounded(std::uint64_t transition_count, const InputPatterns& input_patterns) {
     if ((!frames_.empty() && !incremental_) || transition_count != frames_.size()) {
         throw std::logic_error("incremental BMC requires successive bounds starting at zero");
     }
     if (transition_count == 0) {
+        for (const auto& [name, pattern] : input_patterns) {
+            const auto found = signal_indices_.find(name);
+            if (found == signal_indices_.end() || module_.signals[found->second].role != "input" ||
+                module_.signals[found->second].width != 1 || pattern.empty() ||
+                pattern.find_first_not_of("01?") != std::string::npos) {
+                throw std::invalid_argument("invalid bounded one-bit input pattern for '" + name + "'");
+            }
+        }
         for (const auto& property : module_.properties) {
             if (property.kind != "assume") continue;
             const bool local = (property.implication.empty() || property.implication == "sequence")
@@ -1027,7 +1035,8 @@ void TransitionCnfEncoder::extend_bounded(std::uint64_t transition_count) {
         }
         incremental_ = true;
     }
-    encode_frames(transition_count, transition_count == 0, true, true);
+    encode_frames(transition_count, transition_count == 0, true, true, StartupFrameUse::EveryFrame,
+                  {}, {}, nullptr, input_patterns);
     constrain_assumptions(static_cast<std::size_t>(transition_count), false,
                           static_cast<std::size_t>(transition_count));
 }
@@ -1211,7 +1220,7 @@ void TransitionCnfEncoder::encode_frames(
     }
     const auto mux_shapes = cofactored_parity ? std::make_shared<TirBitBlaster::MuxShapes>() : nullptr;
     if (deep_cofactors) mux_shapes->depth = 24;
-    const bool runtime_shifts = module_.semantic_profile == frontend::kEventMaskSynthesisProfile ||
+    const bool runtime_shifts = frontend::is_event_mask_synthesis_profile(module_.semantic_profile) ||
         module_.semantic_profile == frontend::kExpandedTwoStateProfile;
     const auto allocate_frame = [&](std::size_t frame) {
         auto bitblaster = std::make_unique<TirBitBlaster>(solver_, !module_.cnf_encoding.empty(),

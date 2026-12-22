@@ -61,6 +61,21 @@ Result search(const lowering::TIRModule& model, const std::string& property,
               std::size_t maximum_depth, std::size_t maximum_search_queries,
               const MemoryBudget& memory, std::size_t minimum_feasibility_bound = 0);
 
+// Rebuild and solve the full initiation, consecution, and safety obligations.
+// A bounded checker can use a checked invariant to dismiss violation goals.
+bool check_safety_invariant(const lowering::TIRModule& model, const std::string& property,
+                           const Invariant& invariant, const MemoryBudget& memory);
+
+inline constexpr const char* kInvariantSeedFile = "invariant-seed.txt";
+
+// Seed clauses are untrusted candidates. Translate by state name and width, then
+// check the new model before invoking certificate generation.
+std::optional<Invariant> load_invariant_seed(const lowering::TIRModule& model, const std::string& property,
+    const std::filesystem::path& certificate_directory, const MemoryBudget& memory);
+bool check_invariant_seed(const lowering::TIRModule& model, const std::string& property,
+    const Invariant& invariant, const MemoryBudget& memory,
+    std::size_t maximum_depth, std::size_t minimum_feasibility_bound);
+
 struct CertificateObligation {
     std::string kind;
     std::string query_sha256;
@@ -83,6 +98,23 @@ struct CertificateLimit {
     CertificateLimit(const char* why, const char* item, std::string message = {})
         : reason(why), obligation(item), detail(std::move(message)) {}
 };
+
+inline constexpr const char* kEventInductionCertificateFile = "event-induction.txt";
+
+enum class EventInductionStatus { Proven, BaseCounterexample, NotInductive, Inconsistent, ResourceLimited };
+
+struct EventInductionResult {
+    EventInductionStatus status;
+    std::optional<CheckedCertificate> certificate;
+    CertificateLimit limit;
+    std::optional<std::size_t> counterexample_frame = std::nullopt;
+};
+
+EventInductionResult prove_event_induction(const lowering::TIRModule& model, const std::string& property,
+    std::size_t k, const std::filesystem::path& directory, const MemoryBudget& memory);
+
+std::optional<CheckedCertificate> verify_event_induction(const lowering::TIRModule& model,
+    const std::string& property, const std::filesystem::path& directory, const MemoryBudget& memory);
 
 // A certificate identity is returned only after all checks and publication succeed.
 std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, const std::string& property,

@@ -1853,6 +1853,10 @@ static void verify_bundle(const std::filesystem::path& bundle_directory,
         return trace::find_indexed_transition(locked->input.stream(), name, cursor, forward);
     };
     debug->clocks = tir.clocks;
+    if (!tir.four_state_mixed_edges()) {
+        for (const auto& clock : tir.clocks)
+            debug->sampling_lanes.emplace(clock, SamplingLane::EverySample);
+    }
     debug->signals = std::move(tir.signals);
     std::sort(debug->signals.begin(), debug->signals.end(),
         [](const auto& a, const auto& b) { return a.name < b.name; });

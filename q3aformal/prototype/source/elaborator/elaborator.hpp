@@ -77,6 +77,7 @@ struct TypedSignal {
     std::vector<frontend::PackedDimension> packed_dimensions{};
     bool unpacked_array = false;
     bool four_state = true;
+    std::optional<lowering::PackedValue> initial_value = std::nullopt;
 };
 
 struct TypedMemory {
@@ -179,6 +180,7 @@ struct ElaborationResult {
     std::string input_hash;
     ElaboratedModule top;
     bool allow_undriven_packed = false;
+    std::size_t loop_expansion_nodes = 0;
 };
 
 class ElaborationError : public std::runtime_error {

@@ -1,4 +1,5 @@
 #include "pdr.hpp"
+#include "../lowering/event_mask_source.hpp"
 #include "../lowering/sequence_monitor.hpp"
 
 #include "proof_artifact.hpp"
@@ -33,6 +34,7 @@ constexpr std::size_t kMaxInvariantLiterals = 1000000;
 constexpr std::size_t kMaxEvidenceLine = 512 * 1024;
 constexpr std::streamoff kMaxProofBodyBytes = 8 * 1024 * 1024;
 constexpr std::array<const char*, 3> kObligations{"initiation", "consecution", "safety"};
+constexpr std::array<const char*, 2> kInductionObligations{"base", "step"};
 
 bool same_sample_cover(const lowering::TIRProperty& property) {
     if (!lowering::is_same_sample_sequence(property.antecedent)) return false;
@@ -340,6 +342,7 @@ struct SearchCone {
     std::vector<std::size_t> encoded_positions;
     std::vector<std::size_t> positions;
     std::vector<bool> initially_zero;
+    std::vector<bool> initially_one;
     std::size_t signal_bits = 0;
     std::size_t full_signal_bits = 0;
     std::unordered_map<std::string, std::vector<bool>> allocation_masks;
@@ -776,7 +779,7 @@ SearchCone build_search_cone(const lowering::TIRModule& model, std::string_view 
         compact(consume->next_state_equations, sequential);
         compact(consume->history_guards, retained_history_guards);
         compact(consume->properties, properties);
-        if (consume->semantic_profile == frontend::kEventMaskSynthesisProfile)
+        if (frontend::is_event_mask_synthesis_profile(consume->semantic_profile))
             slice.signal_bits = refine_event_cone_bits(*consume, extra_roots, slice.allocation_masks);
         slice.model = std::move(*consume);
         return slice;
@@ -798,7 +801,14 @@ SearchCone build_search_cone(const lowering::TIRModule& model, std::string_view 
     for (const auto& initial : model.initial_values) {
         if (cone.count(initial.signal)) slice.model.initial_values.push_back(initial);
     }
-    if (state_bits) slice.initially_zero.resize(*state_bits);
+    std::unordered_map<std::string_view, const lowering::PackedValue*> initial_state;
+    if (state_bits) {
+        slice.initially_zero.resize(*state_bits);
+        slice.initially_one.resize(*state_bits);
+        for (const auto& initial : slice.model.initial_values) {
+            initial_state.emplace(initial.signal, &initial.value);
+        }
+    }
     for (const auto& property : model.properties) {
         if (property.name == goal || property.kind == "assume") {
             slice.model.properties.push_back(property);
@@ -823,7 +833,12 @@ SearchCone build_search_cone(const lowering::TIRModule& model, std::string_view 
             // The transition encoder constrains bit zero of each validity
             // register to false at the initial sample.
             if (initially_zero.count(equation.target)) slice.initially_zero.at(index) = true;
+            const auto initial = initial_state.find(equation.target);
             for (std::size_t bit = 0; bit < width; ++bit) {
+                if (initial != initial_state.end()) {
+                    if (initial->second->bit(bit)) slice.initially_one.at(index + bit) = true;
+                    else slice.initially_zero.at(index + bit) = true;
+                }
                 slice.encoded_positions.push_back(index + bit);
                 if (!bit_demand || bit_demand->contains(equation.target, bit)) {
                     slice.positions.push_back(index + bit);
@@ -991,53 +1006,79 @@ sat::Limits proof_limits(const lowering::TIRModule& model) {
     return limits;
 }
 
+struct FeasiblePrefix {
+    sat::Status status;
+    std::size_t bound;
+};
+
+template <typename Solve>
+FeasiblePrefix check_feasible_prefix(const Problem& problem, std::size_t maximum_depth,
+                                     std::size_t minimum_feasibility_bound, Solve solve) {
+    {
+        Query initial(problem, true, false, true);
+        const auto status = solve(initial.solver);
+        if (status != sat::Status::Satisfiable) return {status, 0};
+    }
+    const auto bound = std::max<std::uint64_t>(minimum_feasibility_bound,
+        std::min<std::uint64_t>(problem.prepared.assumption_horizon, maximum_depth));
+    if (bound == 0) return {sat::Status::Satisfiable, 0};
+    sat::Solver solver([&memory = problem.memory](std::uint64_t pending) { memory.check(pending); });
+    sat::TransitionCnfEncoder original(solver, problem.original);
+    original.encode(bound);
+    original.constrain_assumptions();
+    return {solve(solver), static_cast<std::size_t>(bound)};
+}
+
 class Frames {
 public:
-    Frames(const Problem& problem, std::size_t depth, std::size_t maximum_search_queries)
-        : problem_(problem), frames_(depth + 2), cone_(build_search_cone(problem)),
+    Frames(const Problem& problem, std::size_t maximum_search_queries)
+        : problem_(problem), frames_(2), cone_(build_search_cone(problem)),
           maximum_search_queries_(maximum_search_queries) {}
 
     Result run(std::size_t maximum_depth, std::size_t minimum_feasibility_bound) {
-        {
-            ++cnf_builds_;
-            // Validate the complete model and initial environment before
-            // entering the reduced search.
-            Query feasible(problem_, true, false, true);
-            if (solve(feasible).status == sat::Status::Unsatisfiable) {
-                return {Status::Inconsistent, 0, {}};
-            }
-            feasible_prefix_bound_ = 0;
+        // Validate the complete model and environment before entering reduced search.
+        const auto feasible = check_feasible_prefix(problem_, maximum_depth, minimum_feasibility_bound,
+            [&](sat::Solver& solver) {
+                ++cnf_builds_;
+                const auto status = solve(solver).status;
+                if (status == sat::Status::Satisfiable && !feasible_prefix_bound_) feasible_prefix_bound_ = 0;
+                return status;
+            });
+        if (feasible.status == sat::Status::Unsatisfiable) {
+            return {Status::Inconsistent, feasible.bound, {}};
         }
-        const auto horizon = std::max<std::uint64_t>(minimum_feasibility_bound,
-            std::min<std::uint64_t>(problem_.prepared.assumption_horizon, maximum_depth));
-        if (horizon != 0) {
-            sat::Solver solver([&memory = problem_.memory](std::uint64_t pending) { memory.check(pending); });
-            sat::TransitionCnfEncoder original(solver, problem_.original);
-            ++cnf_builds_;
-            original.encode(horizon);
-            original.constrain_assumptions();
-            if (solve(solver).status == sat::Status::Unsatisfiable) {
-                return {Status::Inconsistent, static_cast<std::size_t>(horizon), {}};
-            }
-            feasible_prefix_bound_ = static_cast<std::size_t>(horizon);
-        }
+        feasible_prefix_bound_ = feasible.bound;
         if (bad_state(0)) return {Status::CounterexampleCandidate, 0, {}};
         bad_query_.reset();
+        std::vector<std::size_t> last_push_size(maximum_depth + 1);
         for (depth_ = 1; depth_ <= maximum_depth; ++depth_) {
+            // Keep the configured depth as a ceiling and grow storage only
+            // when the search reaches that frame under the real memory cap.
+            if (frames_.size() == frames_.capacity()) {
+                const auto capacity = std::min(maximum_depth + 2, frames_.size() * 2);
+                problem_.memory.check(capacity * sizeof(Invariant));
+                frames_.reserve(capacity);
+            }
+            frames_.emplace_back();
             while (const auto bad = bad_state(depth_)) {
                 if (!block(*bad, depth_)) return {Status::CounterexampleCandidate, candidate_depth_, {}};
             }
             bad_query_.reset();
             for (std::size_t level = 1; level <= depth_; ++level) {
-                for (const auto& clause : frames_[level]) {
-                    if (frames_[level + 1].count(clause)) continue;
-                    auto& push = transition_query(level);
-                    Clause violation;
-                    violation.reserve(clause.size());
-                    for (const auto lit : clause) violation.push_back(-lit);
-                    if (solve_cube(push, violation, push.next).status == sat::Status::Unsatisfiable) {
-                        add(level + 1, clause);
+                // Frames only gain clauses. A previously failed push can
+                // succeed only after its predecessor frame is strengthened.
+                if (last_push_size[level] != frames_[level].size()) {
+                    for (const auto& clause : frames_[level]) {
+                        if (frames_[level + 1].count(clause)) continue;
+                        auto& push = transition_query(level);
+                        Clause violation;
+                        violation.reserve(clause.size());
+                        for (const auto lit : clause) violation.push_back(-lit);
+                        if (solve_cube(push, violation, push.next).status == sat::Status::Unsatisfiable) {
+                            add(level + 1, clause);
+                        }
                     }
+                    last_push_size[level] = frames_[level].size();
                 }
                 if (frames_[level] == frames_[level + 1]) {
                     return {Status::InvariantFound, depth_, std::move(frames_[level])};
@@ -1103,13 +1144,15 @@ private:
     }
 
     bool intersects_initial(const Clause& cube) {
-        // A positive literal for a known-zero bit makes this cube disjoint
+        // A literal that contradicts a fixed bit makes this cube disjoint
         // from the initial states. Use the SAT query for every other case.
-        if (std::any_of(cube.begin(), cube.end(), [&](Literal lit) {
-                return lit > 0 && cone_.initially_zero.at(bit_index(lit) - 1);
-            })) {
-            ++initial_zero_rejections_;
-            return false;
+        for (const auto lit : cube) {
+            const auto bit = bit_index(lit) - 1;
+            if (lit > 0 && cone_.initially_zero.at(bit)) {
+                ++initial_zero_rejections_;
+                return false;
+            }
+            if (lit < 0 && cone_.initially_one.at(bit)) return false;
         }
         if (!initial_query_) initial_query_ = make_query(true, false, false);
         return solve_cube(*initial_query_, cube, initial_query_->current).status == sat::Status::Satisfiable;
@@ -1293,8 +1336,14 @@ void remove_certificate_payload(const std::filesystem::path& path) {
         std::filesystem::remove(path / (std::string(name) + ".cnf"), ignored);
         std::filesystem::remove(path / (std::string(name) + ".q3adrat"), ignored);
     }
+    for (const auto* name : kInductionObligations) {
+        std::filesystem::remove(path / (std::string(name) + ".cnf"), ignored);
+        std::filesystem::remove(path / (std::string(name) + ".q3adrat"), ignored);
+    }
+    std::filesystem::remove(path / kEventInductionCertificateFile, ignored);
     std::filesystem::remove(path / "proof-body.tmp", ignored);
     std::filesystem::remove(path / "invariant.txt", ignored);
+    std::filesystem::remove(path / kInvariantSeedFile, ignored);
     std::filesystem::remove(path / kCertificateRunConfigurationFile, ignored);
     std::filesystem::remove(path, ignored);
 }
@@ -1374,25 +1423,15 @@ std::string invariant_header(const Problem& problem, const std::string& digest,
     return "Q3A_PDR_INVARIANT 1\n" + digest + "\n" + problem.property + "\n";
 }
 
-Invariant read_invariant(const Problem& problem, const std::string& digest,
-                         std::istream& input, std::string_view invariant_signal,
-                         bool property_cone = false) {
-    auto header = invariant_header(problem, digest, invariant_signal, property_cone);
-    std::string actual(header.size(), '\0');
-    if (!input.read(actual.data(), actual.size()) || actual != header) {
-        throw std::runtime_error("PDR certificate model or property identity does not match");
-    }
-    if (!invariant_signal.empty() && input.peek() != std::char_traits<char>::eof()) {
-        throw std::runtime_error("source invariant certificate contains unexpected state clauses");
-    }
+Invariant read_invariant_clauses(std::istream& input, std::size_t state_bits, const MemoryBudget& memory) {
     Invariant invariant;
     std::size_t literals = 0;
     std::string line;
-    problem.memory.check(kMaxEvidenceLine);
+    memory.check(kMaxEvidenceLine);
     std::vector<char> buffer(kMaxEvidenceLine);
     while (input.getline(buffer.data(), buffer.size())) {
         if (input.eof()) throw std::runtime_error("PDR invariant line must end with a newline");
-        problem.memory.check(static_cast<std::uint64_t>(input.gcount()) * 2);
+        memory.check(static_cast<std::uint64_t>(input.gcount()) * 2);
         line.assign(buffer.data(), static_cast<std::size_t>(input.gcount() - 1));
         std::istringstream row(line);
         Clause clause;
@@ -1410,7 +1449,7 @@ Invariant read_invariant(const Problem& problem, const std::string& digest,
                 break;
             }
             const auto position = bit_index(literal);
-            if (position <= previous || position > problem.state_bits || ++literals > kMaxInvariantLiterals) {
+            if (position <= previous || position > state_bits || ++literals > kMaxInvariantLiterals) {
                 throw std::runtime_error("PDR invariant literal is out of range, repeated, or unordered");
             }
             previous = position;
@@ -1422,6 +1461,106 @@ Invariant read_invariant(const Problem& problem, const std::string& digest,
     }
     if (!input.eof() || input.bad()) throw std::runtime_error("invalid PDR invariant input");
     return invariant;
+}
+
+Invariant read_invariant(const Problem& problem, const std::string& digest,
+                         std::istream& input, std::string_view invariant_signal,
+                         bool property_cone = false) {
+    const auto header = invariant_header(problem, digest, invariant_signal, property_cone);
+    std::string actual(header.size(), '\0');
+    if (!input.read(actual.data(), actual.size()) || actual != header) {
+        throw std::runtime_error("PDR certificate model or property identity does not match");
+    }
+    if (!invariant_signal.empty() && input.peek() != std::char_traits<char>::eof()) {
+        throw std::runtime_error("source invariant certificate contains unexpected state clauses");
+    }
+    return read_invariant_clauses(input, problem.state_bits, problem.memory);
+}
+
+constexpr std::string_view kSeedHeader = "Q3A_PDR_SEED 1";
+
+void write_invariant_seed(const Problem& problem, const Invariant& invariant,
+                          const std::filesystem::path& directory) {
+    const auto& equations = problem.model.next_state_equations;
+    std::ofstream output(directory / kInvariantSeedFile, std::ios::binary);
+    output << kSeedHeader << '\n' << equations.size() << '\n';
+    for (const auto& equation : equations) {
+        problem.memory.check();
+        output << equation.target_width << '\t' << equation.target << '\n';
+    }
+    for (const auto& clause : invariant) {
+        problem.memory.check();
+        for (const auto literal : clause) output << literal << ' ';
+        output << "0\n";
+    }
+    require_output(output);
+}
+
+Invariant read_invariant_seed(const Problem& problem, std::istream& input) {
+    struct StateRange { std::size_t offset; std::size_t width; };
+    std::unordered_map<std::string_view, StateRange> states;
+    std::size_t offset = 1;
+    for (const auto& equation : problem.model.next_state_equations) {
+        const auto width = static_cast<std::size_t>(equation.target_width);
+        if (!states.emplace(equation.target, StateRange{offset, width}).second) {
+            throw std::runtime_error("duplicate state name in the target model");
+        }
+        offset += width;
+    }
+
+    problem.memory.check(kMaxEvidenceLine + kMaxStateBits * sizeof(Literal));
+    std::vector<char> buffer(kMaxEvidenceLine);
+    const auto read_row = [&] {
+        if (!input.getline(buffer.data(), buffer.size()) || input.eof()) {
+            throw std::runtime_error("invalid PDR seed line");
+        }
+        problem.memory.check();
+        return std::string_view(buffer.data(), static_cast<std::size_t>(input.gcount() - 1));
+    };
+    const auto read_size = [](std::string_view value, std::size_t maximum) {
+        std::size_t size = 0;
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), size);
+        if (parsed.ec != std::errc() || parsed.ptr != value.data() + value.size() || size > maximum) {
+            throw std::runtime_error("invalid PDR seed state count or width");
+        }
+        return size;
+    };
+    if (read_row() != kSeedHeader) throw std::runtime_error("invalid PDR seed header");
+    const auto count = read_size(read_row(), kMaxStateBits);
+    std::vector<Literal> positions{0};
+    std::set<std::string> old_names;
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto row = read_row();
+        const auto separator = row.find('\t');
+        if (separator == std::string_view::npos) throw std::runtime_error("invalid PDR seed state row");
+        const auto width = read_size(row.substr(0, separator), kMaxStateBits - (positions.size() - 1));
+        const auto name = row.substr(separator + 1);
+        if (width == 0 || name.empty() || name.find_first_of("\r\t\0", 0, 3) != std::string_view::npos ||
+            !old_names.emplace(name).second) throw std::runtime_error("invalid or duplicate PDR seed state");
+        const auto current = states.find(name);
+        for (std::size_t bit = 0; bit < width; ++bit) {
+            positions.push_back(current != states.end() && current->second.width == width
+                ? static_cast<Literal>(current->second.offset + bit) : 0);
+        }
+    }
+    auto old_clauses = read_invariant_clauses(input, positions.size() - 1, problem.memory);
+    Invariant translated;
+    while (!old_clauses.empty()) {
+        problem.memory.check();
+        auto entry = old_clauses.extract(old_clauses.begin());
+        auto& clause = entry.value();
+        if (clause.empty()) throw std::runtime_error("empty PDR seed clause");
+        for (auto& literal : clause) {
+            const auto position = positions[bit_index(literal)];
+            if (position == 0) throw std::runtime_error("PDR seed references an incompatible state");
+            literal = literal < 0 ? -position : position;
+        }
+        std::sort(clause.begin(), clause.end(), [](Literal left, Literal right) {
+            return bit_index(left) < bit_index(right);
+        });
+        translated.insert(std::move(entry));
+    }
+    return translated;
 }
 
 checker::ArtifactMetadata metadata(std::size_t id, const std::string& model,
@@ -1516,7 +1655,7 @@ Result search(const lowering::TIRModule& model, const std::string& property,
         throw std::invalid_argument("PDR feasibility bound must be in 0..128");
     }
     const Problem problem(model, property, memory);
-    Frames frames(problem, maximum_depth, maximum_search_queries);
+    Frames frames(problem, maximum_search_queries);
     try {
         auto result = frames.run(maximum_depth, minimum_feasibility_bound);
         result.search_queries = frames.queries();
@@ -1533,6 +1672,44 @@ Result search(const lowering::TIRModule& model, const std::string& property,
             frames.projected_bits(), problem.state_bits, frames.signal_bits(), frames.full_signal_bits(),
             frames.initial_zero_rejections(), frames.feasible_prefix_bound(), limit.reason};
     }
+}
+
+static bool check_invariant_obligations(const Problem& problem, const Invariant& invariant) {
+    for (std::size_t id = 0; id < kObligations.size(); ++id) {
+        Query query(problem, id == 0, id == 1, id != 0);
+        build_obligation(query, problem, invariant, id, {});
+        if (query.solver.solve(proof_limits(problem.model)).status != sat::Status::Unsatisfiable) return false;
+    }
+    return true;
+}
+
+bool check_safety_invariant(const lowering::TIRModule& model, const std::string& property,
+                           const Invariant& invariant, const MemoryBudget& memory) {
+    const Problem problem(model, property, memory);
+    return !problem.cover && check_invariant_obligations(problem, invariant);
+}
+
+std::optional<Invariant> load_invariant_seed(const lowering::TIRModule& model, const std::string& property,
+    const std::filesystem::path& certificate_directory, const MemoryBudget& memory) {
+    const Problem problem(model, property, memory);
+    try {
+        const auto root = bundle::detail::absolute_windows_file_path(certificate_directory);
+        WriteLockedInput input(root / kInvariantSeedFile);
+        return read_invariant_seed(problem, input.stream());
+    } catch (const MemoryBudgetExceeded&) {
+        throw;
+    } catch (const std::runtime_error&) {
+        return std::nullopt;
+    }
+}
+
+bool check_invariant_seed(const lowering::TIRModule& model, const std::string& property,
+    const Invariant& invariant, const MemoryBudget& memory,
+    std::size_t maximum_depth, std::size_t minimum_feasibility_bound) {
+    const Problem problem(model, property, memory);
+    const auto feasible = check_feasible_prefix(problem, maximum_depth, minimum_feasibility_bound,
+        [&](sat::Solver& solver) { return solver.solve(proof_limits(problem.model)).status; });
+    return feasible.status == sat::Status::Satisfiable && check_invariant_obligations(problem, invariant);
 }
 
 std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, const std::string& property,
@@ -1631,6 +1808,9 @@ std::optional<CheckedCertificate> certify(const lowering::TIRModule& model, cons
             invariant_out << "0\n";
         }
         require_output(invariant_out);
+        if (invariant_signal.empty() && lowering::is_event_mask_profile(problem.model.semantic_profile)) {
+            write_invariant_seed(problem, invariant, staging.path());
+        }
         if (!run_configuration.empty()) {
             std::ostringstream record;
             record << "{\"schema_version\":1,\"model_sha256\":\"" << digest << "\",\"obligations\":[";
@@ -1750,6 +1930,301 @@ std::optional<CheckedCertificate> verify(const lowering::TIRModule& model, const
             cnf.rewind();
             certificate.obligations.push_back(check_certificate_obligation(cnf, proof_path,
                 metadata(id, digest, expected), memory));
+        }
+        return certificate;
+    } catch (const SearchLimit&) {
+        return std::nullopt;
+    }
+}
+
+namespace {
+
+void validate_event_induction(const lowering::TIRModule& model, const std::string& property, std::size_t k) {
+    if (!lowering::is_event_mask_profile(model.semantic_profile) || k == 0 || k > kMaximumDepth) {
+        throw std::invalid_argument("event induction requires an event-mask model and k in 1..128");
+    }
+    const auto target = std::find_if(model.properties.begin(), model.properties.end(),
+        [&](const auto& check) { return check.name == property && check.kind == "assert"; });
+    if (target == model.properties.end()) throw std::invalid_argument("event induction requires an assertion");
+    const auto frame_local = [](const auto& check) {
+        return !check.consequent && (check.implication.empty() || check.implication == "sequence") &&
+            lowering::bounded_scalar_sequence_horizon(check.antecedent) == 0;
+    };
+    if (!frame_local(*target) || std::any_of(model.properties.begin(), model.properties.end(),
+            [&](const auto& check) { return check.kind == "assume" && !frame_local(check); })) {
+        throw std::invalid_argument("event induction requires frame-local assertions and assumptions after monitor lowering");
+    }
+}
+
+std::optional<lowering::TIRModule> strengthen_event_assertion(const lowering::TIRModule& model,
+    const std::string& property, const MemoryBudget& memory) {
+    const auto target = std::find_if(model.properties.begin(), model.properties.end(),
+        [&](const auto& check) { return check.name == property; });
+    const auto& sequence = target->antecedent;
+    if (sequence.terms.size() != 1 || sequence.automaton.transitions.size() != 1) return std::nullopt;
+    const auto is_or = [](const TypedExpression& term) {
+        return term.kind == "binary" && term.value == "||" && term.operands.size() == 2;
+    };
+    const auto* predicate = &sequence.automaton.transitions.front().predicate;
+    if (is_or(*predicate) && predicate->operands[0].kind == "signal" &&
+        predicate->operands[0].value == "__q3a_disable_" + property) {
+        predicate = &predicate->operands[1];
+    }
+    if (!is_or(*predicate)) return std::nullopt;
+    const auto& event = predicate->operands[0];
+    if (event.kind != "unary" || event.value != "!" || event.operands.size() != 1 ||
+        event.operands.front().kind != "signal" || event.operands.front().value.rfind("__q3a_event_", 0) != 0) {
+        return std::nullopt;
+    }
+    // A scalar event assertion can hold on idle steps even in a bad state.
+    // Proving its ungated OR operand at every step establishes the original
+    // assertion as well. Both obligations use the stronger predicate.
+    const auto& stronger = predicate->operands[1];
+    memory.check();
+    auto result = model;
+    auto& goal = result.properties[static_cast<std::size_t>(target - model.properties.begin())].antecedent;
+    goal.terms.front().predicate = stronger;
+    goal.automaton.transitions.front().predicate = stronger;
+    return result;
+}
+
+enum class InductionQuery { Feasible, Base, Step };
+
+struct EventInductionFormula {
+    std::unique_ptr<sat::Solver> solver;
+    std::vector<Literal> candidates;
+};
+
+EventInductionFormula event_induction_query(const lowering::TIRModule& model,
+    const std::string& property, std::size_t k, const MemoryBudget& memory, InductionQuery kind) {
+    auto solver = std::make_unique<sat::Solver>([&memory](std::uint64_t bytes) { memory.check(bytes); });
+    std::vector<std::string> assumptions;
+    std::optional<lowering::TIRModule> prefix_model;
+    if (kind == InductionQuery::Base) {
+        for (const auto& check : model.properties) {
+            if (check.kind == "assume") assumptions.push_back(check.name);
+        }
+        if (!assumptions.empty()) {
+            memory.check();
+            prefix_model = model;
+            for (auto& check : prefix_model->properties) {
+                if (check.kind == "assume") check.kind = "assert";
+            }
+        }
+    }
+    sat::TransitionCnfEncoder encoder(*solver, prefix_model ? *prefix_model : model);
+    const bool step = kind == InductionQuery::Step;
+    encoder.encode(kind == InductionQuery::Feasible ? 0 : k, !step);
+    if (kind != InductionQuery::Base) encoder.constrain_assumptions();
+    if (kind == InductionQuery::Feasible) return {std::move(solver), {}};
+
+    const auto violations = [&](const std::string& name) {
+        auto query = encoder.add_assertion_violation(name);
+        if (query.violation_literals.size() != k + 1 || query.violation_frames.size() != k + 1) {
+            throw std::logic_error("event induction requires one violation literal per global frame");
+        }
+        for (std::size_t frame = 0; frame <= k; ++frame) {
+            if (query.violation_frames[frame] != frame) throw std::logic_error("event induction violation frame mismatch");
+        }
+        return std::move(query.violation_literals);
+    };
+    auto candidates = violations(property);
+    if (step) {
+        for (std::size_t frame = 0; frame < k; ++frame) solver->add_clause({-candidates[frame]});
+        solver->add_clause({candidates.back()});
+        return {std::move(solver), {}};
+    }
+
+    if (!assumptions.empty()) {
+        // Check each reachable prefix using only its sampled assumptions. A
+        // legal failure must survive even when later assumptions forbid an extension.
+        std::vector<std::vector<Literal>> assumption_violations;
+        for (const auto& name : assumptions) assumption_violations.push_back(violations(name));
+        Literal previous = 0;
+        for (std::size_t frame = 0; frame <= k; ++frame) {
+            const auto prefix = static_cast<Literal>(solver->new_variable());
+            if (previous) solver->add_clause({-prefix, previous});
+            for (const auto& violation : assumption_violations) solver->add_clause({-prefix, -violation[frame]});
+            const auto candidate = static_cast<Literal>(solver->new_variable());
+            solver->add_clause({-candidate, prefix});
+            solver->add_clause({-candidate, candidates[frame]});
+            candidates[frame] = candidate;
+            previous = prefix;
+        }
+    }
+    solver->add_clause(candidates);
+    return {std::move(solver), std::move(candidates)};
+}
+
+sat::Status event_induction_feasible(const lowering::TIRModule& model, const std::string& property,
+    std::size_t k, const MemoryBudget& memory) {
+    const auto outcome = event_induction_query(model, property, k, memory, InductionQuery::Feasible).solver->solve(proof_limits(model));
+    if (outcome.status == sat::Status::Unknown) {
+        throw SearchLimit{outcome.limit_reason ? outcome.limit_reason : "sat_unknown"};
+    }
+    return outcome.status;
+}
+
+checker::ArtifactMetadata event_induction_metadata(const char* obligation, const std::string& model,
+    const std::string& query) {
+    return {std::string("event-induction-") + obligation, checker::kCheckerId, model, query};
+}
+
+std::optional<CertificateObligation> certify_event_induction_query(const EventInductionFormula& formula,
+    const lowering::TIRModule& model, const MemoryBudget& memory, const std::filesystem::path& staging,
+    const char* obligation, const std::string& digest, std::optional<std::size_t>& counterexample_frame) {
+    auto& solver = *formula.solver;
+    const auto cnf_path = staging / (std::string(obligation) + ".cnf");
+    std::ofstream output(cnf_path, std::ios::binary);
+    solver.write_dimacs(output);
+    require_output(output);
+    WriteLockedInput cnf(cnf_path);
+    const auto identity = event_induction_metadata(obligation, digest, sha256_stream(cnf.stream()));
+    cnf.rewind();
+
+    const auto body_path = staging / "proof-body.tmp";
+    std::fstream body(body_path, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!body) throw std::runtime_error("cannot stage event induction proof records");
+    auto limits = proof_limits(model);
+    limits.record_drat_proof = true;
+    limits.proof_sink = [&](const auto& clause) {
+        memory.check(clause.size() * sizeof(Literal));
+        for (const auto lit : clause) body << lit << ' ';
+        body << "0\n";
+        const auto bytes = body.tellp();
+        if (!body || bytes == std::streampos(-1)) throw std::runtime_error("cannot record event induction proof");
+        if (bytes > std::streampos(kMaxProofBodyBytes)) throw SearchLimit{"proof_bytes"};
+    };
+    const auto proof = solver.solve(limits);
+    if (proof.status == sat::Status::Unknown) throw SearchLimit{proof.limit_reason ? proof.limit_reason : "sat_unknown"};
+    if (proof.status == sat::Status::Satisfiable) {
+        for (std::size_t frame = 0; frame < formula.candidates.size(); ++frame) {
+            const auto literal = formula.candidates[frame];
+            const auto value = proof.assignment.at(bit_index(literal));
+            if ((literal < 0 && value == 0) || (literal > 0 && value == 1)) {
+                counterexample_frame = frame;
+                break;
+            }
+        }
+        if (!formula.candidates.empty() && !counterexample_frame)
+            throw std::logic_error("event induction base SAT result lacks a violating prefix");
+        return std::nullopt;
+    }
+    if (proof.proof_record_count == 0) throw std::runtime_error("event induction proof has no DRAT records");
+    body.seekg(0);
+    if (!body) throw std::runtime_error("cannot rewind event induction proof");
+    const auto artifact_path = staging / (std::string(obligation) + ".q3adrat");
+    std::ofstream artifact(artifact_path, std::ios::binary);
+    check_result(checker::write_drat_artifact(body, proof.proof_record_count, identity, artifact));
+    require_output(artifact);
+    body.clear();
+    body.close();
+    if (!body) throw std::runtime_error("cannot close staged induction proof");
+    std::filesystem::remove(body_path);
+    return check_certificate_obligation(cnf, artifact_path, identity, memory);
+}
+
+constexpr std::string_view kEventInductionHeader = "Q3A_EVENT_INDUCTION 1\n";
+
+std::string event_induction_header(std::size_t k, bool synthesized, const std::string& digest,
+    const std::string& property) {
+    const auto depth = std::to_string(k);
+    return std::string(kEventInductionHeader) + std::string(3 - depth.size(), '0') + depth +
+        (synthesized ? "S\n" : "E\n") + digest + '\n' + property + '\n';
+}
+
+} // namespace
+
+EventInductionResult prove_event_induction(const lowering::TIRModule& model, const std::string& property,
+    std::size_t k, const std::filesystem::path& directory, const MemoryBudget& memory) {
+    using Outcome = EventInductionStatus;
+    validate_event_induction(model, property, k);
+    const char* obligation = "feasibility";
+    try {
+        if (event_induction_feasible(model, property, k, memory) == sat::Status::Unsatisfiable)
+            return {Outcome::Inconsistent, std::nullopt, {"infeasible_environment", obligation}};
+
+        const auto digest = sha256_generated([&](std::ostream& out) { lowering::write_tir(out, model, model.cnf_encoding); });
+        CertificateStaging staging(directory);
+        const auto certify = [&](const lowering::TIRModule& attempt, bool strengthened) -> EventInductionResult {
+            CheckedCertificate certificate{digest, {}, {}};
+            for (std::size_t id = 0; id < kInductionObligations.size(); ++id) {
+                obligation = kInductionObligations[id];
+                auto query = event_induction_query(attempt, property, k, memory,
+                    id == 0 ? InductionQuery::Base : InductionQuery::Step);
+                std::optional<std::size_t> counterexample_frame;
+                auto checked = certify_event_induction_query(query, attempt, memory, staging.path(), obligation, digest,
+                    counterexample_frame);
+                if (!checked) {
+                    if (id == 0 && !strengthened)
+                        return {Outcome::BaseCounterexample, std::nullopt, {}, counterexample_frame};
+                    return {Outcome::NotInductive, std::nullopt, {"induction_obligation_satisfiable", obligation}};
+                }
+                certificate.obligations.push_back(std::move(*checked));
+            }
+            std::ofstream marker(staging.path() / kEventInductionCertificateFile, std::ios::binary);
+            marker << event_induction_header(k, strengthened, digest, property);
+            require_output(marker);
+            memory.check();
+            staging.publish();
+            return {Outcome::Proven, std::move(certificate), {}};
+        };
+
+        auto result = certify(model, false);
+        if (result.status == Outcome::NotInductive) {
+            if (const auto stronger = strengthen_event_assertion(model, property, memory)) return certify(*stronger, true);
+        }
+        return result;
+    } catch (const SearchLimit& limited) {
+        return {Outcome::ResourceLimited, std::nullopt, {limited.reason, obligation, limited.detail}};
+    }
+}
+
+std::optional<CheckedCertificate> verify_event_induction(const lowering::TIRModule& model,
+    const std::string& property, const std::filesystem::path& directory, const MemoryBudget& memory) {
+    const auto root = bundle::detail::absolute_windows_file_path(directory);
+    WriteLockedInput marker(root / kEventInductionCertificateFile);
+    auto& input = marker.stream();
+    std::array<char, kEventInductionHeader.size() + 5> prefix{};
+    if (!input.read(prefix.data(), prefix.size()) ||
+        std::string_view(prefix.data(), kEventInductionHeader.size()) != kEventInductionHeader) {
+        throw std::runtime_error("invalid event induction certificate header");
+    }
+    std::size_t k = 0;
+    const auto begin = prefix.data() + kEventInductionHeader.size();
+    const auto parsed = std::from_chars(begin, begin + 3, k);
+    if (parsed.ec != std::errc() || parsed.ptr != begin + 3 || (begin[3] != 'E' && begin[3] != 'S')) {
+        throw std::runtime_error("invalid event induction certificate depth or mode");
+    }
+    validate_event_induction(model, property, k);
+    const bool strengthened = begin[3] == 'S';
+    const auto digest = sha256_generated([&](std::ostream& out) { lowering::write_tir(out, model, model.cnf_encoding); });
+    const auto header = event_induction_header(k, strengthened, digest, property);
+    marker.rewind();
+    std::string actual(header.size(), '\0');
+    if (!input.read(actual.data(), actual.size()) || actual != header || input.peek() != std::char_traits<char>::eof()) {
+        throw std::runtime_error("event induction certificate does not match the model or property");
+    }
+    try {
+        if (event_induction_feasible(model, property, k, memory) != sat::Status::Satisfiable)
+            throw std::runtime_error("event induction certificate has an infeasible base environment");
+        auto stronger = strengthened ? strengthen_event_assertion(model, property, memory) : std::nullopt;
+        if (strengthened && !stronger) throw std::runtime_error("event induction strengthening is unavailable");
+        const auto& checked_model = stronger ? *stronger : model;
+        CheckedCertificate certificate{digest, {}, {}};
+        for (std::size_t id = 0; id < kInductionObligations.size(); ++id) {
+            const auto* obligation = kInductionObligations[id];
+            auto query = event_induction_query(checked_model, property, k, memory,
+                id == 0 ? InductionQuery::Base : InductionQuery::Step);
+            const auto expected = sha256_generated([&](std::ostream& out) { query.solver->write_dimacs(out); });
+            const auto base = std::string(obligation);
+            WriteLockedInput cnf(root / (base + ".cnf"));
+            if (sha256_stream(cnf.stream()) != expected) {
+                throw std::runtime_error("saved event induction query differs from the regenerated obligation");
+            }
+            cnf.rewind();
+            certificate.obligations.push_back(check_certificate_obligation(cnf, root / (base + ".q3adrat"),
+                event_induction_metadata(obligation, digest, expected), memory));
         }
         return certificate;
     } catch (const SearchLimit&) {
