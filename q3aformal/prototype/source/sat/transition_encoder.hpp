@@ -114,7 +114,7 @@ public:
                 std::string_view frame_local_assertion = {});
     // Start at frame zero and append exactly one transition at each call.
     // This mode owns its assumptions and must use a fresh encoder and solver.
-    void extend_bounded(std::uint64_t transition_count);
+    void extend_bounded(std::uint64_t transition_count, const InputPatterns& input_patterns = {});
     // Release frame values, bit-blaster caches, and signal indices after a
     // bounded witness has been fully decoded. No further property query may
     // be encoded after this call.

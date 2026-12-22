@@ -8,10 +8,16 @@
 
 namespace q3a::lowering {
 
+struct LoopExpansionViolation {
+    frontend::SourceLocation location;
+    std::set<std::string> targets;
+};
+
 struct EventStateBindings {
     std::map<std::string, std::string> state_domains;
     std::map<std::string, frontend::AsyncResetSyntax> async_resets;
     std::set<std::string> falling_edge_states;
+    std::vector<LoopExpansionViolation> loop_expansion_violations;
 };
 
 struct UndrivenPackedRange {
@@ -35,7 +41,7 @@ struct EventMaskModel : EventStateBindings {
 inline constexpr const char* kFreeEventMaskProfile = "Q3A-FREE-EVENT-MASK-DEVELOPMENT";
 
 inline bool is_event_mask_profile(std::string_view profile) noexcept {
-    return profile == kFreeEventMaskProfile || profile == frontend::kEventMaskSynthesisProfile;
+    return profile == kFreeEventMaskProfile || frontend::is_event_mask_synthesis_profile(profile);
 }
 inline constexpr const char* kGlobalEventStep = "__q3a_global_event_step";
 
@@ -49,12 +55,23 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
 
 // Internal extraction used by the event-mask adapter. Each state equation gets
 // its owning source clock from the normal always_ff compiler.
-enum class PackedReadEncoding { Legacy, Complete, Checked, Product };
+enum class PackedReadEncoding { Legacy, Complete, Checked, Product, LegacyAligned, CompleteAligned, CheckedAligned };
+
+inline bool uses_aligned_packed_reads(PackedReadEncoding encoding) {
+    return encoding == PackedReadEncoding::LegacyAligned || encoding == PackedReadEncoding::CompleteAligned ||
+        encoding == PackedReadEncoding::CheckedAligned;
+}
+
+class ProcessExpansionLimit : public LoweringError {
+public:
+    using LoweringError::LoweringError;
+};
 void materialize_product_packed_reads(TIRModule& model);
 bool fold_product_static_arithmetic(TypedExpression& expression);
 
 TIRModule lower_event_domain_equations(const std::vector<frontend::SyntaxUnit>& units,
     const elaboration::ElaborationResult& design, EventStateBindings& bindings,
-    PackedReadEncoding packed_reads = PackedReadEncoding::Legacy, const std::function<void()>& checkpoint = {});
+    PackedReadEncoding packed_reads = PackedReadEncoding::Legacy, const std::function<void()>& checkpoint = {},
+    bool isolate_comb_loop_limits = false);
 
 } // namespace q3a::lowering

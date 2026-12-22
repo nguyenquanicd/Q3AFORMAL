@@ -213,6 +213,7 @@ struct TIRInitialValue {
     std::string signal;
     PackedValue value{1, 0};
     frontend::SourceLocation location;
+    bool from_declaration = false;
 
     TIRInitialValue() = default;
     TIRInitialValue(std::string signal_name, std::uint64_t bit_value,
@@ -221,9 +222,9 @@ struct TIRInitialValue {
         if (bit_value > 1) throw std::invalid_argument("one-bit T-IR initial value must be zero or one");
     }
     TIRInitialValue(std::string signal_name, PackedValue packed_value,
-                    frontend::SourceLocation source)
+                    frontend::SourceLocation source, bool declaration = false)
         : signal(std::move(signal_name)), value(std::move(packed_value)),
-          location(std::move(source)) {}
+          location(std::move(source)), from_declaration(declaration) {}
 };
 
 struct TIRCoverageBinRef {

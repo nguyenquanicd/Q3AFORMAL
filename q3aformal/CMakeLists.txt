@@ -17,8 +17,11 @@ file(GLOB_RECURSE sources CONFIGURE_DEPENDS "${src}/*.cpp")
 list(FILTER sources EXCLUDE REGEX "_win32[.]cpp$|/platform_support[.]cpp$")
 file(GLOB_RECURSE identity_sources CONFIGURE_DEPENDS
     "${src}/*.cpp" "${src}/*.hpp" "${src}/*.inc" "${checker}/*.cpp" "${checker}/*.hpp")
-set(features Q3A_ENABLE_DEVELOPMENT_MEMORY Q3A_ENABLE_DEVELOPMENT_EVENT_MASK
-    Q3A_ENABLE_DEVELOPMENT_SAMPLED_VALUES Q3A_ENABLE_DEVELOPMENT_LIVENESS Q3A_ENABLE_DEVELOPMENT_FOUR_STATE)
+option(Q3A_BUILD_DEVELOPMENT_PROFILES "Enable the development formal profiles" ON)
+if(Q3A_BUILD_DEVELOPMENT_PROFILES)
+    set(features Q3A_ENABLE_DEVELOPMENT_MEMORY Q3A_ENABLE_DEVELOPMENT_EVENT_MASK
+        Q3A_ENABLE_DEVELOPMENT_SAMPLED_VALUES Q3A_ENABLE_DEVELOPMENT_LIVENESS Q3A_ENABLE_DEVELOPMENT_FOUR_STATE)
+endif()
 set(identity "${CMAKE_CURRENT_BINARY_DIR}/q3a_build_info.hpp")
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/q3a-build-configuration-$<CONFIG>.txt"
     CONTENT "${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR} ${CMAKE_OSX_ARCHITECTURES} ${CMAKE_OSX_DEPLOYMENT_TARGET} | $<CONFIG> | ${CMAKE_CXX_FLAGS} | ${CMAKE_CXX_FLAGS_RELEASE} | ${CMAKE_CXX_FLAGS_DEBUG} | ${features}")
@@ -36,7 +39,9 @@ add_library(q3a-proof-core STATIC "${checker}/drat_checker.cpp" "${checker}/drat
 target_include_directories(q3a-proof-core PUBLIC ${includes})
 add_executable(q3aformal-sourcecheck ${sources} "${identity}")
 add_dependencies(q3aformal-sourcecheck q3a-build-identity)
-target_compile_definitions(q3aformal-sourcecheck PRIVATE ${features})
+if(features)
+    target_compile_definitions(q3aformal-sourcecheck PRIVATE ${features})
+endif()
 target_link_libraries(q3aformal-sourcecheck PRIVATE q3a-proof-core)
 add_executable(q3aformal-proofcheck "${checker}/proof_cli.cpp")
 target_link_libraries(q3aformal-proofcheck PRIVATE q3a-proof-core)
@@ -72,9 +77,11 @@ endif()
 install(FILES ../LICENSE DESTINATION .)
 
 enable_testing()
-add_test(NAME unix-cli COMMAND "${Python3_EXECUTABLE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/prototype/tests/test_linux_cli.py"
-    "$<TARGET_FILE:q3aformal-sourcecheck>" "$<TARGET_FILE:q3aformal-proofcheck>")
+if(Q3A_BUILD_DEVELOPMENT_PROFILES)
+    add_test(NAME unix-cli COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/prototype/tests/test_linux_cli.py"
+        "$<TARGET_FILE:q3aformal-sourcecheck>" "$<TARGET_FILE:q3aformal-proofcheck>")
+endif()
 
 # These checks use local scripts excluded from repository checkouts.
 set(local_tests "${CMAKE_CURRENT_SOURCE_DIR}/prototype/tests")

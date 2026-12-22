@@ -1,0 +1,141 @@
+name: R18.1 release qualification
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/r18-main-integration]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: r18-event-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: x86_64
+
+            platform: macos-x64
+          - runner: ubuntu-24.04
+            arch: x86_64
+
+            platform: linux-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build the tagged configuration
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          git tag r18.1 "$GITHUB_SHA"
+          args=()
+          if [[ "$(uname -s)" == Darwin ]]; then
+            sw_vers
+            args+=("-DCMAKE_OSX_ARCHITECTURES=$ARCH" "-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0")
+          fi
+          cmake -S q3aformal -B "$RUNNER_TEMP/build" -DCMAKE_BUILD_TYPE=Release \
+            -DQ3A_BUILD_DEVELOPMENT_PROFILES=OFF "${args[@]}"
+          cmake --build "$RUNNER_TEMP/build" --parallel 3
+          ctest --test-dir "$RUNNER_TEMP/build" --output-on-failure
+      - name: Install the package and qualify the installed executable
+        env:
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          distribution="$RUNNER_TEMP/distribution"
+          cpack --config "$RUNNER_TEMP/build/CPackConfig.cmake" -B "$distribution"
+          package="q3aformal-$PLATFORM.tar.gz"
+          cp install.py "$distribution"
+          (
+            cd "$distribution"
+            shasum -a 256 "$package" > INSTALL_SHA256SUMS
+            python3 install.py --prefix "$RUNNER_TEMP/python-installed"
+          )
+          mv "$RUNNER_TEMP/python-installed" "$RUNNER_TEMP/installed"
+          if [[ "$(uname -s)" == Darwin ]]; then
+            for executable in q3aformal-sourcecheck q3aformal-proofcheck; do
+              test "$(lipo -archs "$RUNNER_TEMP/installed/prototype/bin/$executable")" = "$ARCH"
+            done
+          fi
+          python3 -B q3aformal/prototype/tests/qualify_r18_release.py \
+            "$RUNNER_TEMP/installed" "$RUNNER_TEMP/qualification" | tee "$distribution/qualification.log"
+          cp "$RUNNER_TEMP/qualification/rtl/verdict.json" "$distribution/rtl-verdict.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: q3aformal-r18-${{ matrix.platform }}
+          path: ${{ runner.temp }}/distribution/
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
+      - name: Expose the native UCRT64 tools to PowerShell
+        shell: msys2 {0}
+        run: cygpath -w /ucrt64/bin >> "$(cygpath -u "$GITHUB_PATH")"
+      - name: Build and verify the Windows package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = Join-Path $env:RUNNER_TEMP 'q3aformal-build'
+          $source = Join-Path $build 'q3aformal-sourcecheck.exe'
+          $checker = Join-Path $build 'q3aformal-proofcheck.exe'
+          git tag r18.1 HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./q3aformal/prototype/source/source_manager/build.ps1 -Output $source
+          & ./q3aformal/prototype/checker/build.ps1 -Output $checker
+          New-Item -ItemType Directory -Path candidate, (Join-Path $build 'licenses') | Out-Null
+          $compilerLicenses = Join-Path (Split-Path (Split-Path (Get-Command g++).Source)) 'share/licenses'
+          $licenses = Join-Path $build 'licenses'
+          Copy-Item -LiteralPath (Join-Path $compilerLicenses gcc) -Destination (Join-Path $licenses 'libstdc++') -Recurse
+          foreach ($component in 'libgcc','crt','libwinpthread') {
+            Copy-Item -LiteralPath (Join-Path $compilerLicenses $component) -Destination $licenses -Recurse
+          }
+          $archive = 'candidate/q3aformal-windows-x64.zip'
+          $parameters = @{
+            Archive = $archive
+            CompilerLicenseDirectory = $licenses
+            SourceBuildDirectory = $build
+            ProofCheckerExecutable = $checker
+          }
+          & ./q3aformal/scripts/package_windows.ps1 @parameters | Set-Content -LiteralPath candidate/package-audit.json -Encoding utf8NoBOM
+          & ./q3aformal/prototype/tests/test_windows_package.ps1 -Archive $archive
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  $(Split-Path -Leaf $archive)" | Set-Content -Encoding ascii candidate/INSTALL_SHA256SUMS
+          Copy-Item -LiteralPath install.py -Destination candidate/
+      - name: Install and qualify the packaged executables
+        shell: pwsh
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP 'q3aformal-installed'
+          python candidate/install.py --prefix $target
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B -u q3aformal/prototype/tests/qualify_r18_release.py $target (Join-Path $env:RUNNER_TEMP 'qualification') |
+            Tee-Object -FilePath candidate/qualification.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'qualification/rtl/verdict.json') -Destination candidate/rtl-verdict.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: q3aformal-r18-windows-x64
+          path: candidate/
+          if-no-files-found: error

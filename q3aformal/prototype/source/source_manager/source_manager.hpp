@@ -51,6 +51,7 @@ struct ProjectInput {
     bool allow_undriven_packed = false;
     bool slice_startup_image = false;
     std::string event_cnf_encoding;
+    std::size_t loop_expansion_nodes = 0;
     // Explicit frame-zero reset assumptions for the event-mask development profile.
     // The bool is true for active-high and false for active-low reset.
     std::map<std::string, bool> initial_resets;

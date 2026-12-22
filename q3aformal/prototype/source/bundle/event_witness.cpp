@@ -63,7 +63,7 @@ void check_replay(const lowering::EventMaskModel& model, const lowering::TIRProp
 }
 
 void write_bindings(std::ostream& output, const lowering::EventMaskModel& model) {
-    if (model.transition.semantic_profile == frontend::kEventMaskSynthesisProfile) {
+    if (frontend::is_event_mask_synthesis_profile(model.transition.semantic_profile)) {
         output << "profile " << model.transition.semantic_profile << '\n';
     }
     for (const auto& [clock, signal] : model.edge_signals) {

@@ -203,6 +203,7 @@ struct PortSyntax {
     std::optional<PackedRangeSyntax> unpacked_range = std::nullopt;
     std::optional<ExpressionSpan> default_value = std::nullopt;
     std::vector<AssignmentPatternEntry> default_pattern{};
+    std::optional<ExpressionSpan> initializer = std::nullopt;
 };
 
 inline bool has_unknown_digits(const Token& token) {
@@ -230,6 +231,7 @@ struct SignalSyntax {
     bool implicit_wire = false;
     std::vector<PackedRangeSyntax> additional_packed_ranges{};
     std::optional<PackedRangeSyntax> unpacked_range = std::nullopt;
+    std::optional<ExpressionSpan> initializer = std::nullopt;
 };
 
 struct MemorySyntax {
@@ -643,6 +645,11 @@ private:
 enum class SyntaxProfile { Released, ExpandedReleased, ExactMemoryDevelopment, SampledValueDevelopment, LivenessDevelopment, FourStateDevelopment, EventMaskDevelopment, EventMaskSynthesisDevelopment };
 inline constexpr std::string_view kExpandedTwoStateProfile = "Q3A-P0-R0.10";
 inline constexpr char kEventMaskSynthesisProfile[] = "Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT";
+inline constexpr char kReleasedEventMaskProfile[] = "Q3A-EVENT-MASK-R18";
+
+inline bool is_event_mask_synthesis_profile(std::string_view name) noexcept {
+    return name == kReleasedEventMaskProfile || name == kEventMaskSynthesisProfile;
+}
 inline constexpr std::string_view kFourStateProfile = "Q3A-FOUR-STATE-DEVELOPMENT";
 inline constexpr std::string_view kLivenessProfile = "Q3A-LIVENESS-DEVELOPMENT";
 inline constexpr std::string_view kSampledValueProfile = "Q3A-SAMPLED-VALUE-DEVELOPMENT";
@@ -658,6 +665,7 @@ inline bool is_bit_vector_assertion_function(std::string_view name) noexcept {
 inline std::optional<SyntaxProfile> project_syntax_profile(std::string_view name) noexcept {
     if (name == "Q3A-P0-R0.9.1") return SyntaxProfile::Released;
     if (name == kExpandedTwoStateProfile) return SyntaxProfile::ExpandedReleased;
+    if (name == kReleasedEventMaskProfile) return SyntaxProfile::EventMaskSynthesisDevelopment;
 #ifdef Q3A_ENABLE_DEVELOPMENT_EVENT_MASK
     if (name == kEventMaskSynthesisProfile) return SyntaxProfile::EventMaskSynthesisDevelopment;
 #endif

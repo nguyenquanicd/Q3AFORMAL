@@ -1324,7 +1324,9 @@ endmodule
 
 Thêm `--search incremental` vào `dev-check-events` để mở rộng từng transition trong cùng một phiên. Chế độ thử nghiệm dùng toàn bộ mô hình với lịch tự do. Các kiểm tra prefix được giới hạn tài nguyên. Một mục tiêu chỉ được loại khi truy vấn SAT chứng minh mục tiêu đó không đạt được trong prefix. Kết quả cuối xét giả định và nghĩa vụ còn mở tại bound yêu cầu. Witness được replay trên mô hình đầy đủ. Chạy lại lệnh với cùng tùy chọn khi so sánh; mặc định vẫn dùng BMC chuẩn.
 
-Add `--search incremental` to `dev-check-events` to append transitions in one session. The development mode uses the full model with the free event schedule. Resource-bounded prefix queries retire only goals proved unreachable in the prefix. Final feasibility and pending obligations are evaluated at the requested bound, and witnesses are replayed on the full model. JSON exposes `incremental_bmc` counters for encoded transitions, prefix queries, closed goals and reused base clauses.
+Add `--search incremental` to `check-events` or `dev-check-events` to append transitions in one session. Resource-bounded prefix queries retire only goals proved unreachable in the prefix. Final feasibility and pending obligations are evaluated at the requested bound, and witnesses are replayed on the full model. JSON exposes `incremental_bmc` counters for encoded transitions, prefix queries, closed goals and reused base clauses.
+
+Manifest v2 accepts `option profile Q3A-EVENT-MASK-R18` in the standard build. The public commands are `check-events`, `prove-events`, `verify-events` and `verify-event-proof`. Use `prove-events --engine induction --k N` for event k-induction or `--engine portfolio` for one shared deadline across bounded search, induction and PDR. Use `--seed-invariant DIR` with incremental assertion BMC or PDR to reuse an earlier PDR certificate directory. The candidate is checked against the current model. Use `--exit-codes distinct` to receive code 4 for a successful bounded assertion check.
 
 ```powershell
 & $q3a dev-check-events .\project.q3a --property p_rooted --frames 16 --memory-mib 192 --timeout-ms 240000 --search incremental --output-dir .\fifo-evidence

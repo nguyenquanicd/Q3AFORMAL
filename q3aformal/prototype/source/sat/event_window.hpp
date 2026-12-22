@@ -18,14 +18,6 @@ struct EventGoals {
     std::vector<std::size_t> frames;
 };
 
-struct EventSweepStats {
-    std::uint64_t encoded_transitions = 0;
-    std::size_t prefix_queries = 0;
-    std::size_t closed_goals = 0;
-    std::size_t reused_base_clauses = 0;
-    std::uint32_t sat_variables = 0;
-    std::size_t sat_clauses = 0;
-};
 
 struct EventWindowResult {
     EventWindowOutcome outcome = EventWindowOutcome::Inconclusive;
@@ -34,6 +26,16 @@ struct EventWindowResult {
     bool witness_has_open_assumption = false;
     bool boundary_target_pending = false;
     std::vector<std::string> boundary_pending_assumptions;
+};
+
+struct EventSweepStats {
+    std::uint64_t encoded_transitions = 0;
+    std::size_t prefix_queries = 0;
+    std::size_t closed_goals = 0;
+    std::size_t reused_base_clauses = 0;
+    std::size_t sat_variables = 0;
+    std::size_t sat_clauses = 0;
+    std::size_t invariant_closed_goals = 0;
 };
 
 // Use a window with encoded transitions and constrained assumptions from
@@ -51,5 +53,11 @@ EventWindowResult sweep_event_window(const lowering::EventMaskModel& model,
     std::uint64_t transitions, const Limits& limits, EventSweepStats& stats,
     const std::function<void(EventQuery)>& before_query = {},
     const EventQueryObserver& observe = {});
+
+EventWindowResult search_incremental_event_window(const lowering::EventMaskModel& model,
+    const std::string& property, TransitionCnfEncoder& encoder, Solver& solver, std::uint64_t steps,
+    const TransitionCnfEncoder::InputPatterns& input_patterns, const Limits& limits, EventSweepStats& stats,
+    const std::function<void(EventQuery)>& before_query,
+    const std::function<bool()>& check_invariant = {}, bool has_checked_invariant = false, const EventQueryObserver& observe = {});
 
 } // namespace q3a::sat

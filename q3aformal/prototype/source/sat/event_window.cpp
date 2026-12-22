@@ -12,11 +12,15 @@ bool holds(Literal literal, const std::vector<std::int8_t>& assignment) {
     return literal > 0 ? value == 1 : value == 0;
 }
 
-} // namespace
+struct WindowSearch {
+    bool witness_first;
+    bool incremental = false;
+    bool prioritize_goal = false;
+};
 
-EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
+EventWindowResult classify_window(const lowering::EventMaskModel& model,
     const std::string& property, TransitionCnfEncoder& encoder, Solver& solver,
-    const Limits& limits, bool witness_first,
+    const Limits& limits, WindowSearch search,
     const std::function<void(EventQuery)>& before_query, bool full_frames, EventGoals* goals,
     const EventQueryObserver& observe) {
     const auto& properties = model.transition.properties;
@@ -36,10 +40,10 @@ EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
         if (feasible == Status::Unsatisfiable) result.outcome = EventWindowOutcome::Inconsistent;
         return feasible == Status::Satisfiable;
     };
-    if (!witness_first && !check_feasibility()) return result;
+    if (!search.witness_first && !check_feasibility()) return result;
     std::vector<Literal> candidates;
     std::vector<std::size_t> candidate_frames;
-    const auto parts = full_frames ? parity_assertion_parts(*target)
+    const auto parts = full_frames && !goals ? parity_assertion_parts(*target)
                                    : std::vector<lowering::TypedExpression>{};
     if (goals) {
         candidates = std::move(goals->literals);
@@ -67,7 +71,7 @@ EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
     const auto solve_candidates = [&]() {
         if (candidates.empty()) return true;
         if (before_query) before_query(EventQuery::Property);
-        auto answer = solver.solve_with_temporary_clause(candidates, limits, false, witness_first);
+        auto answer = solver.solve_with_temporary_clause(candidates, limits, goals != nullptr, search.prioritize_goal || (search.witness_first && !goals));
         if (observe) observe(EventQuery::Property, answer);
         if (answer.status == Status::Unknown) return false;
         if (answer.status == Status::Satisfiable) {
@@ -116,14 +120,14 @@ EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
     }
     // A witness already demonstrates feasibility. A miss still has to
     // distinguish an infeasible model from a feasible model with no hit.
-    if (witness_first && !check_feasibility()) return result;
+    if (search.witness_first && !check_feasibility()) return result;
     auto pending = model.pending_at_boundary.find(property);
     if (pending != model.pending_at_boundary.end()) pending_assumptions.push_back(last.at(pending->second).at(0));
     if (pending_assumptions.empty()) {
         result.outcome = EventWindowOutcome::Complete;
     } else {
         if (before_query) before_query(EventQuery::Boundary);
-        const auto boundary = solver.solve_with_temporary_clause(pending_assumptions, limits);
+        const auto boundary = solver.solve_with_temporary_clause(pending_assumptions, limits, goals != nullptr);
         if (observe) observe(EventQuery::Boundary, boundary);
         if (boundary.status == Status::Satisfiable) {
             result.outcome = EventWindowOutcome::Incomplete;
@@ -139,79 +143,103 @@ EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
     return result;
 }
 
+} // namespace
+
+EventWindowResult classify_event_window(const lowering::EventMaskModel& model,
+    const std::string& property, TransitionCnfEncoder& encoder, Solver& solver,
+    const Limits& limits, bool witness_first, const std::function<void(EventQuery)>& before_query,
+    bool full_frames, EventGoals* goals, const EventQueryObserver& observe) {
+    return classify_window(model, property, encoder, solver, limits, {witness_first}, before_query, full_frames, goals, observe);
+}
+
 EventWindowResult sweep_event_window(const lowering::EventMaskModel& model,
     const std::string& property, TransitionCnfEncoder& encoder, Solver& solver,
     std::uint64_t transitions, const Limits& limits, EventSweepStats& stats,
     const std::function<void(EventQuery)>& before_query, const EventQueryObserver& observe) {
+    return search_incremental_event_window(model, property, encoder, solver, transitions,
+        {}, limits, stats, before_query, {}, false, observe);
+}
+
+EventWindowResult search_incremental_event_window(const lowering::EventMaskModel& model,
+    const std::string& property, TransitionCnfEncoder& encoder, Solver& solver, std::uint64_t steps,
+    const TransitionCnfEncoder::InputPatterns& input_patterns, const Limits& limits, EventSweepStats& stats,
+    const std::function<void(EventQuery)>& before_query, const std::function<bool()>& check_invariant,
+    bool has_checked_invariant, const EventQueryObserver& observe) {
     const auto& properties = model.transition.properties;
     const auto target = std::find_if(properties.begin(), properties.end(),
         [&](const auto& item) { return item.name == property; });
-    if (!lowering::is_event_mask_profile(model.transition.semantic_profile) ||
-        target == properties.end() || (target->kind != "assert" && target->kind != "cover") ||
-        target->consequent || !(target->implication.empty() || target->implication == "sequence") ||
-        !lowering::is_same_sample_sequence(target->antecedent)) {
+    if (target == properties.end() || (target->kind != "assert" && target->kind != "cover") ||
+        target->consequent || lowering::bounded_scalar_sequence_horizon(target->antecedent) != 0) {
         throw std::invalid_argument("incremental event BMC requires a lowered same-sample monitor");
     }
-
+    const auto cover = target->kind == "cover";
+    const bool reuse_invariant = has_checked_invariant && !cover;
     EventGoals goals;
-    // A probe is only an optimization. Unknown leaves the goals live for
-    // the final full-window query and never changes its resource limits.
     auto probe_limits = limits;
     probe_limits.decisions = 2048;
     probe_limits.propagations = 500000;
-    constexpr std::uint64_t checkpoint_stride = 4;
-
-    for (std::uint64_t depth = 0; depth <= transitions; ++depth) {
+    for (std::uint64_t step = 0; step <= steps; ++step) {
         if (before_query) before_query(EventQuery::Encode);
-        // Event lowering turns supported temporal assumptions into local
-        // monitor constraints. Their pending flags are still checked at
-        // the requested boundary by classify_event_window.
-        encoder.extend_bounded(depth);
-        stats.encoded_transitions = depth;
-        // Old candidates are tracked explicitly in goals; the encoder only
-        // needs to add the new same-sample endpoint.
-        if (target->kind == "cover") {
+        encoder.extend_bounded(step, input_patterns);
+        stats.encoded_transitions = step;
+        const auto append = [&](const auto& literals, const auto& frames) {
+            if (reuse_invariant) {
+                // Only property failures are ruled out. The full window
+                // still needs environment feasibility and boundary checks.
+                stats.invariant_closed_goals += literals.size();
+                return;
+            }
+            goals.literals.insert(goals.literals.end(), literals.begin(), literals.end());
+            goals.frames.insert(goals.frames.end(), frames.begin(), frames.end());
+        };
+        if (cover) {
             const auto query = encoder.add_cover_hit(property, true);
-            goals.literals.insert(goals.literals.end(), query.hit_literals.begin(), query.hit_literals.end());
-            goals.frames.insert(goals.frames.end(), query.hit_frames.begin(), query.hit_frames.end());
+            append(query.hit_literals, query.hit_frames);
         } else {
             const auto query = encoder.add_assertion_violation(property, true);
-            goals.literals.insert(goals.literals.end(), query.violation_literals.begin(), query.violation_literals.end());
-            goals.frames.insert(goals.frames.end(), query.violation_frames.begin(), query.violation_frames.end());
+            append(query.violation_literals, query.violation_frames);
         }
-        stats.sat_variables = solver.variable_count();
-        stats.sat_clauses = solver.clause_count();
-        if (depth == 0 || depth == transitions || depth % checkpoint_stride != 0 || goals.literals.empty())
-            continue;
-
+        constexpr std::uint64_t probe_stride = 4;
+        if (step == 0 || step == steps || step % probe_stride != 0 || goals.literals.empty()) continue;
         if (before_query) before_query(EventQuery::Prefix);
-        const auto base = solver.solve_incremental(probe_limits);
-        if (observe) observe(EventQuery::Prefix, base);
-        stats.reused_base_clauses += base.reused_clauses;
-        if (base.status != Status::Satisfiable) continue;
-        const auto selector = static_cast<Literal>(solver.new_variable());
-        auto gated = goals.literals;
-        gated.push_back(-selector);
-        solver.add_clause(std::move(gated));
+        const auto feasible = solver.solve_incremental(probe_limits);
+        if (observe) observe(EventQuery::Prefix, feasible);
+        stats.reused_base_clauses += feasible.reused_clauses;
+        if (feasible.status != Status::Satisfiable) continue;
         ++stats.prefix_queries;
-        // The selector is scoped to this query. Never retain clauses
-        // learned under its assumption as unconditional base learning.
-        const auto scoped = solver.solve_incremental(probe_limits, {selector});
-        if (observe) observe(EventQuery::Prefix, scoped);
-        stats.reused_base_clauses += scoped.reused_clauses;
-        solver.add_clause({-selector});
-        if (scoped.status == Status::Unsatisfiable) {
-            // Every extension projects to this prefix. These units are
-            // consequences of the base formula, independent of pending
-            // assumptions or the selector.
+        const auto probe = solver.solve_with_temporary_clause(goals.literals, probe_limits, true);
+        if (observe) observe(EventQuery::Prefix, probe);
+        stats.reused_base_clauses += probe.reused_clauses;
+        if (probe.status == Status::Unsatisfiable) {
+            // A miss under a prefix is entailed by the base clauses. SAT and unknown
+            // goals stay live until assumptions and pending flags reach the requested bound.
             for (const auto literal : goals.literals) solver.add_clause({-literal});
             stats.closed_goals += goals.literals.size();
             goals = {};
         }
-        stats.sat_variables = solver.variable_count();
-        stats.sat_clauses = solver.clause_count();
     }
-    return classify_event_window(model, property, encoder, solver, limits, false, before_query, true, &goals, observe);
+    stats.sat_variables = solver.variable_count();
+    stats.sat_clauses = solver.clause_count();
+    bool prioritize_goal = false;
+    if (check_invariant && !cover && steps >= 32 && goals.literals.size() >= 16) {
+        if (before_query) before_query(EventQuery::Property);
+        const auto probe = solver.solve_with_temporary_clause(goals.literals, probe_limits, true);
+        if (observe) observe(EventQuery::Prefix, probe);
+        if (probe.status == Status::Unsatisfiable) {
+            stats.closed_goals += goals.literals.size();
+            goals = {};
+        } else if (probe.status == Status::Unknown) {
+            if (check_invariant()) {
+                stats.invariant_closed_goals = goals.literals.size();
+                goals = {};
+            } else {
+                // Focus on unresolved frames after the inconclusive probe.
+                prioritize_goal = true;
+            }
+        }
+    }
+    return classify_window(model, property, encoder, solver, limits,
+        {false, true, prioritize_goal}, before_query, true, &goals, observe);
 }
 
 } // namespace q3a::sat
