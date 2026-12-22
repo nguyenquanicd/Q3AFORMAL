@@ -1,9 +1,9 @@
-name: R18 event release qualification
+name: R18 event release qualification on Apple silicon
 
 on:
   workflow_dispatch:
   push:
-    branches: [codex/r18-event-release]
+    branches: [codex/r18-event-arm64-runner]
 
 permissions:
   contents: read
@@ -18,18 +18,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-26
             arch: arm64
             rust: aarch64-apple-darwin
             platform: macos-arm64
-          - runner: macos-15-intel
-            arch: x86_64
-            rust: x86_64-apple-darwin
-            platform: macos-x64
-          - runner: ubuntu-24.04
-            arch: x86_64
-            rust: x86_64-unknown-linux-gnu
-            platform: linux-x64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     env:
@@ -38,6 +30,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          ref: a2f9deb57566b8acc7a65e247698e518c09e08ca
       - name: Build the tagged configuration
         env:
           ARCH: ${{ matrix.arch }}
@@ -45,7 +38,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = "$ARCH"
-          git tag r18-event-profile-preview "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = a2f9deb57566b8acc7a65e247698e518c09e08ca
+          git tag r18-event-profile-preview HEAD
           cargo fetch --locked --target "$TARGET" --manifest-path rust/app/Cargo.toml
           args=()
           if [[ "$(uname -s)" == Darwin ]]; then
