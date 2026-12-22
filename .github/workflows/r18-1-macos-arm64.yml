@@ -1,0 +1,102 @@
+name: R18.1 macOS Apple silicon qualification
+
+on:
+  push:
+    branches: [codex/r18-1-macos-arm64]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    name: ${{ matrix.mode }} on macOS 15 arm64
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: Installed release package
+            development: 'OFF'
+          - mode: Full Unix CLI regression
+            development: 'ON'
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      TAG: r18.1
+      SOURCE_COMMIT: c0d5c2101f7ef65f8fc37d5f7118d3a6589c4e80
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: refs/tags/r18.1
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the source and native runner
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          test "$(git rev-parse "$TAG^{commit}")" = "$SOURCE_COMMIT"
+          test -z "$(git status --porcelain)"
+          test "$(uname -m)" = arm64
+          test "$(python3 -c 'import platform; print(platform.machine())')" = arm64
+          sw_vers
+      - name: Build
+        env:
+          DEVELOPMENT: ${{ matrix.development }}
+        run: |
+          set -euo pipefail
+          cmake -S q3aformal -B "$RUNNER_TEMP/build" -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DQ3A_BUILD_DEVELOPMENT_PROFILES="$DEVELOPMENT"
+          cmake --build "$RUNNER_TEMP/build" --parallel 3
+      - name: Run the full Unix CLI regression
+        if: matrix.development == 'ON'
+        run: |
+          set -euo pipefail
+          ctest --test-dir "$RUNNER_TEMP/build" --no-tests=error -R '^unix-cli$' --output-on-failure
+      - name: Qualify the packaged release binaries
+        if: matrix.development == 'OFF'
+        run: |
+          set -euo pipefail
+          distribution="$RUNNER_TEMP/distribution"
+          installed="$RUNNER_TEMP/installed"
+          qualification="$RUNNER_TEMP/qualification"
+          package=q3aformal-macos-arm64.tar.gz
+          cpack --config "$RUNNER_TEMP/build/CPackConfig.cmake" -B "$distribution"
+          cp install.py "$distribution/"
+          (
+            cd "$distribution"
+            shasum -a 256 "$package" > INSTALL_SHA256SUMS
+            python3 install.py --prefix "$installed"
+          )
+          for executable in q3aformal-sourcecheck q3aformal-proofcheck; do
+            test "$(lipo -archs "$installed/prototype/bin/$executable")" = arm64
+          done
+          "$installed/prototype/bin/q3aformal-sourcecheck" --version | tee "$distribution/version.json"
+          python3 -B q3aformal/prototype/tests/qualify_r18_release.py \
+            "$installed" "$qualification" | tee "$distribution/qualification.log"
+          cp "$qualification/rtl/verdict.json" "$distribution/rtl-verdict.json"
+          (
+            cd "$installed"
+            tool=./prototype/bin/q3aformal-sourcecheck
+            "$tool" prove prototype/pdr-pipeline.q3a --evidence-dir "$RUNNER_TEMP/safety-proof"
+            "$tool" verify-pdr prototype/pdr-pipeline.q3a --property p_safe --evidence-dir "$RUNNER_TEMP/safety-proof"
+            "$tool" prove prototype/pdr-cover.q3a --engine pdr --property p_hit \
+              --evidence-dir "$RUNNER_TEMP/cover-proof" --bundle-dir "$RUNNER_TEMP/cover-witness"
+            "$tool" --verify-bundle "$RUNNER_TEMP/cover-witness" --require-source-model
+            "$tool" debug "$RUNNER_TEMP/cover-witness" > "$RUNNER_TEMP/cover-witness.html"
+            test -s "$RUNNER_TEMP/cover-witness.html"
+          ) | tee "$distribution/quick-start.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: matrix.development == 'OFF'
+        with:
+          name: q3aformal-r18.1-macos-arm64
+          path: |
+            ${{ runner.temp }}/distribution/q3aformal-macos-arm64.tar.gz
+            ${{ runner.temp }}/distribution/install.py
+            ${{ runner.temp }}/distribution/INSTALL_SHA256SUMS
+            ${{ runner.temp }}/distribution/version.json
+            ${{ runner.temp }}/distribution/qualification.log
+            ${{ runner.temp }}/distribution/rtl-verdict.json
+            ${{ runner.temp }}/distribution/quick-start.log
+          if-no-files-found: error
