@@ -12753,13 +12753,6 @@ static TIRModule lower_module(
                 }
                 return name;
             };
-            for (auto& initial : nested_model.initial_values) {
-                if (!initial.from_declaration) continue;
-                const auto output = nested_outputs.find(initial.signal);
-                initial.signal = output == nested_outputs.end()
-                    ? instance.instance_name + "." + initial.signal : output->second;
-                result.initial_values.push_back(std::move(initial));
-            }
             for (auto& equation : nested_model.next_state_equations) {
                 const auto formal_target = equation.target;
                 const auto output = nested_outputs.find(equation.target);
@@ -12892,7 +12885,9 @@ static TIRModule lower_module(
                 append_named_property(result, std::move(property));
             }
             for (auto initial : nested_model.initial_values) {
-                initial.signal = instance.instance_name + "." + initial.signal;
+                const auto output = nested_outputs.find(initial.signal);
+                initial.signal = initial.from_declaration && output != nested_outputs.end()
+                    ? output->second : instance.instance_name + "." + initial.signal;
                 result.initial_values.push_back(std::move(initial));
             }
             for (auto guard : nested_model.history_guards) {

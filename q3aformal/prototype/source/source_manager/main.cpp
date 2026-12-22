@@ -5016,6 +5016,7 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
     };
     struct PdrMetrics {
         std::size_t depth, queries, cnf_builds, depth_limit, query_limit;
+        bool compact_retry = false;
     };
     std::optional<PdrMetrics> pdr_metrics;
     const char* seed_status = nullptr;
@@ -5235,10 +5236,6 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                 reduce_model = true;
                 continue;
             }
-            if (bounded && option == "--search" && std::string_view(argv[i + 1]) == "incremental") {
-                event_sweep.emplace();
-                continue;
-            }
             if (bounded && option == "--exit-codes" && std::string_view(argv[i + 1]) == "distinct") {
                 control.distinct_exit_codes = true;
                 continue;
@@ -5440,7 +5437,9 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
                           << ",\"search_queries\":" << pdr_metrics->queries
                           << ",\"cnf_builds\":" << pdr_metrics->cnf_builds
                           << ",\"max_depth\":" << pdr_metrics->depth_limit
-                          << ",\"max_queries\":" << pdr_metrics->query_limit << '}';
+                          << ",\"max_queries\":" << pdr_metrics->query_limit;
+                if (pdr_metrics->compact_retry) output << ",\"compact_retry\":true";
+                output << '}';
             }
             if (certificate) {
                 output << ",\"certificate_model_sha256\":" << json_string(certificate->model_sha256);
@@ -6000,7 +5999,7 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
             }
             if (control.state_refinement) control.refinement_report = pdr_refinement_report(proof);
             pdr_metrics = PdrMetrics{proof.depth, proof.search_queries, proof.search_cnf_builds,
-                maximum_depth, maximum_queries};
+                maximum_depth, maximum_queries, compact_retry};
             switch (proof.status) {
             case q3a::pdr::Status::InvariantFound: return publish_certificate(proof.invariant, false);
             case q3a::pdr::Status::CounterexampleCandidate:
