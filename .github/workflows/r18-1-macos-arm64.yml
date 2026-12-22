@@ -10,8 +10,8 @@ permissions:
 
 jobs:
   qualify:
-    name: ${{ matrix.mode }} on macOS 26 arm64
-    runs-on: macos-26
+    name: ${{ matrix.mode }} on Xcode 27 arm64
+    runs-on: xcode-27
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -64,6 +64,7 @@ jobs:
           package=q3aformal-macos-arm64.tar.gz
           cpack --config "$RUNNER_TEMP/build/CPackConfig.cmake" -B "$distribution"
           cp install.py "$distribution/"
+          sw_vers -productVersion > "$distribution/host-version.txt"
           (
             cd "$distribution"
             shasum -a 256 "$package" > INSTALL_SHA256SUMS
@@ -96,6 +97,7 @@ jobs:
             ${{ runner.temp }}/distribution/install.py
             ${{ runner.temp }}/distribution/INSTALL_SHA256SUMS
             ${{ runner.temp }}/distribution/version.json
+            ${{ runner.temp }}/distribution/host-version.txt
             ${{ runner.temp }}/distribution/qualification.log
             ${{ runner.temp }}/distribution/rtl-verdict.json
             ${{ runner.temp }}/distribution/quick-start.log
