@@ -17,13 +17,14 @@ def release_commands(text):
 
 
 def main():
-    installed, output = (Path(path).resolve() for path in sys.argv[1:])
+    installed, output = (Path(path).resolve() for path in sys.argv[1:3])
+    expected_version = sys.argv[3] if len(sys.argv) == 4 else "r18.1"
     base = installed / "prototype/bin"
     suffix = ".exe" if sys.platform == "win32" else ""
     source = base / f"q3aformal-sourcecheck{suffix}"
     proofcheck = base / f"q3aformal-proofcheck{suffix}"
     identity = json.loads(subprocess.check_output([source, "--version"], text=True, timeout=20))
-    assert identity["version"] == "r18.1"
+    assert identity["version"] == expected_version
     assert identity["source_dirty"] is False and "Q3A_ENABLE_DEVELOPMENT_" not in identity["build_configuration"]
 
     # Reuse the package probe implementation while routing its synthesis
@@ -41,14 +42,21 @@ def main():
     exec(compile(release_commands(definitions), str(suite), "exec"), env)
     focused = output / "focused"
     focused.mkdir()
-    for name in (
+    cases = (
         "event_aligned_select_in_combinational_array",
         "product_comb_unpacked_arrays",
         "declaration_initializers",
         "event_proof_portfolio",
         "event_pdr_invariant_seed",
         "incremental_event_bmc",
-    ):
+    )
+    if expected_version != "r18.1":
+        cases += (
+            "asynchronous_set_reset_priority",
+            "report_2412_clock_memory_and_inspection",
+            "report_2412_expression_and_diagnostics",
+        )
+    for name in cases:
         env[name](focused)
         print(f"{name}: PASS", flush=True)
 

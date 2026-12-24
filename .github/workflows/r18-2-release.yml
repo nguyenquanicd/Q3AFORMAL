@@ -1,0 +1,186 @@
+name: R18.2 release qualification
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/r18-2-qualification]
+
+permissions:
+  contents: read
+
+env:
+  Q3A_RELEASE: r18.2
+  PYTHONDONTWRITEBYTECODE: '1'
+  PYTHONUTF8: '1'
+
+jobs:
+  unix:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            platform: linux-x64
+          - runner: macos-15-intel
+            arch: x86_64
+            platform: macos-x64
+          - runner: macos-26
+            arch: arm64
+            platform: macos-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 65
+    env:
+      ARCH: ${{ matrix.arch }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build, install and validate the release package
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          test "$(python3 -c 'import platform; print(platform.machine())')" = "$ARCH"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          git tag "$Q3A_RELEASE" "$GITHUB_SHA"
+          os_args=()
+          if [[ "$(uname -s)" == Darwin ]]; then
+            sw_vers
+            os_args+=("-DCMAKE_OSX_ARCHITECTURES=$ARCH" "-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0")
+          fi
+          distribution="$RUNNER_TEMP/distribution"
+          cmake -S q3aformal -B "$RUNNER_TEMP/release-build" -DCMAKE_BUILD_TYPE=Release \
+            -DQ3A_BUILD_DEVELOPMENT_PROFILES=OFF "${os_args[@]}"
+          cmake --build "$RUNNER_TEMP/release-build" --parallel 3
+          cpack --config "$RUNNER_TEMP/release-build/CPackConfig.cmake" -B "$distribution"
+          package="q3aformal-$PLATFORM.tar.gz"
+          cp install.py "$distribution/"
+          (
+            cd "$distribution"
+            shasum -a 256 "$package" > INSTALL_SHA256SUMS
+            python3 install.py --prefix "$RUNNER_TEMP/installed"
+          )
+          if [[ "$(uname -s)" == Darwin ]]; then
+            for executable in q3aformal-sourcecheck q3aformal-proofcheck; do
+              test "$(lipo -archs "$RUNNER_TEMP/installed/prototype/bin/$executable")" = "$ARCH"
+            done
+          fi
+          python3 -B q3aformal/prototype/tests/qualify_r18_release.py \
+            "$RUNNER_TEMP/installed" "$RUNNER_TEMP/qualification" "$Q3A_RELEASE" \
+            | tee "$distribution/qualification.log"
+          cp "$RUNNER_TEMP/qualification/rtl/verdict.json" "$distribution/rtl-verdict.json"
+      - name: Run the full Unix CLI regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          os_args=()
+          if [[ "$(uname -s)" == Darwin ]]; then
+            os_args+=("-DCMAKE_OSX_ARCHITECTURES=$ARCH" "-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0")
+          fi
+          cmake -S q3aformal -B "$RUNNER_TEMP/regression-build" -DCMAKE_BUILD_TYPE=Release \
+            -DQ3A_BUILD_DEVELOPMENT_PROFILES=ON "${os_args[@]}"
+          cmake --build "$RUNNER_TEMP/regression-build" --parallel 3
+          ctest --test-dir "$RUNNER_TEMP/regression-build" -V --output-on-failure \
+            --no-tests=error -R '^unix-cli$' | tee "$RUNNER_TEMP/distribution/regression.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: q3aformal-r18.2-${{ matrix.platform }}
+          path: ${{ runner.temp }}/distribution/
+          if-no-files-found: error
+
+  windows:
+    name: windows-x64
+    runs-on: windows-2022
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
+      - name: Expose the native UCRT64 tools to PowerShell
+        shell: msys2 {0}
+        run: cygpath -w /ucrt64/bin >> "$(cygpath -u "$GITHUB_PATH")"
+      - name: Build, install and validate the Windows release package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA -or (git status --porcelain)) {
+              throw 'The checked-out sources differ from the qualification commit'
+          }
+          git tag $env:Q3A_RELEASE $env:GITHUB_SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $distribution = Join-Path $env:RUNNER_TEMP 'distribution'
+          $build = Join-Path $env:RUNNER_TEMP 'release-build'
+          $source = Join-Path $build 'q3aformal-sourcecheck.exe'
+          $checker = Join-Path $build 'q3aformal-proofcheck.exe'
+          & ./q3aformal/prototype/source/source_manager/build.ps1 -Output $source
+          & ./q3aformal/prototype/checker/build.ps1 -Output $checker
+          $licenses = Join-Path $build 'licenses'
+          New-Item -ItemType Directory -Path $distribution,$licenses | Out-Null
+          $compilerLicenses = Join-Path (Split-Path (Split-Path (Get-Command g++).Source)) 'share/licenses'
+          Copy-Item -LiteralPath (Join-Path $compilerLicenses gcc) -Destination (Join-Path $licenses 'libstdc++') -Recurse
+          foreach ($component in 'libgcc','crt','libwinpthread') {
+              Copy-Item -LiteralPath (Join-Path $compilerLicenses $component) -Destination $licenses -Recurse
+          }
+          $archive = Join-Path $distribution 'q3aformal-windows-x64.zip'
+          $parameters = @{
+              Archive = $archive
+              CompilerLicenseDirectory = $licenses
+              SourceBuildDirectory = $build
+              ProofCheckerExecutable = $checker
+          }
+          & ./q3aformal/scripts/package_windows.ps1 @parameters |
+              Set-Content -LiteralPath (Join-Path $distribution 'package-audit.json') -Encoding utf8NoBOM
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  $(Split-Path -Leaf $archive)" |
+              Set-Content -LiteralPath (Join-Path $distribution 'INSTALL_SHA256SUMS') -Encoding ascii
+          Copy-Item -LiteralPath install.py -Destination $distribution
+          $target = Join-Path $env:RUNNER_TEMP 'installed'
+          python (Join-Path $distribution 'install.py') --prefix $target
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $qualification = Join-Path $env:RUNNER_TEMP 'qualification'
+          python -B -u q3aformal/prototype/tests/qualify_r18_release.py $target $qualification $env:Q3A_RELEASE |
+              Tee-Object -FilePath (Join-Path $distribution 'qualification.log')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath (Join-Path $qualification 'rtl/verdict.json') -Destination (Join-Path $distribution 'rtl-verdict.json')
+      - name: Run the native Windows product regression
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $distribution = Join-Path $env:RUNNER_TEMP 'distribution'
+          $archive = Join-Path $distribution 'q3aformal-windows-x64.zip'
+          $header = Join-Path $env:RUNNER_TEMP 'release-build/q3a_build_info.hpp'
+          $stage = Join-Path $env:GITHUB_WORKSPACE 'q3aformal/evidence/ci-r18-2-stage'
+          $record = Join-Path $env:GITHUB_WORKSPACE 'q3aformal/evidence/ci-r18-2-stage.json'
+          python -B q3aformal/prototype/benchmark/stage_product_regression.py --archive $archive `
+            --build-header $header --stage $stage --record $record
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $regression = Join-Path $env:RUNNER_TEMP 'windows-regression'
+          & (Join-Path $stage 'prototype/benchmark/run_product_regression.ps1') `
+            -Archive $archive -OutputDirectory $regression -PerSuiteTimeoutSeconds 180
+          $results = @(Import-Csv -LiteralPath (Join-Path $regression 'suites.csv'))
+          $expected = @(Get-ChildItem (Join-Path $stage 'prototype/tests') -Filter 'test_*.ps1' -File).Count
+          Copy-Item -LiteralPath (Join-Path $regression 'suites.csv') -Destination (Join-Path $distribution 'suites.csv')
+          if (!$expected -or $results.Count -ne $expected -or @($results | Where-Object status -CNE 'PASS').Count) {
+              throw "Windows product regression failed or was incomplete. Expected $expected suites."
+          }
+          "Windows product regression passed $expected suites." |
+              Tee-Object -FilePath (Join-Path $distribution 'regression.log')
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: q3aformal-r18.2-windows-regression-logs
+          path: ${{ runner.temp }}/windows-regression/*.txt
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: q3aformal-r18.2-windows-x64
+          path: ${{ runner.temp }}/distribution/
+          if-no-files-found: error
