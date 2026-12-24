@@ -10,14 +10,14 @@ permissions:
 
 env:
   Q3A_RELEASE: r18.2
-  Q3A_SOURCE: a4f70382a0449b8224d2b4245b9cb7a897461dc7
+  Q3A_SOURCE: 892977588ad6450b6c2e8f0794da5d71d4ff9786
   PYTHONDONTWRITEBYTECODE: '1'
   PYTHONUTF8: '1'
 
 jobs:
   apple-silicon:
     name: macos-arm64-exact-source
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 65
     env:
       ARCH: arm64
@@ -112,7 +112,7 @@ jobs:
           $base="https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions"
           $h=@{Authorization="Bearer $env:GH_TOKEN"; Accept='application/vnd.github+json'}
           for ($attempt=0; $attempt -lt 45; $attempt++) {
-            $artifact=(Invoke-RestMethod -Headers $h -Uri "$base/runs/51583618755/artifacts").artifacts |
+            $artifact=(Invoke-RestMethod -Headers $h -Uri "$base/runs/51600273533/artifacts").artifacts |
               Where-Object name -CEQ 'q3aformal-r18.2-windows-x64'
             if ($artifact) { break }
             Start-Sleep -Seconds 20
