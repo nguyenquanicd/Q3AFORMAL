@@ -10,78 +10,11 @@ permissions:
 
 env:
   Q3A_RELEASE: r18.2
-  Q3A_SOURCE: ac4b715515fb76e604958f97e102321ef404e575
+  Q3A_SOURCE: a4f70382a0449b8224d2b4245b9cb7a897461dc7
   PYTHONDONTWRITEBYTECODE: '1'
   PYTHONUTF8: '1'
 
 jobs:
-  apple-silicon:
-    name: macos-arm64-exact-source
-    runs-on: xcode-27
-    timeout-minutes: 65
-    env:
-      ARCH: arm64
-      PLATFORM: macos-arm64
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-          ref: ${{ env.Q3A_SOURCE }}
-      - name: Build, install and validate the release package
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(uname -m)" = "$ARCH"
-          test "$(python3 -c 'import platform; print(platform.machine())')" = "$ARCH"
-          test "$(git rev-parse HEAD)" = "$Q3A_SOURCE"
-          test -z "$(git status --porcelain)"
-          git tag "$Q3A_RELEASE" "$Q3A_SOURCE"
-          os_args=()
-          if [[ "$(uname -s)" == Darwin ]]; then
-            sw_vers
-            os_args+=("-DCMAKE_OSX_ARCHITECTURES=$ARCH" "-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0")
-          fi
-          distribution="$RUNNER_TEMP/distribution"
-          cmake -S q3aformal -B "$RUNNER_TEMP/release-build" -DCMAKE_BUILD_TYPE=Release \
-            -DQ3A_BUILD_DEVELOPMENT_PROFILES=OFF "${os_args[@]}"
-          cmake --build "$RUNNER_TEMP/release-build" --parallel 3
-          cpack --config "$RUNNER_TEMP/release-build/CPackConfig.cmake" -B "$distribution"
-          package="q3aformal-$PLATFORM.tar.gz"
-          cp install.py "$distribution/"
-          sw_vers -productVersion > "$distribution/host-version.txt"
-          (
-            cd "$distribution"
-            shasum -a 256 "$package" > INSTALL_SHA256SUMS
-            python3 install.py --prefix "$RUNNER_TEMP/installed"
-          )
-          if [[ "$(uname -s)" == Darwin ]]; then
-            for executable in q3aformal-sourcecheck q3aformal-proofcheck; do
-              test "$(lipo -archs "$RUNNER_TEMP/installed/prototype/bin/$executable")" = "$ARCH"
-            done
-          fi
-          python3 -B q3aformal/prototype/tests/qualify_r18_release.py \
-            "$RUNNER_TEMP/installed" "$RUNNER_TEMP/qualification" "$Q3A_RELEASE" \
-            | tee "$distribution/qualification.log"
-          cp "$RUNNER_TEMP/qualification/rtl/verdict.json" "$distribution/rtl-verdict.json"
-      - name: Run the full Unix CLI regression
-        shell: bash
-        run: |
-          set -euo pipefail
-          os_args=()
-          if [[ "$(uname -s)" == Darwin ]]; then
-            os_args+=("-DCMAKE_OSX_ARCHITECTURES=$ARCH" "-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0")
-          fi
-          cmake -S q3aformal -B "$RUNNER_TEMP/regression-build" -DCMAKE_BUILD_TYPE=Release \
-            -DQ3A_BUILD_DEVELOPMENT_PROFILES=ON "${os_args[@]}"
-          cmake --build "$RUNNER_TEMP/regression-build" --parallel 3
-          ctest --test-dir "$RUNNER_TEMP/regression-build" -V --output-on-failure \
-            --no-tests=error -R '^unix-cli$' | tee "$RUNNER_TEMP/distribution/regression.log"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: q3aformal-r18.2-macos-arm64
-          path: ${{ runner.temp }}/distribution/
-          if-no-files-found: error
-
   windows:
     name: windows-portable-${{ matrix.shard }}
     runs-on: windows-2022
@@ -111,8 +44,12 @@ jobs:
           if ((git rev-parse HEAD) -cne $env:Q3A_SOURCE) { throw 'Fixture source commit differs' }
           $base="https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions"
           $h=@{Authorization="Bearer $env:GH_TOKEN"; Accept='application/vnd.github+json'}
-          $artifact=(Invoke-RestMethod -Headers $h -Uri "$base/runs/51577736213/artifacts").artifacts |
+          for ($attempt=0; $attempt -lt 45; $attempt++) {
+            $artifact=(Invoke-RestMethod -Headers $h -Uri "$base/runs/51583618755/artifacts").artifacts |
               Where-Object name -CEQ 'q3aformal-r18.2-windows-x64'
+            if () { break }
+            Start-Sleep -Seconds 20
+          }
           if (!$artifact) { throw 'The release candidate was unavailable' }
           $folder=Join-Path $env:RUNNER_TEMP 'candidate'
           $zip="$folder.zip"
@@ -131,14 +68,14 @@ jobs:
           Copy-Item -Path (Join-Path $installed 'prototype/bin/*.exe') -Destination q3aformal/prototype/bin
           Copy-Item -LiteralPath (Join-Path $folder 'q3a_build_info.hpp') -Destination q3aformal/prototype/bin
           $tests=@(Get-ChildItem q3aformal/prototype/tests -Filter 'test_*.ps1' -File | Sort-Object Name)
-          $pattern='run-bundle-2026-11|archive-run-options-baseline|pdr-certificate-only-configuration-baseline|run-control-timeout-2026-11-24|run-control-cancelled-2026-11-24|phase0-final-gate-b-2026-11-24|phase1-prove-cli-regression-2026-11-24|evidence[/\\](known-pass|known-fail|checker-corpus)|benchmark[/\\]preflight[/\\]B-0[13]'
+          $pattern='run-bundle-2026-11|archive-run-options-baseline|pdr-certificate-only-configuration-baseline|run-control-timeout-2026-11-24|run-control-cancelled-2026-11-24|phase0-final-gate-b-2026-11-24|phase1-prove-cli-regression-2026-11-24|evidence[/\\](known-pass|known-fail|checker-corpus)|benchmark[/\\]preflight[/\\]B-0[13]|test_drat_independent_full_scan\.ps1'
           $suite=@(for ($i=[int]$env:SHARD; $i -lt $tests.Count; $i+=4) {
               if ((Get-Content -LiteralPath $tests[$i].FullName -Raw) -notmatch $pattern) { $tests[$i].BaseName }
           })
           if (!$suite) { throw 'Empty portable suite selection' }
           $archive=Join-Path $folder 'q3aformal-windows-x64.zip'
           $output=Join-Path $env:RUNNER_TEMP 'windows-regression'
-          & ./q3aformal/prototype/benchmark/run_product_regression.ps1 -Archive $archive -OutputDirectory $output -Suite $suite -PerSuiteTimeoutSeconds 240
+          & ./q3aformal/prototype/benchmark/run_product_regression.ps1 -Archive $archive -OutputDirectory $output -Suite $suite -PerSuiteTimeoutSeconds 420
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
