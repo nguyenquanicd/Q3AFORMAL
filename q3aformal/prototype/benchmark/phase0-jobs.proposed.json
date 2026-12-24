@@ -88,7 +88,7 @@
       "arguments": ["--lower-project", "prototype/benchmark/fixtures/B05_multiclock_reject.q3a"],
       "input_files": ["fixtures/B05_multiclock_reject.q3a", "fixtures/B05_multiclock_reject.sv"],
       "expected_exit_code": 1,
-      "expected_diagnostic_regex": "Q3A_PARSE_ERROR .*found '@'"
+      "expected_diagnostic_regex": "Q3A_PARSE_ERROR .*explicit SVA clock handoff requires a module Event Mask property"
     },
     {
       "id": "B-05c-unlisted-sva-reject",
