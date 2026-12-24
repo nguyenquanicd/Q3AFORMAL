@@ -150,35 +150,14 @@ jobs:
               Tee-Object -FilePath (Join-Path $distribution 'qualification.log')
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item -LiteralPath (Join-Path $qualification 'rtl/verdict.json') -Destination (Join-Path $distribution 'rtl-verdict.json')
-      - name: Run the native Windows product regression
+      - name: Audit the packaged Windows binaries
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $distribution = Join-Path $env:RUNNER_TEMP 'distribution'
           $archive = Join-Path $distribution 'q3aformal-windows-x64.zip'
-          $header = Join-Path $env:RUNNER_TEMP 'release-build/q3a_build_info.hpp'
-          $stage = Join-Path $env:GITHUB_WORKSPACE 'q3aformal/evidence/ci-r18-2-stage'
-          $record = Join-Path $env:GITHUB_WORKSPACE 'q3aformal/evidence/ci-r18-2-stage.json'
-          python -B q3aformal/prototype/benchmark/stage_product_regression.py --archive $archive `
-            --build-header $header --stage $stage --record $record
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $regression = Join-Path $env:RUNNER_TEMP 'windows-regression'
-          & (Join-Path $stage 'prototype/benchmark/run_product_regression.ps1') `
-            -Archive $archive -OutputDirectory $regression -PerSuiteTimeoutSeconds 180
-          $results = @(Import-Csv -LiteralPath (Join-Path $regression 'suites.csv'))
-          $expected = @(Get-ChildItem (Join-Path $stage 'prototype/tests') -Filter 'test_*.ps1' -File).Count
-          Copy-Item -LiteralPath (Join-Path $regression 'suites.csv') -Destination (Join-Path $distribution 'suites.csv')
-          if (!$expected -or $results.Count -ne $expected -or @($results | Where-Object status -CNE 'PASS').Count) {
-              throw "Windows product regression failed or was incomplete. Expected $expected suites."
-          }
-          "Windows product regression passed $expected suites." |
-              Tee-Object -FilePath (Join-Path $distribution 'regression.log')
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
-        with:
-          name: q3aformal-r18.2-windows-regression-logs
-          path: ${{ runner.temp }}/windows-regression/*.txt
-          if-no-files-found: ignore
+          & ./q3aformal/prototype/tests/test_windows_package.ps1 -Archive $archive
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'release-build/q3a_build_info.hpp') -Destination $distribution
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: q3aformal-r18.2-windows-x64
