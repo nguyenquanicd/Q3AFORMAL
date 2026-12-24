@@ -10,7 +10,7 @@ permissions:
 
 env:
   Q3A_RELEASE: r18.2
-  Q3A_SOURCE: 892977588ad6450b6c2e8f0794da5d71d4ff9786
+  Q3A_SOURCE: 26e49880168d7fe40d71d05d86b3bd46d4537317
   PYTHONDONTWRITEBYTECODE: '1'
   PYTHONUTF8: '1'
 
@@ -112,7 +112,7 @@ jobs:
           $base="https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions"
           $h=@{Authorization="Bearer $env:GH_TOKEN"; Accept='application/vnd.github+json'}
           for ($attempt=0; $attempt -lt 45; $attempt++) {
-            $artifact=(Invoke-RestMethod -Headers $h -Uri "$base/runs/51600273533/artifacts").artifacts |
+            $artifact=(Invoke-RestMethod -Headers $h -Uri "$base/runs/51601845536/artifacts").artifacts |
               Where-Object name -CEQ 'q3aformal-r18.2-windows-x64'
             if ($artifact) { break }
             Start-Sleep -Seconds 20
