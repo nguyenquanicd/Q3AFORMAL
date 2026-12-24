@@ -118,24 +118,19 @@ public:
 
     SyntaxUnit run(bool allow_empty) {
         while (!at_end()) {
-            if (at("module")) parse_module();
-            else if (at("checker") && profile_ == SyntaxProfile::EventMaskSynthesisDevelopment) parse_module(true);
-            else if (at("typedef")) parse_typedef();
-            else if (at("package")) parse_package();
-            else if (at("import")) parse_type_import();
-            else if (at("bind")) binds_.push_back(parse_bind());
-            else if (at("property")) parse_property_declaration();
-            else if (at("sequence")) reject_sequence_declaration();
-            else if (property_check_at()) parse_property_check();
-            else if (labeled_property_check()) {
-                const auto label = advance();
-                expect(":");
-                parse_property_check(label);
-            } else if (at("interface") || at("class") || at("program") || at("checker") ||
-                       at("primitive") || at("config")) {
-                reject_declaration();
-            } else fail(current(), "expected a module, package, typedef, bind or property");
+            const auto first = index_;
+            try {
+                parse_source_item();
+            } catch (const ParseError& error) {
+                collect(error);
+                reset_item_context();
+                current_module_active_ = false;
+                active_package_.clear();
+                index_ = std::max(index_, first + 1);
+                while (!at_end() && !at("module") && !at("checker") && !at("package")) advance();
+            }
         }
+        if (!diagnostics_.empty()) throw ParseError(std::move(diagnostics_));
         if (index_ != source_end_) {
             fail(current(), "unexpected tokens after the end-of-source marker");
         }
@@ -159,6 +154,94 @@ public:
     }
 
 private:
+    void parse_source_item() {
+        if (at("module")) parse_module();
+        else if (at("checker") && profile_ == SyntaxProfile::EventMaskSynthesisDevelopment) parse_module(true);
+        else if (at("typedef")) parse_typedef();
+        else if (at("package")) parse_package();
+        else if (at("import")) parse_type_import();
+        else if (at("bind")) binds_.push_back(parse_bind());
+        else if (at("property")) parse_property_declaration();
+        else if (at("sequence")) reject_sequence_declaration();
+        else if (property_check_at()) parse_property_check();
+        else if (labeled_property_check()) {
+            const auto label = advance();
+            expect(":");
+            parse_property_check(label);
+        } else if (at("interface") || at("class") || at("program") || at("checker") ||
+                   at("primitive") || at("config")) {
+            reject_declaration();
+        } else fail(current(), "expected a module, package, typedef, bind or property");
+    }
+
+    void collect(const ParseError& error) {
+        const auto& diagnostics = error.diagnostics();
+        const auto available = max_parse_diagnostics - diagnostics_.size();
+        diagnostics_.insert(diagnostics_.end(), diagnostics.begin(),
+                            diagnostics.begin() + std::min(available, diagnostics.size()));
+        if (diagnostics_.size() == max_parse_diagnostics) {
+            index_ = source_end_;
+        }
+    }
+
+    void reset_item_context() {
+        in_sva_ = in_disable_condition_ = allow_case_equality_ = in_constant_expression_ = false;
+        in_let_declaration_ = allow_runtime_assignment_pattern_ = inout_driver_expression_ = false;
+        parsing_task_ = false;
+        sva_formals_in_scope_ = nullptr;
+        deferred_case_default_ = nullptr;
+        active_subprogram_types_ = nullptr;
+        active_size_cast_prefix_.reset();
+        initializer_order_.reset();
+        function_result_.reset();
+        case_pattern_.clear();
+        generate_depth_ = procedural_loop_depth_ = sva_conditional_depth_ = 0;
+        runtime_assignment_pattern_depth_ = packed_struct_depth_ = 0;
+        procedural_let_parse_scopes_.clear();
+        generate_scopes_.clear();
+        active_local_types_.clear();
+    }
+
+    void recover_module_item(std::size_t first, const std::string& end_keyword) {
+        // Restart the scan at the item boundary so semicolons in a procedural
+        // block or a for header cannot be mistaken for module item separators.
+        const auto failed = index_;
+        static const std::map<std::string, std::string> item_ends = {
+            {"function", "endfunction"}, {"task", "endtask"}, {"property", "endproperty"},
+            {"sequence", "endsequence"}, {"generate", "endgenerate"},
+            {"clocking", "endclocking"}, {"covergroup", "endgroup"}
+        };
+        const auto terminator = item_ends.find(tokens_[first].text);
+        std::size_t blocks = 0;
+        std::size_t parentheses = 0;
+        for (index_ = first; !at_end(); ++index_) {
+            if (index_ != first && (at(end_keyword) || at("module") || at("package"))) return;
+            if (index_ > first && index_ >= failed && !blocks && terminator == item_ends.end() &&
+                (at("always") || at("always_ff") || at("always_comb") || at("always_latch") ||
+                 at("assign") || at("generate"))) return;
+            if (at("begin") || at("case") || at("casez") || at("casex") || at("fork")) ++blocks;
+            if ((at("end") || at("endcase") || at("join") || at("join_any") || at("join_none")) && blocks) {
+                --blocks;
+                if (!blocks && !parentheses && index_ >= failed && terminator == item_ends.end()) {
+                    ++index_;
+                    if (accept(":") && current().kind == TokenKind::Identifier) advance();
+                    if (!at("else")) return;
+                }
+            }
+            if (at("(")) ++parentheses;
+            if (at(")") && parentheses) --parentheses;
+            if (index_ >= failed && terminator != item_ends.end() && at(terminator->second)) {
+                ++index_;
+                if (accept(":") && current().kind == TokenKind::Identifier) advance();
+                return;
+            }
+            if (index_ >= failed && !blocks && !parentheses && terminator == item_ends.end() && at(";")) {
+                ++index_;
+                if (!at("else")) return;
+            }
+        }
+    }
+
     const Token& current() const { return tokens_[index_]; }
     std::size_t token_order(const Token& token) const {
         return static_cast<std::size_t>(&token - tokens_.data());
@@ -1095,16 +1178,29 @@ private:
         }
         expect(";");
 
-        while (!at_end() && !at(end_keyword)) {
-            if (checker) validate_checker_item();
-            parse_module_item();
+        const auto diagnostic_start = diagnostics_.size();
+        while (!at_end() && !at(end_keyword) && !at("module") && !at("package")) {
+            const auto item_start = index_;
+            try {
+                if (checker) validate_checker_item();
+                parse_module_item();
+            } catch (const ParseError& error) {
+                collect(error);
+                reset_item_context();
+                if (!at_end()) recover_module_item(item_start, end_keyword);
+            }
         }
+        if (diagnostics_.size() == max_parse_diagnostics) return;
         expect(end_keyword);
         if (accept(":")) {
             const auto label = expect_identifier(end_keyword + " label");
             if (label.text != current_module_.name) {
                 fail(label, end_keyword + " label does not match " + module_token.text + " '" + current_module_.name + "'");
             }
+        }
+        if (diagnostics_.size() != diagnostic_start) {
+            current_module_active_ = false;
+            return;
         }
         if (profile_ == SyntaxProfile::EventMaskSynthesisDevelopment) resolve_module_assertion_defaults();
         if (profile_ == SyntaxProfile::LivenessDevelopment) specialize_liveness_property_checks();
@@ -3428,9 +3524,20 @@ private:
         } else if (at("import")) {
             parse_type_import();
         } else if (at("real") || at("realtime")) {
-            fail(current(), "unsupported type '" + current().text +
-                 "' (simulation-only); define the synthesis view, for example VLSIT_SYNTHESIS",
-                 InputDiagnosticKind::Unsupported);
+            const auto& type = current();
+            const auto message = "unsupported type '" + type.text +
+                "' (simulation-only); define the synthesis view, for example VLSIT_SYNTHESIS";
+            if (profile_ != SyntaxProfile::EventMaskSynthesisDevelopment)
+                fail(type, message, InputDiagnosticKind::Unsupported);
+            const auto location = advance().location;
+            do {
+                expect_identifier("simulation-only variable");
+                while (accept("[")) parse_selector(true);
+                if (accept("=")) parse_expression();
+            } while (accept(","));
+            expect(";");
+            const ParseError unsupported(location, message, InputDiagnosticKind::Unsupported);
+            current_module_.unsupported_items.push_back(unsupported.diagnostics().front());
         } else if (packed_type_at() || integer_signal_at() || at("wire") || at("reg")) {
             auto declarations = parse_signal_declaration(SignalScope::Module);
             if (current_module_active_) {
@@ -3471,9 +3578,12 @@ private:
 
     FunctionSyntax parse_function_declaration() {
         const auto location = expect("function").location;
-        if (!accept("automatic")) {
-            throw ParseError(location, "the supported function subset requires automatic lifetime",
-                             InputDiagnosticKind::Unsupported);
+        const bool automatic = accept("automatic");
+        const std::string unsupported_lifetime = "the supported function subset requires automatic lifetime";
+        if (!automatic) {
+            if (profile_ != SyntaxProfile::EventMaskSynthesisDevelopment || !current_module_active_)
+                throw ParseError(location, unsupported_lifetime, InputDiagnosticKind::Unsupported);
+            accept("static");
         }
         FunctionSyntax function;
         function.package_name = active_package_;
@@ -3510,6 +3620,10 @@ private:
         if (accept(":")) {
             const auto end_name = expect_identifier("endfunction label");
             if (end_name.text != name.text) fail(end_name, "endfunction label differs from declaration");
+        }
+        if (!automatic) {
+            const ParseError error(location, unsupported_lifetime, InputDiagnosticKind::Unsupported);
+            current_module_.unsupported_items.push_back(error.diagnostics().front());
         }
         return function;
     }
@@ -3699,10 +3813,10 @@ private:
         const auto keyword = advance();
         auto kind = ProcessKind::AlwaysComb;
         std::optional<std::string> clock;
-        std::optional<AsyncResetSyntax> async_reset;
-        auto* reset = profile_ == SyntaxProfile::EventMaskDevelopment ||
+        std::vector<AsyncResetSyntax> async_resets;
+        auto* controls = profile_ == SyntaxProfile::EventMaskDevelopment ||
                       profile_ == SyntaxProfile::EventMaskSynthesisDevelopment ||
-                      profile_ == SyntaxProfile::FourStateDevelopment ? &async_reset : nullptr;
+                      profile_ == SyntaxProfile::FourStateDevelopment ? &async_resets : nullptr;
         bool wildcard = false;
         bool falling_edge = false;
         std::vector<ExpressionSpan> sensitivity;
@@ -3713,7 +3827,7 @@ private:
             }
             kind = ProcessKind::AlwaysLatch;
         } else if (keyword.text == "always_ff") {
-            clock = parse_event_control(reset, &falling_edge);
+            clock = parse_event_control(controls, &falling_edge);
         } else if (keyword.text == "always") {
             if (!at("@")) {
                 fail(current(), "always requires wildcard sensitivity or one positive-edge event",
@@ -3740,11 +3854,11 @@ private:
                 } while (accept("or") || accept(","));
                 expect(")");
             } else {
-                clock = parse_event_control(reset, &falling_edge);
+                clock = parse_event_control(controls, &falling_edge);
             }
         }
         if (clock) kind = ProcessKind::AlwaysFF;
-        return ProcessSyntax{kind, keyword.location, clock, parse_statement(), wildcard, async_reset,
+        return ProcessSyntax{kind, keyword.location, clock, parse_statement(), wildcard, std::move(async_resets),
                              std::move(sensitivity), falling_edge};
     }
 
@@ -4451,7 +4565,7 @@ private:
         return current_module_active_ && checker_event_names_.count(token.text) != 0;
     }
 
-    std::string parse_event_control(std::optional<AsyncResetSyntax>* async_reset = nullptr,
+    std::string parse_event_control(std::vector<AsyncResetSyntax>* async_controls = nullptr,
                                     bool* falling_edge = nullptr, bool* bare_event_formal = nullptr,
                                     bool allow_checker_event = false) {
         expect("@");
@@ -4463,7 +4577,7 @@ private:
         }
         expect("(");
         const auto edge = current();
-        if (!async_reset && falling_edge && sva_formals_in_scope_) {
+        if (!async_controls && falling_edge && sva_formals_in_scope_) {
             const auto uses_event = [&](const Token& name, bool accepts_untyped) {
                 return std::any_of(sva_formals_in_scope_->begin(), sva_formals_in_scope_->end(),
                     [&](const auto& formal) {
@@ -4503,24 +4617,27 @@ private:
         }
         if (falling_edge) *falling_edge = falling;
         // SystemVerilog treats commas and 'or' as equivalent event separators.
-        if (at("or") || at(",")) {
+        while (at("or") || at(",")) {
             const auto& separator = advance();
-            if (!async_reset) {
+            if (!async_controls) {
                 fail(separator, "event lists and event qualifiers are outside the single positive-edge profile",
+                     InputDiagnosticKind::Unsupported);
+            }
+            if (!async_controls->empty() && profile_ != SyntaxProfile::EventMaskSynthesisDevelopment) {
+                fail(separator, "sequential processes support one clock and at most one asynchronous reset edge",
                      InputDiagnosticKind::Unsupported);
             }
             const bool active_high = accept("posedge");
             if (!active_high) expect("negedge");
-            const auto& reset = expect_identifier("asynchronous reset input");
+            const auto& reset = expect_identifier("asynchronous control input");
             if (reset.text == clock) fail(reset, "clock and asynchronous reset must be distinct inputs");
-            *async_reset = AsyncResetSyntax{reset.text, active_high};
-            if (at("or") || at(",")) {
-                fail(current(), "sequential processes support one clock and at most one asynchronous reset edge",
-                     InputDiagnosticKind::Unsupported);
-            }
+            if (std::any_of(async_controls->begin(), async_controls->end(), [&](const auto& previous) {
+                    return previous.signal == reset.text && previous.active_high == active_high;
+                })) fail(reset, "duplicate asynchronous control edge: " + reset.text);
+            async_controls->push_back({reset.text, active_high});
         }
         if (at("iff")) {
-            fail(current(), async_reset ? "event qualifiers are outside the supported event-mask process profile" :
+            fail(current(), async_controls ? "event qualifiers are outside the supported event-mask process profile" :
                  "event lists and event qualifiers are outside the single positive-edge profile",
                  InputDiagnosticKind::Unsupported);
         }
@@ -6813,6 +6930,13 @@ private:
         parse_primary();
     }
 
+    void parse_integral_value_select() {
+        if (!at("[") || (in_sva_ && (look().text == "->" || look().text == "=" ||
+                                  (look().text == "+" && look(2).text == "]")))) return;
+        advance();
+        parse_selector(true);
+    }
+
     void parse_primary() {
         if (is_checker_event(current()))
             fail(current(), "checker event input cannot be read as a data value", InputDiagnosticKind::Unsupported);
@@ -6991,6 +7115,7 @@ private:
                         do { parse_expression(); } while (accept(","));
                     }
                     expect(")");
+                    if (!let_call) parse_integral_value_select();
                     if (!in_sva_ || !at(".") ||
                         (look().text != "triggered" && look().text != "matched")) return;
                 }
@@ -7049,13 +7174,11 @@ private:
             parse_expression();
             if (at("{")) {
                 parse_primary();
-                expect("}");
-                return;
-            }
-            while (accept(",")) {
-                parse_expression();
+            } else {
+                while (accept(",")) parse_expression();
             }
             expect("}");
+            parse_integral_value_select();
             return;
         }
         fail(current(), "expected an expression operand, found " + describe(current()),
@@ -7179,6 +7302,7 @@ private:
 
     std::vector<Token> tokens_;
     SyntaxProfile profile_;
+    std::vector<ParseDiagnostic> diagnostics_;
     std::vector<ParsedModule> modules_;
     std::vector<BindSyntax> binds_;
     std::vector<PropertyDeclarationSyntax> standalone_declarations_;
@@ -7247,10 +7371,18 @@ private:
 } // namespace
 
 ParseError::ParseError(SourceLocation location, const std::string& message, InputDiagnosticKind kind)
-    : std::runtime_error(location.file + ":" + std::to_string(location.line) +
-                         ":" + std::to_string(location.column) + ": " +
-                         message),
-      location_(std::move(location)), kind_(kind) {}
+    : ParseError(std::vector<ParseDiagnostic>{{location,
+                 location.file + ":" + std::to_string(location.line) + ":" +
+                 std::to_string(location.column) + ": " + message, kind}}) {}
+
+ParseError::ParseError(std::vector<ParseDiagnostic> diagnostics)
+    : std::runtime_error(diagnostics.at(0).message), diagnostics_(std::move(diagnostics)) {}
+
+InputDiagnosticKind ParseError::kind() const noexcept {
+    return std::any_of(diagnostics_.begin(), diagnostics_.end(), [](const auto& diagnostic) {
+        return diagnostic.kind == InputDiagnosticKind::Invalid;
+    }) ? InputDiagnosticKind::Invalid : InputDiagnosticKind::Unsupported;
+}
 
 SyntaxUnit parse_source(std::vector<Token> tokens, bool allow_empty, SyntaxProfile profile,
                         PackageTypeContext* packages) {

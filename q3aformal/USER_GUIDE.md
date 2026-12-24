@@ -1332,6 +1332,22 @@ Manifest v2 accepts `option profile Q3A-EVENT-MASK-R18` in the standard build. T
 & $q3a dev-check-events .\project.q3a --property p_rooted --frames 16 --memory-mib 192 --timeout-ms 240000 --search incremental --output-dir .\fifo-evidence
 ```
 
+#### Clock muxes and memory abstractions / Clock mux và trừu tượng hóa bộ nhớ
+
+The Event Mask synthesis profiles can inspect a project with `--parse-project`, `--elaborate-project` and `--lower-project`. Each accepts `--json`. Use `properties` to list the goals after lowering.
+
+A clock selected by `sel ? clk_test : clk_func` uses the previous and current settled multiplexer output. Changing `sel` can generate a clock edge even if both clock inputs hold. The select must be independent of edge-triggered state. The model operates on settled digital samples and does not resolve sub-step glitches or analog pulse widths.
+
+To check a fixed mode, add `constant test_en 0` or `constant test_en 1` to a version 2 Event Mask manifest. It fixes a one-bit top-level input for every sample. Select one value per manifest. The constant appears in the result and evidence, and replay requires the original setting.
+
+Exact memory lowering in the synthesis profiles uses a 32,768-bit packed budget per array. For a control-only proof on a larger RAM, add `abstract_memory mem` to name a top-level unpacked memory. Each indexed element read gets an independently unconstrained value at each sample, and clocked nonblocking writes do not allocate memory storage. A safety proof over this model also holds for the concrete design under the same assumptions. An abstract counterexample or cover is a candidate and may be spurious. The result reports `ABSTRACT_COUNTEREXAMPLE` or `ABSTRACT_COVER`, with the memory names and `may_be_spurious` in the output. Witness replay validates the abstract model. Use exact storage to confirm a concrete witness.
+
+Các profile Event Mask synthesis hỗ trợ `--parse-project`, `--elaborate-project`, `--lower-project` và tùy chọn `--json`. Dùng `properties` để liệt kê thuộc tính sau khi dựng mô hình.
+
+Clock mux tạo cạnh theo mức đầu ra đã ổn định ở bước trước và bước hiện tại. Đổi tín hiệu chọn có thể tạo cạnh khi cả hai clock đầu vào giữ nguyên. Tín hiệu chọn không được phụ thuộc vào trạng thái cập nhật theo cạnh. Có thể dùng `constant test_en 0` hoặc `constant test_en 1` trong manifest phiên bản 2 để cố định chế độ. Replay phải dùng đúng giá trị đã ghi trong bằng chứng.
+
+Mỗi mảng RAM chính xác có ngân sách 32.768 bit. Với RAM lớn hơn, thêm `abstract_memory mem` để kiểm chứng thuộc tính điều khiển trên mô hình cho phép mỗi lần đọc phần tử nhận một giá trị tự do. Chứng minh an toàn vẫn áp dụng cho RAM thật với cùng giả định. Tool đánh dấu witness trừu tượng bằng `may_be_spurious`. Cần dùng mô hình chính xác để xác nhận witness trên RTL thật.
+
 **Reopening archived Event Mask evidence.** Retain the executable version with each archived witness. When `dev-verify-events` reports a model-identity or signal-count mismatch for an unchanged project, reopen the archive with the build that produced it. To obtain evidence for the current build, rerun the original property, assumptions and bound into a fresh directory, then verify that result. Record both verdicts and sample locations. A new valid witness may reach the property at a different sample.
 
 **Mở lại bằng chứng Event Mask lưu trữ.** Lưu phiên bản chương trình cùng mỗi witness. Nếu `dev-verify-events` báo lệch định danh mô hình hoặc số tín hiệu dù dự án giữ nguyên, hãy mở lại bằng bản build đã tạo witness. Để lấy bằng chứng cho bản hiện tại, chạy lại cùng thuộc tính, giả định và giới hạn vào thư mục mới rồi xác minh kết quả. Ghi cả hai kết quả và vị trí mẫu. Witness mới hợp lệ có thể đạt thuộc tính ở mẫu khác.

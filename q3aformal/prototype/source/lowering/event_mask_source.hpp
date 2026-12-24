@@ -15,7 +15,7 @@ struct LoopExpansionViolation {
 
 struct EventStateBindings {
     std::map<std::string, std::string> state_domains;
-    std::map<std::string, frontend::AsyncResetSyntax> async_resets;
+    std::map<std::string, std::vector<frontend::AsyncResetSyntax>> async_resets;
     std::set<std::string> falling_edge_states;
     std::vector<LoopExpansionViolation> loop_expansion_violations;
 };
@@ -36,6 +36,8 @@ struct EventMaskModel : EventStateBindings {
     std::map<std::string, std::string> property_domains;
     std::map<std::string, std::string> pending_at_boundary;
     std::vector<UndrivenPackedRange> undriven_packed;
+    std::map<std::string, bool> fixed_inputs;
+    std::set<std::string> abstract_memories;
 };
 
 inline constexpr const char* kFreeEventMaskProfile = "Q3A-FREE-EVENT-MASK-DEVELOPMENT";

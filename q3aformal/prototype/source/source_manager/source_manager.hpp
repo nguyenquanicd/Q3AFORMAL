@@ -8,6 +8,7 @@
 #include <functional>
 #include <iosfwd>
 #include <map>
+#include <set>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -60,6 +61,8 @@ struct ProjectInput {
     std::map<std::string, StartupReset> startup_resets;
     std::vector<std::vector<std::string>> startup_reset_steps;
     std::map<std::string, std::string> input_domains;
+    std::map<std::string, bool> fixed_inputs;
+    std::set<std::string> abstract_memories;
 };
 
 // Hash the resolved project identity in manifest source order.

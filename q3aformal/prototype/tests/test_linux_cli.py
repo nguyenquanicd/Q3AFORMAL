@@ -189,6 +189,170 @@ endmodule
     assert rejected.returncode != 0 and "asynchronous reset edge must match the outer if guard" in rejected.stderr
 
 
+def report_2412_clock_memory_and_inspection(cwd):
+    root = cwd / "report-2412-clock-memory"
+    root.mkdir()
+    mux = project_from(root, "mux_clock", """
+module mux_clock(input logic clk_func, clk_test, clk_obs, test_en, d, output logic q = 1'b0);
+    wire clk_cap = test_en ? clk_test : clk_func;
+    always_ff @(posedge clk_cap) q <= d;
+    c_sample: cover property (@(posedge clk_obs) q);
+endmodule
+""")
+    profile = "option profile Q3A-EVENT-MASK-R18\n"
+    with mux.open("a", encoding="utf-8") as manifest:
+        manifest.write(profile)
+
+    for option, status in (("--parse-project", "PARSED"), ("--elaborate-project", "ELABORATED"),
+                           ("--lower-project", "LOWERED")):
+        assert claim(option, mux, "--json", cwd=root)["status"] == status
+    parsed = subprocess.check_output([SOURCE, "--parse-project", mux], cwd=root, text=True)
+    elaborated = subprocess.check_output([SOURCE, "--elaborate-project", mux], cwd=root, text=True)
+    lowered = subprocess.check_output([SOURCE, "--lower-project", mux], cwd=root, text=True)
+    assert "Q3A_PARSE_PROJECT" in parsed and "Q3A_ELABORATED 1" in elaborated
+    assert json.loads(lowered)["top_module"] == "mux_clock"
+
+    # Both sources hold their levels. Only changing test_en can trigger q.
+    select_edge = claim("check-events", mux, "--property", "c_sample", "--frames", "4",
+                        "--cover-input-pattern", "clk_func=00000,clk_test=11111,clk_obs=00100,test_en=01111,d=11111",
+                        "--output-dir", root / "select-edge", cwd=root)
+    assert select_edge["status"] == "COVERED" and select_edge["global_step"] == 2, select_edge
+
+    fixed_mux = []
+    for level in range(2):
+        fixed = root / f"mux-mode-{level}.q3a"
+        fixed.write_text(mux.read_text(encoding="utf-8") + f"constant test_en {level}\n", encoding="utf-8")
+        fixed_mux.append(fixed)
+        witness = root / f"mode-{level}"
+        result = claim("check-events", fixed, "--property", "c_sample", "--frames", "4",
+                       "--output-dir", witness, cwd=root)
+        assert result["status"] == "COVERED" and result["fixed_inputs"] == {"test_en": level}, result
+        assert claim("verify-events", fixed, "--property", "c_sample", "--evidence-dir", witness,
+                     cwd=root)["status"] == "REVALIDATED"
+    mismatch = subprocess.run([SOURCE, "verify-events", fixed_mux[1], "--property", "c_sample",
+                               "--evidence-dir", root / "mode-0"], cwd=root, capture_output=True, text=True)
+    assert mismatch.returncode != 0 and json.loads(mismatch.stdout)["status"] != "REVALIDATED", mismatch
+
+    memory = project_from(root, "large_ram", """
+module large_ram #(parameter DW=32) (input logic clk, we, input logic [10:0] ra, wa,
+                 input logic [DW-1:0] wd, output logic [DW-1:0] rd, output logic ack);
+    logic [DW-1:0] mem [0:2047];
+    always_ff @(posedge clk) begin
+        ack <= we;
+        if (we) mem[wa] <= wd;
+        rd <= mem[ra];
+    end
+    p_control: assert property (@(posedge clk) we |=> ack);
+    c_read: cover property (@(posedge clk) rd == DW'(42));
+endmodule
+""")
+    original = memory.read_text(encoding="utf-8") + profile
+    memory.write_text(original + "parameter DW 8\n", encoding="utf-8")
+    exact = claim("properties", memory, "--json", cwd=root)
+    assert exact["status"] == "PROPERTIES" and len(exact["properties"]) == 2, exact
+
+    memory.write_text(original, encoding="utf-8")
+    too_big = subprocess.run([SOURCE, "properties", memory, "--json"], cwd=root,
+                             capture_output=True, text=True)
+    assert too_big.returncode != 0 and "mem' has 2048 words of 32 bits" in too_big.stdout, too_big
+
+    memory.write_text(original + "abstract_memory mem\n", encoding="utf-8")
+    proof = root / "control-proof"
+    proven = claim("prove-events", memory, "--property", "p_control", "--output-dir", proof, cwd=root)
+    assert proven["status"] == "PROVEN" and proven["abstract_memories"] == ["mem"], proven
+    assert claim("verify-event-proof", memory, "--property", "p_control", "--evidence-dir", proof,
+                 cwd=root)["status"] == "PROOF_REVALIDATED"
+
+    abstract = root / "abstract-cover"
+    witness = claim("check-events", memory, "--property", "c_read", "--frames", "3",
+                    "--output-dir", abstract, cwd=root, code=1)
+    assert witness["status"] == "ABSTRACT_COVER" and witness["may_be_spurious"], witness
+    rechecked = claim("verify-events", memory, "--property", "c_read", "--evidence-dir", abstract, cwd=root)
+    assert rechecked["status"] == "REVALIDATED" and rechecked["may_be_spurious"], rechecked
+
+    no_clock = project_from(root, "clockless", "module clockless(input logic a, output logic y); assign y = a; endmodule")
+    with no_clock.open("a", encoding="utf-8") as manifest:
+        manifest.write(profile)
+    diagnostic = subprocess.run([SOURCE, "properties", no_clock, "--json"], cwd=root,
+                                capture_output=True, text=True)
+    assert diagnostic.returncode != 0, diagnostic
+    messages = json.loads(diagnostic.stdout)["diagnostics"]
+    assert any("module 'clockless' has no clock" in message["message"]
+               and message["location"]["line"] == 1 for message in messages), messages
+
+
+def asynchronous_set_reset_priority(cwd):
+    from itertools import product
+
+    root = cwd / "async-set-reset-priority"
+    root.mkdir()
+    source = """
+module ff_rs(input logic clk, rst_n, set_n, d, output logic q);
+    always_ff @(posedge clk or negedge set_n, negedge rst_n)
+        if (!rst_n) q <= 1'b0;
+        else if (!set_n) q <= 1'b1;
+        else q <= d;
+    c_q: cover property (@(posedge clk) q);
+endmodule
+"""
+    project = project_from(root, "ff_rs", source)
+    with project.open("a", encoding="utf-8") as manifest:
+        manifest.write("option profile Q3A-EVENT-MASK-R18\n")
+
+    model = json.loads(claim("--lower-project", project, "--json", cwd=root)["tir"])
+    next_q = next(eq["expression"] for eq in model["next_state_equations"] if eq["target"] == "q")
+
+    def evaluate(node, signals):
+        kind, value, operands = node["kind"], node["value"], node["operands"]
+        if kind == "signal":
+            return signals[value]
+        if kind == "literal":
+            return bool(int(value.split("'b")[1], 2))
+        if kind == "constant":
+            return bool(int(value, 0))
+        if kind == "assignment_resize":
+            return evaluate(operands[0], signals)
+        if kind == "unary" and value == "!":
+            return not evaluate(operands[0], signals)
+        if kind == "conditional":
+            return evaluate(operands[1 if evaluate(operands[0], signals) else 2], signals)
+        if kind == "binary":
+            lhs, rhs = (evaluate(operand, signals) for operand in operands)
+            if value == "&&":
+                return lhs and rhs
+            if value == "||":
+                return lhs or rhs
+        raise AssertionError(node)
+
+    # Enumerate every current/prior level pair. A release while set stays
+    # active must hold q until the next modeled event.
+    names = (
+        "__q3a_event_clk", "__q3a_reset_previous_rst_n", "__q3a_reset_previous_set_n",
+        "rst_n", "set_n", "q", "d",
+    )
+    for edge, prev_rst, prev_set, rst, set_n, q, d in product((False, True), repeat=len(names)):
+        enabled = edge or (prev_rst and not rst) or (prev_set and not set_n)
+        expected = (rst and (not set_n or d)) if enabled else q
+        inputs = dict(zip(names, (edge, prev_rst, prev_set, rst, set_n, q, d)))
+        assert evaluate(next_q, inputs) == expected, inputs
+
+    witness = root / "witness"
+    assert claim("check-events", project, "--property", "c_q", "--output-dir", witness,
+                 "--frames", "2", cwd=root)["status"] == "COVERED"
+    assert claim("verify-events", project, "--property", "c_q", "--evidence-dir", witness,
+                 cwd=root)["status"] == "REVALIDATED"
+    schedule = (witness / "witness.schedule").read_text(encoding="utf-8").splitlines()
+    # Sensitivity-list order differs from guard priority.
+    assert [line for line in schedule if line.startswith("reset ")] == [
+        'reset "q" "rst_n" negedge', 'reset "q" "set_n" negedge',
+    ]
+
+    (root / "ff_rs.sv").write_text(source.replace("else if (!set_n)", "else if (set_n)"), encoding="utf-8")
+    rejected = subprocess.run([SOURCE, "--lower-project", project], cwd=root, capture_output=True,
+                              encoding="utf-8", timeout=60)
+    assert rejected.returncode and "each asynchronous control edge must match its guard" in rejected.stderr
+
+
 def asynchronous_reset_initial_contract(cwd):
     root = cwd / "async-reset-initial-contract"
     root.mkdir()
@@ -9250,13 +9414,74 @@ endmodule
     assert diagnostic.returncode == 2 and ".matched is illegal in sampled-value functions" in diagnostic.stderr
 
 
+def report_2412_expression_and_diagnostics(cwd):
+    root = cwd / "report-2412-frontend"
+    root.mkdir()
+    project = root / "selector.q3a"
+    rtl = root / "selector.sv"
+    library = root / "library.sv"
+    project.write_text(
+        'Q3AFORMAL_PROJECT 2\ntop selector\nsource systemverilog "selector.sv"\n'
+        'source systemverilog "library.sv"\noption profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT\n',
+        encoding="utf-8")
+    design = """module selector(input logic clk, input logic [3:0] a, b);
+  function automatic logic [7:4] pick(input logic [3:0] value);
+    pick = value;
+  endfunction
+  localparam logic [1:0] K = {2'b01, 2'b11}[2:1];
+  logic [2:0] cat, rep, fun;
+  logic [3:0] child_y;
+  assign cat = {a,b}[4:2];
+  assign rep = {2{a}}[6:4];
+  assign fun = pick(a)[7:5];
+  passthrough child(.d({a,b}[5:2]), .q(child_y));
+  a_value: assert property (@(posedge clk)
+    cat == {a[0], b[3:2]} && rep == a[2:0] && fun == a[3:1] &&
+    K == 2'b11 && child_y == {a[1:0], b[3:2]});
+endmodule
+"""
+    supported = "module passthrough(input logic [3:0] d, output logic [3:0] q); assign q=d; endmodule\n"
+    ignored = "module library_only; real simulation_voltage; endmodule\n"
+    rtl.write_text(design, encoding="utf-8")
+    library.write_text(supported + ignored, encoding="utf-8")
+    result = subprocess.run([SOURCE, "properties", project, "--json"], cwd=root,
+                            capture_output=True, encoding="utf-8", timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("Q3A_UNUSED_MODULE_WARNING") == 1, result.stderr
+    assert "library.sv:2:" in result.stderr and "unused module 'library_only'" in result.stderr
+    bounded = claim("dev-check-events", project, "--output-dir", root / "bounded", "--property", "a_value",
+                    "--frames", "4", cwd=root, code=1)
+    assert bounded["bounded_status"] == "BOUNDED_PASS", bounded
+
+    rtl.write_text(design.replace("  logic [2:0]", "  library_only u();\n  logic [2:0]"), encoding="utf-8")
+    used = claim("properties", project, "--json", cwd=root, code=2)
+    assert used["status"] == "UNSUPPORTED" and used["diagnostics"][0]["location"]["line"] == 2, used
+
+    rtl.write_text(design.replace("{a,b}[4:2]", "{a,b}[8:6]"), encoding="utf-8")
+    invalid = claim("properties", project, "--json", cwd=root, code=2)
+    diagnostic = invalid["diagnostics"][0]
+    assert diagnostic["location"]["line"] == 8, invalid
+    assert any(text in diagnostic["message"] for text in ("range", "bounds")), invalid
+
+    rtl.write_text(design.replace("{a,b}[4:2]", "{a,b}[4:]").replace("pick(a)[7:5]", "pick(a)[7:]"),
+                   encoding="utf-8")
+    library.write_text(supported + "module library_only; real ; endmodule\n", encoding="utf-8")
+    invalid = claim("properties", project, "--json", cwd=root, code=2)
+    diagnostics = [(Path(item["location"]["file"]).name, item["location"]["line"])
+                   for item in invalid["diagnostics"]]
+    assert invalid["status"] == "SETUP_ERROR", invalid
+    assert diagnostics == [("selector.sv", 8), ("selector.sv", 10), ("library.sv", 2)], invalid
+
 with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     root = Path(scratch)
     assert len(claim("--version", cwd=root)["build_id"]) == 64
     baseline(root)
+    report_2412_expression_and_diagnostics(root)
     subsystem(root)
     extended(root)
     async_reset_event_edges(root)
+    asynchronous_set_reset_priority(root)
+    report_2412_clock_memory_and_inspection(root)
     asynchronous_reset_initial_contract(root)
     hierarchical_event_edges(root)
     non_ansi_port_projects(root)

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -186,6 +187,9 @@ struct ElaborationResult {
     ElaboratedModule top;
     bool allow_undriven_packed = false;
     std::size_t loop_expansion_nodes = 0;
+    std::map<std::string, bool> event_fixed_inputs;
+    std::set<std::string> event_abstract_memories;
+    std::vector<frontend::ParseDiagnostic> warnings{};
 };
 
 class ElaborationError : public std::runtime_error {

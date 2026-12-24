@@ -484,6 +484,37 @@ private:
         return parse_primary(concat_member);
     }
 
+    Node parse_concatenation_select(Node value) {
+        if (!accept("[")) return value;
+        const auto select_token = index_ - 1;
+        const auto first = parse_expression();
+        const auto base = evaluate_as(first, first.type);
+        std::optional<std::int64_t> last;
+        std::optional<frontend::IndexedPartSelect> indexed;
+        if (accept(":")) {
+            const auto end = parse_expression();
+            last = evaluate_as(end, end.type);
+        } else if (at("+:") || at("-:")) {
+            const bool ascending = advance().text == "+:";
+            const auto size = parse_expression();
+            const auto width = evaluate_as(size, size.type);
+            if (width <= 0 || static_cast<std::uint64_t>(width) > PackedValue::max_width)
+                fail_at(select_token, "indexed part-select width is nonpositive or exceeds the packed profile limit");
+            indexed = frontend::IndexedPartSelect{ascending, width};
+        }
+        if (!accept("]")) fail("expected ']' after select expression");
+        const frontend::PackedBounds bounds{static_cast<std::int64_t>(value.type.width - 1), 0};
+        frontend::PackedSelection selected{};
+        try {
+            selected = indexed ? frontend::resolve_indexed_part_select(bounds, value.type.width, base, *indexed)
+                : frontend::resolve_packed_select(bounds, value.type.width, base, last);
+        } catch (const std::invalid_argument& error) {
+            fail_at(select_token, error.what());
+        }
+        return {select_token, {selected.width, false},
+            evaluate_bits(value, value.type).slice(selected.offset, selected.width), {}};
+    }
+
     Node parse_primary(bool concat_member = false) {
         if (index_ >= end_) fail("expected operand in constant expression");
         const auto position = index_;
@@ -686,7 +717,7 @@ private:
                     (void)evaluate_bits(value, value.type);
                 }
                 saw_typed_operand_ = true;
-                return concatenation;
+                return parse_concatenation_select(std::move(concatenation));
             }
             for (;;) {
                 const auto& member_token = tokens_[member.token];
@@ -705,7 +736,7 @@ private:
             if (!accept("}")) fail("expected '}' after constant concatenation");
             if (concatenation.type.width == 0) fail_at(position, "concatenation requires at least one nonempty operand");
             saw_typed_operand_ = true;
-            return concatenation;
+            return parse_concatenation_select(std::move(concatenation));
         }
         fail("unsupported constant-expression operand '" + current().text + "'");
     }
@@ -1201,6 +1232,36 @@ private:
         return distance + 1;
     }
 
+    std::uint64_t parse_integral_value_select_width(std::uint64_t width, std::optional<std::string>* enum_type) {
+        if (!accept("[")) return width;
+        if (enum_type) enum_type->reset();
+        const auto first = index_;
+        (void)parse_expression();
+        const auto after_first = index_;
+        if (accept(":")) {
+            const auto left = ConstantExpression(tokens_, {first, after_first}, environment_, &constant_types_).evaluate();
+            const auto start = index_;
+            (void)parse_expression();
+            const auto right = ConstantExpression(tokens_, {start, index_}, environment_, &constant_types_).evaluate();
+            if (!accept("]")) fail("expected ']' after part-select");
+            const auto distance = left >= right ? static_cast<std::uint64_t>(left) - static_cast<std::uint64_t>(right)
+                : static_cast<std::uint64_t>(right) - static_cast<std::uint64_t>(left);
+            if (distance >= PackedValue::max_width) fail("part-select width exceeds the packed profile limit");
+            return distance + 1;
+        }
+        if (accept("+:") || accept("-:")) {
+            const auto start = index_;
+            (void)parse_expression();
+            const auto requested = ConstantExpression(tokens_, {start, index_}, environment_, &constant_types_).evaluate();
+            if (!accept("]")) fail("expected ']' after indexed part-select");
+            if (requested <= 0 || static_cast<std::uint64_t>(requested) > PackedValue::max_width)
+                fail("indexed part-select width is nonpositive or exceeds the packed profile limit");
+            return static_cast<std::uint64_t>(requested);
+        }
+        if (!accept("]")) fail("expected ']' after bit-select");
+        return 1;
+    }
+
     std::uint64_t parse_primary(bool concat_member = false, std::optional<std::string>* enum_type = nullptr) {
         if (index_ >= end_) fail("expected operand in port-connection expression");
         const auto token = current();
@@ -1287,7 +1348,7 @@ private:
                 }
                 if (!accept(")")) fail("expected ')' after function arguments");
                 if (enum_type) *enum_type = result->enum_type;
-                return result->width;
+                return parse_integral_value_select_width(result->width, enum_type);
             }
             const auto memory = memories_.find(name);
             if (memory != memories_.end()) {
@@ -1406,7 +1467,7 @@ private:
                     fail("replication requires a positive count outside a concatenation operand");
                 }
                 --self_determined_depth_;
-                return static_cast<std::uint64_t>(count) * body_width;
+                return parse_integral_value_select_width(static_cast<std::uint64_t>(count) * body_width, enum_type);
             }
             std::uint64_t total = 0;
             for (;;) {
@@ -1420,7 +1481,7 @@ private:
             if (!accept("}")) fail("expected '}' after concatenation");
             if (total == 0) fail("concatenation requires at least one nonempty operand");
             --self_determined_depth_;
-            return total;
+            return parse_integral_value_select_width(total, enum_type);
         }
         fail("unsupported port-connection expression operand '" + token.text + "'");
     }
@@ -2467,6 +2528,10 @@ find_module(const std::vector<frontend::SyntaxUnit>& source_units,
     return {found_module, found_unit};
 }
 
+void require_supported_module(const frontend::ParsedModule& module) {
+    if (!module.unsupported_items.empty()) throw frontend::ParseError(module.unsupported_items);
+}
+
 bool is_checker(const frontend::ParsedModule& unit, const frontend::SyntaxUnit& source) {
     return source.tokens.at(unit.first_token).text == "checker";
 }
@@ -2663,6 +2728,7 @@ void elaborate_direct_instances(
         }
         const auto [child, child_unit] = find_module(source_units,
             instance.module_type, instance.location);
+        require_supported_module(*child);
         if (std::find(module_stack.begin(), module_stack.end(), child->name) !=
             module_stack.end()) {
             throw ElaborationError(instance.location,
@@ -3113,6 +3179,7 @@ ElaborationResult elaborate_top(
             : "top module '" + top_module + "' is declared more than once");
     }
 
+    require_supported_module(*selected);
     const auto& tokens = selected_unit->tokens;
     if (is_checker(*selected, *selected_unit)) {
         throw ElaborationError(selected->location, "a checker cannot be the project top module");
@@ -3232,7 +3299,28 @@ ElaborationResult elaborate_top(
         }
     }
 
-    return ElaborationResult{profile_id, input_hash, std::move(elaborated)};
+    std::set<std::string> reachable{selected->name};
+    const auto mark_reachable = [&](auto&& visit, const auto& instances) -> void {
+        for (const auto& instance : instances) {
+            reachable.insert(instance.module_type);
+            visit(visit, instance.child_instances);
+        }
+    };
+    mark_reachable(mark_reachable, elaborated.instances);
+    ElaborationResult result;
+    result.profile_id = profile_id;
+    result.input_hash = input_hash;
+    result.top = std::move(elaborated);
+    for (const auto& unit : source_units) {
+        for (const auto& module : unit.modules) {
+            if (reachable.count(module.name)) continue;
+            for (const auto& warning : module.unsupported_items) {
+                result.warnings.push_back(warning);
+                result.warnings.back().message += " (unused module '" + module.name + "')";
+            }
+        }
+    }
+    return result;
 }
 
 const char* scalar_type_name(frontend::ScalarType type) noexcept {
