@@ -40,16 +40,19 @@ function Check-Prove($Name, $ExpectedCode, $ExpectedStatus, $ExpectedProperty, $
     } elseif ($payload.PSObject.Properties.Name -contains 'timeout_ms') {
         throw "$Name must not report a deadline. $($stdout[0])"
     }
-    if ($ExpectedDiagnostic) {
+    if ($ExpectedDiagnostic -or $payload.PSObject.Properties.Name -contains 'diagnostics') {
         $diagnostic = $payload.diagnostics[0]
-        if ($payload.diagnostics.Count -ne 1 -or $diagnostic.code -cne $ExpectedDiagnostic -or
-            $diagnostic.severity -cne 'error' -or !$diagnostic.message -or
-            !$diagnostic.location.file -or $diagnostic.location.line -lt 1 -or
-            $diagnostic.location.column -lt 1) {
-            throw "$Name did not supply the expected source diagnostic. $($stdout[0])"
+        $expectedCode = if ($ExpectedDiagnostic) { $ExpectedDiagnostic } else { 'Q3A_INPUT_ERROR' }
+        if ($payload.diagnostics.Count -ne 1 -or $diagnostic.code -cne $expectedCode -or
+            $diagnostic.severity -cne 'error' -or !$diagnostic.message) {
+            throw "$Name did not supply the expected diagnostic. $($stdout[0])"
         }
-    } elseif ($payload.PSObject.Properties.Name -contains 'diagnostics') {
-        throw "$Name must not report a source diagnostic. $($stdout[0])"
+        if ($expectedCode -ceq 'Q3A_INPUT_ERROR') {
+            if ($diagnostic.location) { throw "$Name assigned a source location to an input error. $($stdout[0])" }
+        } elseif (!$diagnostic.location.file -or $diagnostic.location.line -lt 1 -or
+                  $diagnostic.location.column -lt 1) {
+            throw "$Name omitted the source location. $($stdout[0])"
+        }
     }
     if ($ExpectedStatus -ceq 'TIMEOUT' -and $payload.timeout_stage -ceq 'source_loading') {
         if ($payload.PSObject.Properties.Name -ccontains 'source_set_sha256' -or
@@ -314,7 +317,7 @@ reset rst_n active_low cycles 2
     '/* unterminated comment' | Set-Content -LiteralPath (Join-Path $scratch.FullName 'malformed.sv')
     Check-Prove 'invalid lexical token stream' 2 'SETUP_ERROR' 'p_reject' @(
         $malformed, '--engine', 'bmc', '--property', 'p_reject', '--frames', '1') -ExpectedDiagnostic 'Q3A_LEX_ERROR'
-    Check-Prove 'missing options' 2 'SETUP_ERROR' '' @($counter)
+    Check-Prove 'missing options' 2 'SETUP_ERROR' '' @($counter) '' 0 'Q3A_INPUT_ERROR'
     Check-Prove 'escaped property text' 2 'SETUP_ERROR' 'unknown\label' @(
         $scalar, '--engine', 'bmc', '--property', 'unknown\label', '--frames', '1')
     Check-Prove 'engine artifact failure' 3 'ENGINE_ERROR' 'p_wraps_to_zero' @(

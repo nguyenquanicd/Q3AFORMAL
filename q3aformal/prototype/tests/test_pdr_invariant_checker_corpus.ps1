@@ -143,7 +143,8 @@ if ($diagnostic -notmatch 'Q3A_PROOF_CHECK REJECTED' -or $diagnostic -notmatch '
 }
 
 $swapped = foreach ($kind in 'initiation','consecution','safety') {
-    $directory = Join-Path $root ("unrelated-$kind-" + ('x' * 120))
+    $padding = [Math]::Max(120, 260 - $root.Length)
+    $directory = Join-Path $root ("unrelated-$kind-" + ('x' * $padding))
     Copy-Item -LiteralPath $original -Destination $directory -Recurse
     $cnf = Join-Path $directory "$kind.cnf"
     $proof = Join-Path $directory "$kind.q3adrat"

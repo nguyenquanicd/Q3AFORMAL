@@ -62,13 +62,22 @@ try {
         @{ Lines = @('Q3AFORMAL_PROJECT 2') + $tail + 'option seed 9'; Error = 'unsupported option or value: seed' },
         @{ Lines = @('Q3AFORMAL_PROJECT 2') + $tail + 'source vhdl "file.vhd"'; Error = 'source language must be systemverilog' },
         @{ Lines = @('Q3AFORMAL_PROJECT 2') + $tail + 'source systemverilog file.sv'; Error = 'expected a quoted source path' },
-        @{ Lines = @('Q3AFORMAL_PROJECT 2') + $tail + 'source systemverilog "../outside.sv"'; Error = "source path crosses its source root" }
     )) {
         $case.Lines | Set-Content -LiteralPath $v2
         Expect-Status 2 'SETUP_ERROR' @($v2)
         if ((Get-Content -LiteralPath $stderr -Raw) -notmatch [regex]::Escape($case.Error)) {
             throw "Expected manifest diagnostic '$($case.Error)'."
         }
+    }
+    $nested = (New-Item -ItemType Directory -Path (Join-Path $root 'nested')).FullName
+    $outside = Join-Path $root 'outside.sv'
+    'module outside; endmodule' | Set-Content -LiteralPath $outside
+    $escape = Join-Path $nested 'escape.q3a'
+    @('Q3AFORMAL_PROJECT 2', 'top outside', 'source systemverilog "../outside.sv"') |
+        Set-Content -LiteralPath $escape
+    Expect-Status 2 'SETUP_ERROR' @($escape)
+    if ((Get-Content -LiteralPath $stderr -Raw) -notmatch 'source resolves outside the project root and declared source_root directories') {
+        throw 'Expected the project to reject a source outside all declared roots.'
     }
     @'
 module pdr_parameter #(parameter W = 0) (input logic clk);

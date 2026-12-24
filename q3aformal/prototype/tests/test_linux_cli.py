@@ -219,6 +219,26 @@ def interruption_record_diagnostics(cwd):
     record.update(status="TIMEOUT", timeout_ms=5, timeout_stage="source_loading",
                   stop_detail={"stage": "source_loading", "reason": "wall_time"})
     assert "Q3A_RUN_RECORDED_STATUS TIMEOUT" in reopen(0).stdout
+    record.update(engine="bmc", source_set_sha256="0" * 64, timeout_stage="bounded_query",
+                  completed_work=["project_loaded", "model_elaborated"],
+                  properties=[{"name": "p_safe", "status": "TIMEOUT"}],
+                  stop_detail={"stage": "bounded_query", "reason": "wall_time"})
+    config = {
+        "project_manifest_sha256": "0" * 64, "manifest_version": 2,
+        "configuration_sha256": "1" * 64, "goal": "safety",
+        "transition_count": 60, "search_private_limit_bytes": 1048576,
+        "search_physical_reserve_bytes": 0,
+    }
+    record["resolved_configuration"] = config
+    assert "Q3A_RUN_RESOLVED_CONFIGURATION_SHA256" in reopen(0).stdout
+    config.update(search_host_private_limit_bytes=2097152,
+                  process_peak_resident_memory_bytes=524288,
+                  process_peak_resident_memory_measured=True,
+                  search_available_memory_source="host")
+    assert "Q3A_RUN_RESOLVED_CONFIGURATION_SHA256" in reopen(0).stdout
+    config["unexpected"] = 0
+    invalid = reopen(1)
+    assert invalid.returncode == 1 and "invalid interruption record resolved configuration" in invalid.stderr
 
 
 def report_2412_clock_memory_and_inspection(cwd):

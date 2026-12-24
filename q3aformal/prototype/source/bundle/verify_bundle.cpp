@@ -2253,10 +2253,31 @@ void reopen_saved_run(const std::filesystem::path& path, std::ostream& output,
         const auto& goal = config.at("goal").string();
         const bool pdr = engine == "pdr";
         const bool induction = engine == "induction";
+        auto expected_fields = pdr ? 9u : 7u;
+        for (const auto* name : {"search_configured_private_limit_bytes", "search_host_private_limit_bytes",
+                                 "search_private_baseline_bytes", "search_available_at_start_bytes",
+                                 "process_peak_resident_memory_bytes"}) {
+            if (const auto entry = config.object().find(name); entry != config.object().end()) {
+                entry->second.number();
+                ++expected_fields;
+            }
+        }
+        for (const auto* name : {"search_available_memory_source", "search_private_limit_policy",
+                                 "search_physical_reserve_policy"}) {
+            if (const auto entry = config.object().find(name); entry != config.object().end()) {
+                entry->second.string();
+                ++expected_fields;
+            }
+        }
+        if (const auto entry = config.object().find("process_peak_resident_memory_measured");
+            entry != config.object().end()) {
+            entry->second.boolean();
+            ++expected_fields;
+        }
         if (!seen.count("model_elaborated") || !is_digest(manifest) || !is_digest(digest) ||
             (version != 1 && version != 2) ||
             (goal != "safety" && !(goal == "cover" && !induction) && !(goal == "activation" && pdr)) ||
-            config.object().size() != (pdr ? 9u : 7u)) {
+            config.object().size() != expected_fields) {
             throw std::runtime_error("invalid interruption record resolved configuration");
         }
         config.at("search_private_limit_bytes").number();
