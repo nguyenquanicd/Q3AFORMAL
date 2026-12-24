@@ -61,7 +61,7 @@ try {
         @{ Lines = @('Q3AFORMAL_PROJECT 2') + $tail + 'option depth 2'; Error = 'duplicate option: depth' },
         @{ Lines = @('Q3AFORMAL_PROJECT 2') + $tail + 'option seed 9'; Error = 'unsupported option or value: seed' },
         @{ Lines = @('Q3AFORMAL_PROJECT 2') + $tail + 'source vhdl "file.vhd"'; Error = 'source language must be systemverilog' },
-        @{ Lines = @('Q3AFORMAL_PROJECT 2') + $tail + 'source systemverilog file.sv'; Error = 'expected a quoted source path' },
+        @{ Lines = @('Q3AFORMAL_PROJECT 2') + $tail + 'source systemverilog file.sv'; Error = 'expected a quoted source path' }
     )) {
         $case.Lines | Set-Content -LiteralPath $v2
         Expect-Status 2 'SETUP_ERROR' @($v2)
