@@ -240,10 +240,12 @@ try {
         throw 'PDR did not reuse its encoding across the pipeline search.'
     }
     Check-Certificate 0 'p_latency' 'Q3A_PDR_CERTIFICATE VERIFIED' $pipeline $pipelineProof
-    $fullQuery = Get-Content -LiteralPath (Join-Path $pipelineProof 'consecution.cnf') -TotalCount 1
-    $dimensions = [regex]::Match($fullQuery, '^p cnf (\d+) \d+$')
-    if (!$dimensions.Success -or [int]$dimensions.Groups[1].Value -lt 88) {
-        throw 'The consecution certificate must encode both frames of the complete design.'
+    $header = @(Get-Content -LiteralPath (Join-Path $pipelineProof 'invariant.txt') -TotalCount 4)
+    $query = Get-Content -LiteralPath (Join-Path $pipelineProof 'consecution.cnf') -TotalCount 1
+    $dimensions = [regex]::Match($query, '^p cnf (\d+) \d+$')
+    if ($header.Count -ne 4 -or $header[3] -cne 'property-cone-v1' -or
+        !$dimensions.Success -or [int]$dimensions.Groups[1].Value -lt 40) {
+        throw 'The consecution certificate must encode both frames of the verified 20-bit property cone.'
     }
     $pipelineWitness = Join-Path $root 'pipeline-witness'
     Check-Result 1 'UNKNOWN' @($pipeline, '--engine', 'pdr', '--property', 'p_mutation',
