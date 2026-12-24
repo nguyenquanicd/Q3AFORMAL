@@ -30,7 +30,7 @@ try {
         $statuses = @($lines | Where-Object { $_ -match "^Q3A_$($case.Command)_STATUS " })
         if ($case.Exit -ne 3 -or $statuses.Count -ne 1 -or
             $statuses[0] -ne "Q3A_$($case.Command)_STATUS UNKNOWN" -or
-            !($lines -match '^Q3A_RESOURCE_LIMIT MEMORY .*limit=1048576 bytes\)')) {
+            !($lines -match '^Q3A_RESOURCE_LIMIT MEMORY .*limit=1048576 bytes(?:;|\))')) {
             throw "Expected a memory-limited $($case.Command) result:`n$($lines -join "`n")"
         }
     }

@@ -82,8 +82,10 @@ $configurations = for ($i = 0; $i -lt $projects.Count; ++$i) {
         $resolved.headers[0].sha256 -cne $headerHash -or ($resolved.assumptions -join ',') -cne 'env_high') {
         throw 'Bounded report lost the active header or assumption on a run without a bundle.'
     }
-    # Both effective limits can change with the host's available memory.
-    foreach ($limit in 'search_private_limit_bytes','search_physical_reserve_bytes') {
+    # Host readings vary between processes even with identical run settings.
+    foreach ($limit in 'search_private_limit_bytes','search_physical_reserve_bytes',
+        'search_host_private_limit_bytes','search_private_baseline_bytes',
+        'search_available_at_start_bytes','process_peak_resident_memory_bytes') {
         if ($null -eq $resolved.$limit -or $resolved.$limit -lt 0) {
             throw "Bounded report lost its effective host limit $limit."
         }

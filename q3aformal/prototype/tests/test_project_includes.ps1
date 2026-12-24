@@ -116,7 +116,7 @@ try {
     }
 
     foreach ($test in @(
-        @{ Path = '../outside.svh'; Error = "may not contain '\.\.'" },
+        @{ Path = '../outside.svh'; Error = "path crosses its source root" },
         @{ Path = 'missing.svh'; Error = 'include file not found' },
         @{ Path = 'loop.svh'; Error = 'include nesting exceeds 32 levels' }
     )) {
@@ -176,7 +176,7 @@ endmodule
         @{ Value = '"select.svh" "extra.svh"'; Error = 'one quoted relative path after macro expansion' },
         @{ Value = 'plain_identifier'; Error = 'one quoted relative path after macro expansion' },
         @{ Value = '%UNDEFINED_HEADER'; Error = 'undefined macro: UNDEFINED_HEADER' },
-        @{ Value = '"../outside.svh"'; Error = "may not contain '\.\.'" }
+        @{ Value = '"../outside.svh"'; Error = "path crosses its source root" }
     )) {
         ($head + $dirs + ('define ROOT_HEADER ' + $bad.Value.Replace('%', [string]$tick))) |
             Set-Content -LiteralPath $manifest

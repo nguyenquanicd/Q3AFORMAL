@@ -211,7 +211,19 @@ private:
             {"sequence", "endsequence"}, {"generate", "endgenerate"},
             {"clocking", "endclocking"}, {"covergroup", "endgroup"}
         };
-        const auto terminator = item_ends.find(tokens_[first].text);
+        auto keyword = first;
+        while (tokens_[keyword].text == "(*" && keyword < failed) {
+            ++keyword;
+            while (keyword < failed && tokens_[keyword].text != "*)") ++keyword;
+            if (keyword < failed) ++keyword;
+        }
+        const bool qualified_clocking = keyword + 1 < source_end_ && (tokens_[keyword].text == "default" ||
+            tokens_[keyword].text == "global") && tokens_[keyword + 1].text == "clocking";
+        const bool clocking_reference = qualified_clocking && keyword + 3 < source_end_ &&
+            tokens_[keyword].text == "default" &&
+            tokens_[keyword + 2].kind == TokenKind::Identifier && tokens_[keyword + 3].text == ";";
+        if (qualified_clocking && !clocking_reference) ++keyword;
+        const auto terminator = item_ends.find(tokens_[keyword].text);
         std::size_t blocks = 0;
         std::size_t parentheses = 0;
         for (index_ = first; !at_end(); ++index_) {

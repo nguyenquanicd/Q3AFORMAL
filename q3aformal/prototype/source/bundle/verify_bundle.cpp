@@ -2158,7 +2158,7 @@ void reopen_saved_run(const std::filesystem::path& path, std::ostream& output,
     }
     const std::set<std::string> shared_fields{
         "schema_version", "exit_code", "status", "elapsed_ms", "timeout_ms",
-        "engine", "build_id", "source_set_sha256", "completed_work", "properties", "resolved_configuration"};
+        "engine", "build_id", "source_set_sha256", "completed_work", "properties", "resolved_configuration", "stop_detail"};
     for (const auto& field : fields) {
         const auto& name = field.first;
         if (shared_fields.count(name) || (timed_out && name == "timeout_stage") ||
@@ -2173,6 +2173,13 @@ void reopen_saved_run(const std::filesystem::path& path, std::ostream& output,
         }
     }
     const auto& stage = record.at(timed_out ? "timeout_stage" : "cancellation_stage").string();
+    if (fields.count("stop_detail")) {
+        const auto& detail = record.at("stop_detail");
+        if (detail.object().size() != 2 || detail.at("stage").string() != stage ||
+            detail.at("reason").string() != (timed_out ? "wall_time" : "cancelled")) {
+            throw std::runtime_error("interruption record stop detail disagrees with the status or stage");
+        }
+    }
     const bool loading = stage == "source_loading";
     const auto engine = fields.count("engine") ? record.at("engine").string() : std::string{};
     const auto& build_id = record.at("build_id").string();

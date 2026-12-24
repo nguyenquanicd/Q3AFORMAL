@@ -189,6 +189,38 @@ endmodule
     assert rejected.returncode != 0 and "asynchronous reset edge must match the outer if guard" in rejected.stderr
 
 
+def interruption_record_diagnostics(cwd):
+    root = cwd / "interruption-details"
+    root.mkdir()
+    path = root / "run.json"
+    record = {
+        "schema_version": 1, "exit_code": 1, "status": "CANCELLED",
+        "elapsed_ms": 8, "build_id": claim("--version", cwd=root)["build_id"],
+        "cancellation_stage": "source_loading", "cancellation_cause": "cancel_file",
+        "completed_work": [], "properties": [],
+    }
+
+    def reopen(expected_code):
+        path.write_text(json.dumps(record), encoding="utf-8")
+        return subprocess.run([SOURCE, "--verify-bundle", path], cwd=root,
+                              capture_output=True, text=True, check=expected_code == 0)
+
+    assert "Q3A_RUN_RECORDED_STATUS CANCELLED" in reopen(0).stdout
+    record["stop_detail"] = {"stage": "source_loading", "reason": "cancelled"}
+    assert "Q3A_RUN_RECORDED_STATUS CANCELLED" in reopen(0).stdout
+    for changed in ({"stage": "bounded_query", "reason": "cancelled"},
+                    {"stage": "source_loading", "reason": "wall_time"},
+                    {"stage": "source_loading", "reason": "cancelled", "extra": 1}):
+        record["stop_detail"] = changed
+        rejected = reopen(1)
+        assert rejected.returncode == 1 and "stop detail disagrees" in rejected.stderr, rejected
+    del record["cancellation_stage"]
+    del record["cancellation_cause"]
+    record.update(status="TIMEOUT", timeout_ms=5, timeout_stage="source_loading",
+                  stop_detail={"stage": "source_loading", "reason": "wall_time"})
+    assert "Q3A_RUN_RECORDED_STATUS TIMEOUT" in reopen(0).stdout
+
+
 def report_2412_clock_memory_and_inspection(cwd):
     root = cwd / "report-2412-clock-memory"
     root.mkdir()
@@ -9482,6 +9514,7 @@ with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     async_reset_event_edges(root)
     asynchronous_set_reset_priority(root)
     report_2412_clock_memory_and_inspection(root)
+    interruption_record_diagnostics(root)
     asynchronous_reset_initial_contract(root)
     hierarchical_event_edges(root)
     non_ansi_port_projects(root)

@@ -327,7 +327,10 @@ inline bool four_state_binary_input(const TIRModule& model, const std::string& n
 class LoweringError : public std::runtime_error {
 public:
     LoweringError(frontend::SourceLocation location, const std::string& message,
-                  frontend::InputDiagnosticKind kind = frontend::InputDiagnosticKind::Invalid);
+                  frontend::InputDiagnosticKind kind = frontend::InputDiagnosticKind::Invalid)
+        : std::runtime_error(location.file + ":" + std::to_string(location.line) +
+                             ":" + std::to_string(location.column) + ": " + message),
+          location_(std::move(location)), kind_(kind) {}
     const frontend::SourceLocation& location() const noexcept { return location_; }
     frontend::InputDiagnosticKind kind() const noexcept { return kind_; }
 

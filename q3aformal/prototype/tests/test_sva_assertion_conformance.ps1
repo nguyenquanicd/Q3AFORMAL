@@ -54,7 +54,7 @@ $negativeManifest = Join-Path $prototypeRoot 'reject-sva-negedge.q3a'
 $negative = @(& $sourcecheck --lower-project $negativeManifest 2>&1)
 $negativeText = $negative -join "`n"
 if ($LASTEXITCODE -ne 1 -or
-    $negativeText -notmatch "sva_negedge_reject\.sv:6:11: expected 'posedge', found 'negedge'" -or
+    $negativeText -notmatch "sva_negedge_reject\.sv:6:11: unsupported: falling-edge clock 'clk' \(RTL-024\)" -or
     $negativeText -match '(?m)^Q3A_BMC_STATUS\b') {
     throw "Unsupported negedge event control must reject before BMC:`n$negativeText"
 }

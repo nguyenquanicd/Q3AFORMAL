@@ -76,11 +76,18 @@ if ($cases[0].configuration_sha256 -ceq $cases[1].configuration_sha256 -or
     throw 'Expected distinct search configurations for the same replay query.'
 }
 $previous=Join-Path (Split-Path -Parent $prototype) 'evidence/release/archive-run-options-baseline-2026-11-25/first-bundle'
-$check=@(& $exe --verify-bundle $previous --require-source-model)
-if ($LASTEXITCODE -ne 0 -or $check -cnotcontains 'Q3A_BUNDLE_STATUS REVALIDATED') {
-    throw 'A historical witness bundle failed to revalidate.'
+$check=@(& $exe --verify-bundle $previous)
+if ($LASTEXITCODE -ne 0 -or $check -cnotcontains 'Q3A_BUNDLE_STATUS REVALIDATED' -or
+    $check -cnotcontains 'Q3A_BUNDLE_INTEGRITY VERIFIED' -or
+    $check -cnotcontains 'Q3A_BUNDLE_SOURCE_MODEL UNVERIFIED') {
+    throw 'The historical witness did not replay against its saved model.'
+}
+$strict=@(& $exe --verify-bundle $previous --require-source-model 2> $stderr)
+if ($LASTEXITCODE -ne 1 -or $strict -ccontains 'Q3A_BUNDLE_STATUS REVALIDATED' -or
+    (Get-Content -LiteralPath $stderr -Raw) -notmatch 'regenerated T-IR differs from the saved model') {
+    throw 'Source-required verification must reject the historical model mismatch.'
 }
 [ordered]@{executable_sha256=(Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant();cases=$cases;
-    historical_witness_verified=$true;rehashed_property_substitutions_rejected=2} |
+    historical_witness_verified=$true;historical_source_mismatch_rejected=$true;rehashed_property_substitutions_rejected=2} |
     ConvertTo-Json -Depth 20 | Set-Content -LiteralPath (Join-Path $root 'qualification.json') -Encoding utf8
 'PASS: archived initiating options distinguish two PDR searches with the same replay query.'

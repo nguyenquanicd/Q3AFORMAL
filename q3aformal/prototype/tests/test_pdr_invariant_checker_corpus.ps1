@@ -65,8 +65,9 @@ if (($model.next_state_equations.target -join ',') -cne $expectedOrder) {
 $proved = & $exe prove $project --evidence-dir $original 2> (Join-Path $root 'prove.stderr.txt') | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0 -or $proved.status -cne 'PROVEN') { throw 'The source pipeline failed to produce a certificate.' }
 $invariant = [IO.File]::ReadAllLines((Join-Path $original 'invariant.txt'))
-$header = $invariant[0..2]
-$learned = Measure-Obligations $invariant[3..($invariant.Count - 1)]
+$clauseStart = if ($invariant[3] -ceq 'property-cone-v1') { 4 } else { 3 }
+$header = $invariant[0..($clauseStart - 1)]
+$learned = Measure-Obligations @($invariant | Select-Object -Skip $clauseStart)
 if ($learned.initiation.Count + $learned.consecution.Count + $learned.safety.Count -ne 0) {
     throw 'The production invariant fails the independent source transition oracle.'
 }

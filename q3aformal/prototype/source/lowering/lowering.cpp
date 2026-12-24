@@ -9387,12 +9387,6 @@ const frontend::InstanceSyntax* find_source_instance(
 
 } // namespace
 
-LoweringError::LoweringError(frontend::SourceLocation location,
-                             const std::string& message, frontend::InputDiagnosticKind kind)
-    : std::runtime_error(location.file + ":" + std::to_string(location.line) +
-                         ":" + std::to_string(location.column) + ": " + message),
-      location_(std::move(location)), kind_(kind) {}
-
 struct HierarchyReference {
     TIRSignal signal;
     TypedExpression expression;

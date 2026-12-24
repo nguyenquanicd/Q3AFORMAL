@@ -218,7 +218,7 @@ Write-Output 'PASS: exhaustive tiny-formula checks and independent full-scan RUP
 foreach ($path in $PdrEvidence) {
     $root = (Resolve-Path -LiteralPath $path).Path
     $header = @(Get-Content -LiteralPath (Join-Path $root 'invariant.txt') -TotalCount 3)
-    if ($header.Count -ne 3 -or $header[0] -cne 'Q3A_PDR_INVARIANT 1' -or
+    if ($header.Count -ne 3 -or $header[0] -cnotmatch '^Q3A_PDR_INVARIANT [123]$' -or
         $header[1] -cnotmatch '^[0-9a-f]{64}$') {
         throw 'Expected a PDR invariant header with a model digest.'
     }

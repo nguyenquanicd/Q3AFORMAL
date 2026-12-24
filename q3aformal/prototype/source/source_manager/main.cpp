@@ -392,13 +392,13 @@ int finish_proof_diagnostic(ProofCommand& command, ProofOperation operation) {
         return command.finish_resource(1, "memory");
     } catch (const std::invalid_argument& error) {
         log(prefix, error);
-        if (command.product_cli && command.exit == ProofExit::SetupError) {
+        if (!inspection && command.product_cli && command.exit == ProofExit::SetupError) {
             command.input_diagnostic = ProofCommand::InputFailure{"Q3A_INPUT_ERROR", std::nullopt, error.what()};
         }
         return 1;
     } catch (const std::exception& error) {
         log(prefix, error);
-        if (product && command.exit == ProofExit::SetupError) {
+        if (operation == ProofOperation::Product && command.exit == ProofExit::SetupError) {
             command.input_diagnostic = ProofCommand::InputFailure{"Q3A_INPUT_ERROR", std::nullopt, error.what()};
         }
         return product ? 1 : command.finish(1, ProofExit::EngineError, "ENGINE_ERROR");
