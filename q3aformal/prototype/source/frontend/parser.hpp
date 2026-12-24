@@ -377,7 +377,7 @@ struct ProcessSyntax {
     std::optional<std::string> clock;
     StatementSyntax body;
     bool wildcard_sensitivity = false;
-    std::optional<AsyncResetSyntax> async_reset;
+    std::vector<AsyncResetSyntax> async_resets;
     std::vector<ExpressionSpan> sensitivity{};
     bool falling_edge = false;
 };
@@ -595,6 +595,15 @@ struct CovergroupInstanceSyntax {
     std::vector<ExpressionSpan> arguments{};
 };
 
+struct ParseDiagnostic {
+    SourceLocation location;
+    std::string message;
+    InputDiagnosticKind kind = InputDiagnosticKind::Invalid;
+    bool lexical = false;
+};
+
+inline constexpr std::size_t max_parse_diagnostics = 20;
+
 struct ParsedModule {
     std::string name;
     SourceLocation location;
@@ -618,6 +627,7 @@ struct ParsedModule {
     std::vector<CovergroupInstanceSyntax> covergroup_instances;
     std::optional<AssertionClockSyntax> default_assertion_clock;
     std::map<std::size_t, ExpressionSpan> assertion_disable_expressions;
+    std::vector<ParseDiagnostic> unsupported_items;
 };
 
 struct SyntaxUnit {
@@ -634,12 +644,13 @@ class ParseError : public std::runtime_error {
 public:
     ParseError(SourceLocation location, const std::string& message,
                InputDiagnosticKind kind = InputDiagnosticKind::Invalid);
-    const SourceLocation& location() const noexcept { return location_; }
-    InputDiagnosticKind kind() const noexcept { return kind_; }
+    explicit ParseError(std::vector<ParseDiagnostic> diagnostics);
+    const SourceLocation& location() const noexcept { return diagnostics_.front().location; }
+    InputDiagnosticKind kind() const noexcept;
+    const std::vector<ParseDiagnostic>& diagnostics() const noexcept { return diagnostics_; }
 
 private:
-    SourceLocation location_;
-    InputDiagnosticKind kind_;
+    std::vector<ParseDiagnostic> diagnostics_;
 };
 
 enum class SyntaxProfile { Released, ExpandedReleased, ExactMemoryDevelopment, SampledValueDevelopment, LivenessDevelopment, FourStateDevelopment, EventMaskDevelopment, EventMaskSynthesisDevelopment };

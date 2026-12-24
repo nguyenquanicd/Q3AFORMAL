@@ -28,11 +28,20 @@ VerifiedDebugSession open_event_debug_session(const std::filesystem::path& direc
     const auto& properties = model.transition.properties;
     const auto& property = *std::find_if(properties.begin(), properties.end(),
         [&](const auto& item) { return item.name == name; });
+    const char* verdict = property.kind == "cover" ? "Covered" : "Counterexample";
+    if (!model.abstract_memories.empty()) {
+        verdict = property.kind == "cover" ? "Abstract cover candidate" : "Abstract counterexample candidate";
+    }
     view.run = {{"Bundle", identity}, {"Obligation", property.kind}, {"Property", name},
-        {"Result", location.open_assumption ? "Witness pending assumption" :
-            property.kind == "cover" ? "Covered" : "Counterexample"},
+        {"Result", location.open_assumption ? "Witness pending assumption" : verdict},
         {"Profile", model.transition.semantic_profile}, {"Trace", "witness.q3t"},
         {"Witness sample", location.domain + " " + std::to_string(location.domain_sample)}};
+    if (!model.abstract_memories.empty())
+        view.run.emplace("Witness scope", "Abstract memory model. May be spurious.");
+    for (const auto& memory : model.abstract_memories)
+        view.assumptions.push_back("abstract_memory " + memory);
+    for (const auto& [input, value] : model.fixed_inputs)
+        view.assumptions.push_back("constant " + input + (value ? " 1" : " 0"));
     view.assertion = property.location;
     view.signals = model.transition.signals;
     std::sort(view.signals.begin(), view.signals.end(),

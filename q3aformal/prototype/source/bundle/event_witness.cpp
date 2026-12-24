@@ -66,6 +66,10 @@ void write_bindings(std::ostream& output, const lowering::EventMaskModel& model)
     if (frontend::is_event_mask_synthesis_profile(model.transition.semantic_profile)) {
         output << "profile " << model.transition.semantic_profile << '\n';
     }
+    for (const auto& [input, value] : model.fixed_inputs)
+        output << "constant " << std::quoted(input) << ' ' << (value ? '1' : '0') << '\n';
+    for (const auto& memory : model.abstract_memories)
+        output << "abstract_memory " << std::quoted(memory) << " unconstrained_per_read\n";
     for (const auto& [clock, signal] : model.edge_signals) {
         output << "domain " << std::quoted(clock) << ' ' << std::quoted(signal) << '\n';
     }
@@ -79,9 +83,11 @@ void write_bindings(std::ostream& output, const lowering::EventMaskModel& model)
     for (const auto& [signal, clock] : model.state_domains) {
         output << "state " << std::quoted(signal) << ' ' << std::quoted(clock) << '\n';
     }
-    for (const auto& [signal, reset] : model.async_resets) {
-        output << "reset " << std::quoted(signal) << ' ' << std::quoted(reset.signal)
-               << (reset.active_high ? " posedge\n" : " negedge\n");
+    for (const auto& [signal, controls] : model.async_resets) {
+        for (const auto& reset : controls) {
+            output << "reset " << std::quoted(signal) << ' ' << std::quoted(reset.signal)
+                   << (reset.active_high ? " posedge\n" : " negedge\n");
+        }
     }
     for (const auto& initial : model.transition.initial_values) {
         output << "initial " << std::quoted(initial.signal) << ' '

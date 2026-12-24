@@ -36,6 +36,7 @@ struct UnpackedMemoryShape {
     bool element_signed;
     bool descending = false;
     std::optional<frontend::PackedBounds> element_packed_bounds = std::nullopt;
+    bool abstract_read = false;
 };
 
 struct TIRSignal {

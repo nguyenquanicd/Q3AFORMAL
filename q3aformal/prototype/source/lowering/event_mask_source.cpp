@@ -144,7 +144,7 @@ ResetSources resolve_reset_aliases(EventMaskModel& model, const std::set<std::st
         return supported && std::all_of(value.operands.begin(), value.operands.end(),
             [&](const auto& operand) { return self(self, operand); });
     };
-    for (auto& [target, reset] : model.async_resets) {
+    const auto resolve = [&](frontend::AsyncResetSyntax& reset) {
         std::set<std::string> visited;
         auto name = reset.signal;
         while (!sources.aliases.count(name)) {
@@ -187,6 +187,10 @@ ResetSources resolve_reset_aliases(EventMaskModel& model, const std::set<std::st
         if (sources.aliases.count(name)) name = sources.aliases.at(name);
         for (const auto& alias : visited) sources.aliases.emplace(alias, name);
         reset.signal = name;
+    };
+    for (auto& [target, controls] : model.async_resets) {
+        (void)target;
+        for (auto& control : controls) resolve(control);
     }
     return sources;
 }
@@ -256,7 +260,8 @@ TypedExpression registered_reset_image(const TypedExpression& source, const Rese
 const TypedExpression& clock_expression(const TypedExpression& source,
     const std::map<std::string, const TypedExpression*>& definitions) {
     auto* value = &source;
-    for (;;) {
+    std::set<const TypedExpression*> visited;
+    while (visited.insert(value).second) {
         if (value->kind == "assignment_resize" && value->width == 1 && value->operands.front().width == 1) {
             value = &value->operands.front();
         } else if (value->kind == "signal" && definitions.count(value->value)) {
@@ -265,6 +270,7 @@ const TypedExpression& clock_expression(const TypedExpression& source,
             return *value;
         }
     }
+    return *value;
 }
 
 // Aliases must share the parent's history even in the unconstrained first
@@ -376,12 +382,22 @@ void validate_derived_clocks(EventMaskModel& model, const std::map<std::string, 
     };
 
     std::set<std::string> roots;
+    std::map<const TypedExpression*, bool> validated_clocks;
     const auto is_clock = [&](const auto& self, const TypedExpression& input) -> bool {
         const auto& clock = clock_expression(input, definitions);
         if (clock.width != 1) return false;
         if (clock.kind == "signal" && signals.at(clock.value).role == "input") {
             roots.insert(clock.value);
             return true;
+        }
+        auto [entry, inserted] = validated_clocks.try_emplace(&clock, false);
+        if (!inserted) return entry->second;
+        // Compare the previous and current settled mux output, including
+        // edges caused by select changes while both input clocks hold.
+        if (clock.kind == "conditional" && clock.value == "?:") {
+            entry->second = stable(stable, clock.operands[0]) &&
+                self(self, clock.operands[1]) && self(self, clock.operands[2]);
+            return entry->second;
         }
         if (clock.kind != "binary" || (clock.value != "&" && clock.value != "&&")) return false;
         for (std::size_t side = 0; side != 2; ++side) {
@@ -394,7 +410,10 @@ void validate_derived_clocks(EventMaskModel& model, const std::map<std::string, 
             const auto& parent = clock_expression(clock.operands[side], definitions);
             const auto& gate_clock = clock_expression(guard.operands.front(), definitions);
             if (expression_semantic_key(parent) != expression_semantic_key(gate_clock)) continue;
-            if (self(self, clock.operands[side]) && stable(stable, gate.operands[1])) return true;
+            if (self(self, clock.operands[side]) && stable(stable, gate.operands[1])) {
+                entry->second = true;
+                return true;
+            }
         }
         return false;
     };
@@ -404,7 +423,7 @@ void validate_derived_clocks(EventMaskModel& model, const std::map<std::string, 
         TypedExpression expression{"signal", domain, 1, false, clock.location, {}};
         if (!is_clock(is_clock, expression)) {
             throw LoweringError(clock.location, "derived clock requires a direct alias or a low-transparent "
-                "latch-and clock gate with data independent of edge-triggered state: " + domain,
+                "latch-and clock gate, or a clock mux with select independent of edge-triggered state: " + domain,
                 frontend::InputDiagnosticKind::Unsupported);
         }
     }
@@ -766,14 +785,18 @@ void materialize_invalid_reads(TIRModule& model, EventMaskModel* event_model) {
         for (auto& operand : expression.operands) self(self, operand);
         const bool packed = expression.kind == "packed_invalid" || expression.kind == "packed_write_choice";
         const bool undriven = expression.kind == "undriven_packed";
-        if (!packed && (!event_model || (!undriven && expression.kind != "memory_invalid"))) return;
-        const auto key = std::make_pair(expression.value, packed || undriven
-            ? expression_semantic_key(expression)
-            : expression_semantic_key(expression.operands.front()));
+        const bool abstract = expression.kind == "abstract_memory_read";
+        if (!packed && (!event_model || (!undriven && !abstract && expression.kind != "memory_invalid"))) return;
+        // A source read can be copied into the sequence and its automaton.
+        // Give both forms the same free sample while keeping separate read sites free.
+        const auto key = std::make_pair(abstract ? "abstract:" + expression.value : expression.value,
+            packed || undriven ? expression_semantic_key(expression)
+                               : expression_semantic_key(expression.operands.front()));
         auto [entry, added] = choices.try_emplace(key);
         if (added) {
             const auto prefix = undriven ? "__q3a_undriven_packed_"
-                : packed ? "__q3a_packed_invalid_" : "__q3a_memory_invalid_";
+                : packed ? "__q3a_packed_invalid_"
+                : abstract ? "__q3a_abstract_memory_read_" : "__q3a_memory_invalid_";
             entry->second = prefix + std::to_string(choices.size());
             if (!names.insert(entry->second).second) {
                 throw LoweringError(expression.location, "invalid-read input name conflicts with RTL");
@@ -829,11 +852,59 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
     }
     if (checkpoint) checkpoint();
     model.cnf_encoding = cnf_encoding;
+    result.fixed_inputs = design.event_fixed_inputs;
+    result.abstract_memories = design.event_abstract_memories;
+    if (!result.abstract_memories.empty()) {
+        // The storage placeholder is only used for source typing.
+        // Check that it never enters the transition system.
+        for (const auto& name : result.abstract_memories) {
+            const auto find_driver = [&](const auto& equations) {
+                return std::any_of(equations.begin(), equations.end(), [&](const auto& equation) {
+                    return equation.target == name;
+                });
+            };
+            if (find_driver(model.combinational_equations) || find_driver(model.next_state_equations))
+                throw std::invalid_argument("abstract_memory supports clocked nonblocking element writes: " + name);
+        }
+        const auto check = [&](const auto& self, const TypedExpression& node) -> void {
+            if (node.kind == "signal" && result.abstract_memories.count(node.value))
+                throw LoweringError(node.location, "abstract_memory requires indexed element reads: " + node.value,
+                    frontend::InputDiagnosticKind::Unsupported);
+            for (const auto& operand : node.operands) self(self, operand);
+        };
+        visit_model_expressions(model, [&](const auto& expression, auto) { check(check, expression); });
+        model.signals.erase(std::remove_if(model.signals.begin(), model.signals.end(), [&](const auto& signal) {
+            return result.abstract_memories.count(signal.name) != 0;
+        }), model.signals.end());
+    }
     materialize_invalid_reads(result.transition, &result);
+    for (const auto& [name, value] : design.event_fixed_inputs) {
+        const auto signal = std::find_if(model.signals.begin(), model.signals.end(),
+            [&](const auto& declared) { return declared.name == name; });
+        if (signal == model.signals.end() || signal->role != "input" || signal->width != 1)
+            throw std::invalid_argument("constant must name a one-bit top-level input: " + name);
+        if (std::find(model.clocks.begin(), model.clocks.end(), name) != model.clocks.end())
+            throw LoweringError(signal->location, "constant cannot fix a clock input: " + name,
+                frontend::InputDiagnosticKind::Unsupported);
+        signal->role = "internal";
+        model.combinational_equations.push_back({name, 1,
+            {"literal", value ? "1'b1" : "1'b0", 1, false, signal->location, {}}, signal->location});
+    }
     const auto clock_roots = frontend::is_event_mask_synthesis_profile(design.profile_id)
         ? canonicalize_clock_edges(result) : std::map<std::string, std::string>{};
-    if (model.clocks.empty() || model.next_state_equations.size() != result.state_domains.size()) {
-        throw std::invalid_argument("event-mask RTL needs clocked state with a unique owner per equation");
+    if (model.clocks.empty()) {
+        frontend::SourceLocation location{std::string{}, 1, 1, 0};
+        for (const auto& unit : units) {
+            for (const auto& module : unit.modules) {
+                if (module.name == design.top.name) location = module.location;
+            }
+        }
+        throw LoweringError(location, "module '" + design.top.name +
+            "' has no clock for Event Mask verification. Add a clock input and a clocked property",
+            frontend::InputDiagnosticKind::Unsupported);
+    }
+    if (model.next_state_equations.size() != result.state_domains.size()) {
+        throw std::invalid_argument("event-mask RTL needs a unique clock owner per state equation");
     }
     std::map<std::string, TIRSignal> signals;
     for (const auto& signal : model.signals) signals.emplace(signal.name, signal);
@@ -998,30 +1069,40 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
         TypedExpression enable{"signal", result.edge_signals.at(event_domain), 1, false,
             signals.at(domain).location, {}};
         const auto found = result.async_resets.find(equation.target);
-        if (found != result.async_resets.end() && reset_sources.registered_bits.count(found->second.signal)) {
-            bool uses_updated_target = false;
-            const auto updated_target = "__q3a_before_reset_" + equation.target;
-            auto image = registered_reset_image(equation.expression, reset_sources, found->second, signals,
-                signals.at(equation.target), updated_target, driver, uses_updated_target);
-            if (image.kind != "signal" || image.value != updated_target) {
-                late_reset_images.emplace(equation.target, std::move(image));
-                if (uses_updated_target) late_reset_holds.insert(equation.target);
+        if (found != result.async_resets.end()) {
+            // The body keeps the RTL if/else priority. Any listed assertion
+            // edge runs the full body. Releasing a control supplies no edge.
+            for (const auto& reset : found->second) {
+                if (reset_sources.registered_bits.count(reset.signal)) {
+                    if (found->second.size() != 1) {
+                        throw LoweringError(location,
+                            "multiple asynchronous controls cannot include a registered source: " + reset.signal,
+                            frontend::InputDiagnosticKind::Unsupported);
+                    }
+                    bool uses_updated_target = false;
+                    const auto updated_target = "__q3a_before_reset_" + equation.target;
+                    auto image = registered_reset_image(equation.expression, reset_sources, reset, signals,
+                        signals.at(equation.target), updated_target, driver, uses_updated_target);
+                    if (image.kind != "signal" || image.value != updated_target) {
+                        late_reset_images.emplace(equation.target, std::move(image));
+                        if (uses_updated_target) late_reset_holds.insert(equation.target);
+                    }
+                    continue;
+                }
+                const auto& input = signals.at(reset.signal);
+                const auto name = "__q3a_reset_previous_" + reset.signal;
+                if (signals.count(name)) {
+                    throw LoweringError(input.location, "reset history name conflicts with an RTL signal: " + name);
+                }
+                reset_history.try_emplace(reset.signal, TIRSignal{name, 1, false, "state", input.location});
+                TypedExpression current{"signal", reset.signal, 1, false, location, {}};
+                TypedExpression previous{"signal", name, 1, false, location, {}};
+                auto& inactive = reset.active_high ? previous : current;
+                inactive = {"unary", "!", 1, false, location, {std::move(inactive)}};
+                TypedExpression reset_assertion{"binary", "&&", 1, false, location,
+                    {std::move(current), std::move(previous)}};
+                enable = {"binary", "||", 1, false, location, {std::move(enable), std::move(reset_assertion)}};
             }
-        } else if (found != result.async_resets.end()) {
-            const auto& reset = found->second;
-            const auto& input = signals.at(reset.signal);
-            const auto name = "__q3a_reset_previous_" + reset.signal;
-            if (signals.count(name)) {
-                throw LoweringError(input.location, "reset history name conflicts with an RTL signal: " + name);
-            }
-            reset_history.try_emplace(reset.signal, TIRSignal{name, 1, false, "state", input.location});
-            TypedExpression current{"signal", reset.signal, 1, false, location, {}};
-            TypedExpression previous{"signal", name, 1, false, location, {}};
-            auto& inactive = reset.active_high ? previous : current;
-            inactive = {"unary", "!", 1, false, location, {std::move(inactive)}};
-            TypedExpression reset_assertion{"binary", "&&", 1, false, location,
-                {std::move(current), std::move(previous)}};
-            enable = {"binary", "||", 1, false, location, {std::move(enable), std::move(reset_assertion)}};
         }
         equation = sampled_assignment(signals.at(equation.target), std::move(enable),
                                       std::move(equation.expression), location);
@@ -1034,7 +1115,7 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
             return expression.kind == "select" ? expression.operands.front() : expression;
         };
         for (const auto& [name, image] : late_reset_images) {
-            const auto& reset = result.async_resets.at(name);
+            const auto& reset = result.async_resets.at(name).front();
             const auto& source = root_register(reset_sources.registered_bits.at(reset.signal)).value;
             if (late_reset_images.count(source)) cascaded_sources.insert(source);
         }
@@ -1050,7 +1131,7 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
                 throw LoweringError(location, "cyclic registered asynchronous reset dependency: " + equation.target,
                     frontend::InputDiagnosticKind::Unsupported);
             }
-            const auto& reset = result.async_resets.at(equation.target);
+            const auto& reset = result.async_resets.at(equation.target).front();
             const auto& target = signals.at(equation.target);
             auto after = reset_sources.registered_bits.at(reset.signal);
             auto& reg = root_register(after);

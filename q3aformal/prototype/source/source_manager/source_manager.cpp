@@ -220,22 +220,39 @@ std::vector<frontend::SyntaxUnit> parse_sources(Project&& project, frontend::Syn
     frontend::PackageTypeContext package_types;
     const bool v2 = project.manifest_version == 2;
     units.reserve(project.sources.size());
+    std::vector<frontend::ParseDiagnostic> diagnostics;
+    const auto collect = [&](const auto& load) {
+        try {
+            units.push_back(frontend::parse_source(load(), v2, profile, &package_types));
+        } catch (const frontend::ParseError& error) {
+            const auto& entries = error.diagnostics();
+            const auto available = frontend::max_parse_diagnostics - diagnostics.size();
+            diagnostics.insert(diagnostics.end(), entries.begin(),
+                               entries.begin() + std::min(available, entries.size()));
+        } catch (const frontend::LexError& error) {
+            diagnostics.push_back({error.location(), error.what(), frontend::InputDiagnosticKind::Invalid, true});
+        }
+    };
     if (!project.preprocessed_units.empty()) {
         for (auto& tokens : project.preprocessed_units) {
             if (checkpoint) checkpoint();
             // A const project is available for later commands. Reopened snapshots own these tokens.
-            units.push_back(frontend::parse_source(std::move(tokens), v2, profile, &package_types));
+            collect([&]() -> decltype(auto) { return std::move(tokens); });
+            if (diagnostics.size() == frontend::max_parse_diagnostics) break;
         }
     } else {
         frontend::Preprocessor preprocessor(project.macros);
         for (const auto& file : project.sources) {
             if (checkpoint) checkpoint();
             const std::string text(file.contents.begin(), file.contents.end());
-            auto tokens = v2 ? preprocessor.tokenize_unit(text, file.relative_path) :
-                frontend::tokenize(text, file.relative_path);
-            units.push_back(frontend::parse_source(std::move(tokens), v2, profile, &package_types));
+            collect([&] {
+                return v2 ? preprocessor.tokenize_unit(text, file.relative_path) :
+                    frontend::tokenize(text, file.relative_path);
+            });
+            if (diagnostics.size() == frontend::max_parse_diagnostics) break;
         }
     }
+    if (!diagnostics.empty()) throw frontend::ParseError(std::move(diagnostics));
     return units;
 }
 
@@ -268,6 +285,9 @@ std::string canonical_input_text(const ProjectInput& project) {
     if (project.slice_startup_image) append_field('Y', "sliced-v1");
     for (const auto& [signal, clock] : project.input_domains)
         append_binding('C', signal, clock);
+    for (const auto& [signal, value] : project.fixed_inputs)
+        append_binding('Z', signal, value ? "1" : "0");
+    for (const auto& memory : project.abstract_memories) append_field('M', memory);
     for (const auto& [name, value] : project.parameters) append_binding('A', name, value);
     for (const auto& [name, value] : project.macros) append_binding('D', name, value);
     for (const auto& path : project.include_dirs) append_field('I', path);
@@ -460,12 +480,14 @@ void apply_startup_reset_constraints(lowering::TIRModule& model, const ProjectIn
             if (reset.clock.empty() || edge_counts[resolve_domain(reset.clock)] < reset.cycles) {
                 throw std::invalid_argument("startup schedule lacks the required edges for reset input: " + name);
             }
-            for (const auto& [state, reset_source] : events->async_resets) {
+            for (const auto& [state, controls] : events->async_resets) {
                 (void)state;
-                if (reset_source.signal != name) continue;
-                if (reset.active_high != reset_source.active_high)
-                    throw std::invalid_argument("startup reset polarity disagrees with RTL: " + name);
-                pre_reset_levels.emplace("__q3a_reset_previous_" + name, !reset.active_high);
+                for (const auto& reset_source : controls) {
+                    if (reset_source.signal != name) continue;
+                    if (reset.active_high != reset_source.active_high)
+                        throw std::invalid_argument("startup reset polarity disagrees with RTL: " + name);
+                    pre_reset_levels.emplace("__q3a_reset_previous_" + name, !reset.active_high);
+                }
             }
         } else if (!reset.clock.empty()) {
             throw std::invalid_argument("clock DOMAIN on reset is only available in the event-mask profile");
@@ -1164,6 +1186,31 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
             continue;
         }
 
+        if (directive == "constant") {
+            std::string name, value;
+            if (project.manifest_version != 2 || !(row >> name >> value) ||
+                !is_identifier(name) || (value != "0" && value != "1")) {
+                manifest_error(statement_file, statement_line,
+                    "constant syntax is: constant INPUT 0|1 (project version 2)");
+            }
+            ensure_no_extra(row, statement_file, statement_line);
+            if (!project.fixed_inputs.emplace(name, value == "1").second)
+                manifest_error(statement_file, statement_line, "duplicate constant input: " + name);
+            continue;
+        }
+
+        if (directive == "abstract_memory") {
+            std::string name;
+            if (project.manifest_version != 2 || !(row >> name) || !is_identifier(name)) {
+                manifest_error(statement_file, statement_line,
+                    "abstract_memory syntax is: abstract_memory TOP_LEVEL_ARRAY (project version 2)");
+            }
+            ensure_no_extra(row, statement_file, statement_line);
+            if (!project.abstract_memories.emplace(name).second)
+                manifest_error(statement_file, statement_line, "duplicate abstract_memory: " + name);
+            continue;
+        }
+
         if (directive == "input_domain") {
             std::string signal;
             std::string clock;
@@ -1435,6 +1482,18 @@ ProjectInput SourceManager::load(const std::filesystem::path& manifest_path,
                                        project.startup_resets.empty())) {
         throw std::runtime_error(canonical_manifest.filename().u8string() +
             ": option startup_image sliced-v1 requires event-mask synthesis resets");
+    }
+    if ((!project.fixed_inputs.empty() || !project.abstract_memories.empty()) && !synthesis) {
+        throw std::runtime_error(canonical_manifest.filename().u8string() +
+            ": constant and abstract_memory declarations require an Event Mask synthesis profile");
+    }
+    for (const auto& entry : project.fixed_inputs) {
+        const auto& signal = entry.first;
+        if (project.initial_resets.count(signal) || project.startup_resets.count(signal) ||
+            project.input_domains.count(signal)) {
+            throw std::runtime_error(canonical_manifest.filename().u8string() +
+                ": constant input conflicts with a reset or input_domain declaration: " + signal);
+        }
     }
     if (!project.input_domains.empty() && !synthesis) {
         throw std::runtime_error(canonical_manifest.filename().u8string() +

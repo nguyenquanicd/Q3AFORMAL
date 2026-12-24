@@ -840,12 +840,23 @@ private:
         if (aggregate_types_ && !type.packed_members.empty())
             aggregate_types_->emplace(std::make_pair(start, index_), type);
         body = subprogram_boundary(std::move(body), type);
-        if (local_expansion.local_values.empty()) return body;
-        TypedExpression scoped{"local_scope", "", body.width, body.is_signed, body.location, {}, body.enum_type};
-        scoped.operands.reserve(local_expansion.local_values.size() + 1);
-        scoped.operands.push_back(std::move(body));
-        for (auto& value : local_expansion.local_values) scoped.operands.push_back(std::move(value));
-        return scoped;
+        if (!local_expansion.local_values.empty()) {
+            TypedExpression scoped{"local_scope", "", body.width, body.is_signed, body.location, {}, body.enum_type};
+            scoped.operands.reserve(local_expansion.local_values.size() + 1);
+            scoped.operands.push_back(std::move(body));
+            for (auto& value : local_expansion.local_values) scoped.operands.push_back(std::move(value));
+            body = std::move(scoped);
+        }
+        if (!at("[")) return body;
+        if (!type.packed_dimensions.empty() || !type.packed_members.empty()) {
+            throw LoweringError(current().location,
+                "direct select of an aggregate function result is unsupported; assign it to an intermediate signal",
+                frontend::InputDiagnosticKind::Unsupported);
+        }
+        const auto bounds = type.packed_left_index && type.packed_right_index
+            ? frontend::PackedBounds{*type.packed_left_index, *type.packed_right_index}
+            : frontend::PackedBounds{static_cast<std::int64_t>(type.width - 1), 0};
+        return parse_integral_value_select(std::move(body), bounds);
     }
 
     TypedExpression parse_select_index() {
@@ -890,6 +901,46 @@ private:
                 std::to_string(PackedValue::max_width));
         }
         return frontend::IndexedPartSelect{op.text == "+:", count};
+    }
+
+    TypedExpression parse_integral_value_select(TypedExpression value, frontend::PackedBounds bounds) {
+        if (!accept("[")) return value;
+        const auto location = tokens_[index_ - 1].location;
+        auto index = parse_select_index();
+        std::optional<std::int64_t> last;
+        if (accept(":")) last = constant_integer(parse_select_index());
+        const auto indexed = last ? std::nullopt : parse_indexed_part_select();
+        if (!accept("]")) throw LoweringError(location, "expected ']' after select expression");
+
+        std::int64_t first;
+        try {
+            first = constant_integer(index);
+        } catch (const LoweringError&) {
+            if (last) throw;
+            if (four_state_)
+                return lower_four_state_indexed_read(std::move(value), std::move(index), bounds, indexed, location);
+            if (runtime_packed_reads()) {
+                if (indexed)
+                    return lower_variable_indexed_part(std::move(value), std::move(index), bounds, *indexed, location);
+                return lower_variable_packed_bit(std::move(value), std::move(index), bounds, location);
+            }
+            throw;
+        }
+
+        frontend::PackedSelection selected;
+        try {
+            selected = indexed ? frontend::resolve_indexed_part_select(bounds, value.width, first, *indexed)
+                : frontend::resolve_packed_select(bounds, value.width, first, last);
+        } catch (const std::invalid_argument& error) {
+            throw LoweringError(location, error.what());
+        }
+        return typed_packed_slice(std::move(value), selected.offset, selected.width, false, location);
+    }
+
+    TypedExpression parse_concatenation_select(TypedExpression value) {
+        if (!at("[")) return value;
+        const frontend::PackedBounds bounds{static_cast<std::int64_t>(value.width - 1), 0};
+        return parse_integral_value_select(std::move(value), bounds);
     }
 
     TypedExpression parse_primary(bool concat_member = false) {
@@ -1350,7 +1401,8 @@ private:
                 }
                 width = static_cast<std::uint64_t>(count) * body.width;
                 operands.assign(static_cast<std::size_t>(count), body);
-                return TypedExpression{"concatenation", "{}", width, false, location, std::move(operands)};
+                return parse_concatenation_select(
+                    TypedExpression{"concatenation", "{}", width, false, location, std::move(operands)});
             }
             for (;;) {
                 if (is_unsized_decimal_literal(item)) {
@@ -1368,8 +1420,8 @@ private:
             }
             if (!accept("}")) fail("expected '}' after concatenation");
             if (width == 0) throw LoweringError(location, "concatenation requires at least one nonempty operand");
-            return TypedExpression{"concatenation", "{}", width, false,
-                                   location, std::move(operands)};
+            return parse_concatenation_select(
+                TypedExpression{"concatenation", "{}", width, false, location, std::move(operands)});
         }
         throw LoweringError(token.location,
             "unsupported expression operand '" + token.text + "'");
@@ -1857,7 +1909,10 @@ private:
         };
         auto fallback = TypedExpression{"memory_invalid", storage.value + "." + std::to_string(source_index),
             shape.element_width, shape.element_signed, location, {address}};
-        if (!try_memory_constant(address, shape, fallback, read)) {
+        if (shape.abstract_read) {
+            fallback = {"abstract_memory_read", storage.value + "." + std::to_string(source_index),
+                shape.element_width, shape.element_signed, location, {address}};
+        } else if (!try_memory_constant(address, shape, fallback, read)) {
             if (large_event_memory(shape, storage.width)) {
                 // Event memory is flattened with the lowest numeric address at bit zero.
                 fallback = lower_known_packed_index(storage, std::move(address),
@@ -5102,6 +5157,7 @@ TypedExpression lower_process_statement(
             auto value = lower_process_expression(*statement.assignment, tokens, signals, constants,
                 environment, shape.element_width, true, four_state);
             convert_context_operand(value, shape.element_width, shape.element_signed);
+            if (shape.abstract_read) return fallback;
             std::optional<std::int64_t> fixed;
             try {
                 fixed = index_parser.evaluate_constant_integer(address);
@@ -9880,30 +9936,46 @@ static void lower_top_checks(
     history_state_lowerer.finalize();
 }
 
-static void validate_async_reset(const frontend::ProcessSyntax& process,
-                                 const std::vector<frontend::Token>& tokens,
-                                 const std::map<std::string, TIRSignal>& signals, bool event_mask) {
-    const auto& reset = *process.async_reset;
-    const auto input = signals.find(reset.signal);
-    if (input == signals.end() || input->second.width != 1 ||
-        (input->second.role != "input" && input->second.role != "internal" &&
-         input->second.role != "output" && !(event_mask && input->second.role == "state"))) {
-        throw LoweringError(process.location, "asynchronous reset must be a declared one-bit signal");
+static std::vector<frontend::AsyncResetSyntax> validate_async_resets(
+        const frontend::ProcessSyntax& process, const std::vector<frontend::Token>& tokens,
+        const std::map<std::string, TIRSignal>& signals, bool event_mask) {
+    auto remaining = process.async_resets;
+    for (const auto& reset : remaining) {
+        const auto input = signals.find(reset.signal);
+        if (input == signals.end() || input->second.width != 1 ||
+            (input->second.role != "input" && input->second.role != "internal" &&
+             input->second.role != "output" && !(event_mask && input->second.role == "state"))) {
+            throw LoweringError(process.location, "asynchronous reset must be a declared one-bit signal: " +
+                reset.signal);
+        }
     }
+    std::vector<frontend::AsyncResetSyntax> ordered;
     const auto* guard = &process.body;
-    while (guard->kind == frontend::StatementKind::Block && guard->body.size() == 1 &&
-           guard->local_declarations.empty()) {
-        guard = &guard->body.front();
-    }
-    if (guard->kind == frontend::StatementKind::If && guard->expression) {
+    while (guard && !remaining.empty()) {
+        while (guard->kind == frontend::StatementKind::Block && guard->body.size() == 1 &&
+               guard->local_declarations.empty()) {
+            guard = &guard->body.front();
+        }
+        if (guard->kind != frontend::StatementKind::If || !guard->expression) break;
         const auto first = guard->expression->first_token;
-        const auto last = guard->expression->after_last_token;
-        if (reset.active_high && last - first == 1 && tokens[first].text == reset.signal) return;
-        if (!reset.active_high && last - first == 2 && tokens[first + 1].text == reset.signal &&
-            (tokens[first].text == "!" || tokens[first].text == "~")) return;
+        const auto count = guard->expression->after_last_token - first;
+        const auto active = std::find_if(remaining.begin(), remaining.end(), [&](const auto& reset) {
+            if (reset.active_high) return count == 1 && tokens[first].text == reset.signal;
+            return count == 2 && tokens[first + 1].text == reset.signal &&
+                (tokens[first].text == "!" || tokens[first].text == "~");
+        });
+        if (active == remaining.end()) break;
+        ordered.push_back(std::move(*active));
+        remaining.erase(active);
+        guard = guard->else_body.size() == 1 ? &guard->else_body.front() : nullptr;
     }
-    throw LoweringError(process.location, "asynchronous reset edge must match the outer if guard",
-                        frontend::InputDiagnosticKind::Unsupported);
+    if (!remaining.empty()) {
+        throw LoweringError(guard ? guard->location : process.location,
+            process.async_resets.size() == 1 ? "asynchronous reset edge must match the outer if guard" :
+            "each asynchronous control edge must match its guard in the leading if/else-if chain: " +
+                remaining.front().signal, frontend::InputDiagnosticKind::Unsupported);
+    }
+    return ordered;
 }
 
 static std::string_view based_literal_digits(std::string_view text) {
@@ -10144,20 +10216,25 @@ static TIRModule lower_module(
         const auto first = std::min(memory.left, memory.right);
         const auto last = std::max(memory.left, memory.right);
         const auto distance = static_cast<std::uint64_t>(last) - static_cast<std::uint64_t>(first);
-        const auto max_cells = dynamic_packed_reads ? 1024U : 64U;
         const auto max_bits = dynamic_packed_reads ? PackedValue::max_storage_width : 4096U;
-        if (distance >= max_cells || memory.element.width > max_bits / (distance + 1)) {
-            throw LoweringError(memory.element.location, "event memory exceeds " + std::to_string(max_cells) +
-                " cells or " + std::to_string(max_bits) + " packed bits", frontend::InputDiagnosticKind::Unsupported);
+        const auto max_cells = dynamic_packed_reads ? max_bits : 64U;
+        const bool abstract_read = elaborated.event_abstract_memories.count(name) != 0;
+        if (!abstract_read && (distance >= max_cells || memory.element.width > max_bits / (distance + 1))) {
+            const auto words = distance == std::numeric_limits<std::uint64_t>::max()
+                ? std::string("18446744073709551616") : std::to_string(distance + 1);
+            throw LoweringError(memory.element.location, "event memory '" + name + "' has " + words +
+                " words of " + std::to_string(memory.element.width) + " bits. Exact lowering supports up to " +
+                std::to_string(max_cells) + " words and " + std::to_string(max_bits) + " packed bits",
+                frontend::InputDiagnosticKind::Unsupported);
         }
-        const auto cells = distance + 1;
+        const auto cells = abstract_read ? 1U : distance + 1;
         TIRSignal signal{std::move(name), memory.element.width * cells, false, "internal", memory.element.location};
         std::optional<frontend::PackedBounds> packed_bounds;
         if (memory.element.packed_left_index && memory.element.packed_right_index) {
             packed_bounds.emplace(*memory.element.packed_left_index, *memory.element.packed_right_index);
         }
         signal.unpacked_memory = UnpackedMemoryShape{first, last, memory.element.width, memory.element.is_signed,
-            memory.left > memory.right, std::move(packed_bounds)};
+            memory.left > memory.right, std::move(packed_bounds), abstract_read};
         return signal;
     };
     for (const auto& memory : elaborated.top.memories) {
@@ -10616,13 +10693,12 @@ static TIRModule lower_module(
             throw LoweringError(process.location,
                 "always_ff clock must be a declared one-bit input port");
         }
-        if (process.async_reset) {
-            if (!event_bindings && !four_state) {
-                throw LoweringError(process.location, "asynchronous reset requires event-mask lowering",
-                                    frontend::InputDiagnosticKind::Unsupported);
-            }
-            validate_async_reset(process, selected_unit->tokens, signals, event_bindings != nullptr);
+        if (!process.async_resets.empty() && !event_bindings && !four_state) {
+            throw LoweringError(process.location, "asynchronous reset requires event-mask lowering",
+                                frontend::InputDiagnosticKind::Unsupported);
         }
+        const auto controls = validate_async_resets(process, selected_unit->tokens, signals, event_bindings != nullptr);
+        const auto reset = four_state && !controls.empty() ? std::optional{controls.front()} : std::nullopt;
         for (const auto& target_name : process_targets) {
             const auto target_location = process_target_locations.find(
                 target_name);
@@ -10666,19 +10742,18 @@ static TIRModule lower_module(
             auto next_value = lower_clocked_process(process.body, target_name,
                 target->second, selected_unit->tokens, process_reads, constants,
                 std::move(hold), four_state, module_counters, environment);
-            if (four_state && process.async_reset)
-                next_value = apply_four_state_reset_gap(std::move(next_value), *process.async_reset);
+            if (target->second.unpacked_memory && target->second.unpacked_memory->abstract_read)
+                continue;
+            if (reset) next_value = apply_four_state_reset_gap(std::move(next_value), *reset);
             if (event_bindings) {
                 event_bindings->state_domains.emplace(target_name, *process.clock);
                 if (process.falling_edge) event_bindings->falling_edge_states.insert(target_name);
-                if (process.async_reset) {
-                    event_bindings->async_resets.emplace(target_name, *process.async_reset);
-                }
+                if (!controls.empty()) event_bindings->async_resets.emplace(target_name, controls);
             }
             result.next_state_equations.push_back(TIREquation{
                 target_name, target->second.width, std::move(next_value),
                 process.location, four_state && process.falling_edge,
-                four_state ? process.async_reset : std::nullopt,
+                reset,
                 four_state ? *process.clock : std::string{}});
         }
     }
@@ -10807,7 +10882,7 @@ static TIRModule lower_module(
 
         const bool sequential = process->kind == frontend::ProcessKind::AlwaysFF;
         std::string clock;
-        std::optional<frontend::AsyncResetSyntax> reset = process->async_reset;
+        std::vector<frontend::AsyncResetSyntax> controls;
         if (sequential) {
             const auto input = process->clock ? process_signals.find(*process->clock) : process_signals.end();
             if (input == process_signals.end() || input->second.width != 1 ||
@@ -10818,14 +10893,13 @@ static TIRModule lower_module(
             record_four_state_edge(result, process->falling_edge);
             if (std::find(result.clocks.begin(), result.clocks.end(), clock) == result.clocks.end())
                 result.clocks.push_back(clock);
-            if (!event_bindings && !four_state && (result.clocks.size() > 1 || reset)) {
+            if (!event_bindings && !four_state && (result.clocks.size() > 1 || !process->async_resets.empty())) {
                 throw LoweringError(process->location, "generated asynchronous reset or multiple clocks require event-mask lowering");
             }
-            if (reset) {
-                validate_async_reset(*process, selected_unit->tokens, process_signals, event_bindings != nullptr);
-                reset->signal = process_signals.at(reset->signal).name;
-            }
+            controls = validate_async_resets(*process, selected_unit->tokens, process_signals, event_bindings != nullptr);
+            for (auto& control : controls) control.signal = process_signals.at(control.signal).name;
         }
+        const auto reset = four_state && !controls.empty() ? std::optional{controls.front()} : std::nullopt;
 
         std::map<std::string, ProcessCoverage> writes;
         const auto make_environment = [&] {
@@ -10915,11 +10989,11 @@ static TIRModule lower_module(
                 if (event_bindings) {
                     event_bindings->state_domains.emplace(storage, clock);
                     if (process->falling_edge) event_bindings->falling_edge_states.insert(storage);
-                    if (reset) event_bindings->async_resets.emplace(storage, *reset);
+                    if (!controls.empty()) event_bindings->async_resets.emplace(storage, controls);
                 }
                 result.next_state_equations.push_back(
                     {storage, width, std::move(value), location, four_state && process->falling_edge,
-                     four_state ? reset : std::nullopt, four_state ? clock : std::string{}});
+                     reset, four_state ? clock : std::string{}});
             };
 
             if (coverage.whole) {
@@ -12793,12 +12867,15 @@ static TIRModule lower_module(
                         event_bindings->falling_edge_states.insert(equation.target);
                     const auto reset = nested_events.async_resets.find(formal_target);
                     if (reset != nested_events.async_resets.end()) {
-                        const auto input = map_reset(reset->second.signal, equation.location);
-                        if (input == domain) {
-                            throw LoweringError(equation.location, "nested asynchronous reset and clock map to the same input");
+                        auto controls = reset->second;
+                        for (auto& control : controls) {
+                            control.signal = map_reset(control.signal, equation.location);
+                            if (control.signal == domain) {
+                                throw LoweringError(equation.location,
+                                    "nested asynchronous reset and clock map to the same input");
+                            }
                         }
-                        event_bindings->async_resets.emplace(equation.target,
-                            frontend::AsyncResetSyntax{input, reset->second.active_high});
+                        event_bindings->async_resets.emplace(equation.target, std::move(controls));
                     }
                 }
                 for (auto& signal : result.signals) {
@@ -13948,9 +14025,9 @@ static void fold_static_event_aliases(TIRModule& model, const EventStateBindings
         if (image->kind == "signal" && image->width == 1) self(self, image->value);
     };
     for (const auto& clock : model.clocks) fold(fold, clock);
-    for (const auto& [target, reset] : bindings.async_resets) {
+    for (const auto& [target, controls] : bindings.async_resets) {
         (void)target;
-        fold(fold, reset.signal);
+        for (const auto& control : controls) fold(fold, control.signal);
     }
 }
 
