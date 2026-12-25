@@ -585,6 +585,10 @@ Result validate_decoded_trace(
     // A lazy trace can discard its previous frame on every lookup. Keep
     // only the expected next-state values when advancing to the next frame.
     std::vector<PackedValue> expected_state;
+    // Sparse snapshots independently validate the read data in the decoded
+    // trace. The first valid read supplies the unconstrained initial word.
+    using Address = std::pair<std::uint64_t, std::uint64_t>;
+    std::vector<std::map<Address, PackedValue>> memories(module.symbolic_memories.size());
     if (trace.size() > 1) expected_state.reserve(module.next_state_equations.size());
     for (std::size_t frame = 0; frame < trace.size(); ++frame) {
         const auto& values = trace[frame];
@@ -632,6 +636,27 @@ Result validate_decoded_trace(
             if (evaluate(equation.expression, values) != values.at(equation.target)) {
                 return {false, "combinational equation replay mismatch for '" +
                     equation.target + "' at frame " + std::to_string(frame)};
+            }
+        }
+        for (std::size_t i = 0; i < memories.size(); ++i) {
+            const auto& memory = module.symbolic_memories[i];
+            auto& contents = memories[i];
+            const auto address = [&](const lowering::TIRMemoryPort& port) {
+                const auto& bits = values.at(port.address);
+                return Address{bits.limb(0), bits.limb(1)};
+            };
+            for (const auto& port : memory.reads) {
+                if (!values.at(port.enabled).any()) continue;
+                const auto& data = values.at(port.data);
+                const auto [entry, inserted] = contents.try_emplace(address(port), data);
+                if (!inserted && entry->second != data) {
+                    return {false, "symbolic memory read replay mismatch for '" + memory.name +
+                        "' at frame " + std::to_string(frame)};
+                }
+            }
+            for (const auto& port : memory.writes) {
+                if (values.at(port.enabled).any())
+                    contents.insert_or_assign(address(port), values.at(port.data));
             }
         }
         if (frame + 1 == trace.size()) continue;

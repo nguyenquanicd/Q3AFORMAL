@@ -304,9 +304,8 @@ endmodule
     assert exact["status"] == "PROPERTIES" and len(exact["properties"]) == 2, exact
 
     memory.write_text(original, encoding="utf-8")
-    too_big = subprocess.run([SOURCE, "properties", memory, "--json"], cwd=root,
-                             capture_output=True, text=True)
-    assert too_big.returncode != 0 and "mem' has 2048 words of 32 bits" in too_big.stdout, too_big
+    symbolic = claim("properties", memory, "--json", cwd=root)
+    assert symbolic["status"] == "PROPERTIES" and len(symbolic["properties"]) == 2, symbolic
 
     memory.write_text(original + "abstract_memory mem\n", encoding="utf-8")
     proof = root / "control-proof"
@@ -331,6 +330,87 @@ endmodule
     messages = json.loads(diagnostic.stdout)["diagnostics"]
     assert any("module 'clockless' has no clock" in message["message"]
                and message["location"]["line"] == 1 for message in messages), messages
+
+
+def report_2412_symbolic_memory(cwd):
+    root = cwd / "report-2412-symbolic-memory"
+    root.mkdir()
+    project = project_from(root, "sparse_ram", """
+module sparse_ram(input logic clk, we, input logic [16:0] ra, rb, wa,
+                  input logic [31:0] wd, output logic [31:0] a, b);
+    logic [31:0] mem [0:65535];
+    assign a = mem[ra];
+    assign b = mem[rb];
+    always_ff @(posedge clk) if (we) mem[wa] <= wd;
+    p_alias: assert property (@(posedge clk) ra[16] || ra != rb || a == b);
+    p_written: assert property (@(posedge clk)
+        we && !wa[16] |=> ra != $past(wa) || a == $past(wd));
+    c_distinct: cover property (@(posedge clk)
+        !ra[16] && !rb[16] && ra != rb && a != b);
+endmodule
+""")
+    with project.open("a", encoding="utf-8") as manifest:
+        manifest.write("option profile Q3A-EVENT-MASK-R18\n")
+    model = json.loads(claim("--lower-project", project, "--json", cwd=root)["tir"])
+    assert len(model["signals"]) < 100 and model["symbolic_memories"][0]["last"] == 65535
+    assert not any(signal["name"] == "mem" for signal in model["signals"])
+
+    for property_name in ("p_alias", "p_written"):
+        for strategy in ("one-shot", "incremental"):
+            output = root / f"{property_name}-{strategy}"
+            search = ("--search", "incremental") if strategy == "incremental" else ()
+            result = claim("check-events", project, "--property", property_name, "--frames", "4",
+                           *search, "--output-dir", output, cwd=root, code=1)
+            assert result["bounded_status"] == "BOUNDED_PASS", result
+
+    proof = root / "alias-proof"
+    proven = claim("prove-events", project, "--engine", "induction", "--k", "1",
+                   "--property", "p_alias", "--output-dir", proof, cwd=root)
+    assert proven["status"] == "PROVEN", proven
+    verified = claim("verify-event-proof", project, "--property", "p_alias",
+                     "--evidence-dir", proof, cwd=root)
+    assert verified["status"] == "PROOF_REVALIDATED", verified
+
+    witness = root / "distinct-witness"
+    covered = claim("check-events", project, "--property", "c_distinct", "--frames", "3",
+                    "--output-dir", witness, cwd=root)
+    assert covered["status"] == "COVERED", covered
+    replay = claim("verify-events", project, "--property", "c_distinct",
+                   "--evidence-dir", witness, cwd=root)
+    assert replay["status"] == "REVALIDATED", replay
+
+
+    signed_ram = project_from(root, "signed_ram", """
+module signed_ram(input logic clk, first_write, last_write,
+    input logic signed [11:0] idx, output logic [15:0] a, b);
+    logic [15:0] mem [-1024:1024];
+    assign a = mem[idx];
+    assign b = mem[idx];
+    always_ff @(posedge clk) begin
+        if (first_write) mem[12'shfff] <= 16'h1234;
+        if (last_write)  mem[12'shfff] <= 16'h4321;
+    end
+    p_same: assert property (@(posedge clk) idx != 12'shfff || a == b);
+    p_priority: assert property (@(posedge clk) last_write |=>
+        idx != 12'shfff || a == 16'h4321);
+    c_outside: cover property (@(posedge clk) idx == 12'sd1500 && a != b);
+endmodule
+""")
+    with signed_ram.open("a", encoding="utf-8") as manifest:
+        manifest.write("option profile Q3A-EVENT-MASK-R18\n")
+    for property_name in ("p_same", "p_priority"):
+        for strategy, search in (("one-shot", ()), ("incremental", ("--search", "incremental"))):
+            checked = claim("check-events", signed_ram, "--property", property_name,
+                            "--frames", "2", *search, "--output-dir", root / f"{property_name}-{strategy}",
+                            cwd=root, code=1)
+            assert checked["bounded_status"] == "BOUNDED_PASS", checked
+    outside = root / "outside"
+    checked = claim("check-events", signed_ram, "--property", "c_outside", "--frames", "2",
+                    "--output-dir", outside, cwd=root)
+    assert checked["status"] == "COVERED", checked
+    checked = claim("verify-events", signed_ram, "--property", "c_outside",
+                    "--evidence-dir", outside, cwd=root)
+    assert checked["status"] == "REVALIDATED", checked
 
 
 def asynchronous_set_reset_priority(cwd):
@@ -9534,6 +9614,7 @@ with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     async_reset_event_edges(root)
     asynchronous_set_reset_priority(root)
     report_2412_clock_memory_and_inspection(root)
+    report_2412_symbolic_memory(root)
     interruption_record_diagnostics(root)
     asynchronous_reset_initial_contract(root)
     hierarchical_event_edges(root)

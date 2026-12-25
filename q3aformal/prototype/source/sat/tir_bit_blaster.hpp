@@ -51,6 +51,7 @@ public:
                                               const std::vector<bool>* allocation_mask = nullptr);
     std::vector<Literal> encode_bits(const lowering::TypedExpression& expression);
     Literal encode_predicate(const lowering::TypedExpression& expression);
+    Literal equal_bits(const std::vector<Literal>& left, const std::vector<Literal>& right);
     void require_true(const lowering::TypedExpression& expression);
     void require_false(const lowering::TypedExpression& expression);
     void constrain_unsigned_sum(const lowering::TypedExpression& expression,

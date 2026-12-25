@@ -84,6 +84,7 @@ TransitionCnfEncoder::TransitionCnfEncoder(
 }
 
 void TransitionCnfEncoder::release_frame_storage() noexcept {
+    symbolic_memories_.clear();
     std::vector<FrameSignals>().swap(frames_);
     std::vector<std::unique_ptr<TirBitBlaster>>().swap(bitblasters_);
     decltype(signal_indices_)().swap(signal_indices_);
@@ -1051,6 +1052,24 @@ void TransitionCnfEncoder::extend_bounded(std::uint64_t transition_count, const 
                           static_cast<std::size_t>(transition_count));
 }
 
+static SymbolicMemoryWindow::Encoding memory_window_encoding(const lowering::UnpackedMemoryShape& shape) {
+    // Keep the full-address, chronological encoding for negative bounds.
+    // Its signed range and alias clauses propagate better in incremental queries.
+    return shape.first < 0 ? SymbolicMemoryWindow::Encoding::LatestAccess
+                           : SymbolicMemoryWindow::Encoding::LatestWrite;
+}
+
+static std::size_t memory_address_key_bits(const lowering::UnpackedMemoryShape& shape) {
+    if (memory_window_encoding(shape) == SymbolicMemoryWindow::Encoding::LatestAccess)
+        return lowering::TIRSymbolicMemory::address_bits;
+    // In-range indices lie in a consecutive interval. The low bits are
+    // injective on that interval, including across zero for signed bounds.
+    auto distance = static_cast<std::uint64_t>(shape.last) - static_cast<std::uint64_t>(shape.first);
+    std::size_t width = 1;
+    while ((distance >>= 1) != 0) ++width;
+    return width;
+}
+
 void TransitionCnfEncoder::encode_frames(
     std::uint64_t transition_count, bool initialize_history_validity,
     bool compact_frames, bool incremental, StartupFrameUse startup,
@@ -1063,12 +1082,19 @@ void TransitionCnfEncoder::encode_frames(
     }
     const auto frame_count = static_cast<std::size_t>(transition_count + 1);
     if (!incremental) {
+        symbolic_memories_.clear();
         frames_.clear();
         bitblasters_.clear();
         deferred_startup_ = {};
         completed_frames_ = 0;
     }
     const auto first_frame = frames_.size();
+    if (first_frame == 0) {
+        for (const auto& memory : module_.symbolic_memories) {
+            symbolic_memories_.emplace_back(solver_, memory_address_key_bits(memory.shape),
+                                            memory.shape.element_width, memory_window_encoding(memory.shape));
+        }
+    }
     const auto added_frames = frame_count - first_frame;
     constexpr auto max_bytes = std::numeric_limits<std::uint64_t>::max();
     constexpr auto per_frame_metadata_bytes = sizeof(FrameSignals) +
@@ -1486,6 +1512,32 @@ void TransitionCnfEncoder::encode_frames(
                 const auto index = equation - module_.combinational_equations.data();
                 consume->combinational_equations[static_cast<std::size_t>(index)].expression = {};
             }
+        }
+        for (std::size_t i = 0; i < symbolic_memories_.size(); ++i) {
+            auto& history = symbolic_memories_[i];
+            const auto& memory = module_.symbolic_memories[i];
+            const auto word = [&](const std::string& signal, std::size_t width) {
+                const auto bits = frames_[frame].at(signal);
+                if (bits.size() < width) throw std::logic_error("missing symbolic memory port bits");
+                solver_.preflight_memory(width * sizeof(Literal));
+                return SymbolicMemoryWindow::Word(bits.begin(), bits.begin() + width);
+            };
+            const auto key_bits = memory_address_key_bits(memory.shape);
+            std::vector<SymbolicMemoryWindow::Access> reads;
+            solver_.preflight_memory(memory.reads.size() * sizeof(SymbolicMemoryWindow::Access));
+            reads.reserve(memory.reads.size());
+            for (const auto& port : memory.reads) {
+                reads.push_back({word(port.address, key_bits), frames_[frame].at(port.enabled).front(),
+                                 word(port.data, memory.shape.element_width)});
+            }
+            // Share the SAT equality literals with any property that
+            // compares these words in the same frame.
+            history.read_frame(std::move(reads), [&](const auto& left, const auto& right) {
+                return bitblaster.equal_bits(left, right);
+            });
+            for (const auto& port : memory.writes)
+                history.write(word(port.address, key_bits), frames_[frame].at(port.enabled).front(),
+                              word(port.data, memory.shape.element_width));
         }
         if (compact_frames) {
             // Share the frame's gates with a same-sample assertion before

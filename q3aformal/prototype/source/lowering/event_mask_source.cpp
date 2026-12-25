@@ -777,6 +777,150 @@ void resolve_product_validity(TIRModule& model) {
     for (auto& equation : validity_equations) model.next_state_equations.push_back(std::move(equation));
 }
 
+
+TypedExpression memory_bound(std::int64_t index, const frontend::SourceLocation& location) {
+    std::string bits = "65'sb";
+    bits += index < 0 ? '1' : '0';
+    const auto value = static_cast<std::uint64_t>(index);
+    for (int bit = 63; bit >= 0; --bit) bits += (value >> bit) & 1 ? '1' : '0';
+    return {"literal", std::move(bits), TIRSymbolicMemory::address_bits, true, location, {}};
+}
+
+TypedExpression add_memory_wire(TIRModule& model, const std::string& name, TypedExpression expression,
+                                const char* role = "internal") {
+    if (std::any_of(model.signals.begin(), model.signals.end(),
+        [&](const auto& signal) { return signal.name == name; })) {
+        throw LoweringError(expression.location, "symbolic memory port name conflicts with RTL: " + name);
+    }
+    TypedExpression wire{"signal", name, expression.width, expression.is_signed, expression.location, {}};
+    model.signals.emplace_back(name, wire.width, wire.is_signed, role, wire.location);
+    if (std::string_view(role) != "input")
+        model.combinational_equations.push_back({name, wire.width, std::move(expression), wire.location});
+    return wire;
+}
+
+TIRMemoryPort materialize_memory_port(TIRModule& model, const TIRSymbolicMemory& memory,
+                                     const std::string& prefix, TypedExpression address,
+                                     TypedExpression data, TypedExpression enabled, bool read) {
+    const auto location = address.location;
+    if (address.width > 64) {
+        throw LoweringError(location, "symbolic memory address exceeds 64 bits: " + memory.name,
+                            frontend::InputDiagnosticKind::Unsupported);
+    }
+    auto index = add_memory_wire(model, prefix + "_address",
+        {"assignment_resize", "", TIRSymbolicMemory::address_bits, true, location, {std::move(address)}});
+    TypedExpression lower{"binary", ">=", 1, false, location, {index, memory_bound(memory.shape.first, location)}};
+    TypedExpression upper{"binary", "<=", 1, false, location, {index, memory_bound(memory.shape.last, location)}};
+    TypedExpression in_range{"binary", "&&", 1, false, location, {std::move(lower), std::move(upper)}};
+    auto active = add_memory_wire(model, prefix + "_enabled",
+        {"binary", "&&", 1, false, location, {std::move(enabled), std::move(in_range)}});
+    auto value = add_memory_wire(model, prefix + "_data", std::move(data), read ? "input" : "internal");
+    return {std::move(index.value), std::move(value.value), std::move(active.value)};
+}
+
+void materialize_symbolic_reads(TIRModule& model) {
+    std::map<std::string, std::size_t> indices;
+    for (const auto& signal : model.signals) {
+        if (!signal.unpacked_memory || !signal.unpacked_memory->symbolic_address) continue;
+        indices.emplace(signal.name, model.symbolic_memories.size());
+        model.symbolic_memories.push_back({signal.name, *signal.unpacked_memory, {}, {}});
+    }
+    if (indices.empty()) return;
+
+    // Visiting expressions can hold references to equations. Stage port
+    // equations separately so that creating a port cannot invalidate them.
+    TIRModule ports;
+    ports.signals = model.signals;
+    std::map<std::pair<std::string, std::string>, std::string> choices;
+    const auto replace = [&](const auto& self, TypedExpression& expression) -> void {
+        for (auto& operand : expression.operands) self(self, operand);
+        if (expression.kind != "symbolic_memory_read") return;
+        const auto name = expression.value.substr(0, expression.value.rfind('.'));
+        const auto index = indices.at(name);
+        auto& memory = model.symbolic_memories[index];
+        auto key = std::make_pair(expression.value, expression_semantic_key(expression.operands.front()));
+        auto [entry, added] = choices.try_emplace(std::move(key));
+        if (added) {
+            const auto prefix = "__q3a_symbolic_memory_" + std::to_string(index) + "_read_" +
+                std::to_string(memory.reads.size());
+            auto port = materialize_memory_port(ports, memory, prefix, std::move(expression.operands.front()),
+                {"signal", "", expression.width, expression.is_signed, expression.location, {}},
+                {"literal", "1'b1", 1, false, expression.location, {}}, true);
+            entry->second = port.data;
+            memory.reads.push_back(std::move(port));
+        }
+        expression.kind = "signal";
+        expression.value = entry->second;
+        expression.operands.clear();
+    };
+    visit_model_expressions(model, [&](auto& expression, auto) { replace(replace, expression); });
+    for (auto position = model.signals.size(); position < ports.signals.size(); ++position)
+        model.signals.push_back(std::move(ports.signals[position]));
+    for (auto& equation : ports.combinational_equations)
+        model.combinational_equations.push_back(std::move(equation));
+}
+
+void materialize_symbolic_writes(TIRModule& model, EventMaskModel& event_model) {
+    if (model.symbolic_memories.empty()) return;
+    std::set<std::string> memory_names;
+    for (std::size_t index = 0; index < model.symbolic_memories.size(); ++index) {
+        auto& memory = model.symbolic_memories[index];
+        memory_names.insert(memory.name);
+        const auto equation = std::find_if(model.next_state_equations.begin(), model.next_state_equations.end(),
+            [&](const auto& candidate) { return candidate.target == memory.name; });
+        const auto declaration = std::find_if(model.signals.begin(), model.signals.end(),
+            [&](const auto& signal) { return signal.name == memory.name; });
+        if (std::any_of(model.initial_values.begin(), model.initial_values.end(),
+                [&](const auto& initial) { return initial.signal == memory.name; }) ||
+            std::any_of(model.combinational_equations.begin(), model.combinational_equations.end(),
+                [&](const auto& candidate) { return candidate.target == memory.name; })) {
+            throw LoweringError(declaration->location, "symbolic memory requires unconstrained initial storage and clocked writes: " +
+                memory.name, frontend::InputDiagnosticKind::Unsupported);
+        }
+        const auto collect = [&](const auto& self, const TypedExpression& value, const TypedExpression& active) -> void {
+            if (value.kind == "signal" && value.value == memory.name) return;
+            if (value.kind == "symbolic_memory_store" && value.value == memory.name) {
+                self(self, value.operands.at(2), active);
+                const auto prefix = "__q3a_symbolic_memory_" + std::to_string(index) + "_write_" +
+                    std::to_string(memory.writes.size());
+                memory.writes.push_back(materialize_memory_port(model, memory, prefix,
+                    value.operands.at(0), value.operands.at(1), active, false));
+                return;
+            }
+            if (value.kind == "conditional" && value.operands.size() == 3) {
+                const auto& predicate = value.operands[0];
+                self(self, value.operands[2],
+                    {"binary", "&&", 1, false, value.location, {active,
+                        {"unary", "!", 1, false, value.location, {predicate}}}});
+                self(self, value.operands[1],
+                    {"binary", "&&", 1, false, value.location, {active, predicate}});
+                return;
+            }
+            throw LoweringError(value.location, "symbolic memory requires whole-element nonblocking writes: " + memory.name,
+                                frontend::InputDiagnosticKind::Unsupported);
+        };
+        if (equation != model.next_state_equations.end()) {
+            collect(collect, equation->expression, {"literal", "1'b1", 1, false, equation->location, {}});
+        }
+        event_model.state_domains.erase(memory.name);
+        event_model.falling_edge_states.erase(memory.name);
+        event_model.async_resets.erase(memory.name);
+    }
+    model.next_state_equations.erase(std::remove_if(model.next_state_equations.begin(), model.next_state_equations.end(),
+        [&](const auto& equation) { return memory_names.count(equation.target) != 0; }), model.next_state_equations.end());
+    const auto check = [&](const auto& self, const TypedExpression& value) -> void {
+        if ((value.kind == "signal" && memory_names.count(value.value)) ||
+            value.kind == "symbolic_memory_store") {
+            throw LoweringError(value.location, "symbolic memory requires an indexed element access: " + value.value,
+                                frontend::InputDiagnosticKind::Unsupported);
+        }
+        for (const auto& operand : value.operands) self(self, operand);
+    };
+    visit_model_expressions(model, [&](const auto& expression, auto) { check(check, expression); });
+    model.signals.erase(std::remove_if(model.signals.begin(), model.signals.end(),
+        [&](const auto& signal) { return memory_names.count(signal.name) != 0; }), model.signals.end());
+}
+
 void materialize_invalid_reads(TIRModule& model, EventMaskModel* event_model) {
     std::map<std::pair<std::string, std::string>, std::string> choices;
     std::set<std::string> names;
@@ -877,6 +1021,7 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
             return result.abstract_memories.count(signal.name) != 0;
         }), model.signals.end());
     }
+    materialize_symbolic_reads(model);
     materialize_invalid_reads(result.transition, &result);
     for (const auto& [name, value] : design.event_fixed_inputs) {
         const auto signal = std::find_if(model.signals.begin(), model.signals.end(),
@@ -944,6 +1089,8 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
         if (property.consequent) include(*property.consequent);
     }
     const bool physical_clocks = derived_clocks || clock_read != nullptr || !falling_clocks.empty();
+    if (physical_clocks && !model.symbolic_memories.empty())
+        throw std::invalid_argument("symbolic memory requires Event Mask inputs with logical clock edges");
     const auto falling_domain = [](const std::string& clock) { return "negedge " + clock; };
     if (!physical_clocks) {
         model.signals.erase(std::remove_if(model.signals.begin(), model.signals.end(),
@@ -1692,6 +1839,7 @@ EventMaskModel lower_free_event_mask(const std::vector<frontend::SyntaxUnit>& un
     model.semantic_profile = frontend::is_event_mask_synthesis_profile(design.profile_id)
         ? design.profile_id : kFreeEventMaskProfile;
     model.clocks.assign(1, kGlobalEventStep);
+    materialize_symbolic_writes(model, result);
     return result;
 }
 

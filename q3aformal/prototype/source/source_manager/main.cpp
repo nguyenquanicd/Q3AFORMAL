@@ -5447,6 +5447,11 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
         const std::function<void()> source_checkpoint = [&memory] { memory.check(); };
         auto model = prepared ? *prepared : lower_event_project(project, !consume_model, source_checkpoint);
         if (prepared) memory.check();
+        const bool symbolic_memory = !model.transition.symbolic_memories.empty();
+        if (symbolic_memory && (reduce_model || (proving && !induction) || !invariant_seed.empty())) {
+            throw std::invalid_argument(
+                "symbolic memory uses the full bounded model or --engine induction without a PDR seed");
+        }
         const auto sequence_monitor_state_bits = std::count_if(
             model.transition.signals.begin(), model.transition.signals.end(), [](const auto& signal) {
                 return signal.role == "history_valid" && signal.name.rfind("__q3a_pdr_monitor_", 0) == 0;
@@ -6225,7 +6230,7 @@ int development_events(int argc, const char* const* argv, DevelopmentEventMode m
         const auto check_incremental_invariant = [&] {
             if (checked_incremental_invariant) return *checked_incremental_invariant;
             checked_incremental_invariant = false;
-            if (has_pending_assumptions) return false;
+            if (has_pending_assumptions || symbolic_memory) return false;
             enter_stage("incremental_invariant");
             control.check_control(true);
             const auto now = ProofCommand::Clock::now();

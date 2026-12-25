@@ -6,11 +6,22 @@ $PSNativeCommandUseErrorActionPreference = $false
 $prototype = Split-Path -Parent $PSScriptRoot
 $exe = if ($ExecutablePath) { (Resolve-Path -LiteralPath $ExecutablePath).Path }
     else { Join-Path $prototype 'bin/q3aformal-sourcecheck.exe' }
-$manifest = Join-Path $prototype 'counter4-fail.q3a'
 $root = (New-Item -ItemType Directory -Path (
     Join-Path ([IO.Path]::GetTempPath()) ('q3a-console-test-' + [guid]::NewGuid()))).FullName
 
 try {
+    # Keep BMC active after elaboration so the console event can reach a live proof.
+    # The old counterexample fixture could finish at frame one.
+    $manifest = Join-Path $root 'console-cancel.q3a'
+    @('Q3AFORMAL_PROJECT 1', 'top cancel_workload', 'source "cancel_workload.sv"') |
+        Set-Content -LiteralPath $manifest -Encoding ascii
+    @'
+module cancel_workload(input logic clk, input logic [63:0] data, output logic [63:0] value);
+    always_ff @(posedge clk) value <= data;
+    p_registered: assert property (@(posedge clk) 1'b1 |=> value == $past(data));
+endmodule
+'@ | Set-Content -LiteralPath (Join-Path $root 'cancel_workload.sv') -Encoding ascii
+
     $probe = Join-Path $root 'probe.exe'
     & $Compiler -std=c++17 -O2 -Wall -Wextra -Wpedantic -static -municode (
         Join-Path $PSScriptRoot 'console_cancel_probe.cpp') -o $probe
@@ -31,8 +42,8 @@ try {
             @(
                 'Q3AFORMAL_BATCH 1'
                 'memory_mib 1024'
-                'job slow bmc p_wraps_to_zero 10000 20000'
-                'job skipped bmc p_wraps_to_zero 1 20000'
+                'job slow bmc p_registered 10000 20000'
+                'job skipped bmc p_registered 1 20000'
             ) | Set-Content -LiteralPath (Join-Path $run 'plan.q3b')
         }
         $start = [Diagnostics.ProcessStartInfo]::new()

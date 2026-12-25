@@ -481,6 +481,15 @@ Literal TirBitBlaster::reduce_or(const std::vector<Literal>& bits) {
     return result;
 }
 
+Literal TirBitBlaster::equal_bits(const std::vector<Literal>& left, const std::vector<Literal>& right) {
+    if (left.size() != right.size()) throw std::logic_error("bit equality requires equal operand widths");
+    std::vector<Literal> equal;
+    equal.reserve(left.size());
+    for (std::size_t bit = 0; bit < left.size(); ++bit)
+        equal.push_back(static_cast<Literal>(-make_xor(left[bit], right[bit])));
+    return reduce_and(equal);
+}
+
 Literal TirBitBlaster::reduce_and(const std::vector<Literal>& bits) {
     auto result = constant(true);
     for (const auto bit : bits) result = make_and(result, bit);
@@ -858,13 +867,7 @@ std::vector<Literal> TirBitBlaster::encode_binary(
                                                signed_equality);
         const auto extended_right = extend_bits(right, comparison_width,
                                                 signed_equality);
-        std::vector<Literal> equal_bits;
-        equal_bits.reserve(comparison_width);
-        for (std::size_t index = 0; index < comparison_width; ++index) {
-            equal_bits.push_back(static_cast<Literal>(-make_xor(
-                extended_left[index], extended_right[index])));
-        }
-        const auto equal = reduce_and(equal_bits);
+        const auto equal = equal_bits(extended_left, extended_right);
         if (expression.width != 1) fail(expression, "equality operator result must be one bit");
         return {expression.value == "==" || expression.value == "==="
             ? equal : static_cast<Literal>(-equal)};

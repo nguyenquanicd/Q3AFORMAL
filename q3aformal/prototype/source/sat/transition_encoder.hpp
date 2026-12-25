@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tir_bit_blaster.hpp"
+#include "symbolic_memory_window.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -209,6 +210,7 @@ private:
     std::vector<Literal> frame_local_literals_;
 
     Solver& solver_;
+    std::vector<SymbolicMemoryWindow> symbolic_memories_;
     const lowering::TIRModule& module_;
     std::unordered_map<std::string_view, std::size_t> signal_indices_;
     std::vector<std::unique_ptr<TirBitBlaster>> bitblasters_;

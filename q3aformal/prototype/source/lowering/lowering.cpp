@@ -1912,6 +1912,8 @@ private:
         if (shape.abstract_read) {
             fallback = {"abstract_memory_read", storage.value + "." + std::to_string(source_index),
                 shape.element_width, shape.element_signed, location, {address}};
+        } else if (shape.symbolic_address) {
+            fallback.kind = "symbolic_memory_read";
         } else if (!try_memory_constant(address, shape, fallback, read)) {
             if (large_event_memory(shape, storage.width)) {
                 // Event memory is flattened with the lowest numeric address at bit zero.
@@ -5158,6 +5160,11 @@ TypedExpression lower_process_statement(
                 environment, shape.element_width, true, four_state);
             convert_context_operand(value, shape.element_width, shape.element_signed);
             if (shape.abstract_read) return fallback;
+            if (shape.symbolic_address) {
+                environment.record_write(target, {0, target_signal.width}, target_signal.width);
+                return {"symbolic_memory_store", target, target_signal.width, false, statement.location,
+                    {address, std::move(value), std::move(fallback)}};
+            }
             std::optional<std::int64_t> fixed;
             try {
                 fixed = index_parser.evaluate_constant_integer(address);
@@ -10213,7 +10220,13 @@ static TIRModule lower_module(
         const auto max_bits = dynamic_packed_reads ? PackedValue::max_storage_width : 4096U;
         const auto max_cells = dynamic_packed_reads ? max_bits : 64U;
         const bool abstract_read = elaborated.event_abstract_memories.count(name) != 0;
-        if (!abstract_read && (distance >= max_cells || memory.element.width > max_bits / (distance + 1))) {
+        const bool oversized = distance >= max_cells || memory.element.width > max_bits / (distance + 1);
+        const bool symbolic_address = !abstract_read && oversized && dynamic_packed_reads &&
+            !four_state && memory.element.width <= max_bits &&
+            memory.element.name == name &&
+            std::any_of(elaborated.top.memories.begin(), elaborated.top.memories.end(),
+                [&](const auto& declared) { return &memory == &declared; });
+        if (!abstract_read && oversized && !symbolic_address) {
             const auto words = distance == std::numeric_limits<std::uint64_t>::max()
                 ? std::string("18446744073709551616") : std::to_string(distance + 1);
             throw LoweringError(memory.element.location, "event memory '" + name + "' has " + words +
@@ -10221,14 +10234,14 @@ static TIRModule lower_module(
                 std::to_string(max_cells) + " words and " + std::to_string(max_bits) + " packed bits",
                 frontend::InputDiagnosticKind::Unsupported);
         }
-        const auto cells = abstract_read ? 1U : distance + 1;
+        const auto cells = (abstract_read || symbolic_address) ? 1U : distance + 1;
         TIRSignal signal{std::move(name), memory.element.width * cells, false, "internal", memory.element.location};
         std::optional<frontend::PackedBounds> packed_bounds;
         if (memory.element.packed_left_index && memory.element.packed_right_index) {
             packed_bounds.emplace(*memory.element.packed_left_index, *memory.element.packed_right_index);
         }
         signal.unpacked_memory = UnpackedMemoryShape{first, last, memory.element.width, memory.element.is_signed,
-            memory.left > memory.right, std::move(packed_bounds), abstract_read};
+            memory.left > memory.right, std::move(packed_bounds), abstract_read, symbolic_address};
         return signal;
     };
     for (const auto& memory : elaborated.top.memories) {
@@ -10731,7 +10744,8 @@ static TIRModule lower_module(
                 process.location, {}};
             CombinationalEnvironment environment;
             environment.subprograms = &top_functions;
-            if (target->second.unpacked_memory && large_event_memory(*target->second.unpacked_memory, target->second.width))
+            if (target->second.unpacked_memory && !target->second.unpacked_memory->symbolic_address &&
+                large_event_memory(*target->second.unpacked_memory, target->second.width))
                 environment.loop_value_writer = &emit_loop_value;
             auto next_value = lower_clocked_process(process.body, target_name,
                 target->second, selected_unit->tokens, process_reads, constants,
@@ -14219,6 +14233,31 @@ void serialize_tir_into(Output& output, const TIRModule& module, std::string_vie
             "\"file\":" + quote_json_string(signal.location.file) +
             ",\"line\":" + std::to_string(signal.location.line) +
             ",\"column\":" + std::to_string(signal.location.column) + "}}";
+    }
+    if (!module.symbolic_memories.empty()) {
+        output += "],\"symbolic_memories\":[";
+        const auto write_ports = [&](const std::vector<TIRMemoryPort>& ports) {
+            const char* separator = "";
+            for (const auto& port : ports) {
+                output += std::string(separator) + "{\"address\":" + quote_json_string(port.address) +
+                    ",\"data\":" + quote_json_string(port.data) +
+                    ",\"enabled\":" + quote_json_string(port.enabled) + "}";
+                separator = ",";
+            }
+        };
+        const char* separator = "";
+        for (const auto& memory : module.symbolic_memories) {
+            output += std::string(separator) + "{\"name\":" + quote_json_string(memory.name) +
+                ",\"first\":" + std::to_string(memory.shape.first) +
+                ",\"last\":" + std::to_string(memory.shape.last) +
+                ",\"element_width\":" + std::to_string(memory.shape.element_width) +
+                ",\"reads\":[";
+            write_ports(memory.reads);
+            output += "],\"writes\":[";
+            write_ports(memory.writes);
+            output += "]}";
+            separator = ",";
+        }
     }
     output += "],\"parameters\":[";
     for (std::size_t i = 0; i < module.parameters.size(); ++i) {

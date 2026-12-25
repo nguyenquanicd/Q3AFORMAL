@@ -52,13 +52,15 @@ int wmain(int argc, wchar_t** argv) {
     if (!FreeConsole()) return fail("cannot detach the launcher console");
     if (!AllocConsole()) return fail("cannot allocate the private proof console");
     if (const auto window = GetConsoleWindow()) ShowWindow(window, SW_HIDE);
+    // An ignored Ctrl+C setting can be inherited by the child independently of handlers.
+    if (!SetConsoleCtrlHandler(nullptr, FALSE)) return fail("cannot enable Ctrl+C on the private console");
     if (!SetConsoleCtrlHandler(ignore_probe_event, TRUE)) return fail("cannot register launcher handler");
     std::wstring arguments = quoted(argv[1]) + (batch ? L" prove-batch " : L" prove ") + quoted(argv[2]);
     if (batch) {
         arguments += L" --plan plan.q3b --output-dir batch-result";
     } else {
         if (cause == L"ctrl_c") arguments += L" --run-record console-explicit.json";
-        arguments += L" --engine bmc --property p_wraps_to_zero --frames 10000 --bundle-dir witness";
+        arguments += L" --engine bmc --property p_registered --frames 10000 --bundle-dir witness";
     }
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);

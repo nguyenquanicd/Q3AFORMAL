@@ -37,6 +37,7 @@ struct UnpackedMemoryShape {
     bool descending = false;
     std::optional<frontend::PackedBounds> element_packed_bounds = std::nullopt;
     bool abstract_read = false;
+    bool symbolic_address = false;
 };
 
 struct TIRSignal {
@@ -286,6 +287,21 @@ struct TIRCoverageOverlap {
     frontend::SourceLocation location;
 };
 
+struct TIRMemoryPort {
+    std::string address;
+    std::string data;
+    std::string enabled;
+};
+
+struct TIRSymbolicMemory {
+    std::string name;
+    UnpackedMemoryShape shape;
+    std::vector<TIRMemoryPort> reads;
+    std::vector<TIRMemoryPort> writes;
+    // One sign bit distinguishes unsigned 64-bit addresses from negative indices.
+    static constexpr std::size_t address_bits = 65;
+};
+
 struct TIRModule {
     std::string schema_version = "Q3A-TIR-0.5";
     std::string semantic_profile;
@@ -307,6 +323,7 @@ struct TIRModule {
     std::map<std::string, bool> four_state_async_resets;
     bool four_state_falling_edge = false;
     bool four_state_rising_edge_used = false;
+    std::vector<TIRSymbolicMemory> symbolic_memories;
 
     bool four_state_mixed_edges() const {
         return four_state_falling_edge && four_state_rising_edge_used;

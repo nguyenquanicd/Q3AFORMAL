@@ -99,6 +99,8 @@ std::string guard_initial_inputs(lowering::TIRModule& model,
 
 PreparedModel prepare_model(const lowering::TIRModule& model,
     const std::string& name, const MemoryBudget& memory, bool guard_startup_inputs) {
+    if (!model.symbolic_memories.empty())
+        throw std::invalid_argument("PDR does not support symbolic memory; use bounded search or induction");
     const auto target = std::find_if(model.properties.begin(), model.properties.end(),
         [&](const auto& candidate) { return candidate.name == name; });
     if (target == model.properties.end() || (target->kind != "assert" && target->kind != "cover")) {
