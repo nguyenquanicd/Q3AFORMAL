@@ -413,6 +413,67 @@ endmodule
     assert checked["status"] == "REVALIDATED", checked
 
 
+def event_compound_clock_and_reset(cwd):
+    root = cwd / "event-compound-controls"
+    root.mkdir()
+    profile = "option profile Q3A-EVENT-MASK-R18"
+
+    def check(project, prop, pattern, label):
+        output = root / label
+        result = claim("check-events", project, "--property", prop, "--frames", "4",
+                       "--cover-input-pattern", pattern, "--output-dir", output, cwd=root)
+        assert result["status"] == "COVERED" and result["global_step"] == 3, result
+        assert claim("verify-events", project, "--property", prop, "--evidence-dir", output,
+                     cwd=root)["status"] == "REVALIDATED"
+
+    reset = project_from(root, "mixed_reset", """
+module mixed_reset(input logic clk, obs, port_reset_n, src_data, d, bypass,
+                   output logic q = 1'b1, mux_q = 1'b1, port_q = 1'b1);
+    logic [1:0] src = 2'b01;
+    always_ff @(posedge clk) src <= {1'b0, src_data};
+    wire reset_n = src[0] | bypass;
+    wire mux_reset_n = bypass ? port_reset_n : src[0];
+    wire port_mux_reset_n = bypass ? port_reset_n : 1'b1;
+    always_ff @(posedge clk or negedge reset_n)
+        if (!reset_n) q <= 1'b0; else q <= d;
+    always_ff @(posedge clk or negedge mux_reset_n)
+        if (!mux_reset_n) mux_q <= 1'b0; else mux_q <= d;
+    always_ff @(posedge clk or negedge port_mux_reset_n)
+        if (!port_mux_reset_n) port_q <= 1'b0; else port_q <= d;
+    c_reset: cover property (@(posedge obs) !obs && !q && !mux_q && port_q);
+    c_input: cover property (@(posedge obs) !obs && q && !mux_q && !port_q);
+endmodule
+""")
+    with reset.open("a", encoding="utf-8") as manifest:
+        manifest.write(profile + "\n")
+    check(reset, "c_reset", "clk=01111,obs=00010,port_reset_n=11111,src_data=00000,d=11111,bypass=00000",
+          "register-assertion-after-clock")
+    check(reset, "c_reset", "clk=01111,obs=00010,port_reset_n=11111,src_data=00000,d=11111,bypass=11000",
+          "port-assertion-with-clock-held")
+    check(reset, "c_reset", "clk=01111,obs=00010,port_reset_n=11111,src_data=00000,d=11111,bypass=00111",
+          "reset-release-holds-state")
+    check(reset, "c_input", "clk=00000,obs=00010,port_reset_n=11000,src_data=00000,d=11111,bypass=11111",
+          "input-mux-assertion")
+
+    clock = project_from(root, "inverted_clock_mux", """
+module inverted_clock_mux(input logic clk_a, clk_b, obs, select_b, d, output logic q = 1'b0);
+    wire inverse_a = ~clk_a;
+    wire capture = select_b ? clk_b : inverse_a;
+    always_ff @(posedge capture) q <= d;
+    c_capture: cover property (@(posedge obs) q);
+    c_hold: cover property (@(posedge obs) !q);
+endmodule
+""")
+    with clock.open("a", encoding="utf-8") as manifest:
+        manifest.write(profile + "\n")
+    check(clock, "c_capture", "clk_a=11000,clk_b=00000,obs=00010,select_b=00000,d=11111",
+          "falling-source-captures")
+    check(clock, "c_hold", "clk_a=11000,clk_b=00000,obs=00010,select_b=11111,d=11111",
+          "unselected-falling-source-holds")
+    check(clock, "c_capture", "clk_a=11111,clk_b=11111,obs=00010,select_b=00111,d=11111",
+          "select-transition-captures")
+
+
 def asynchronous_set_reset_priority(cwd):
     from itertools import product
 
@@ -668,14 +729,14 @@ endmodule
     rejected = subprocess.run([SOURCE, "dev-check-events", bad, "--property", "c_left_reset",
                                "--output-dir", root / "bad", "--frames", "1"], cwd=root,
                               capture_output=True, encoding="utf-8", timeout=60)
-    assert rejected.returncode != 0 and "asynchronous reset requires a direct alias, input-only Boolean expression or supported register bit" in rejected.stderr
+    assert rejected.returncode != 0 and "asynchronous reset requires a one-bit non-clock" in rejected.stderr
 
     bad = project_from(root, "generated_reset", src.replace("module event_hierarchy(",
         "module generated_reset(").replace("assign reset_pipe = rst_a_n;", "assign reset_pipe = rst_a_n & rst_b_n;"))
     rejected = subprocess.run([SOURCE, "dev-check-events", bad, "--property", "c_left_reset",
                                "--output-dir", root / "generated-reset", "--frames", "1"], cwd=root,
                               capture_output=True, encoding="utf-8", timeout=60)
-    assert rejected.returncode != 0 and "asynchronous reset requires a direct alias, input-only Boolean expression or supported register bit" in rejected.stderr
+    assert rejected.returncode != 0 and "asynchronous reset requires a one-bit non-clock" in rejected.stderr
 
 
 
@@ -6524,8 +6585,8 @@ endmodule
                  cwd=workspace)["status"] == "REVALIDATED"
 
     for before, after, diagnostic in (
-        ("clk & en_held", "clk & en", "derived clock requires"),
-        ("en_held = en", "en_held = q", "derived clock requires"),
+        ("clk & en_held", "clk & en", "derived clock must be a one-bit input"),
+        ("en_held = en", "en_held = q", "derived clock must be a one-bit input"),
         ("if (gated) held_data = q", "if (q) held_data = d", "latch guard can change"),
     ):
         (workspace / "gated_probe.sv").write_text(source.replace(before, after), encoding="utf-8")
@@ -9613,6 +9674,7 @@ with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     extended(root)
     async_reset_event_edges(root)
     asynchronous_set_reset_priority(root)
+    event_compound_clock_and_reset(root)
     report_2412_clock_memory_and_inspection(root)
     report_2412_symbolic_memory(root)
     interruption_record_diagnostics(root)
