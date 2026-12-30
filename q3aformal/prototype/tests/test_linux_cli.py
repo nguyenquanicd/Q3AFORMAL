@@ -8529,6 +8529,49 @@ endmodule
         assert rejected.returncode == 2 and diagnostic in rejected.stderr, rejected.stderr
 
 
+def unpacked_element_width_queries(cwd):
+    root = cwd / "unpacked-element-width"
+    root.mkdir()
+    project = project_from(root, "element_width", """
+module element_width #(parameter int WIDTH = 5)
+    (input logic clk, rst_n, input logic [WIDTH-1:0] a, b, output logic [WIDTH-1:0] q);
+    logic [WIDTH-1:0] words [0:3];
+    localparam int ELEMENT_WIDTH = $bits(words[1]);
+    localparam int OUTSIDE_WIDTH = $bits(words[-1]);
+    logic [2:0] generate_checks;
+    always_comb begin
+        words[0] = a;
+        for (int idx = 1; idx < 4; idx++)
+            words[idx] = $bits(words[idx])'(words[idx-1] ^ b);
+    end
+    for (genvar stage = 1; stage < 4; stage++) begin : g_width
+        assign generate_checks[stage-1] = $bits(words[stage]) == WIDTH;
+    end
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) q <= '0; else q <= words[3];
+    p_width: assert property (@(posedge clk) disable iff (!rst_n)
+        ELEMENT_WIDTH == WIDTH && OUTSIDE_WIDTH == WIDTH && $bits(words[1][0]) == 1 &&
+        (&generate_checks) && words[3] == (a ^ b));
+endmodule
+""")
+    manifest = project.read_text(encoding="utf-8") + "option profile Q3A-EVENT-MASK-R18\n"
+    for width in (5, 9):
+        project.write_text(manifest + f"parameter WIDTH {width}\n", encoding="utf-8")
+        assert claim("--elaborate-project", project, "--json", cwd=root)["status"] == "ELABORATED"
+        proof = root / f"proof-{width}"
+        assert claim("prove-events", project, "--property", "p_width",
+                     "--output-dir", proof, cwd=root)["status"] == "PROVEN"
+        assert claim("verify-event-proof", project, "--property", "p_width",
+                     "--evidence-dir", proof, cwd=root)["status"] == "PROOF_REVALIDATED"
+
+    rtl = root / "element_width.sv"
+    rtl.write_text(rtl.read_text(encoding="utf-8").replace(
+        "$bits(words[1]);", "$bits(words[unknown_index]);"), encoding="utf-8")
+    rejected = subprocess.run([SOURCE, "--elaborate-project", project, "--json"], cwd=root,
+                              capture_output=True, encoding="utf-8", timeout=60)
+    assert rejected.returncode == 2 and "$bits element index requires" in rejected.stderr, rejected.stderr
+
+
 def packed_expression_width_queries(cwd):
     workspace = cwd / "packed-expression-width"
     workspace.mkdir()
@@ -9817,6 +9860,7 @@ with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     four_state_extended_sample_bound(root)
     enum_typed_parameters(root)
     packed_type_width_queries(root)
+    unpacked_element_width_queries(root)
     packed_expression_width_queries(root)
     static_indexed_part_selects(root)
     wide_packed_trace_replay(root)

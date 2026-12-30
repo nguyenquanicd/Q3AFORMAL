@@ -6625,6 +6625,16 @@ private:
             return PackedType{signal.type, signal.is_signed, signal.packed_range, signal.enum_type,
                 signal.packed_fields, signal.additional_packed_ranges};
         }
+        if (unpacked_element) {
+            // Event Mask can classify this declaration as a combinational
+            // array after parsing the module. Its element type is already known.
+            for (const auto& memory : current_module_.memories) {
+                const auto& element = memory.element;
+                if (element.name != name) continue;
+                return PackedType{element.type, element.is_signed, element.packed_range, element.enum_type,
+                    element.packed_fields, element.additional_packed_ranges};
+            }
+        }
         for (const auto& port : current_module_.ports) {
             if (port.name != name || port.unpacked_range.has_value() != unpacked_element) continue;
             return PackedType{port.type, port.is_signed, port.packed_range, port.enum_type,
