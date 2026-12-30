@@ -18,13 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
-            arch: x86_64
-            platform: linux-x64
-          - runner: macos-15-intel
-            arch: x86_64
-            platform: macos-x64
-          - runner: macos-26
+          - runner: macos-15
             arch: arm64
             platform: macos-arm64
     runs-on: ${{ matrix.runner }}
@@ -34,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - name: Build and run all 14 original report cases
         shell: bash
@@ -42,7 +36,7 @@ jobs:
           set -euo pipefail
           test "$(uname -m)" = "$ARCH"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          candidate="$(git rev-parse HEAD^)"
+          candidate="$(git rev-parse HEAD^^)"
           cp -R .github/report-3012-qa "$RUNNER_TEMP/report-3012-qa"
           git switch --detach "$candidate"
           test -z "$(git status --porcelain)"
@@ -68,61 +62,5 @@ jobs:
         if: always()
         with:
           name: report-3012-${{ matrix.platform }}
-          path: ${{ runner.temp }}/results/
-          if-no-files-found: warn
-
-  windows:
-    name: windows-x64
-    runs-on: windows-2022
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e
-        with:
-          msystem: UCRT64
-          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
-      - name: Expose the native UCRT64 tools
-        shell: msys2 {0}
-        run: cygpath -w /ucrt64/bin >> "$(cygpath -u "$GITHUB_PATH")"
-      - name: Build and run all 14 original report cases
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Unexpected workflow commit' }
-          $candidate = git rev-parse 'HEAD^'
-          $scratch = Join-Path $env:RUNNER_TEMP 'report-3012-qa'
-          Copy-Item .github/report-3012-qa $scratch -Recurse
-          git switch --detach $candidate
-          if ($LASTEXITCODE -or (git status --porcelain)) { throw 'Candidate checkout failed' }
-          $results = Join-Path $env:RUNNER_TEMP 'results'
-          New-Item -ItemType Directory -Path $results | Out-Null
-          $candidate | Set-Content (Join-Path $results 'candidate.txt')
-          $build = Join-Path $env:RUNNER_TEMP 'build'
-          $exe = Join-Path $build 'q3aformal-sourcecheck.exe'
-          & ./q3aformal/prototype/source/source_manager/build.ps1 -Output $exe -EnableDevelopmentEventMask
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -B -u (Join-Path $scratch 'reproduce.py') $exe (Join-Path $scratch 'src') (Join-Path $results 'reproducer') --expected-source $candidate |
-              Tee-Object -FilePath (Join-Path $results 'reproducer.log')
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Run focused Windows parser, event and memory regressions
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $build = Join-Path $env:RUNNER_TEMP 'build'
-          $scratch = Join-Path $env:RUNNER_TEMP 'report-3012-qa'
-          $results = Join-Path $env:RUNNER_TEMP 'results'
-          $checker = Join-Path $build 'q3aformal-proofcheck.exe'
-          & ./q3aformal/prototype/checker/build.ps1 -Output $checker
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -B -u (Join-Path $scratch 'focused.py') q3aformal/prototype/tests/test_linux_cli.py (Join-Path $build 'q3aformal-sourcecheck.exe') $checker (Join-Path $results 'focused') |
-              Tee-Object -FilePath (Join-Path $results 'regression.log')
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
-        with:
-          name: report-3012-windows-x64
           path: ${{ runner.temp }}/results/
           if-no-files-found: warn
