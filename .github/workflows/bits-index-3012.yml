@@ -1,0 +1,156 @@
+name: Report 3012 native qualification
+on:
+  push:
+    branches: [codex/bits-index-3012-ci]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+  PYTHONUTF8: '1'
+
+jobs:
+  unix:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            platform: linux-x64
+          - runner: macos-15-intel
+            arch: x86_64
+            platform: macos-x64
+          - runner: macos-26
+            arch: arm64
+            platform: macos-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Build and run Report 3012 and compound index regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          candidate="$(git rev-parse HEAD^)"
+          git switch --detach "$candidate"
+          test -z "$(git status --porcelain)"
+          mkdir -p "$RUNNER_TEMP/results"
+          echo "$candidate" > "$RUNNER_TEMP/results/candidate.txt"
+          os_args=()
+          if [[ "$(uname -s)" == Darwin ]]; then
+            sw_vers
+            os_args+=("-DCMAKE_OSX_ARCHITECTURES=$ARCH" "-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0")
+          fi
+          cmake -S q3aformal -B "$RUNNER_TEMP/build" -DCMAKE_BUILD_TYPE=Release -DQ3A_BUILD_DEVELOPMENT_PROFILES=ON "${os_args[@]}"
+          cmake --build "$RUNNER_TEMP/build" --parallel 3
+          python3 -B -u q3aformal/prototype/tests/report_3012.py "$RUNNER_TEMP/build/q3aformal-sourcecheck" \
+            "$RUNNER_TEMP/results/reproducer" --development | tee "$RUNNER_TEMP/results/reproducer.log"
+      - name: Run all CTest regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctest --test-dir "$RUNNER_TEMP/build" -V --output-on-failure --no-tests=error \
+            | tee "$RUNNER_TEMP/results/regression.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: report-3012-${{ matrix.platform }}
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: warn
+
+  windows:
+    name: windows-x64
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
+      - name: Expose the native UCRT64 tools
+        shell: msys2 {0}
+        run: cygpath -w /ucrt64/bin >> "$(cygpath -u "$GITHUB_PATH")"
+      - name: Build and run Report 3012 and compound index regressions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Unexpected workflow commit' }
+          $candidate = git rev-parse 'HEAD^'
+          git switch --detach $candidate
+          if ($LASTEXITCODE -or (git status --porcelain)) { throw 'Candidate checkout failed' }
+          $results = Join-Path $env:RUNNER_TEMP 'results'
+          New-Item -ItemType Directory -Path $results | Out-Null
+          $candidate | Set-Content (Join-Path $results 'candidate.txt')
+          $build = Join-Path $env:RUNNER_TEMP 'build'
+          $exe = Join-Path $build 'q3aformal-sourcecheck.exe'
+          & ./q3aformal/prototype/source/source_manager/build.ps1 -Output $exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B -u q3aformal/prototype/tests/report_3012.py $exe (Join-Path $results 'reproducer') |
+              Tee-Object -FilePath (Join-Path $results 'reproducer.log')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Prepare Windows regression package
+        if: always()
+        shell: pwsh
+        run: |
+          $build = Join-Path $env:RUNNER_TEMP 'build'
+          $distribution = Join-Path $env:RUNNER_TEMP 'results'
+          $checker = Join-Path $build 'q3aformal-proofcheck.exe'
+          & ./q3aformal/prototype/checker/build.ps1 -Output $checker
+          Copy-Item (Join-Path $build 'q3a_build_info.hpp') $distribution
+          $licenses = Join-Path $build 'licenses'
+          New-Item -ItemType Directory -Path $licenses | Out-Null
+          $compilerLicenses = Join-Path (Split-Path (Split-Path (Get-Command g++).Source)) 'share/licenses'
+          Copy-Item -LiteralPath (Join-Path $compilerLicenses gcc) -Destination (Join-Path $licenses 'libstdc++') -Recurse
+          foreach ($component in 'libgcc','crt','libwinpthread') {
+              Copy-Item -LiteralPath (Join-Path $compilerLicenses $component) -Destination $licenses -Recurse
+          }
+          $archive = Join-Path $distribution 'q3aformal-windows-x64.zip'
+          $parameters = @{
+              Archive = $archive
+              CompilerLicenseDirectory = $licenses
+              SourceBuildDirectory = $build
+              ProofCheckerExecutable = $checker
+          }
+          & ./q3aformal/scripts/package_windows.ps1 @parameters |
+              Set-Content -LiteralPath (Join-Path $distribution 'package-audit.json') -Encoding utf8NoBOM
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: native-windows
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: error
+      - name: Run Windows product suites
+        if: always()
+        shell: pwsh
+        run: |
+          $results = Join-Path $env:RUNNER_TEMP 'results'
+          $archive = Join-Path $results 'q3aformal-windows-x64.zip'
+          $bin = 'q3aformal/prototype/bin'
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+          Copy-Item "$env:RUNNER_TEMP/build/*.exe","$env:RUNNER_TEMP/build/q3a_build_info.hpp" $bin
+          $localSuites = @('test_bundle_reopen','test_bundle_run_configuration','test_bundle_source_required','test_checker_corpus','test_cross_engine_trace_agreement','test_drat_independent_full_scan','test_pdr_activation','test_pdr_certificate_configuration','test_pdr_fixed_sequences','test_pdr_temporal_assumptions','test_product_pdr','test_product_vacuity','test_vcd_import','test_product_run_control')
+          $hosted = @(Get-ChildItem q3aformal/prototype/tests/test_*.ps1 | Where-Object { $_.BaseName -cnotin $localSuites } | Select-Object -ExpandProperty BaseName)
+          if ($hosted.Count -ne 106) {throw 'Unexpected regression roster'}
+          & ./q3aformal/prototype/benchmark/run_product_regression.ps1 -Suite $hosted -Archive $archive -OutputDirectory "$results/product" -PerSuiteTimeoutSeconds 900
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: windows-ledger
+          path: |
+            ${{ runner.temp }}/results/product/suites.csv
+            ${{ runner.temp }}/results/product/summary.json
