@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   workflow_call:
   push:
-    branches: [main, codex/windows-120-ci]
+    branches: [main]
 
 permissions:
   contents: read
