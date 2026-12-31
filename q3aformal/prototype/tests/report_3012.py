@@ -13,7 +13,7 @@ VARIANTS = (
 )
 
 
-def verify(executable, directory, sources, prop, profile, parameters=()):
+def write_project(directory, sources, profile, parameters=()):
     directory.mkdir(parents=True)
     project = ["Q3AFORMAL_PROJECT 2", "top top"]
     for name, text in sources.items():
@@ -22,6 +22,10 @@ def verify(executable, directory, sources, prop, profile, parameters=()):
     project.append(f"option profile {profile}")
     project.extend(parameters)
     (directory / "project.q3a").write_text("\n".join(project) + "\n", encoding="utf-8")
+
+
+def verify(executable, directory, sources, prop, profile, parameters=()):
+    write_project(directory, sources, profile, parameters)
 
     def run(*args):
         result = subprocess.run([executable, *args], cwd=directory, encoding="utf-8",
@@ -50,6 +54,28 @@ def verify(executable, directory, sources, prop, profile, parameters=()):
     print(f"{directory.parent.name} / {directory.name}: ELABORATED, PROVEN, certificate verified", flush=True)
 
 
+def check_invalid_indices(executable, root, profile):
+    cases = (
+        ("unknown", "1 + missing", "$bits element index requires"),
+        ("incomplete", "1 + ", "Q3A_PARSE_ERROR"),
+        ("slice", "1:0", "$bits part-select"),
+    )
+    for name, index, diagnostic in cases:
+        directory = root / name
+        rtl = f"""module top(input logic clk);
+  logic [4:0] words [0:3];
+  localparam int W = $bits(words[{index}]);
+  p_width: assert property (@(posedge clk) W == 5);
+endmodule
+"""
+        write_project(directory, {"top.sv": rtl}, profile)
+        result = subprocess.run([executable, "--elaborate-project", "project.q3a", "--json"],
+                                cwd=directory, capture_output=True, encoding="utf-8", timeout=30)
+        if result.returncode != 2 or diagnostic not in result.stderr:
+            raise AssertionError(f"{directory} {result.stdout} {result.stderr}")
+        print(f"{profile} / {name}: rejected as expected", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
@@ -59,8 +85,13 @@ def main():
     exe = args.executable.resolve()
     event = "Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT" if args.development else "Q3A-EVENT-MASK-R18"
     top = (FIXTURES / "top.sv").read_text(encoding="utf-8")
-    for variant in VARIANTS:
-        rtl = (FIXTURES / f"dut_{variant}.sv").read_text(encoding="utf-8")
+    variants = {name: (FIXTURES / f"dut_{name}.sv").read_text(encoding="utf-8") for name in VARIANTS}
+    # Keep the seven original RTL files intact and isolate the two reported expressions.
+    loop = variants["A_procedural_loop_index"]
+    for name, index in (("H_loop_expression", "idx - 1"), ("I_constant_expression", "1 + 0")):
+        variants[name] = loop.replace("$bits(w_arr[idx])", f"$bits(w_arr[{index}])")
+        assert variants[name] != loop
+    for variant, rtl in variants.items():
         root = args.output / variant
         verify(exe, root / "async", {"dut.sv": rtl, "top.sv": top}, "u_chk.p_xor", event)
         sync = rtl.replace("always_ff @(posedge clk or negedge rst_n)", "always_ff @(posedge clk)")
@@ -70,6 +101,7 @@ def main():
 
     widths = (FIXTURES / "widths.sv").read_text(encoding="utf-8")
     for profile in (event, "Q3A-P0-R0.10"):
+        check_invalid_indices(exe, args.output / profile, profile)
         for width in (5, 9):
             verify(exe, args.output / profile / f"width-{width}", {"widths.sv": widths},
                    "p_widths", profile, [f"parameter W {width}"])

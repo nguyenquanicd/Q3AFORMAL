@@ -185,7 +185,7 @@ private:
     }
 
     void reset_item_context() {
-        in_sva_ = in_disable_condition_ = allow_case_equality_ = in_constant_expression_ = false;
+        in_sva_ = in_disable_condition_ = allow_case_equality_ = in_constant_expression_ = in_width_index_ = false;
         in_let_declaration_ = allow_runtime_assignment_pattern_ = inout_driver_expression_ = false;
         parsing_task_ = false;
         sva_formals_in_scope_ = nullptr;
@@ -6672,20 +6672,42 @@ private:
         return std::nullopt;
     }
 
-    void parse_width_query_index() {
-        if (!accept("+")) accept("-");
-        const auto index = advance();
-        if (index.kind == TokenKind::Number) {
-            validate_number(index, {});
-        } else if (index.kind != TokenKind::Identifier || !packed_signal_type(index.text)) {
-            fail(index, "$bits element index requires an integral literal or a declared packed value",
-                 InputDiagnosticKind::Unsupported);
+    // A width query discards the index before lowering, so unresolved operands
+    // must be diagnosed here even though the index value is never evaluated.
+    void check_width_index_name(const Token& name) const {
+        if (at("::")) return; // The scoped operand parser checks package members.
+        if (at("(")) {
+            if (current_module_.functions.count(name.text) || module_lets_.count(name.text)) return;
+        } else {
+            std::vector<PackedRangeSyntax> dimensions;
+            if (packed_signal_type(name.text, &dimensions) && (dimensions.empty() || at("["))) return;
+            for (const auto* declarations : {&current_module_.parameters, &current_module_.localparams}) {
+                for (const auto& parameter : *declarations) {
+                    if (parameter.name == name.text && parameter.type == ScalarType::Untyped &&
+                        !parameter.unpacked_range) return;
+                }
+            }
+        }
+        fail(name, "$bits element index requires an integral expression with declared operands",
+             InputDiagnosticKind::Unsupported);
+    }
+
+    std::optional<PackedRangeSyntax> parse_width_query_index(bool allow_part_select) {
+        const auto previous = in_width_index_;
+        in_width_index_ = true;
+        const auto left = parse_constant_expression_span();
+        in_width_index_ = previous;
+        if (allow_part_select && accept(":")) {
+            const auto right = parse_constant_expression_span();
+            expect("]");
+            return PackedRangeSyntax{left, right};
         }
         if (at(":") || at("+:") || at("-:")) {
             fail(current(), "$bits part-select operands are outside the supported profile",
                  InputDiagnosticKind::Unsupported);
         }
         expect("]");
+        return std::nullopt;
     }
 
     void parse_type_width_query() {
@@ -6719,17 +6741,12 @@ private:
                 if (accept("[")) {
                     // A constant part-select on an integral vector has its own
                     // width, evaluated in the query scope rather than the declaration scope.
-                    if (dimensions.empty() && type.range && type.additional_ranges.empty() && type.fields.empty()) {
-                        const auto saved = index_;
-                        const auto left = parse_constant_expression_span();
-                        if (accept(":")) {
-                            const auto right = parse_constant_expression_span();
-                            expect("]");
-                            type = PackedType{ScalarType::Logic, false, PackedRangeSyntax{left, right}, std::nullopt, {}, {}};
-                            owner_depth = generate_scopes_.size();
-                            continue;
-                        }
-                        index_ = saved;
+                    const bool vector = dimensions.empty() && type.range &&
+                        type.additional_ranges.empty() && type.fields.empty();
+                    if (const auto range = parse_width_query_index(vector)) {
+                        type = PackedType{ScalarType::Logic, false, range};
+                        owner_depth = generate_scopes_.size();
+                        continue;
                     }
                     if (!dimensions.empty()) {
                         dimensions.erase(dimensions.begin());
@@ -6749,7 +6766,6 @@ private:
                         fail(current(), "$bits element selection requires a declared array dimension",
                              InputDiagnosticKind::Unsupported);
                     }
-                    parse_width_query_index();
                     continue;
                 }
                 if (!dimensions.empty() || type.range || !type.additional_ranges.empty() || type.fields.empty()) {
@@ -7112,6 +7128,7 @@ private:
                 if (index_ > first + 1) hierarchical_operands_.emplace(first, std::make_pair(index_, std::move(name)));
             } else {
                 const auto name = advance();
+                if (in_width_index_) check_width_index_name(name);
                 const bool allow_calls = current_module_active_ || function_result_.has_value() || in_let_declaration_;
                 bool let_call = !at("::") && (module_lets_.count(name.text) ||
                     (!active_package_.empty() && package_lets_.count(active_package_ + "::" + name.text)) ||
@@ -7353,6 +7370,7 @@ private:
     bool in_disable_condition_ = false;
     bool allow_case_equality_ = false;
     bool in_constant_expression_ = false;
+    bool in_width_index_ = false;
     std::optional<std::size_t> active_size_cast_prefix_;
     bool allow_runtime_assignment_pattern_ = false;
     std::size_t runtime_assignment_pattern_depth_ = 0;
