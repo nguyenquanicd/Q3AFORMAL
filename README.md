@@ -19,7 +19,7 @@ Q3AFORMAL là công cụ formal verification cho thiết kế RTL ASIC viết b�
 | | |
 | --- | --- |
 | **Authors / Tác giả** | Nguyễn Đắc Tâm và Nguyễn Quân |
-| **Latest release / Bản mới nhất** | [**R18.5**](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r18.5) |
+| **Latest release / Bản mới nhất** | [**R18.6**](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r18.6) |
 | **Platforms / Nền tảng** | [Windows, Ubuntu, macOS](#platforms-and-downloads--nền-tảng-và-gói-tải) |
 | **License / Giấy phép** | [Apache License 2.0](LICENSE) |
 
@@ -54,11 +54,12 @@ Chạy `q3aformal-sourcecheck.exe gui` để mở GUI. Chọn **Open bundle** đ
 
 ## Version and documentation / Phiên bản và tài liệu
 
-**R18.5** is the current stable release for Windows x64, Ubuntu 24.04 x86-64 and macOS 15 on Apple silicon and Intel. / **R18.5** là bản ổn định mới nhất cho Windows x64, Ubuntu 24.04 x86-64 và macOS 15 trên Apple silicon và Intel.
+**R18.6** is the current stable release for Windows x64, Ubuntu 24.04 x86-64 and macOS 15 on Apple silicon and Intel. / **R18.6** là bản ổn định mới nhất cho Windows x64, Ubuntu 24.04 x86-64 và macOS 15 trên Apple silicon và Intel.
 
 | Version / Phiên bản | Status / Trạng thái |
 | --- | --- |
-| [**R18.5**](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r18.5) | **Current stable release. / Bản ổn định mới nhất.** |
+| [**R18.6**](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r18.6) | **Current stable release. / Bản ổn định mới nhất.** |
+| [R18.5](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r18.5) | Earlier stable release. / Bản ổn định trước đó. |
 | [R18.4](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r18.4) | Earlier stable release. / Bản ổn định trước đó. |
 | [R18.3](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r18.3) | Earlier stable release. / Bản ổn định trước đó. |
 | [R18.2](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r18.2) | Earlier stable release. / Bản ổn định trước đó. |
@@ -70,6 +71,14 @@ Chạy `q3aformal-sourcecheck.exe gui` để mở GUI. Chọn **Open bundle** đ
 Labels such as **R151** in the User Guide and review records name internal source builds. They are separate from the release numbers above and have no download. / Các nhãn như **R151** trong User Guide và hồ sơ review là tên bản build nội bộ. Chúng tách biệt với số phiên bản phát hành ở trên và không có gói tải. [R151 build provenance / Nguồn build R151](q3aformal/USER_GUIDE.md#r151-windows-source-provenance--nguồn-build-r151-trên-windows)
 
 - **User Guide / Hướng dẫn sử dụng** covers installation, source builds, command options, proof and witness revalidation, waveform debugging, and result interpretation. / Hướng dẫn gồm cài đặt, build từ mã nguồn, tùy chọn lệnh, xác minh lại proof và witness, debug waveform và đọc kết quả. [User Guide / Hướng dẫn sử dụng](q3aformal/USER_GUIDE.md)
+
+### R18.6 · Fixed unpacked arrays / Mảng unpacked có kích thước cố định
+
+**EN:** `$bits()` now returns the total width of an unpacked array or the width of the dimensions left after indexing. For `logic [4:0] matrix [3:2][0:2]`, `$bits(matrix)` returns 30, `$bits(matrix[2])` returns 15 and `$bits(matrix[2][1])` returns 5.
+
+**VI:** `$bits()` tính tổng độ rộng của mảng unpacked hoặc độ rộng của các chiều còn lại sau khi chọn chỉ số. Với `logic [4:0] matrix [3:2][0:2]`, `$bits(matrix)` trả về 30, `$bits(matrix[2])` trả về 15 và `$bits(matrix[2][1])` trả về 5.
+
+[Permanent regression for report 3012 / Hồi quy thường trực cho báo cáo 3012](q3aformal/prototype/tests/report_3012.py)
 
 ### R18.5 · Report 3012 / Báo cáo 3012
 
@@ -93,12 +102,12 @@ Trong BMC và event k-induction, profile Event Mask dùng địa chỉ tượng 
 
 | Platform / Hệ điều hành | Distribution / Gói | Waveform viewer / Xem waveform |
 | --- | --- | --- |
-| Windows x64 | [R18.5 Windows ZIP](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18.5/q3aformal-windows-x64.zip) | Native viewer or offline Hypertext Markup Language (HTML) / GUI native hoặc HTML ngoại tuyến |
-| Ubuntu 24.04 x86-64 | [R18.5 Linux archive](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18.5/q3aformal-linux-x64.tar.gz) | Offline HTML / HTML ngoại tuyến |
-| macOS 15, Apple silicon (arm64) | [R18.5 macOS Apple silicon archive](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18.5/q3aformal-macos-arm64.tar.gz) | Offline HTML / HTML ngoại tuyến |
-| macOS 15, Intel (x86-64) | [R18.5 macOS Intel archive](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18.5/q3aformal-macos-x64.tar.gz) | Offline HTML / HTML ngoại tuyến |
+| Windows x64 | [R18.6 Windows ZIP](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18.6/q3aformal-windows-x64.zip) | Native viewer or offline Hypertext Markup Language (HTML) / GUI native hoặc HTML ngoại tuyến |
+| Ubuntu 24.04 x86-64 | [R18.6 Linux archive](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18.6/q3aformal-linux-x64.tar.gz) | Offline HTML / HTML ngoại tuyến |
+| macOS 15, Apple silicon (arm64) | [R18.6 macOS Apple silicon archive](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18.6/q3aformal-macos-arm64.tar.gz) | Offline HTML / HTML ngoại tuyến |
+| macOS 15, Intel (x86-64) | [R18.6 macOS Intel archive](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18.6/q3aformal-macos-x64.tar.gz) | Offline HTML / HTML ngoại tuyến |
 
-[R18.5 release page / Trang phát hành R18.5](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r18.5) · [Specification](q3aformal/docs/Q3AFORMAL_SPECIFICATION.md) · [User Guide / Hướng dẫn sử dụng (English and Vietnamese)](q3aformal/USER_GUIDE.md) · [Review and optimization record / Hồ sơ review và tối ưu](q3aformal/docs/Q3AFORMAL_REVIEW_AND_OPTIMIZATION.md)
+[R18.6 release page / Trang phát hành R18.6](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r18.6) · [Specification](q3aformal/docs/Q3AFORMAL_SPECIFICATION.md) · [User Guide / Hướng dẫn sử dụng (English and Vietnamese)](q3aformal/USER_GUIDE.md) · [Review and optimization record / Hồ sơ review và tối ưu](q3aformal/docs/Q3AFORMAL_REVIEW_AND_OPTIMIZATION.md)
 
 R18.2 includes the Event Mask profile with incremental bounded model checking (BMC), event k-induction, Property Directed Reachability (PDR) and a portfolio that shares one timeout across these engines. A saved PDR invariant is revalidated against the current model before it can be reused. Register declaration initializers such as `cnt = '0` are supported in the top module and submodules.
 
@@ -114,7 +123,7 @@ Q3AFORMAL hỗ trợ build cho macOS 15 trên Apple silicon và Intel. Bản bui
 
 ### Package size and host resources / Dung lượng gói và tài nguyên máy
 
-R18.5 download sizes are 4.66 MiB for Windows x64, 3.61 MiB for Ubuntu x86-64, 3.39 MiB for macOS Intel and 3.24 MiB for macOS Apple silicon. / Dung lượng tải R18.5 là 4,66 MiB cho Windows x64, 3,61 MiB cho Ubuntu x86-64, 3,39 MiB cho macOS Intel và 3,24 MiB cho macOS Apple silicon.
+R18.6 download sizes are 4.66 MiB for Windows x64, 3.61 MiB for Ubuntu x86-64, 3.39 MiB for macOS Intel and 3.27 MiB for macOS Apple silicon. / Dung lượng tải R18.6 là 4,66 MiB cho Windows x64, 3,61 MiB cho Ubuntu x86-64, 3,39 MiB cho macOS Intel và 3,27 MiB cho macOS Apple silicon.
 
 The figures below describe the R18 Preview packages, the older R16 package and small qualification workloads. Proof memory depends on the elaborated design, property, proof depth and solver search; the small-run readings are examples, not a guaranteed memory ceiling or a minimum-RAM specification.
 
@@ -160,13 +169,13 @@ Event Mask tái sử dụng chi phí ngân sách mở rộng của các biểu t
 
 ## Install / Cài đặt
 
-1. Download the R18.5 archive for your platform from the table above, together with [install.py](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18.5/install.py) and [INSTALL_SHA256SUMS](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18.5/INSTALL_SHA256SUMS). Save all three files in the same directory. Use files from one release only.
+1. Download the R18.6 archive for your platform from the table above, together with [install.py](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18.6/install.py) and [INSTALL_SHA256SUMS](https://github.com/nguyenquanicd/Q3AFORMAL/releases/download/r18.6/INSTALL_SHA256SUMS). Save all three files in the same directory. Use files from one release only.
 2. On macOS, use Python 3 running natively on your Mac. The installer selects the archive for the architecture of the Python process. [macOS guide](q3aformal/docs/macos.md)
 3. From the directory containing these files, run `python install.py` on Windows or `python3 install.py` on Ubuntu and macOS. On Windows, `py -3 install.py` works with the Python launcher. The installer chooses the archive for the current operating system and processor architecture, checks its SHA-256 checksum and extracts it.
 
 The default installation directory is `%LOCALAPPDATA%\Q3AFORMAL` on Windows and `~/.local/opt/q3aformal` on Ubuntu and macOS. Use `--prefix PATH` to choose a new destination or `--assets-dir PATH` to locate the downloads elsewhere. For manual installation, verify the archive against `INSTALL_SHA256SUMS` and extract it to a writable directory. [Installation details](q3aformal/USER_GUIDE.md#3-cài-đặt-và-build)
 
-**Tiếng Việt.** Tải gói R18.5 đúng nền tảng trong bảng trên cùng `install.py` và `INSTALL_SHA256SUMS` của R18.5, rồi đặt cả ba tệp trong một thư mục. Trên macOS, dùng Python 3 chạy native. Chạy `python install.py` trên Windows hoặc `python3 install.py` trên Ubuntu và macOS. Trình cài tự nhận hệ điều hành và kiến trúc, xác minh SHA-256 rồi giải nén.
+**Tiếng Việt.** Tải gói R18.6 đúng nền tảng trong bảng trên cùng `install.py` và `INSTALL_SHA256SUMS` của R18.6, rồi đặt cả ba tệp trong một thư mục. Trên macOS, dùng Python 3 chạy native. Chạy `python install.py` trên Windows hoặc `python3 install.py` trên Ubuntu và macOS. Trình cài tự nhận hệ điều hành và kiến trúc, xác minh SHA-256 rồi giải nén.
 
 Thư mục mặc định là `%LOCALAPPDATA%\Q3AFORMAL` trên Windows và `~/.local/opt/q3aformal` trên Ubuntu/macOS. Dùng `--prefix PATH` để đổi nơi cài hoặc `--assets-dir PATH` để chỉ định nơi tải gói. Khi cài thủ công, kiểm tra SHA-256 với `INSTALL_SHA256SUMS` trước khi giải nén. [Hướng dẫn cài đặt](q3aformal/USER_GUIDE.md#3-cài-đặt-và-build)
 
@@ -174,17 +183,17 @@ R16 and R17 are older releases kept for reference. To reproduce an earlier quali
 
 R16 và R17 là bản cũ, giữ lại để tham khảo. Để tái tạo kết quả nghiệm thu cũ, tải mọi tệp từ đúng trang phát hành đó vào một thư mục riêng và dùng trình cài của cùng bản. R16 không có trình cài, nên kiểm tra ZIP với `SHA256SUMS` rồi giải nén: [R16](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r16) · [R17 Preview](https://github.com/nguyenquanicd/Q3AFORMAL/releases/tag/r17-preview). Gói R16 và R17 thiếu bốn project ví dụ được nhắc trong README đi kèm. Dùng R18 để chạy các ví dụ đó.
 
-**Verify Windows R18.5 / Xác minh Windows R18.5.** Run from the download folder and choose a fresh installation directory. / Chạy trong thư mục tải về và chọn một thư mục cài mới.
+**Verify Windows R18.6 / Xác minh Windows R18.6.** Run from the download folder and choose a fresh installation directory. / Chạy trong thư mục tải về và chọn một thư mục cài mới.
 
 ~~~powershell
-$prefix = Join-Path $env:LOCALAPPDATA 'Q3AFORMAL-R18.5'
+$prefix = Join-Path $env:LOCALAPPDATA 'Q3AFORMAL-R18.6'
 python install.py --prefix $prefix
 $q3a = Join-Path $prefix 'prototype\bin\q3aformal-sourcecheck.exe'
 & $q3a --version
 & $q3a gui
 ~~~
 
-Check that `version` is `r18.5` and that **Help → About Q3AFORMAL** lists **Nguyễn Đắc Tâm** and **Nguyễn Quân**. / Kiểm tra `version` là `r18.5` và **Help → About Q3AFORMAL** hiển thị **Nguyễn Đắc Tâm** và **Nguyễn Quân**.
+Check that `version` is `r18.6` and that **Help → About Q3AFORMAL** lists **Nguyễn Đắc Tâm** and **Nguyễn Quân**. / Kiểm tra `version` là `r18.6` và **Help → About Q3AFORMAL** hiển thị **Nguyễn Đắc Tâm** và **Nguyễn Quân**.
 
 ## Quick start / Chạy thử nhanh
 
@@ -305,6 +314,10 @@ Người có quyền ghi vào repository có thể chọn **Run workflow**, ch�
 | [.github/workflows/](.github/workflows/) | Platform builds and release verification workflows. / Workflow build theo nền tảng và kiểm thử bản phát hành. |
 
 ## Release qualification / Nghiệm thu bản phát hành
+
+**EN:** Each installed R18.6 package passed 22 RTL probes and the permanent regression covering 14 report 3012 cases and four new array width cases with development profiles disabled. All 18 proof certificates were revalidated on each platform. Linux and both macOS architectures also passed the full Unix CLI regression. [Release CI](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/52878249353)
+
+**VI:** Mỗi gói R18.6 sau khi cài đặt đều đạt 22 phép kiểm tra RTL và bộ hồi quy thường trực gồm 14 ca của báo cáo 3012 cùng 4 ca mới về độ rộng mảng khi tắt profile development. Cả 18 chứng chỉ chứng minh đều được xác minh lại trên từng nền tảng. Linux và hai kiến trúc macOS cũng đạt toàn bộ hồi quy Unix CLI. [Kết quả CI](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/52878249353)
 
 **EN:** Each installed R18.5 package passed 22 RTL probes and all 14 cases from report 3012 with development profiles disabled. All 14 proof certificates were revalidated on each platform. Linux and both macOS architectures also passed the full Unix CLI regression. [Release CI](https://github.com/nguyenquanicd/Q3AFORMAL/actions/runs/52850556876)
 
