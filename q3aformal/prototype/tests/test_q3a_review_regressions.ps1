@@ -23,6 +23,9 @@ function Write-Project([string[]]$Body, [string]$Profile = 'Q3A-P0-R0.9.1') {
 }
 
 try {
+    & python -B (Join-Path $PSScriptRoot 'report_3012.py') $exe (Join-Path $root 'report-3012')
+    if ($LASTEXITCODE) { throw 'Report 3012 array width regression failed.' }
+
     Write-Project @(
         'typedef struct packed { logic [1:0][1:0] lanes; logic [0:3] bits; } packet_t;',
         'packet_t packet;',

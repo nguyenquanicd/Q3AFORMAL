@@ -188,6 +188,7 @@ struct ParameterSyntax {
     std::optional<std::string> enum_type = std::nullopt;
     bool type_width_query = false;
     bool allow_large_constant_array = false;
+    std::vector<PackedRangeSyntax> width_query_dimensions{};
 };
 
 struct PortSyntax {
@@ -204,6 +205,7 @@ struct PortSyntax {
     std::optional<ExpressionSpan> default_value = std::nullopt;
     std::vector<AssignmentPatternEntry> default_pattern{};
     std::optional<ExpressionSpan> initializer = std::nullopt;
+    std::vector<PackedRangeSyntax> additional_unpacked_ranges{};
 };
 
 inline bool has_unknown_digits(const Token& token) {
@@ -232,6 +234,7 @@ struct SignalSyntax {
     std::vector<PackedRangeSyntax> additional_packed_ranges{};
     std::optional<PackedRangeSyntax> unpacked_range = std::nullopt;
     std::optional<ExpressionSpan> initializer = std::nullopt;
+    std::vector<PackedRangeSyntax> additional_unpacked_ranges{};
 };
 
 struct MemorySyntax {

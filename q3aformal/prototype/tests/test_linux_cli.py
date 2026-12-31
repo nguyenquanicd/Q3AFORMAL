@@ -8517,7 +8517,7 @@ endmodule
     rtl = workspace / "type_width.sv"
     source = rtl.read_text(encoding="utf-8")
     for replacement, diagnostic in (
-        ("$bits(missing_signal)", "$bits expression must name a supported packed value or selected fixed-array element"),
+        ("$bits(missing_signal)", "$bits expression must name a supported packed value, fixed array or array element"),
         ("$bits(mode_t)", "enum assignment requires a value of the same enum type"),
     ):
         injected = source.replace("    logic captured;", "    logic captured;\n"
@@ -8527,6 +8527,11 @@ endmodule
                                    "--output-dir", workspace / "invalid"], cwd=workspace,
                                   capture_output=True, encoding="utf-8", timeout=60)
         assert rejected.returncode == 2 and diagnostic in rejected.stderr, rejected.stderr
+
+
+def report_3012(cwd):
+    run_report = Path(__file__).with_name("report_3012.py")
+    subprocess.run([sys.executable, "-B", run_report, SOURCE, cwd / "report-3012"], check=True)
 
 
 def unpacked_element_width_queries(cwd):
@@ -9860,6 +9865,7 @@ with tempfile.TemporaryDirectory(prefix="q3a-unix-Đồng-") as scratch:
     four_state_extended_sample_bound(root)
     enum_typed_parameters(root)
     packed_type_width_queries(root)
+    report_3012(root)
     unpacked_element_width_queries(root)
     packed_expression_width_queries(root)
     static_indexed_part_selects(root)

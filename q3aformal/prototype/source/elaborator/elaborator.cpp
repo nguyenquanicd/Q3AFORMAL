@@ -1652,11 +1652,9 @@ constexpr std::uint64_t kInlineUnpackedBits = 4096;
 constexpr std::uint64_t kFourStateUnpackedShapeBits = 1'048'576;
 
 template <typename Evaluate>
-void add_unpacked_dimension(std::uint64_t& width, std::optional<frontend::PackedBounds>& packed_bounds,
-    std::vector<frontend::PackedDimension>& dimensions, bool has_members, bool element_signed,
+std::pair<frontend::PackedBounds, std::uint64_t> unpacked_extent(
     const frontend::PackedRangeSyntax& range, const frontend::SourceLocation& location,
-    const Evaluate& evaluate,
-    bool large_constant = false, std::uint64_t variable_array_bits = kInlineUnpackedBits) {
+    const Evaluate& evaluate) {
     auto right = evaluate(range.right);
     std::int64_t left = 0;
     if (range.left.first_token != range.left.after_last_token) {
@@ -1672,6 +1670,16 @@ void add_unpacked_dimension(std::uint64_t& width, std::optional<frontend::Packed
     if (distance == std::numeric_limits<std::uint64_t>::max())
         throw ElaborationError(location, "unpacked array depth cannot be represented");
     const auto count = distance + 1;
+    return {bounds, count};
+}
+
+template <typename Evaluate>
+void add_unpacked_dimension(std::uint64_t& width, std::optional<frontend::PackedBounds>& packed_bounds,
+    std::vector<frontend::PackedDimension>& dimensions, bool has_members, bool element_signed,
+    const frontend::PackedRangeSyntax& range, const frontend::SourceLocation& location,
+    const Evaluate& evaluate,
+    bool large_constant = false, std::uint64_t variable_array_bits = kInlineUnpackedBits) {
+    const auto [bounds, count] = unpacked_extent(range, location, evaluate);
     constexpr std::uint64_t table_bit_limit = 1'048'576;
     constexpr std::uint64_t table_element_limit = 1024;
     if (width == 0)
@@ -1724,9 +1732,16 @@ TypedSignal elaborate_packed_signal(const Declaration& signal, frontend::PortDir
         signal.packed_range && signal.packed_range->signed_element, signal.additional_packed_ranges,
         signal.location, tokens, environment, types);
     if (signal.unpacked_range) {
-        add_unpacked_dimension(layout.width, layout.bounds, layout.dimensions, !layout.members.empty(),
-            signal.is_signed, *signal.unpacked_range, signal.location, tokens, environment, types, false,
-            variable_array_bits);
+        // Each dimension wraps the previous layout, starting at the innermost element.
+        bool element_signed = signal.is_signed;
+        const auto wrap = [&](const frontend::PackedRangeSyntax& range) {
+            add_unpacked_dimension(layout.width, layout.bounds, layout.dimensions, !layout.members.empty(),
+                element_signed, range, signal.location, tokens, environment, types, false, variable_array_bits);
+            element_signed = false;
+        };
+        const auto& inner = signal.additional_unpacked_ranges;
+        for (auto it = inner.rbegin(); it != inner.rend(); ++it) wrap(*it);
+        wrap(*signal.unpacked_range);
     }
     const auto type = signal.type == frontend::ScalarType::CheckerEvent ? frontend::ScalarType::Logic : signal.type;
     return TypedSignal{signal.name, layout.width, signal.is_signed && !signal.unpacked_range, signal.type,
@@ -2035,7 +2050,16 @@ ConstantValue resolve_declaration_initializer(const frontend::ParameterSyntax& d
     if (declaration.type_width_query) {
         ConstantType result{32, true};
         result.enum_type = destination.enum_type;
-        return make_constant(PackedValue(32, destination.width), std::move(result));
+        auto width = destination.width;
+        for (const auto& range : declaration.width_query_dimensions) {
+            const auto count = unpacked_extent(range, declaration.location, [&](frontend::ExpressionSpan span) {
+                return evaluate_span(tokens, span, environment, &types);
+            }).second;
+            if (width > std::numeric_limits<std::int32_t>::max() / count)
+                throw ElaborationError(declaration.location, "$bits result exceeds signed 32-bit range");
+            width *= count;
+        }
+        return make_constant(PackedValue(32, width), std::move(result));
     }
     if (!declaration.pattern.empty()) {
         const auto start = declaration.initializer->first_token;

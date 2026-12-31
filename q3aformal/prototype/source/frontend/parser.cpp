@@ -327,7 +327,7 @@ private:
 
     struct GenerateValue {
         PackedType type;
-        bool unpacked;
+        std::vector<PackedRangeSyntax> unpacked;
     };
 
     using AssertionClock = AssertionClockSyntax;
@@ -1704,6 +1704,7 @@ private:
                          InputDiagnosticKind::Unsupported);
                 }
                 const auto unpacked_range = parse_array_range();
+                auto dimensions = parse_remaining_dimensions();
                 std::optional<ExpressionSpan> default_value;
                 std::vector<AssignmentPatternEntry> default_pattern;
                 std::optional<ExpressionSpan> initializer;
@@ -1725,7 +1726,7 @@ private:
                 }
                 current_module_.ports.push_back(PortSyntax{port.text, port.location, direction, packed.scalar,
                     packed.is_signed, packed.range, packed.fields, packed.enum_type, packed.additional_ranges,
-                    unpacked_range, default_value, std::move(default_pattern), initializer});
+                    unpacked_range, default_value, std::move(default_pattern), initializer, std::move(dimensions)});
             };
             parse_port();
             if (!accept(",")) {
@@ -3934,6 +3935,12 @@ private:
         return PackedRangeSyntax{left, right};
     }
 
+    std::vector<PackedRangeSyntax> parse_remaining_dimensions() {
+        std::vector<PackedRangeSyntax> dimensions;
+        while (auto range = parse_array_range()) dimensions.push_back(*range);
+        return dimensions;
+    }
+
     void parse_parameter_initializer(ParameterSyntax& declaration) {
         declaration.allow_large_constant_array = profile_ == SyntaxProfile::EventMaskSynthesisDevelopment ||
             profile_ == SyntaxProfile::FourStateDevelopment;
@@ -4068,7 +4075,7 @@ private:
                     const bool aggregate = enum_type || !fields.empty() || !dimensions.empty() ||
                         (range && range->signed_element);
                     const bool size_only = indices->left.first_token == indices->left.after_last_token;
-                    if (synthesis && (aggregate || size_only || wire)) {
+                    if (synthesis && (aggregate || size_only || wire || at("["))) {
                         declaration.unpacked_range = indices;
                     } else if (aggregate) {
                         fail(name, "unpacked arrays require scalar or one-dimensional packed elements",
@@ -4078,6 +4085,9 @@ private:
                         continue;
                     }
                 }
+            }
+            if (declaration.unpacked_range && scope != SignalScope::Procedural) {
+                declaration.additional_unpacked_ranges = parse_remaining_dimensions();
             }
             if (module_scope && !wire && accept("=")) {
                 if (!supports_variable_initialization() || declaration.unpacked_range) {
@@ -6169,7 +6179,7 @@ private:
                 for (const auto& value : node.constants) {
                     generate_scopes_.back().values.emplace(value.name, GenerateValue{
                         {value.type, value.is_signed, value.packed_range, value.enum_type,
-                            value.packed_fields, value.additional_packed_ranges}, value.unpacked_range.has_value()});
+                            value.packed_fields, value.additional_packed_ranges}, unpacked_dimensions(value)});
                 }
             }
             node.after_last_token = index_;
@@ -6194,7 +6204,7 @@ private:
                 for (const auto& value : node.declarations) {
                     generate_scopes_.back().values.emplace(value.name, GenerateValue{
                         {value.type, value.is_signed, value.packed_range, value.enum_type,
-                            value.packed_fields, value.additional_packed_ranges}, value.unpacked_range.has_value()});
+                            value.packed_fields, value.additional_packed_ranges}, unpacked_dimensions(value)});
                 }
             }
             node.after_last_token = index_;
@@ -6416,7 +6426,7 @@ private:
         generate_scopes_.back().first_token = first;
         if (!genvar.empty()) {
             generate_scopes_.back().values.emplace(genvar, GenerateValue{
-                {ScalarType::Integer, true, std::nullopt}, false});
+                {ScalarType::Integer, true, std::nullopt}, {}});
         }
         while (!at_end() && !at("end")) {
             auto item = parse_generate_item();
@@ -6581,7 +6591,8 @@ private:
                                           std::size_t start, bool cast = false,
                                           std::optional<std::size_t> owner_depth = std::nullopt,
                                           std::string_view stable_package_name = {},
-                                          std::vector<ParameterSyntax>* local_constants = nullptr) {
+                                          std::vector<ParameterSyntax>* local_constants = nullptr,
+                                          std::vector<PackedRangeSyntax> dimensions = {}) {
         const auto name = !stable_package_name.empty()
             ? std::string(type_width_prefix) + "package-let/" + std::string(stable_package_name)
             : std::string(type_width_prefix) + (active_package_.empty()
@@ -6590,6 +6601,7 @@ private:
         ParameterSyntax query{name, location, type.scalar, type.is_signed, std::nullopt, true,
             type.range, std::nullopt, initializer_order_.value_or(start), type.fields, {}, type.additional_ranges,
             std::nullopt, std::nullopt, true};
+        query.width_query_dimensions = std::move(dimensions);
         const auto depth = owner_depth.value_or(generate_scopes_.size());
         if (local_constants) {
             local_constants->push_back(std::move(query));
@@ -6601,52 +6613,60 @@ private:
         return name;
     }
 
-    std::optional<PackedType> packed_signal_type(const std::string& name, bool unpacked_element = false,
+    static std::vector<PackedRangeSyntax> unpacked_dimensions(const ParameterSyntax& value) {
+        if (value.unpacked_range) return {*value.unpacked_range};
+        return {};
+    }
+
+    template <typename Declaration>
+    static std::vector<PackedRangeSyntax> unpacked_dimensions(const Declaration& value) {
+        if (!value.unpacked_range) return {};
+        std::vector<PackedRangeSyntax> dimensions{*value.unpacked_range};
+        dimensions.insert(dimensions.end(), value.additional_unpacked_ranges.begin(),
+                          value.additional_unpacked_ranges.end());
+        return dimensions;
+    }
+
+    std::optional<PackedType> packed_signal_type(const std::string& name,
+                                                 std::vector<PackedRangeSyntax>* dimensions = nullptr,
                                                  std::size_t* owner_depth = nullptr) const {
         const auto local = active_local_types_.find(name);
-        if (local != active_local_types_.end()) return unpacked_element ? std::nullopt : std::optional(local->second);
+        if (local != active_local_types_.end()) return local->second;
         if (active_subprogram_types_) {
             const auto found = active_subprogram_types_->find(name);
-            if (found != active_subprogram_types_->end()) {
-                return unpacked_element ? std::nullopt : std::optional(found->second);
-            }
+            if (found != active_subprogram_types_->end()) return found->second;
         }
         for (auto depth = generate_scopes_.size(); depth > 0; --depth) {
             const auto& values = generate_scopes_[depth - 1].values;
             const auto found = values.find(name);
             if (found == values.end()) continue;
-            if (found->second.unpacked != unpacked_element) return std::nullopt;
+            if (!dimensions && !found->second.unpacked.empty()) return std::nullopt;
+            if (dimensions) *dimensions = found->second.unpacked;
             if (owner_depth) *owner_depth = depth;
             return found->second.type;
         }
         if (owner_depth) *owner_depth = 0;
-        for (const auto& signal : current_module_.signals) {
-            if (signal.name != name || signal.unpacked_range.has_value() != unpacked_element) continue;
-            return PackedType{signal.type, signal.is_signed, signal.packed_range, signal.enum_type,
-                signal.packed_fields, signal.additional_packed_ranges};
+        const auto type_of = [&](const auto& value) -> std::optional<PackedType> {
+            if (!dimensions && value.unpacked_range) return std::nullopt;
+            if (dimensions) *dimensions = unpacked_dimensions(value);
+            return PackedType{value.type, value.is_signed, value.packed_range, value.enum_type,
+                              value.packed_fields, value.additional_packed_ranges};
+        };
+        for (const auto& signal : current_module_.signals)
+            if (signal.name == name) return type_of(signal);
+        // Event Mask classifies some memory candidates as combinational arrays after parsing.
+        for (const auto& memory : current_module_.memories) {
+            if (memory.element.name != name) continue;
+            if (!dimensions) return std::nullopt;
+            auto type = type_of(memory.element);
+            dimensions->push_back(memory.index_range);
+            return type;
         }
-        if (unpacked_element) {
-            // Event Mask can classify this declaration as a combinational
-            // array after parsing the module. Its element type is already known.
-            for (const auto& memory : current_module_.memories) {
-                const auto& element = memory.element;
-                if (element.name != name) continue;
-                return PackedType{element.type, element.is_signed, element.packed_range, element.enum_type,
-                    element.packed_fields, element.additional_packed_ranges};
-            }
-        }
-        for (const auto& port : current_module_.ports) {
-            if (port.name != name || port.unpacked_range.has_value() != unpacked_element) continue;
-            return PackedType{port.type, port.is_signed, port.packed_range, port.enum_type,
-                port.packed_fields, port.additional_packed_ranges};
-        }
+        for (const auto& port : current_module_.ports)
+            if (port.name == name) return type_of(port);
         for (const auto* declarations : {&current_module_.localparams, &current_module_.parameters}) {
             for (const auto& parameter : *declarations) {
-                if (parameter.name == name && parameter.type != ScalarType::Untyped &&
-                    parameter.unpacked_range.has_value() == unpacked_element) {
-                    return PackedType{parameter.type, parameter.is_signed, parameter.packed_range,
-                        parameter.enum_type, parameter.packed_fields, parameter.additional_packed_ranges};
-                }
+                if (parameter.name == name && parameter.type != ScalarType::Untyped) return type_of(parameter);
             }
         }
         return std::nullopt;
@@ -6679,23 +6699,19 @@ private:
             fail(current(), "checker event input has no packed data width", InputDiagnosticKind::Unsupported);
         std::optional<PackedType> expression_type;
         const bool expression_scope = active_subprogram_types_ || (current_module_active_ && active_package_.empty());
-        bool unpacked_element = false;
+        std::vector<PackedRangeSyntax> dimensions;
         auto owner_depth = generate_scopes_.size();
         if (expression_scope && look().text == "[") {
-            expression_type = packed_signal_type(current().text, false, &owner_depth);
-            if (!expression_type) {
-                expression_type = packed_signal_type(current().text, true, &owner_depth);
-                unpacked_element = expression_type.has_value();
-            }
+            expression_type = packed_signal_type(current().text, &dimensions, &owner_depth);
         }
         if (!expression_type && (packed_type_at() || integer_signal_at()) && look().text != ".") {
             owner_depth = generate_scopes_.size();
             expression_type = parse_optional_parameter_type(&owner_depth);
         } else if (expression_scope && current().kind == TokenKind::Identifier) {
             const auto& expression_name = advance();
-            if (!expression_type) expression_type = packed_signal_type(expression_name.text, false, &owner_depth);
+            if (!expression_type) expression_type = packed_signal_type(expression_name.text, &dimensions, &owner_depth);
             if (!expression_type) {
-                fail(expression_name, "$bits expression must name a supported packed value or selected fixed-array element",
+                fail(expression_name, "$bits expression must name a supported packed value, fixed array or array element",
                      InputDiagnosticKind::Unsupported);
             }
             while (at("[") || at(".")) {
@@ -6703,7 +6719,7 @@ private:
                 if (accept("[")) {
                     // A constant part-select on an integral vector has its own
                     // width, evaluated in the query scope rather than the declaration scope.
-                    if (!unpacked_element && type.range && type.additional_ranges.empty() && type.fields.empty()) {
+                    if (dimensions.empty() && type.range && type.additional_ranges.empty() && type.fields.empty()) {
                         const auto saved = index_;
                         const auto left = parse_constant_expression_span();
                         if (accept(":")) {
@@ -6715,8 +6731,8 @@ private:
                         }
                         index_ = saved;
                     }
-                    if (unpacked_element) {
-                        unpacked_element = false;
+                    if (!dimensions.empty()) {
+                        dimensions.erase(dimensions.begin());
                     } else if (type.range) {
                         type.is_signed = type.range->signed_element;
                         if (type.additional_ranges.empty()) {
@@ -6736,7 +6752,7 @@ private:
                     parse_width_query_index();
                     continue;
                 }
-                if (type.range || !type.additional_ranges.empty() || type.fields.empty()) {
+                if (!dimensions.empty() || type.range || !type.additional_ranges.empty() || type.fields.empty()) {
                     fail(current(), "$bits member selection requires a scalar packed aggregate",
                          InputDiagnosticKind::Unsupported);
                 }
@@ -6762,7 +6778,8 @@ private:
 
         // Keep the operand tokens and source locations in the archived span.
         // Evaluate declaration bounds where the operand was declared, before nested scopes can shadow them.
-        tokens_[start].text = register_type_width_query(type, keyword.location, start, false, owner_depth);
+        tokens_[start].text = register_type_width_query(
+            type, keyword.location, start, false, owner_depth, {}, nullptr, std::move(dimensions));
     }
 
     bool parse_packed_cast() {

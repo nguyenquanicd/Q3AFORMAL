@@ -56,6 +56,8 @@ def main():
             "report_2412_clock_memory_and_inspection",
             "report_2412_expression_and_diagnostics",
         )
+    if expected_version not in ("r18.1", "r18.2", "r18.3", "r18.4"):
+        cases += ("report_3012", "unpacked_element_width_queries")
     for name in cases:
         env[name](focused)
         print(f"{name}: PASS", flush=True)
