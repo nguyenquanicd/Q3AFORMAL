@@ -32,7 +32,7 @@ def verify(executable, directory, sources, prop, profile, parameters=()):
 
     common = ["project.q3a", "--property", prop]
     if profile == "Q3A-P0-R0.10":
-        proof = ["prove", *common, "--engine", "pdr", "--evidence-dir", "evidence"]
+        proof = ["prove", "project.q3a", "--engine", "pdr", "--property", prop, "--evidence-dir", "evidence"]
         check = ["verify-pdr", *common, "--evidence-dir", "evidence"]
         marker = "Q3A_PDR_CERTIFICATE VERIFIED"
     else:
