@@ -1,0 +1,116 @@
+name: Report 3012 native qualification
+on:
+  push:
+    branches: [codex/array-bits-3012-ci]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+  PYTHONUTF8: '1'
+
+jobs:
+  unix:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            platform: linux-x64
+          - runner: macos-15-intel
+            arch: x86_64
+            platform: macos-x64
+          - runner: macos-15
+            arch: arm64
+            platform: macos-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Build and run all 14 original report cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          candidate="$(git rev-parse HEAD^)"
+          git switch --detach "$candidate"
+          test -z "$(git status --porcelain)"
+          mkdir -p "$RUNNER_TEMP/results"
+          echo "$candidate" > "$RUNNER_TEMP/results/candidate.txt"
+          os_args=()
+          if [[ "$(uname -s)" == Darwin ]]; then
+            sw_vers
+            os_args+=("-DCMAKE_OSX_ARCHITECTURES=$ARCH" "-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0")
+          fi
+          cmake -S q3aformal -B "$RUNNER_TEMP/build" -DCMAKE_BUILD_TYPE=Release -DQ3A_BUILD_DEVELOPMENT_PROFILES=ON "${os_args[@]}"
+          cmake --build "$RUNNER_TEMP/build" --parallel 3
+          python3 -B -u q3aformal/prototype/tests/report_3012.py "$RUNNER_TEMP/build/q3aformal-sourcecheck" \
+            "$RUNNER_TEMP/results/reproducer" --development | tee "$RUNNER_TEMP/results/reproducer.log"
+      - name: Run all CTest regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctest --test-dir "$RUNNER_TEMP/build" -V --output-on-failure --no-tests=error \
+            | tee "$RUNNER_TEMP/results/regression.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: report-3012-${{ matrix.platform }}
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: warn
+
+  windows:
+    name: windows-x64
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
+      - name: Expose the native UCRT64 tools
+        shell: msys2 {0}
+        run: cygpath -w /ucrt64/bin >> "$(cygpath -u "$GITHUB_PATH")"
+      - name: Build and run all 14 original report cases
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Unexpected workflow commit' }
+          $candidate = git rev-parse 'HEAD^'
+          git switch --detach $candidate
+          if ($LASTEXITCODE -or (git status --porcelain)) { throw 'Candidate checkout failed' }
+          $results = Join-Path $env:RUNNER_TEMP 'results'
+          New-Item -ItemType Directory -Path $results | Out-Null
+          $candidate | Set-Content (Join-Path $results 'candidate.txt')
+          $build = Join-Path $env:RUNNER_TEMP 'build'
+          $exe = Join-Path $build 'q3aformal-sourcecheck.exe'
+          & ./q3aformal/prototype/source/source_manager/build.ps1 -Output $exe -EnableDevelopmentEventMask
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B -u q3aformal/prototype/tests/report_3012.py $exe (Join-Path $results 'reproducer') --development |
+              Tee-Object -FilePath (Join-Path $results 'reproducer.log')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Run Windows review regression with release commands
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'build/q3aformal-sourcecheck.exe'
+          & ./q3aformal/prototype/tests/test_q3a_review_regressions.ps1 -ExecutablePath $exe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: report-3012-windows-x64
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: warn
