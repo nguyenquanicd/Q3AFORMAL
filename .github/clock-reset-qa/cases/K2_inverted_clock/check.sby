@@ -1,0 +1,11 @@
+[options]
+mode bmc
+depth 12
+multiclock on
+[engines]
+smtbmc
+[script]
+read -formal dut.sv
+prep -top dut
+[files]
+dut.sv

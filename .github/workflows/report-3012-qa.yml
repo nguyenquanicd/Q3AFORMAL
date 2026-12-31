@@ -1,0 +1,66 @@
+name: Report 3012 native qualification
+on:
+  push:
+    branches: [codex/report-3012-ci]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+  PYTHONUTF8: '1'
+
+jobs:
+  unix:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            platform: macos-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Build and run all 14 original report cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          candidate="$(git rev-parse HEAD^^)"
+          cp -R .github/report-3012-qa "$RUNNER_TEMP/report-3012-qa"
+          git switch --detach "$candidate"
+          test -z "$(git status --porcelain)"
+          mkdir -p "$RUNNER_TEMP/results"
+          echo "$candidate" > "$RUNNER_TEMP/results/candidate.txt"
+          os_args=()
+          if [[ "$(uname -s)" == Darwin ]]; then
+            sw_vers
+            os_args+=("-DCMAKE_OSX_ARCHITECTURES=$ARCH" "-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0")
+          fi
+          cmake -S q3aformal -B "$RUNNER_TEMP/build" -DCMAKE_BUILD_TYPE=Release -DQ3A_BUILD_DEVELOPMENT_PROFILES=ON "${os_args[@]}"
+          cmake --build "$RUNNER_TEMP/build" --parallel 3
+          python3 -B -u "$RUNNER_TEMP/report-3012-qa/reproduce_development.py" "$RUNNER_TEMP/build/q3aformal-sourcecheck" \
+            "$RUNNER_TEMP/report-3012-qa/src" "$RUNNER_TEMP/results/reproducer" --expected-source "$candidate" \
+            | tee "$RUNNER_TEMP/results/reproducer.log"
+      - name: Run all CTest regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctest --test-dir "$RUNNER_TEMP/build" -V --output-on-failure --no-tests=error \
+            | tee "$RUNNER_TEMP/results/regression.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: report-3012-${{ matrix.platform }}
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: warn

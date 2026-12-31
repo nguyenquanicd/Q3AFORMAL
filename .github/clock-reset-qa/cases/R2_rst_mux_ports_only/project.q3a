@@ -1,0 +1,4 @@
+Q3AFORMAL_PROJECT 2
+top dut
+source systemverilog "dut.sv"
+option profile Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT
