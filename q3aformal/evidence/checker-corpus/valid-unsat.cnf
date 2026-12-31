@@ -1,0 +1,6 @@
+c Four clauses exclude every assignment to x1 and x2.
+p cnf 2 4
+1 2 0
+1 -2 0
+-1 2 0
+-1 -2 0

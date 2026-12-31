@@ -1,0 +1,1 @@
+{"schema_version":"Q3A-TRACE-JSON-1","property":"p_wraps_to_zero","candidate_frame":1,"validated":true,"frames":[{"index":0,"signals":{"clk":"0x1","count":"0xf","rst":"0x0"}},{"index":1,"signals":{"clk":"0x1","count":"0x1","rst":"0x1"}}]}

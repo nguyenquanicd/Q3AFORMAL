@@ -1,0 +1,116 @@
+name: Windows product regression
+on:
+  workflow_dispatch:
+  workflow_call:
+  push:
+    branches: [main, codex/windows-120-ci]
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+  PYTHONUTF8: '1'
+
+jobs:
+  windows:
+    name: windows-x64
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
+      - name: Expose the native UCRT64 tools
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          bin=$(cygpath -w /ucrt64/bin)
+          echo "$bin" >> "$(cygpath -u "$GITHUB_PATH")"
+          echo "UCRT_BIN=$bin" >> "$(cygpath -u "$GITHUB_ENV")"
+      - name: Verify native GCC and the test roster
+        shell: pwsh
+        run: |
+          $compiler = (Get-Command g++ -CommandType Application | Select-Object -First 1).Source
+          if ($compiler -ne (Join-Path $env:UCRT_BIN 'g++.exe')) { throw "Unexpected GCC path $compiler" }
+          if ((& $compiler -dumpmachine) -cne 'x86_64-w64-mingw32') { throw 'Expected MinGW x64 GCC' }
+          & $compiler --version
+          $tests = @(Get-ChildItem q3aformal/prototype/tests/test_*.ps1 -File)
+          if ($tests.Count -ne 120) { throw "Expected 120 suites, found $($tests.Count)" }
+      - name: Build and run Report 3012 and compound index regressions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Unexpected workflow commit' }
+          $candidate = $env:GITHUB_SHA
+          if ($LASTEXITCODE -or (git status --porcelain)) { throw 'Candidate checkout failed' }
+          $results = Join-Path $env:RUNNER_TEMP 'results'
+          New-Item -ItemType Directory -Path $results | Out-Null
+          $candidate | Set-Content (Join-Path $results 'candidate.txt')
+          $build = Join-Path $env:RUNNER_TEMP 'build'
+          $exe = Join-Path $build 'q3aformal-sourcecheck.exe'
+          & ./q3aformal/prototype/source/source_manager/build.ps1 -Output $exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B -u q3aformal/prototype/tests/report_3012.py $exe (Join-Path $results 'reproducer') |
+              Tee-Object -FilePath (Join-Path $results 'reproducer.log')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Prepare Windows regression package
+        shell: pwsh
+        run: |
+          $build = Join-Path $env:RUNNER_TEMP 'build'
+          $distribution = Join-Path $env:RUNNER_TEMP 'results'
+          $checker = Join-Path $build 'q3aformal-proofcheck.exe'
+          & ./q3aformal/prototype/checker/build.ps1 -Output $checker
+          Copy-Item (Join-Path $build 'q3a_build_info.hpp') $distribution
+          $licenses = Join-Path $build 'licenses'
+          New-Item -ItemType Directory -Path $licenses | Out-Null
+          $compilerLicenses = Join-Path (Split-Path (Split-Path (Get-Command g++).Source)) 'share/licenses'
+          Copy-Item -LiteralPath (Join-Path $compilerLicenses gcc) -Destination (Join-Path $licenses 'libstdc++') -Recurse
+          foreach ($component in 'libgcc','crt','libwinpthread') {
+              Copy-Item -LiteralPath (Join-Path $compilerLicenses $component) -Destination $licenses -Recurse
+          }
+          $archive = Join-Path $distribution 'q3aformal-windows-x64.zip'
+          $parameters = @{
+              Archive = $archive
+              CompilerLicenseDirectory = $licenses
+              SourceBuildDirectory = $build
+              ProofCheckerExecutable = $checker
+          }
+          & ./q3aformal/scripts/package_windows.ps1 @parameters |
+              Set-Content -LiteralPath (Join-Path $distribution 'package-audit.json') -Encoding utf8NoBOM
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: native-windows
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: error
+      - name: Run all Windows product suites
+        shell: pwsh
+        run: |
+          $results = Join-Path $env:RUNNER_TEMP 'results'
+          $archive = Join-Path $results 'q3aformal-windows-x64.zip'
+          $bin = 'q3aformal/prototype/bin'
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+          Copy-Item "$env:RUNNER_TEMP/build/*.exe","$env:RUNNER_TEMP/build/q3a_build_info.hpp" $bin
+          & ./q3aformal/prototype/benchmark/run_product_regression.ps1 -Archive $archive -OutputDirectory "$results/product" -PerSuiteTimeoutSeconds 900
+          $summary = Get-Content "$results/product/summary.json" -Raw | ConvertFrom-Json
+          $rows = @(Import-Csv "$results/product/suites.csv")
+          $expected = (Get-ChildItem q3aformal/prototype/tests/test_*.ps1 -File).BaseName
+          if ($summary.passed -ne 120 -or $rows.Count -ne 120 -or (Compare-Object $expected $rows.suite -CaseSensitive)) {
+            throw 'Incomplete Windows regression'
+          }
+          if ($summary.package_sha256 -ne (Get-FileHash $archive).Hash) { throw 'Unexpected archive' }
+          "Windows x64 **$($summary.passed)/120** at $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: windows-ledger
+          path: |
+            ${{ runner.temp }}/results/product/suites.csv
+            ${{ runner.temp }}/results/product/summary.json
+            ${{ runner.temp }}/results/product/*.stderr.txt
+            ${{ runner.temp }}/results/product/*.stdout.txt

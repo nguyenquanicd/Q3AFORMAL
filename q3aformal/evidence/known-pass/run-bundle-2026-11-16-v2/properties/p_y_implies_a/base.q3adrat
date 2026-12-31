@@ -1,0 +1,9 @@
+Q3A_DRAT_ARTIFACT 2
+query_kind induction-base
+checker_id q3a-drat-checker-0.2
+model_sha256 84e8c77d53a22ff94bcfa7821966586f8017d848bb0fe73b5fe0f36290cd4b5a
+query_sha256 04e907ba0aa46db560db61066e69dc65b8cf3310a51694588f307deaa5dfe1be
+proof_records 1
+proof_begin
+0
+proof_end

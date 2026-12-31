@@ -1,0 +1,11 @@
+Q3A_DRAT_ARTIFACT 2
+query_kind checker-corpus
+checker_id q3a-drat-checker-0.2
+model_sha256 e1ad883ce68a24fd77b6ef7f15702a4ada677141bb9a2c918ea8d06f743cb1be
+query_sha256 e2a52f39f818a8c7b7a4f057ae711b2f15030fe837e28612d05c5fddfaddb653
+proof_records 3
+proof_begin
+-1 0
+1 0
+0
+proof_end

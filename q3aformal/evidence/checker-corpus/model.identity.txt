@@ -1,0 +1,1 @@
+Synthetic DIMACS CNF fixture used only to validate the Q3A DRAT checker corpus.

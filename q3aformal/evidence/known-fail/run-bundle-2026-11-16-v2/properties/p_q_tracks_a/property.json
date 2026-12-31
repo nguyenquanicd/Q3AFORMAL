@@ -1,0 +1,1 @@
+{"schema_version":"Q3A-PROPERTY-RESULT-1","property":"p_q_tracks_a","algorithm":"bounded-model-checking","status":"BOUNDED_FAIL","assumptions":[],"queries":[{"id":"property","kind":"assertion","status":"SAT_REPLAY_VALIDATED","cnf_path":"queries/p_q_tracks_a.cnf","cnf_sha256":"979cd6521a703faef07da9162d1fcf50583c9dd59dc662832db453275e25fd9e"}]}
